@@ -10,8 +10,8 @@ use super::{
 use crate::foundry_runtime_ops::STUCK_THRESHOLD_SECS;
 use serde_json::json;
 
-/// Lightweight warning lines for `tachi_memory action=alerts` — no provider keys, models, or skill matrices.
-pub(crate) async fn collect_agent_warning_lines(server: &crate::MemoryServer) -> Vec<String> {
+/// Operator alerts and the score from the snapshot that produced them.
+pub(crate) async fn collect_alert_health(server: &crate::MemoryServer) -> super::AgentHealthDigest {
     let global_db = server.global_db_path_buf();
     let project_db = server.project_db_path_buf();
     // #1096 leaf-2a: resolve the server-bound home BEFORE the blocking
@@ -36,7 +36,10 @@ pub(crate) async fn collect_agent_warning_lines(server: &crate::MemoryServer) ->
         };
         let mut warnings = build_status_warnings(&snapshot, &daemon_state);
         push_unregistered_project_db_warning(&mut warnings, &app_home);
-        warnings
+        super::AgentHealthDigest {
+            health_score: snapshot.health_score,
+            warnings,
+        }
     })
     .await
     .unwrap_or_default()

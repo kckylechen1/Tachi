@@ -200,7 +200,9 @@ async fn platform_refusal_status_and_alerts_preserve_unknown_owner() {
     assert!(markdown.contains("unavailable"));
     assert!(!markdown.contains("daemon not running"));
     assert!(!markdown.contains("current_process"));
-    let alerts = crate::status_ops::collect_agent_warning_lines(&server).await;
+    let alerts = crate::status_ops::collect_alert_health(&server)
+        .await
+        .warnings;
     assert!(alerts
         .iter()
         .any(|v| v.starts_with("daemon status unavailable")));
