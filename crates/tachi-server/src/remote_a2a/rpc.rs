@@ -159,6 +159,9 @@ pub(super) async fn handle(
             },
         );
     }
+    let include_review = headers
+        .get(profile::REVIEW_OUTPUT_HEADER)
+        .is_some_and(|v| v == "1");
     let media_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -220,7 +223,7 @@ pub(super) async fn handle(
     let stored = blocking(move || {
         // A blocking admission can outlive the HTTP request that started it.
         let _admission = admission;
-        dispatch(&connection, &method, params)
+        dispatch(&connection, &method, params, include_review)
     })
     .await;
     match stored {
@@ -433,7 +436,12 @@ fn admission_decision(
     }
 }
 
-fn dispatch(connection: &Connection, method: &str, params: Value) -> Result<Value, RpcError> {
+fn dispatch(
+    connection: &Connection,
+    method: &str,
+    params: Value,
+    include_review: bool,
+) -> Result<Value, RpcError> {
     let binding = binding(connection)?;
     let access = access(connection);
     match method {
@@ -532,12 +540,24 @@ fn dispatch(connection: &Connection, method: &str, params: Value) -> Result<Valu
             if request.history_length != 0 || !profile::opaque_token(&request.id, 128) {
                 return Err(INVALID);
             }
-            let task = storage(connection.server.with_global_store(|store| {
-                let task =
-                    match read_remote_task(store.connection(), &binding, &access, &request.id) {
-                        Ok(Some(task)) => task,
-                        other => return Ok(other),
-                    };
+            let (task, review) = storage(connection.server.with_global_store(|store| {
+                let read = || {
+                    if include_review {
+                        memcore::db::a2a::read_remote_task_with_review(
+                            store.connection(),
+                            &binding,
+                            &access,
+                            &request.id,
+                        )
+                    } else {
+                        read_remote_task(store.connection(), &binding, &access, &request.id)
+                            .map(|task| task.map(|task| (task, None)))
+                    }
+                };
+                let (task, review) = match read() {
+                    Ok(Some(pair)) => pair,
+                    other => return Ok(other),
+                };
                 let is_supervised = task.run.as_ref().is_some_and(|r| {
                     super::executor::has_execution_marker(&connection.config, &r.local_run_id)
                 });
@@ -553,22 +573,22 @@ fn dispatch(connection: &Connection, method: &str, params: Value) -> Result<Valu
                         &connection.gateway_actor,
                         &request.id,
                     ) {
-                        Ok(true) => {
-                            return Ok(read_remote_task(
-                                store.connection(),
-                                &binding,
-                                &access,
-                                &request.id,
-                            ));
-                        }
+                        Ok(true) => return Ok(read()),
                         Ok(false) => {}
                         Err(err) => return Ok(Err(err)),
                     }
                 }
-                Ok(Ok(Some(task)))
+                Ok(Ok(Some((task, review))))
             }))?
             .ok_or(NOT_FOUND)?;
-            task_value(&task)
+            let mut value = task_value(&task)?;
+            if let Some(text) = review {
+                value["artifacts"] = json!([{
+                    "artifactId": task.envelope.envelope_id,
+                    "parts": [{"text": text}],
+                }]);
+            }
+            Ok(value)
         }
         "ListTasks" => {
             let request: profile::ListTasks = typed(params)?;

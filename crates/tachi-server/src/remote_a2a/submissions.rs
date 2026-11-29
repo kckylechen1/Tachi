@@ -7,6 +7,7 @@ use memcore::db::a2a::{
     RemoteSubmissionResult, REMOTE_CLOCK_SKEW_TOLERANCE_SECS,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::path::Path;
 use tachi_bootstrap::cli::RemoteA2aAction;
@@ -105,6 +106,7 @@ pub(super) async fn run(
     action: &RemoteA2aAction,
 ) -> Result<(), Box<dyn Error>> {
     let actor = actor(server, config)?;
+    let mut review_output = None;
     let result = match action {
         RemoteA2aAction::Submit {
             config: path,
@@ -152,7 +154,11 @@ pub(super) async fn run(
             reconcile,
         } => {
             if *reconcile {
-                reconcile_via_get_task(server, authority, config, path, &actor, submission).await?
+                let (submission, output) =
+                    reconcile_via_get_task(server, authority, config, path, &actor, submission)
+                        .await?;
+                review_output = output;
+                submission
             } else {
                 read(server, &actor, submission)?
             }
@@ -163,6 +169,10 @@ pub(super) async fn run(
         } => cancel_via_rpc(server, authority, config, path, &actor, submission).await?,
         _ => unreachable!(),
     };
+    let mut result = serde_json::to_value(result)?;
+    if let Some(output) = review_output {
+        result["review_output"] = Value::String(output);
+    }
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
@@ -198,7 +208,9 @@ async fn resume(
         if matches!(current.current_state.as_str(), "submitted" | "working")
             && current.remote_task_id.is_some()
         {
-            return reconcile_via_get_task(server, authority, original, path, actor, id).await;
+            return reconcile_via_get_task(server, authority, original, path, actor, id)
+                .await
+                .map(|(submission, _)| submission);
         }
         if !current.retry_allowed {
             return Ok(current);
@@ -402,7 +414,7 @@ async fn send(
     if !validate_rpc_headers(&response) {
         return unknown("invalid_response", false);
     }
-    let bytes = match read_bounded_rpc_body(response).await {
+    let bytes = match read_bounded_rpc_body(response, MAX_RECEIPT_BYTES).await {
         Ok(bytes) => bytes,
         Err(class) => return unknown(class, class == "transport_unknown"),
     };
@@ -426,11 +438,16 @@ fn validate_rpc_headers(response: &reqwest::Response) -> bool {
         && !response.headers().contains_key("content-encoding")
 }
 
-async fn read_bounded_rpc_body(mut response: reqwest::Response) -> Result<Vec<u8>, &'static str> {
+const MAX_RECEIPT_BYTES: usize = 16 * 1024;
+
+async fn read_bounded_rpc_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, &'static str> {
     let mut bytes = Vec::new();
     loop {
         match response.chunk().await {
-            Ok(Some(chunk)) if bytes.len() + chunk.len() <= 16384 => {
+            Ok(Some(chunk)) if bytes.len() + chunk.len() <= limit => {
                 bytes.extend_from_slice(&chunk)
             }
             Ok(None) => return Ok(bytes),
@@ -447,7 +464,7 @@ async fn reconcile_via_get_task(
     path: &Path,
     actor: &A2aTransitionActor,
     id: &str,
-) -> Result<RemoteSubmission, Box<dyn Error>> {
+) -> Result<(RemoteSubmission, Option<String>), Box<dyn Error>> {
     task_rpc_and_reconcile(
         server,
         authority,
@@ -480,6 +497,7 @@ async fn cancel_via_rpc(
         |task_id| json!({"id": task_id}),
     )
     .await
+    .map(|(submission, _)| submission)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -492,7 +510,7 @@ async fn task_rpc_and_reconcile(
     id: &str,
     method: &str,
     params_fn: impl FnOnce(&str) -> Value,
-) -> Result<RemoteSubmission, Box<dyn Error>> {
+) -> Result<(RemoteSubmission, Option<String>), Box<dyn Error>> {
     let current = read(server, actor, id)?;
     let task_id = current
         .remote_task_id
@@ -540,8 +558,12 @@ async fn task_rpc_and_reconcile(
         "params": params_fn(task_id)
     }))?;
     let url = url::Url::parse(&bound.endpoint)?.join("/rpc")?;
-    let response = client
-        .post(url)
+    let include_review = method == "GetTask" && bound.job == "review_revision";
+    let mut request = client.post(url);
+    if include_review {
+        request = request.header(profile::REVIEW_OUTPUT_HEADER, "1");
+    }
+    let response = request
         .header("content-type", "application/a2a+json")
         .header("a2a-version", "1.0")
         .header("a2a-extensions", format!("{DELEGATION},{PROVENANCE}"))
@@ -553,10 +575,17 @@ async fn task_rpc_and_reconcile(
             format!("destination {method} RPC rejected or returned invalid framing").into(),
         );
     }
-    let bytes = read_bounded_rpc_body(response)
+    // An escaped control character can take six JSON bytes. The lifecycle
+    // snapshot still has its own 16 KiB limit after separating the artifact.
+    let limit = if include_review {
+        MAX_RECEIPT_BYTES + 6 * a2a::MAX_REMOTE_REVIEW_BYTES + 512
+    } else {
+        MAX_RECEIPT_BYTES
+    };
+    let bytes = read_bounded_rpc_body(response, limit)
         .await
         .map_err(|err| format!("failed reading destination {method} response: {err}"))?;
-    let parsed = profile::parse_unique(&bytes)
+    let mut parsed = profile::parse_unique_bounded(&bytes, limit)
         .map_err(|_| format!("destination {method} response was not valid unique JSON"))?;
     if parsed["jsonrpc"] != "2.0"
         || parsed["id"] != rpc_id
@@ -564,17 +593,53 @@ async fn task_rpc_and_reconcile(
     {
         return Err(format!("destination {method} response failed RPC envelope checks").into());
     }
-    let task = &parsed["result"];
+    let task = &mut parsed["result"];
+    let artifacts = task
+        .as_object_mut()
+        .and_then(|object| object.remove("artifacts"));
+    if serde_json::to_vec(task)?.len() > MAX_RECEIPT_BYTES {
+        return Err("destination receipt exceeds the snapshot limit".into());
+    }
     let state = validate_task_snapshot(task, &current).ok_or_else(|| {
         format!("destination {method} snapshot failed provenance/lifecycle validation")
     })?;
     let returned_id = task["id"]
         .as_str()
         .ok_or_else(|| format!("destination {method} snapshot missing task id"))?;
-    Ok(server.with_global_store(|store| {
+    let review = match artifacts {
+        Some(artifacts) if include_review && state == "completed" => Some(
+            verified_review_output(artifacts, task).ok_or("invalid destination review artifact")?,
+        ),
+        Some(_) => return Err("unexpected destination review artifact".into()),
+        None => None,
+    };
+    let submission = server.with_global_store(|store| {
         a2a::reconcile_remote_submission(store.connection(), actor, id, state, returned_id, task)
             .map_err(|error| error.to_string())
-    })?)
+    })?;
+    Ok((submission, review))
+}
+
+fn verified_review_output(artifacts: Value, task: &Value) -> Option<String> {
+    let [artifact] = artifacts.as_array()?.as_slice() else {
+        return None;
+    };
+    if !keys(artifact, &["artifactId", "parts"]) || artifact["artifactId"] != task["id"] {
+        return None;
+    }
+    let [part] = artifact["parts"].as_array()?.as_slice() else {
+        return None;
+    };
+    let text = part["text"].as_str()?;
+    if !keys(part, &["text"]) || text.len() > a2a::MAX_REMOTE_REVIEW_BYTES {
+        return None;
+    }
+    let terminal = task["metadata"][PROVENANCE]["receipts"]
+        .as_array()?
+        .iter()
+        .find(|receipt| receipt["fact"] == "completed")?;
+    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+    (terminal["detail"]["summary_digest"].as_str()? == digest).then(|| text.to_owned())
 }
 
 fn keys(value: &Value, expected: &[&str]) -> bool {
