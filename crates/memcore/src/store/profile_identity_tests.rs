@@ -105,6 +105,7 @@ const PRODUCT_TABLES: &[&str] = &[
     "a2a_envelopes",
     "a2a_delivery_receipts",
     "a2a_remote_submissions",
+    "a2a_remote_review_results",
 ];
 
 /// Kernel tables every store must carry, whatever its profile.
@@ -973,6 +974,7 @@ fn both_profiles_agree_on_sentinels_and_portable_schema_is_a_strict_subset() {
                     | "v45_remote_job_mailbox"
                     | "v46_remote_submissions"
                     | "v47_remote_execution_runs"
+                    | "v48_remote_review_results"
             )
         })
         .collect();

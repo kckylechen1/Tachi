@@ -261,6 +261,19 @@ also eligible 90 days after their state update, whichever condition is met first
 A batch scrubs at most 100 origin bodies, preserving immutable replay
 headers and any receipt. The new maintenance class advances canonical GC plans
 to policy `tachi-memory-maintenance-v3`; regenerate an older plan before apply.
+After a successful `review_revision`, run `tachi a2a remote status --config <file>
+--submission <id> --reconcile` to read the UTF-8 final answer in `review_output`.
+The destination retains up to 64 KiB with the task body, including after worker
+cleanup and gateway restart. Oversize or sensitive output fails the task with
+`review_output_too_large` or `review_output_withheld`. Previously completed
+tasks and tasks past retention still return their receipts.
+
+The origin requests this optional GetTask projection with
+`Tachi-Include-Review-Output: 1`. It checks the text artifact against the
+completed receipt's SHA-256 before returning it to the operator. Receipt
+history, ListTasks and offline status contain only the lifecycle snapshot.
+The review is worker-authored content. It carries no verification authority.
+
 Receipt JSON is authoritative only as an observation over the authenticated
 gateway channel; an exported unsigned copy is not independent proof.
 

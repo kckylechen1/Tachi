@@ -28,6 +28,7 @@ use std::str::FromStr;
 
 pub const A2A_REMOTE_JOB_KIND: &str = "tachi.remote_job/v1";
 pub const MAX_REMOTE_JOB_BYTES: usize = 32768;
+pub const MAX_REMOTE_REVIEW_BYTES: usize = 64 * 1024;
 const MAX_JOB_TTL_SECS: i64 = 15 * 60;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 /// Largest accepted difference between the other host's clock and this one.
@@ -1468,6 +1469,52 @@ pub fn record_remote_task_terminal(
     })
 }
 
+/// Complete a review with its exact UTF-8 output and digest in the same
+/// transaction as the authenticated terminal receipt and local claim release.
+pub fn record_completed_remote_review(
+    conn: &Connection,
+    gateway: &A2aTransitionActor,
+    envelope_id: &str,
+    output: &str,
+    external_ref: Option<&str>,
+) -> Result<RemoteTerminalTransition, MemoryError> {
+    if output.len() > MAX_REMOTE_REVIEW_BYTES {
+        return Err(invalid("remote review exceeds maximum output bytes"));
+    }
+    let digest = format!("{:x}", Sha256::digest(output.as_bytes()));
+    with_composable_write(conn, |conn| {
+        let run = read_run_row(conn, envelope_id)?
+            .ok_or_else(|| invalid("run does not exist for remote task"))?;
+        if run.job != "review_revision" {
+            return Err(invalid("review output requires review_revision"));
+        }
+        let transition = record_remote_task_terminal(
+            conn,
+            gateway,
+            envelope_id,
+            RemoteTerminalOutcome::Completed,
+            Some(&digest),
+            None,
+            external_ref,
+        )?;
+        if matches!(transition, RemoteTerminalTransition::Applied(_)) {
+            let retained: bool = conn.query_row(
+                "SELECT body IS NOT NULL FROM a2a_envelopes WHERE envelope_id=?1",
+                [envelope_id],
+                |row| row.get(0),
+            )?;
+            if !retained {
+                return Err(invalid("remote review body retention has elapsed"));
+            }
+            conn.execute(
+                "INSERT INTO a2a_remote_review_results(envelope_id,output) VALUES (?1,?2)",
+                params![envelope_id, output],
+            )?;
+        }
+        Ok(transition)
+    })
+}
+
 /// Record post-terminal cleanup outcome while preserving `a2a_envelopes.current_state`.
 pub fn record_remote_task_cleanup(
     conn: &Connection,
@@ -1709,6 +1756,33 @@ pub fn read_remote_task(
     let grants = validate_access(access)?;
     with_current_verified_admission_write(conn, binding, |conn| {
         read_in_scope(conn, binding, access, &grants, envelope_id)
+    })
+}
+
+/// Read the authorized snapshot and optional retained review under one current
+/// admission transaction. Historical completed tasks may have no review body.
+pub fn read_remote_task_with_review(
+    conn: &Connection,
+    binding: &VerifiedAdmissionBinding,
+    access: &RemoteTaskAccess,
+    envelope_id: &str,
+) -> Result<Option<(RemoteTask, Option<String>)>, MemoryError> {
+    require_mtls(binding)?;
+    let grants = validate_access(access)?;
+    with_current_verified_admission_write(conn, binding, |conn| {
+        let Some(task) = read_in_scope(conn, binding, access, &grants, envelope_id)? else {
+            return Ok(None);
+        };
+        let review = conn
+            .query_row(
+                "SELECT r.output FROM a2a_remote_review_results r
+             JOIN a2a_envelopes e USING(envelope_id)
+             WHERE r.envelope_id=?1 AND e.body IS NOT NULL",
+                [envelope_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(Some((task, review)))
     })
 }
 

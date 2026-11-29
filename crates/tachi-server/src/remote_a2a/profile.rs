@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 
 pub(super) const MAX_REQUEST_BYTES: usize = 32 * 1024;
+// Optional GetTask response projection of the delegation profile. Older peers
+// ignore this preference and can still reconcile their lifecycle receipts.
+pub(super) const REVIEW_OUTPUT_HEADER: &str = "tachi-include-review-output";
 pub(super) const DELEGATION: &str = "urn:tachi:a2a:ext:delegation:v1";
 pub(super) const PROVENANCE: &str = "urn:tachi:a2a:ext:provenance-receipt:v1";
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -192,7 +195,7 @@ fn lower_hex(value: &str, lengths: &[usize]) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn safe_text(value: &str) -> bool {
+pub(super) fn safe_text(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     !tachi_runtime_core::secret_scan::contains_secret_like(value)
         && crate::memory_search_ops::scrub_think_tags(value) == value.trim()
@@ -369,7 +372,11 @@ pub(super) fn parse_job(bytes: &[u8]) -> Result<RemoteJob, ()> {
 }
 
 pub(super) fn parse_unique(bytes: &[u8]) -> Result<Value, ()> {
-    if bytes.len() > MAX_REQUEST_BYTES {
+    parse_unique_bounded(bytes, MAX_REQUEST_BYTES)
+}
+
+pub(super) fn parse_unique_bounded(bytes: &[u8], limit: usize) -> Result<Value, ()> {
+    if bytes.len() > limit {
         return Err(());
     }
     serde_json::from_slice::<UniqueValue>(bytes)

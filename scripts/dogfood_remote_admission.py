@@ -973,6 +973,8 @@ def _execute_mode_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, fr
     gw_db_path = str(gw.app_home / "global.db")
 
     fake_codex = fake_bin / "codex"
+    # Exceeds the legacy 16 KiB receipt budget and exercises UTF-8/JSON escaping.
+    expected_review = '审阅 "read-only"\n' * 1100 + "LGTM"
     fake_codex.write_text(
         f"""#!{sys.executable}
 import json, os, socket, subprocess, sys
@@ -1027,9 +1029,15 @@ for raw in sys.stdin:
         effort = params.get("config", {{}}).get("model_reasoning_effort", "high")
         print(json.dumps({{"id": rid, "result": {{"thread": {{"id": "t-remote-1"}}, "model": model, "reasoningEffort": effort}}}}), flush=True)
     elif method == "turn/start":
+        review_text = {expected_review!r}
+        request = json.dumps(msg.get("params", {{}}))
+        if "dogfood-long-review" in request:
+            review_text = "r" * 65537
+        elif "dogfood-private-review" in request:
+            review_text = "<analysis>fixture reasoning</analysis>Final"
         print(json.dumps({{"id": rid, "result": {{"turn": {{"id": "turn-1"}}}}}}), flush=True)
-        print(json.dumps({{"method": "item/agentMessage/delta", "params": {{"threadId": "t-remote-1", "turnId": "turn-1", "delta": "LGTM: verified read-only remote review."}}}}), flush=True)
-        print(json.dumps({{"method": "item/completed", "params": {{"threadId": "t-remote-1", "turnId": "turn-1", "item": {{"type": "agentMessage", "phase": "final_answer", "text": "LGTM: verified read-only remote review."}}}}}}), flush=True)
+        print(json.dumps({{"method": "item/agentMessage/delta", "params": {{"threadId": "t-remote-1", "turnId": "turn-1", "delta": review_text}}}}), flush=True)
+        print(json.dumps({{"method": "item/completed", "params": {{"threadId": "t-remote-1", "turnId": "turn-1", "item": {{"type": "agentMessage", "phase": "final_answer", "text": review_text}}}}}}), flush=True)
         print(json.dumps({{"method": "turn/completed", "params": {{"threadId": "t-remote-1", "turn": {{"id": "turn-1", "status": "completed"}}}}}}), flush=True)
         break
 """,
@@ -1223,6 +1231,24 @@ elif pr == 103:
             and any(r["fact"] == "cleanup" for r in s["remote_receipt"]["metadata"][_PROVENANCE]["receipts"]),
         )
         rev_facts = [r["fact"] for r in rev_done["remote_receipt"]["metadata"][_PROVENANCE]["receipts"]]
+        gw.stop()
+        _start_gateway(ctx, gw, gw_path)
+        recovered = orig_cli("status", "--config", str(orig_path), "--submission",
+                             rev_sub["submission_id"], "--reconcile")
+        ctx.check("origin reads the complete UTF-8 review after cleanup and gateway restart",
+                  rev_done.get("review_output") == recovered.get("review_output") == expected_review,
+                  {"state": recovered["current_state"], "facts": rev_facts,
+                   "returned_bytes": len(recovered.get("review_output", "").encode())})
+        with closing(_client(ca, gw.port, leaves["cloud"])) as client:
+            _, legacy = _rpc(client, "GetTask", {"id": rev_done["remote_task_id"]})
+            _, listed = _rpc(client, "ListTasks", {},
+                             headers={**_RPC_HEADERS, "Tachi-Include-Review-Output": "1"})
+        cached = orig_cli("status", "--config", str(orig_path), "--submission", rev_sub["submission_id"])
+        ctx.check("receipt reads and listing keep review text out of lifecycle history",
+                  legacy.get("result") == cached["remote_receipt"] == recovered["remote_receipt"]
+                  and "review_output" not in cached and "artifacts" not in cached["remote_receipt"]
+                  and listed.get("result", {}).get("tasks") == [cached["remote_receipt"]],
+                  {"task_id": rev_done["remote_task_id"]})
         # Replay must not launch a second worker.
         _ = orig_cli("submit", "--config", str(orig_path), "--request", str(review_req))
         with telemetry_lock:
@@ -1242,6 +1268,21 @@ elif pr == 103:
                   and not launches[0]["has_tachi_home"]
                   and not launches[0]["has_memory_db"],
                   {"state": rev_done["current_state"], "facts": rev_facts, "launches": launches})
+
+        for question, reason in [("dogfood-long-review", "review_output_too_large"),
+                                 ("dogfood-private-review", "review_output_withheld")]:
+            job = {**json.loads(review_req.read_text()), "question": question,
+                   "idempotency_key": question, "nonce": f"nonce-{question}"}
+            request_path = exec_root / f"{question}.json"
+            _private_text(request_path, json.dumps(job))
+            submitted = orig_cli("submit", "--config", str(orig_path), "--request", str(request_path))
+            finished = poll_until(submitted["submission_id"],
+                                  lambda row: row["current_state"] in ("failed", "completed"))
+            receipts = finished["remote_receipt"]["metadata"][_PROVENANCE]["receipts"]
+            failure = next((row["detail"] for row in receipts if row["fact"] == "failed"), {})
+            ctx.check(f"remote review returns {reason} without publishing the text",
+                      finished["current_state"] == "failed" and failure.get("error_class") == reason
+                      and "review_output" not in finished, failure)
 
         # 2. A5 positive: verify_pr records authoritative exact-head GitHub receipt URL.
         v_ok_req = exec_root / "job-verify-ok.json"
@@ -1273,6 +1314,7 @@ elif pr == 103:
             v_env = v_ok_events[-1] if v_ok_events else {}
         ctx.check("A5 verify_pr binds exact-head GitHub receipt_url with sandboxed secrets and zero memory env",
                   v_ok_done["current_state"] == "completed"
+                  and "review_output" not in v_ok_done
                   and v_ok_term.get("detail", {}).get("external_ref") == "https://github.com/owner/exec/pull/101#issuecomment-777001"
                   and v_env.get("key_blocked") and v_env.get("db_blocked") and v_env.get("worktree_ro")
                   and v_env.get("sibling_blocked")

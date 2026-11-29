@@ -1100,9 +1100,14 @@ fn build_sandboxed_worker_command(
     Ok(cmd)
 }
 
+enum TerminalSummary {
+    Review(String),
+    VerifyDigest(String),
+}
+
 struct TerminalVerdict {
     outcome: RemoteTerminalOutcome,
-    summary_digest: Option<String>,
+    summary: Option<TerminalSummary>,
     error_class: Option<&'static str>,
     external_ref: Option<String>,
     reaped: bool,
@@ -1121,7 +1126,7 @@ async fn execute_supervised_run(
     let verdict = if *cancel_rx.borrow() {
         TerminalVerdict {
             outcome: RemoteTerminalOutcome::Canceled,
-            summary_digest: None,
+            summary: None,
             error_class: None,
             external_ref: None,
             reaped: true,
@@ -1130,14 +1135,14 @@ async fn execute_supervised_run(
         match precheck_launch_authority(&server, &gateway_actor, &job.envelope_id) {
             Err("canceled_before_spawn") => TerminalVerdict {
                 outcome: RemoteTerminalOutcome::Canceled,
-                summary_digest: None,
+                summary: None,
                 error_class: None,
                 external_ref: None,
                 reaped: true,
             },
             Err(err_class) => TerminalVerdict {
                 outcome: RemoteTerminalOutcome::Failed,
-                summary_digest: None,
+                summary: None,
                 error_class: Some(err_class),
                 external_ref: None,
                 reaped: true,
@@ -1172,14 +1177,14 @@ async fn execute_supervised_run(
                 {
                     Err(("canceled_before_spawn", reaped)) => TerminalVerdict {
                         outcome: RemoteTerminalOutcome::Canceled,
-                        summary_digest: None,
+                        summary: None,
                         error_class: None,
                         external_ref: None,
                         reaped,
                     },
                     Err((err_class, reaped)) => TerminalVerdict {
                         outcome: RemoteTerminalOutcome::Failed,
-                        summary_digest: None,
+                        summary: None,
                         error_class: Some(err_class),
                         external_ref: None,
                         reaped,
@@ -1188,7 +1193,7 @@ async fn execute_supervised_run(
                         if *cancel_rx.borrow() {
                             TerminalVerdict {
                                 outcome: RemoteTerminalOutcome::Canceled,
-                                summary_digest: None,
+                                summary: None,
                                 error_class: None,
                                 external_ref: None,
                                 reaped: true,
@@ -1257,15 +1262,20 @@ async fn execute_supervised_run(
         let mut backoffs = [50, 100, 200, 400, 800].into_iter();
         loop {
             let result = server_clone.with_global_store(|store| {
-                Ok(record_remote_task_terminal(
-                    store.connection(),
-                    &actor_clone,
-                    &envelope_id,
-                    verdict.outcome,
-                    verdict.summary_digest.as_deref(),
-                    verdict.error_class,
-                    verdict.external_ref.as_deref(),
-                ))
+                Ok(match &verdict.summary {
+                    Some(TerminalSummary::Review(text)) => memcore::db::a2a::record_completed_remote_review(
+                        store.connection(), &actor_clone, &envelope_id, text,
+                        verdict.external_ref.as_deref(),
+                    ),
+                    summary => record_remote_task_terminal(
+                        store.connection(), &actor_clone, &envelope_id, verdict.outcome,
+                        match summary {
+                            Some(TerminalSummary::VerifyDigest(digest)) => Some(digest.as_str()),
+                            _ => None,
+                        },
+                        verdict.error_class, verdict.external_ref.as_deref(),
+                    ),
+                })
             });
             let error = match result {
                 Ok(Ok(_)) => return Ok(()),
@@ -1469,7 +1479,7 @@ async fn run_native_review(
     let Some(profile) = tachi_dispatch::native_session_profile(&job.policy_profile) else {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some("invalid_review_profile"),
             external_ref: None,
             reaped: true,
@@ -1478,7 +1488,7 @@ async fn run_native_review(
     if profile.writable {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some("invalid_review_profile"),
             external_ref: None,
             reaped: true,
@@ -1487,7 +1497,7 @@ async fn run_native_review(
     let Ok(mut invocation) = tachi_dispatch::native_session_command(&job.policy_profile) else {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some("adapter_unavailable"),
             external_ref: None,
             reaped: true,
@@ -1507,7 +1517,7 @@ async fn run_native_review(
         Err(err_class) => {
             return TerminalVerdict {
                 outcome: RemoteTerminalOutcome::Failed,
-                summary_digest: None,
+                summary: None,
                 error_class: Some(err_class),
                 external_ref: None,
                 reaped: true,
@@ -1522,7 +1532,7 @@ async fn run_native_review(
     let Ok(boot_id) = current_boot_id() else {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some("spawn_failed"),
             external_ref: None,
             reaped: true,
@@ -1567,10 +1577,25 @@ async fn run_native_review(
 
     match outcome {
         RemoteNativeReviewOutcome::Completed { output, reaped } => {
-            let digest = format!("{:x}", Sha256::digest(output.as_bytes()));
+            let error = if output.len() > memcore::db::a2a::MAX_REMOTE_REVIEW_BYTES {
+                Some("review_output_too_large")
+            } else if !super::profile::safe_text(&output) {
+                Some("review_output_withheld")
+            } else {
+                None
+            };
+            if error.is_some() {
+                return TerminalVerdict {
+                    outcome: RemoteTerminalOutcome::Failed,
+                    summary: None,
+                    error_class: error,
+                    external_ref: Some(ext_ref),
+                    reaped,
+                };
+            }
             TerminalVerdict {
                 outcome: RemoteTerminalOutcome::Completed,
-                summary_digest: Some(digest),
+                summary: Some(TerminalSummary::Review(output)),
                 error_class: None,
                 external_ref: Some(ext_ref),
                 reaped,
@@ -1578,7 +1603,7 @@ async fn run_native_review(
         }
         RemoteNativeReviewOutcome::Canceled { reaped } => TerminalVerdict {
             outcome: RemoteTerminalOutcome::Canceled,
-            summary_digest: None,
+            summary: None,
             error_class: None,
             external_ref: Some(ext_ref),
             reaped,
@@ -1588,7 +1613,7 @@ async fn run_native_review(
             reaped,
         } => TerminalVerdict {
             outcome: RemoteTerminalOutcome::Canceled,
-            summary_digest: None,
+            summary: None,
             error_class: None,
             external_ref: None,
             reaped,
@@ -1598,7 +1623,7 @@ async fn run_native_review(
             reaped,
         } => TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some(error_class),
             external_ref: if matches!(
                 error_class,
@@ -1749,7 +1774,7 @@ async fn run_verify_pr(
     let Some(verify_cmd) = dest.verify_command.as_deref() else {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some("verify_command_unconfigured"),
             external_ref: None,
             reaped: true,
@@ -1758,7 +1783,7 @@ async fn run_verify_pr(
     let Some(pr) = job.pull_request else {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some("invalid_verify_pr_request"),
             external_ref: None,
             reaped: true,
@@ -1769,7 +1794,7 @@ async fn run_verify_pr(
         Err(_) => {
             return TerminalVerdict {
                 outcome: RemoteTerminalOutcome::Failed,
-                summary_digest: None,
+                summary: None,
                 error_class: Some("verify_command_changed"),
                 external_ref: None,
                 reaped: true,
@@ -1779,7 +1804,7 @@ async fn run_verify_pr(
     if current_id != dest.verify_command_identity {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some("verify_command_changed"),
             external_ref: None,
             reaped: true,
@@ -1789,7 +1814,7 @@ async fn run_verify_pr(
     let Ok(entrypoint) = stage_verify_entrypoint(pinned_exe_file, run_root) else {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some("verify_entrypoint_unavailable"),
             external_ref: None,
             reaped: true,
@@ -1809,7 +1834,7 @@ async fn run_verify_pr(
         Err(err_class) => {
             return TerminalVerdict {
                 outcome: RemoteTerminalOutcome::Failed,
-                summary_digest: None,
+                summary: None,
                 error_class: Some(err_class),
                 external_ref: None,
                 reaped: true,
@@ -1844,7 +1869,7 @@ async fn run_verify_pr(
             } else {
                 RemoteTerminalOutcome::Failed
             },
-            summary_digest: None,
+            summary: None,
             error_class: (!canceled).then_some(error_class),
             external_ref: None,
             reaped: true,
@@ -1857,7 +1882,7 @@ async fn run_verify_pr(
     }) else {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some("spawn_failed"),
             external_ref: None,
             reaped: true,
@@ -1866,7 +1891,7 @@ async fn run_verify_pr(
     if *cancel_rx.borrow() {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Canceled,
-            summary_digest: None,
+            summary: None,
             error_class: None,
             external_ref: None,
             reaped: true,
@@ -1878,7 +1903,7 @@ async fn run_verify_pr(
         Err(_) => {
             return TerminalVerdict {
                 outcome: RemoteTerminalOutcome::Failed,
-                summary_digest: None,
+                summary: None,
                 error_class: Some("spawn_failed"),
                 external_ref: None,
                 reaped: true,
@@ -1899,7 +1924,7 @@ async fn run_verify_pr(
             } else {
                 RemoteTerminalOutcome::Failed
             },
-            summary_digest: None,
+            summary: None,
             error_class: (!canceled).then_some(error_class),
             external_ref: None,
             reaped,
@@ -1926,7 +1951,7 @@ async fn run_verify_pr(
             if changed.is_ok() && *cancel_rx.borrow() {
                 return TerminalVerdict {
                     outcome: RemoteTerminalOutcome::Canceled,
-                    summary_digest: None,
+                    summary: None,
                     error_class: None,
                     external_ref: None,
                     reaped,
@@ -1934,7 +1959,7 @@ async fn run_verify_pr(
             }
             return TerminalVerdict {
                 outcome: RemoteTerminalOutcome::Failed,
-                summary_digest: None,
+                summary: None,
                 error_class: Some("execution_interrupted"),
                 external_ref: None,
                 reaped,
@@ -1947,7 +1972,7 @@ async fn run_verify_pr(
         read_stdout.abort();
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some("execution_timeout"),
             external_ref: None,
             reaped,
@@ -1969,7 +1994,7 @@ async fn run_verify_pr(
             read_stdout.abort();
             return TerminalVerdict {
                 outcome: RemoteTerminalOutcome::Failed,
-                summary_digest: None,
+                summary: None,
                 error_class: Some("adapter_io_error"),
                 external_ref: None,
                 reaped,
@@ -1981,7 +2006,7 @@ async fn run_verify_pr(
         tracing::warn!(target: LOG_TARGET, "verify_pr stdout exceeded 64 KiB bound");
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some("invalid_external_receipt"),
             external_ref: None,
             reaped,
@@ -1990,7 +2015,7 @@ async fn run_verify_pr(
     let Some(status) = exit_status else {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some("verify_command_failed"),
             external_ref: None,
             reaped,
@@ -1999,7 +2024,7 @@ async fn run_verify_pr(
     if !status.success() {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some("verify_command_failed"),
             external_ref: None,
             reaped,
@@ -2009,21 +2034,21 @@ async fn run_verify_pr(
     match validate_verify_pr_receipt(&stdout, &job.repository, pr, &job.head_sha) {
         Ok((RemoteTerminalOutcome::Completed, receipt_url, digest)) => TerminalVerdict {
             outcome: RemoteTerminalOutcome::Completed,
-            summary_digest: Some(digest),
+            summary: Some(TerminalSummary::VerifyDigest(digest)),
             error_class: None,
             external_ref: Some(receipt_url),
             reaped,
         },
         Ok((_, receipt_url, digest)) => TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: Some(digest),
+            summary: Some(TerminalSummary::VerifyDigest(digest)),
             error_class: Some("verify_command_failed"),
             external_ref: Some(receipt_url),
             reaped,
         },
         Err(err_class) => TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
-            summary_digest: None,
+            summary: None,
             error_class: Some(err_class),
             external_ref: None,
             reaped,

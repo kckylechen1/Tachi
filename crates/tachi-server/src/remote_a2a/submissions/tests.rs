@@ -273,3 +273,23 @@ fn validate_task_snapshot_accepts_lifecycle_and_rejects_forged_or_contradictory_
     late_start["metadata"][PROVENANCE]["receipts"][1]["detail"]["lease_expires_at"] = json!(t2);
     assert_eq!(validate_task_snapshot(&late_start, &submission), None);
 }
+
+#[test]
+fn review_artifact_must_match_the_task_and_terminal_digest() {
+    let text = "核对 A 与 B 的换行。\n引用 \"receipt\"。";
+    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+    let task = json!({"id":"task-1","metadata":{(PROVENANCE):{"receipts":[
+        {"fact":"completed","detail":{"summary_digest":digest}},
+        {"fact":"cleanup","detail":{}}
+    ]}}});
+    let mut artifact = json!([{"artifactId":"task-1","parts":[{"text":text}]}]);
+    assert_eq!(
+        verified_review_output(artifact.clone(), &task).as_deref(),
+        Some(text)
+    );
+    artifact[0]["parts"][0]["text"] = json!("changed");
+    assert!(verified_review_output(artifact.clone(), &task).is_none());
+    artifact[0]["parts"][0]["text"] = json!(text);
+    artifact[0]["artifactId"] = json!("task-2");
+    assert!(verified_review_output(artifact, &task).is_none());
+}
