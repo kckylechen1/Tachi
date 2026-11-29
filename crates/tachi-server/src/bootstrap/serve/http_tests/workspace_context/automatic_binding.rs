@@ -568,12 +568,90 @@ fn http_global_read_skips_roots_and_file_context_registration() {
 
             let mut invalid_write = save("must-not-write");
             invalid_write["read_library"] = json!("global");
-            assert_denied(modern_roots_call(&admitted, 705, invalid_write, &[]).await);
+            let rejected = admitted.call_with_meta(704, "tachi_memory", invalid_write, roots_meta(), None).await;
+            assert!(rejected["error"]["message"].as_str().unwrap().contains("read_library applies only"), "{rejected}");
+            assert_denied(modern_roots_call(&admitted, 705, save("requires-workspace"), &[]).await);
             let mut ordinary = search;
             ordinary.as_object_mut().unwrap().remove("read_library");
             let answer = admitted.call(707, "tachi_memory", ordinary, None).await;
             payload(&answer);
             assert!(repo.join(".tachi").exists(), "the same hint normally selects the workspace");
+            cancel.cancel();
+            task.await.unwrap();
+        });
+    });
+}
+
+#[test]
+fn http_invalid_read_selection_cannot_register_a_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    with_tachi_home(temp.path(), || {
+        let global = temp.path().join("global/memory.db");
+        let target = temp.path().join("fresh");
+        let host_root = temp.path().join("host");
+        for repo in [&target, &host_root] {
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+        }
+        test_runtime().block_on(async {
+            let server = crate::MemoryServer::new(global.clone(), None).unwrap();
+            let (daemon, cancel, task) = spawn_test_http_daemon(server, &global).await;
+            let modern = Caller::new(&daemon.url, true, None, Some("antigravity-local")).await;
+            let legacy = Caller::new(&daemon.url, false, None, Some("antigravity-local")).await;
+            let manifest = temp.path().join("manifest.json");
+            let before = std::fs::read(&manifest).ok();
+            let conflict = json!({"action":"search","query":"recall","read_library":"global",
+                "project":target, "__tachi_project_explicit":false});
+            for (caller, metadata) in [
+                (&modern, json!({})),
+                (&modern, json!({"tachiWorkspaceRoot":host_root})),
+                (
+                    &legacy,
+                    json!({"com.zcode/request-context":{"workspace_path":host_root}}),
+                ),
+            ] {
+                let result = caller
+                    .call_with_meta(710, "tachi_memory", conflict.clone(), metadata, None)
+                    .await;
+                assert!(
+                    result["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("conflicts with an explicit project"),
+                    "{result}"
+                );
+            }
+            let mut invalid = conflict.clone();
+            invalid["read_library"] = json!("typo");
+            let rejected = modern
+                .call_with_meta(
+                    711,
+                    "tachi_memory",
+                    invalid,
+                    json!({"tachiWorkspaceRoot":host_root}),
+                    None,
+                )
+                .await;
+            assert!(
+                rejected["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("typo"),
+                "{rejected}"
+            );
+
+            let hidden = modern.call(712, "tachi_search", conflict, None).await;
+            assert!(
+                http_tool_text(&hidden).contains("tool not found"),
+                "{hidden}"
+            );
+            for repo in [&target, &host_root] {
+                assert!(
+                    !repo.join(".tachi").exists(),
+                    "registered {}",
+                    repo.display()
+                );
+            }
+            assert_eq!(std::fs::read(manifest).ok(), before);
             cancel.cancel();
             task.await.unwrap();
         });

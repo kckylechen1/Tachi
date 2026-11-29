@@ -333,20 +333,41 @@ fn enforce_session_project_impl(
     Ok(())
 }
 
-/// A read-only lookup that needs no inferred workspace. Keep this separate
-/// from the global storage selector used to admit unbound writes.
-pub(crate) fn requested_global_read_library(tool_name: &str, args: &JsonObject) -> bool {
-    args.get("read_library").and_then(|value| value.as_str()) == Some("global")
-        && args.get("project").is_none_or(|value| value.is_null())
-        && args
-            .get("storage_scope")
-            .is_none_or(|value| value.is_null())
-        && (tool_name == "tachi_search"
-            || (tool_name == "tachi_memory"
-                && matches!(
-                    args.get("action").and_then(|value| value.as_str()),
-                    Some("search" | "ask")
-                )))
+/// Classify the caller's read selector before any transport defaults or workspace
+/// registration. Use the facade's own decoding and scope rules on this wire input.
+pub(crate) fn requested_global_read_library(
+    tool_name: &str,
+    arguments: Option<&JsonObject>,
+) -> Result<bool, rmcp::ErrorData> {
+    use crate::tool_params::{TachiMemoryParams, TachiSearchParams};
+    use serde::{de::value::MapDeserializer, Deserialize};
+
+    let Some(args) = arguments.filter(|args| {
+        matches!(tool_name, "tachi_memory" | "tachi_search")
+            && args.get("read_library").is_some_and(|v| !v.is_null())
+    }) else {
+        return Ok(false);
+    };
+    // The caller cannot mark its own project as transport-injected.
+    let wire = MapDeserializer::<_, serde_json::Error>::new(
+        args.iter()
+            .filter(|(key, _)| key.as_str() != PROJECT_EXPLICIT_MARKER)
+            .map(|(key, value)| (key.as_str(), value)),
+    );
+    let decode_error = |e: serde_json::Error| rmcp::ErrorData::invalid_params(e.to_string(), None);
+    let selection = if tool_name == "tachi_memory" {
+        TachiMemoryParams::deserialize(wire)
+            .map_err(decode_error)?
+            .normalize_scopes()
+    } else {
+        requested_global_scope(tool_name, args)?;
+        let params = TachiSearchParams::deserialize(wire).map_err(decode_error)?;
+        params.read_library.map_or(Ok(()), |library| {
+            library.validate_project(params.project.as_deref(), true)
+        })
+    };
+    selection.map_err(|error| rmcp::ErrorData::invalid_params(error, None))?;
+    Ok(true)
 }
 
 pub(crate) fn requested_global_scope(
