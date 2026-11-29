@@ -214,6 +214,7 @@ async fn sandbox_search_filters_project_rows_with_global_rules() {
         top_k: 10,
         path_prefix: None,
         project: None,
+        read_library: None,
         project_explicit: true,
         domain: None,
         file_context: None,
@@ -249,6 +250,22 @@ async fn sandbox_search_filters_project_rows_with_global_rules() {
         !markdown.contains("sandbox-project-secret"),
         "global deny rule should hide project secret markdown row: {markdown}"
     );
+
+    let global = server
+        .tachi_search(Parameters(TachiSearchParams {
+            read_library: Some(crate::tool_params::ReadLibrary::Global),
+            ..facade_params.clone()
+        }))
+        .await
+        .expect("sandboxed global lookup");
+    assert!(global.contains("sandbox-global-public"), "{global}");
+    for excluded in [
+        "sandbox-global-secret",
+        "sandbox-project-secret",
+        "sandbox-project-public",
+    ] {
+        assert!(!global.contains(excluded), "{global}");
+    }
 
     server
         .tachi_sandbox(Parameters(sandbox_params(

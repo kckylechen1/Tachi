@@ -242,7 +242,8 @@ pub(crate) fn resource_issuance_allowed(
     let Some(bound_project) = bound_project.filter(|project| !project.trim().is_empty()) else {
         return false;
     };
-    if params.project.as_deref() != Some(bound_project)
+    if params.read_library.is_some()
+        || params.project.as_deref() != Some(bound_project)
         || !matches!(params.scope.to_ascii_lowercase().as_str(), "memory" | "all")
         || params
             .agent_role

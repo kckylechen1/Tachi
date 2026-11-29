@@ -256,6 +256,41 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
             )
         ctx.done()
 
+    @scenario("memory", "cross-library-recall")
+    def project_conversation_preserves_global_evidence(ctx: Context) -> None:
+        query = "flywheel calibration spindle"
+        notes = [
+            ("global", "/scratch/workshop/manual", "Flywheel calibration spindle specifications and balancing procedure."),
+            ("project", "/scratch/lathe/setup", "Flywheel calibration spindle requirements for the lathe workshop."),
+        ]
+        saved_ids = []
+        for store, path, text in notes:
+            session = ctx.connect() if store == "global" else ctx.session
+            ok, saved, raw = session.call(
+                "tachi_memory", action="save", storage_scope=store, path=path,
+                text=text, format="json",
+            )
+            ctx.require(f"saved {path}", ok and isinstance(saved, dict) and bool(saved.get("id")), raw)
+            saved_ids.append(saved["id"])
+        def lookup(**options):
+            ok, found, raw = ctx.session.call(
+                "tachi_memory", action="search", query=query, content_scope="memory",
+                format="json", top_k=5, enable_rerank=False, **options,
+            )
+            ctx.require(f"search completed with {options or 'default routing'}",
+                        ok and isinstance(found, dict) and found.get("status") == "completed", raw)
+            return [row for section in found["sections"] for row in section["rows"]]
+
+        workspace_rows = lookup()
+        ctx.check("workspace notes answer the first search",
+                  any(row["id"] == saved_ids[1] for row in workspace_rows)
+                  and all(row["id"] != saved_ids[0] for row in workspace_rows), [r["id"] for r in workspace_rows])
+        global_rows = lookup(read_library="global")
+        ctx.check("explicit follow-up finds the global manual",
+                  any(row["id"] == saved_ids[0] for row in global_rows)
+                  and all(row["store"]["kind"] == "legacy_global" for row in global_rows), [r["id"] for r in global_rows])
+        ctx.done()
+
     @scenario("memory", "ledger-snapshots")
     def retired_ledger_snapshots_stay_out_of_default_recall(ctx: Context) -> None:
         """#2305 finding 3: retired /cards/* lane mirrors and dated

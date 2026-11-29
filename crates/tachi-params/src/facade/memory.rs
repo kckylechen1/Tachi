@@ -122,6 +122,27 @@ where
         .map_err(serde::de::Error::custom)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadLibrary {
+    Global,
+}
+
+impl ReadLibrary {
+    pub fn validate_project(
+        self,
+        project: Option<&str>,
+        project_explicit: bool,
+    ) -> Result<(), String> {
+        if project_explicit && project.is_some() {
+            return Err(
+                "read_library=global conflicts with an explicit project; choose one library".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, serde::Serialize, JsonSchema)]
 pub struct TachiSearchParams {
     /// Search query text. tachi_search is the human-readable/markdown alias of
@@ -154,6 +175,10 @@ pub struct TachiSearchParams {
     /// Select complementary evidence before applying the response budget.
     #[serde(default = "default_evidence_pack_enabled")]
     pub multi_evidence_pack: bool,
+
+    /// Search the global memory/shared Wiki layer directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_library: Option<ReadLibrary>,
 
     /// Optional named project DB.
     #[serde(default)]
@@ -375,6 +400,9 @@ pub struct TachiMemoryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "super::memory_scope_schema")]
     pub content_scope: Option<String>,
+    /// Search the global memory/shared Wiki layer directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_library: Option<ReadLibrary>,
     /// Storage destination for save/checkpoint/extract_facts: project or global; scope is the legacy alias.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_scope: Option<String>,
@@ -614,6 +642,12 @@ impl TachiMemoryParams {
             scope.make_ascii_lowercase();
         }
         let action = self.action.to_ascii_lowercase();
+        if let Some(library) = self.read_library {
+            if !matches!(action.as_str(), "search" | "ask") {
+                return Err("read_library applies only to search and ask".into());
+            }
+            library.validate_project(self.project.as_deref(), self.project_explicit)?;
+        }
         let selected = match action.as_str() {
             "search" | "ask" => {
                 if self.storage_scope.is_some() {
@@ -706,6 +740,8 @@ mod scope_compatibility_tests {
         save.normalize_scopes().unwrap();
         assert_eq!(save.scope.as_deref(), Some("global"));
         for wire in [
+            json!({"action": "search", "read_library": "global", "project": "explicit"}),
+            json!({"action": "save", "read_library": "global"}),
             json!({"action": "search", "storage_scope": "global"}),
             json!({"action": "save", "content_scope": "memory"}),
             json!({"action": "extract_facts", "content_scope": "memory"}),

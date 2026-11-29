@@ -84,6 +84,9 @@ pub(crate) async fn handle_tachi_search(
     server: &MemoryServer,
     params: TachiSearchParams,
 ) -> Result<String, String> {
+    if let Some(library) = params.read_library {
+        library.validate_project(params.project.as_deref(), params.project_explicit)?;
+    }
     if let Some(body) =
         crate::cli_client::maybe_forward_server_read(server, "tachi_search", &params).await?
     {
@@ -105,6 +108,9 @@ pub(crate) async fn handle_tachi_search_with_resources(
     params: TachiSearchParams,
     bound_project: Option<&str>,
 ) -> Result<(String, Vec<rmcp::model::Resource>), String> {
+    if let Some(library) = params.read_library {
+        library.validate_project(params.project.as_deref(), params.project_explicit)?;
+    }
     let (sections, scope_remapped, scope, links) =
         collect_tachi_search_sections_with_resources(server, &params, bound_project).await;
     Ok((
@@ -207,6 +213,9 @@ async fn collect_tachi_search_sections_inner(
         effective != "wiki",
         matches!(effective, "wiki" | "all"),
     );
+    if params.read_library == Some(ReadLibrary::Global) {
+        plan.select_global_layer();
+    }
     let mut empty_sections = Vec::new();
     if effective != "wiki" {
         empty_sections.push((
@@ -284,7 +293,17 @@ async fn collect_tachi_search_sections_inner(
         return (sections, remapped, scope, Vec::new());
     }
     if !searched && effective == "wiki" {
-        return (vec![("Wiki".to_string(), Value::String("Error: wiki search resolved zero stores: no bound workspace, shared Wiki, or configured fallback project".to_string()))], remapped, scope, Vec::new());
+        let error = if params.read_library == Some(ReadLibrary::Global) {
+            "Error: read_library=global has no configured shared Wiki"
+        } else {
+            "Error: wiki search resolved zero stores: no bound workspace, shared Wiki, or configured fallback project"
+        };
+        return (
+            vec![("Wiki".to_string(), Value::String(error.to_string()))],
+            remapped,
+            scope,
+            Vec::new(),
+        );
     }
     (empty_sections, remapped, scope, Vec::new())
 }

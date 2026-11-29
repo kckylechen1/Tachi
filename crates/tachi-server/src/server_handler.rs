@@ -926,6 +926,13 @@ enum ProjectBindingSource<'a> {
     None,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestWorkspace {
+    Session,
+    ToolCall,
+    RejectedArguments,
+}
+
 fn project_binding_source(identity: &HttpSessionIdentity) -> ProjectBindingSource<'_> {
     match identity.project.as_deref() {
         Some(project) => ProjectBindingSource::Named(project),
@@ -943,13 +950,13 @@ impl MemoryServer {
         context: &RequestContext<RoleServer>,
     ) -> Result<(), rmcp::ErrorData> {
         let identity = http_session_identity(request, context);
-        self.apply_resolved_request_identity(identity, context, false)
+        self.apply_resolved_request_identity(identity, context, RequestWorkspace::Session)
     }
 
     fn clone_for_modern_request(
         &self,
         context: &RequestContext<RoleServer>,
-        tool_call: bool,
+        workspace: RequestWorkspace,
     ) -> Result<Self, rmcp::ErrorData> {
         validate_modern_identity_headers(context)?;
         let request_server = self.clone_for_mcp_session();
@@ -967,7 +974,7 @@ impl MemoryServer {
         // or project alone is shared by every instance of that client and
         // would let one peer trip another's loop block.
         let identity_bucket = (identity.agent_identity_id.clone(), identity.client.clone());
-        request_server.apply_resolved_request_identity(identity, context, tool_call)?;
+        request_server.apply_resolved_request_identity(identity, context, workspace)?;
         // Applied only after `apply_resolved_request_identity` succeeded —
         // every identity check passed — so the derived bucket can never
         // short-circuit identity admission. It overrides the header-installed
@@ -986,7 +993,7 @@ impl MemoryServer {
         &self,
         identity: HttpSessionIdentity,
         context: &RequestContext<RoleServer>,
-        tool_call: bool,
+        workspace: RequestWorkspace,
     ) -> Result<(), rmcp::ErrorData> {
         if let Some(err) = identity.project_error.as_deref() {
             return Err(rmcp::ErrorData::invalid_params(
@@ -1046,21 +1053,26 @@ impl MemoryServer {
         };
         // ZCode context is tool-call-only. Combine it before registration so
         // conflicting sources cannot create either candidate's project DB.
-        if tool_call {
+        if workspace == RequestWorkspace::ToolCall {
             if let Some(root) = crate::session_identity::zcode_workspace_path(&context.meta)
                 .map_err(|error| rmcp::ErrorData::invalid_params(error, None))?
             {
                 roots.push(root);
             }
         }
-        let project = self
-            .resolve_workspace_binding(None, requested, &roots)
-            .map_err(|error| {
-                rmcp::ErrorData::invalid_params(
-                    format!("invalid HTTP direct-connect {binding} binding: {error}"),
-                    None,
-                )
-            })?;
+        // Invalid selectors still pass identity and role admission, but cannot
+        // register a project from a workspace header or call metadata.
+        let project = if workspace == RequestWorkspace::RejectedArguments {
+            None
+        } else {
+            self.resolve_workspace_binding(None, requested, &roots)
+                .map_err(|error| {
+                    rmcp::ErrorData::invalid_params(
+                        format!("invalid HTTP direct-connect {binding} binding: {error}"),
+                        None,
+                    )
+                })?
+        };
         self.set_session_identity(identity.client.clone(), project, profile);
         // The daemon HTTP listener is loopback-only and advertises
         // `loopback-trust-v1`. A valid identity explicitly carried by that

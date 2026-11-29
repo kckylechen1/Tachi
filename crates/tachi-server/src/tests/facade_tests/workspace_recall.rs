@@ -92,6 +92,67 @@ async fn workspace_recall_all_stops_across_content_legs_before_global_and_shared
 }
 
 #[tokio::test]
+async fn workspace_recall_explicit_global_selects_only_the_global_layer() {
+    let (server, _project) = make_server_with_project_fixture("recall-explicit-global");
+    let query = "SecondLookupNeedle";
+    server
+        .with_project_store(|store| {
+            store
+                .upsert(&entry("local-hit", query, "/notes/current"))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    server
+        .with_global_store(|store| {
+            store
+                .upsert(&entry("global-hit", query, "/notes/shared"))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    let mut shared = entry("shared-wiki-hit", query, "/wiki/shared");
+    shared.metadata = json!({"lifecycle": "active"});
+    named_library(&server, "wiki", &[shared]);
+    fallback_config(&server, &["must-not-be-resolved"]);
+
+    let search = |scope: &str, query: &str| {
+        serde_json::from_value(json!({
+            "action": "search", "query": query, "content_scope": scope, "read_library": "global",
+            "project": "transport-workspace", "__tachi_project_explicit": false,
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        ids(&recall(&server, query, "all", None).await),
+        ["local-hit"]
+    );
+    for (scope, expected) in [
+        ("memory", vec!["global-hit"]),
+        ("wiki", vec!["shared-wiki-hit"]),
+        ("all", vec!["global-hit", "shared-wiki-hit"]),
+    ] {
+        let body = crate::facade_memory_ops::handle_tachi_memory(&server, search(scope, query))
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(ids(&result), expected, "{result}");
+    }
+    let miss = crate::facade_memory_ops::handle_tachi_memory(
+        &server,
+        search("memory", "AbsentOpaqueNeedle"),
+    )
+    .await
+    .unwrap();
+    let result: Value = serde_json::from_str(&miss).unwrap();
+    assert_eq!(result["status"], "completed", "{result}");
+    assert!(ids(&result).is_empty());
+    let stored = server
+        .with_global_store_read(|store| store.get("global-hit").map_err(|e| e.to_string()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.access_count, 0);
+}
+
+#[tokio::test]
 async fn workspace_recall_all_combines_global_memory_and_shared_wiki_before_lower_fallbacks() {
     let (server, _project) = make_server_with_project_fixture("recall-global-layer");
     let query = "GlobalLayerCombinedNeedle";

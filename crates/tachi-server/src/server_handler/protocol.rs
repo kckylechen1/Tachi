@@ -158,7 +158,7 @@ impl ServerHandler for MemoryServer {
         let request_server = match mode {
             crate::mcp_peer::McpPeerMode::Legacy => None,
             crate::mcp_peer::McpPeerMode::Modern20260728 => {
-                Some(self.clone_for_modern_request(&context, false)?)
+                Some(self.clone_for_modern_request(&context, RequestWorkspace::Session)?)
             }
         };
         let server = request_server.as_ref().unwrap_or(self);
@@ -258,7 +258,7 @@ impl ServerHandler for MemoryServer {
             let request_server = match mode {
                 crate::mcp_peer::McpPeerMode::Legacy => None,
                 crate::mcp_peer::McpPeerMode::Modern20260728 => {
-                    Some(self.clone_for_modern_request(&context, false)?)
+                    Some(self.clone_for_modern_request(&context, RequestWorkspace::Session)?)
                 }
             };
             let server = request_server.as_ref().unwrap_or(self);
@@ -342,18 +342,27 @@ impl ServerHandler for MemoryServer {
         async move {
             let mode = crate::mcp_peer::McpPeerMode::from_context(&context)?;
             reject_modern_direct_stdio(mode, &context)?;
+            let read_selection = crate::session_identity::requested_global_read_library(
+                &params.name,
+                params.arguments.as_ref(),
+            );
+            let workspace = if read_selection.is_err() {
+                RequestWorkspace::RejectedArguments
+            } else {
+                RequestWorkspace::ToolCall
+            };
             let request_server = match mode {
                 crate::mcp_peer::McpPeerMode::Legacy => None,
                 crate::mcp_peer::McpPeerMode::Modern20260728 => {
-                    Some(self.clone_for_modern_request(&context, true)?)
+                    Some(self.clone_for_modern_request(&context, workspace)?)
                 }
             };
             let server = request_server.as_ref().unwrap_or(self);
-            let workspace_server = if context
+            let http = context
                 .extensions
                 .get::<axum::http::request::Parts>()
-                .is_some()
-            {
+                .is_some();
+            let workspace_server = if http && read_selection.is_ok() {
                 server.clone_for_workspace_call(&context.meta)?
             } else {
                 None
@@ -404,12 +413,9 @@ impl ServerHandler for MemoryServer {
                 return Ok(tool_action_denied_result(name, action_label, &profile_label).into());
             }
 
-            let roots_server = if server.tool_router.has_route(name)
-                && context
-                    .extensions
-                    .get::<axum::http::request::Parts>()
-                    .is_some()
-            {
+            let global_read = read_selection?;
+            let discover_workspace = !global_read && http && server.tool_router.has_route(name);
+            let roots_server = if discover_workspace {
                 match server.clone_for_roots_call(&params, &context, mode).await? {
                     std::ops::ControlFlow::Continue(server) => server,
                     std::ops::ControlFlow::Break(input) => return Ok(input.into()),
@@ -418,12 +424,7 @@ impl ServerHandler for MemoryServer {
                 None
             };
             let server = roots_server.as_ref().unwrap_or(server);
-            let admitted_target_server = if server.tool_router.has_route(name)
-                && context
-                    .extensions
-                    .get::<axum::http::request::Parts>()
-                    .is_some()
-            {
+            let admitted_target_server = if discover_workspace {
                 server.clone_for_admitted_call_target(name, &mut params.arguments)?
             } else {
                 None
@@ -758,7 +759,7 @@ fn task_request_server(
                 .build(),
         ));
     }
-    let mut server = server.clone_for_modern_request(context, false)?;
+    let mut server = server.clone_for_modern_request(context, RequestWorkspace::Session)?;
     if server.session_project().is_none() {
         if let Ok(dispatch_id) = crate::mcp_tasks::dispatch_from_task(task_id) {
             server.request_project =

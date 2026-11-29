@@ -525,6 +525,140 @@ fn tool_request(args: Value) -> CallToolRequestParams {
 }
 
 #[test]
+fn http_global_read_skips_roots_and_file_context_registration() {
+    let temp = tempfile::tempdir().unwrap();
+    with_tachi_home(temp.path(), || {
+        let _embedding = EnvRestore::set("TACHI_SEARCH_DISABLE_QUERY_EMBEDDING", "1");
+        let global = temp.path().join("global/memory.db");
+        let repo = temp.path().join("unrelated");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let hint = repo.join("context.rs");
+        std::fs::write(&hint, "// ranking context").unwrap();
+        test_runtime().block_on(async {
+            let server = crate::MemoryServer::new(global.clone(), None).unwrap();
+            let (daemon, cancel, task) = spawn_test_http_daemon(server, &global).await;
+            let admitted = Caller::new(&daemon.url, true, None, Some("antigravity-local")).await;
+            let mut seed = save("global-only-target");
+            seed["storage_scope"] = json!("global");
+            payload(&admitted.call(700, "tachi_memory", seed, None).await);
+
+            let search = json!({"action":"search","query":"WORKSPACEBINDING","read_library":"global",
+                "content_scope":"memory","file_context":hint});
+            // Roots is advertised but has no usable workspace. A successful
+            // first response proves the handler never requested roots/list.
+            for (i, action) in ["search", "ask"].into_iter().enumerate() {
+                let mut args = search.clone();
+                args["action"] = json!(action);
+                args["synthesize"] = json!(false);
+                let result = admitted.call_with_meta(701+i as i64, "tachi_memory", args,
+                    roots_meta(), None).await;
+                assert!(payload(&result).to_string().contains("global-only-target"), "{result}");
+            }
+            assert!(!repo.join(".tachi").exists(), "file_context must not register a workspace");
+
+            // The Markdown alias keeps its existing owner admission.
+            let mut owner = Caller::new(&daemon.url, true, None, None).await;
+            owner.headers.insert(crate::session_identity::HEADER_INTERNAL_PROXY_TOKEN,
+                daemon.internal_proxy_token.as_ref().unwrap().parse().unwrap());
+            owner.headers.insert(crate::session_identity::HEADER_OWNER_TOOL, "tachi_search".parse().unwrap());
+            let alias = owner.call_with_meta(703, "tachi_search",
+                json!({"query":"WORKSPACEBINDING","read_library":"global","content_scope":"memory"}),
+                roots_meta(), None).await;
+            assert!(http_tool_text(&alias).contains("global-only-target"), "{alias}");
+
+            let mut invalid_write = save("must-not-write");
+            invalid_write["read_library"] = json!("global");
+            let rejected = admitted.call_with_meta(704, "tachi_memory", invalid_write, roots_meta(), None).await;
+            assert!(rejected["error"]["message"].as_str().unwrap().contains("read_library applies only"), "{rejected}");
+            assert_denied(modern_roots_call(&admitted, 705, save("requires-workspace"), &[]).await);
+            let mut ordinary = search;
+            ordinary.as_object_mut().unwrap().remove("read_library");
+            let answer = admitted.call(707, "tachi_memory", ordinary, None).await;
+            payload(&answer);
+            assert!(repo.join(".tachi").exists(), "the same hint normally selects the workspace");
+            cancel.cancel();
+            task.await.unwrap();
+        });
+    });
+}
+
+#[test]
+fn http_invalid_read_selection_cannot_register_a_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    with_tachi_home(temp.path(), || {
+        let global = temp.path().join("global/memory.db");
+        let target = temp.path().join("fresh");
+        let host_root = temp.path().join("host");
+        for repo in [&target, &host_root] {
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+        }
+        test_runtime().block_on(async {
+            let server = crate::MemoryServer::new(global.clone(), None).unwrap();
+            let (daemon, cancel, task) = spawn_test_http_daemon(server, &global).await;
+            let modern = Caller::new(&daemon.url, true, None, Some("antigravity-local")).await;
+            let legacy = Caller::new(&daemon.url, false, None, Some("antigravity-local")).await;
+            let manifest = temp.path().join("manifest.json");
+            let before = std::fs::read(&manifest).ok();
+            let conflict = json!({"action":"search","query":"recall","read_library":"global",
+                "project":target, "__tachi_project_explicit":false});
+            for (caller, metadata) in [
+                (&modern, json!({})),
+                (&modern, json!({"tachiWorkspaceRoot":host_root})),
+                (
+                    &legacy,
+                    json!({"com.zcode/request-context":{"workspace_path":host_root}}),
+                ),
+            ] {
+                let result = caller
+                    .call_with_meta(710, "tachi_memory", conflict.clone(), metadata, None)
+                    .await;
+                assert!(
+                    result["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("conflicts with an explicit project"),
+                    "{result}"
+                );
+            }
+            let mut invalid = conflict.clone();
+            invalid["read_library"] = json!("typo");
+            let rejected = modern
+                .call_with_meta(
+                    711,
+                    "tachi_memory",
+                    invalid,
+                    json!({"tachiWorkspaceRoot":host_root}),
+                    None,
+                )
+                .await;
+            assert!(
+                rejected["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("typo"),
+                "{rejected}"
+            );
+
+            let hidden = modern.call(712, "tachi_search", conflict, None).await;
+            assert!(
+                http_tool_text(&hidden).contains("tool not found"),
+                "{hidden}"
+            );
+            for repo in [&target, &host_root] {
+                assert!(
+                    !repo.join(".tachi").exists(),
+                    "registered {}",
+                    repo.display()
+                );
+            }
+            assert_eq!(std::fs::read(manifest).ok(), before);
+            cancel.cancel();
+            task.await.unwrap();
+        });
+    });
+}
+
+#[test]
 fn http_explicit_project_reads_skip_roots_without_authorizing_writes() {
     let temp = tempfile::tempdir().unwrap();
     with_tachi_home(temp.path(), || {

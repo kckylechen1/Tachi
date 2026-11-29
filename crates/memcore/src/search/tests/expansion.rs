@@ -1,3 +1,4 @@
+use super::super::candidates::collect_candidates;
 use super::*;
 
 #[test]
@@ -193,6 +194,86 @@ fn fts_or_fallback_cjk_phrase_recovers_when_ascii_term_is_missing() {
         target > 0.0,
         "CJK fallback phrase should contribute a positive FTS score"
     );
+}
+
+#[test]
+fn mixed_fallback_preserves_late_words_and_does_not_reward_scattered_han() {
+    let mut conn = setup();
+    insert(
+        &mut conn,
+        "delivery",
+        "Quartz courier protocol shipped after replay checks",
+        &["quartz", "courier"],
+    );
+    insert(
+        &mut conn,
+        "scattered",
+        "上 北 次 风 交 河 付 灯 的 树 时 岛 候 衣 具 钟 体 鱼",
+        &[],
+    );
+    insert(&mut conn, "han-phrase", "交付过程留档", &[]);
+    let query = "上次交付的时候具体怎么验证 Quartz courier？";
+
+    let scores = search_fts_with_expansion_config(
+        &conn,
+        query,
+        10,
+        false,
+        false,
+        None,
+        None,
+        &RecallConfig::default(),
+        false,
+        None,
+        false,
+    )
+    .unwrap()
+    .0;
+    assert!(
+        scores.contains_key("delivery"),
+        "both late words are indexed"
+    );
+    assert!(
+        scores.contains_key("han-phrase"),
+        "contiguous Han evidence survives"
+    );
+    assert!(
+        !scores.contains_key("scattered"),
+        "unrelated individual glyphs earned FTS credit"
+    );
+
+    let hits = hybrid_search(
+        &conn,
+        query,
+        &SearchOptions {
+            top_k: 1,
+            record_access: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        hits.first().map(|hit| hit.entry.id.as_str()),
+        Some("delivery")
+    );
+
+    // A usable semantic lane already ranks this corpus. Its complementary
+    // FTS channel keeps the historical token order and single-Han evidence.
+    let vector = vec![0.5_f32; 1024];
+    let mut semantic = memory_entry("semantic", "confirmed assembly record", &[]);
+    semantic.vector = Some(vector.clone());
+    upsert(&mut conn, &semantic, true).unwrap();
+    let hybrid_options = SearchOptions {
+        query_vec: Some(vector),
+        vec_available: true,
+        record_access: false,
+        ..Default::default()
+    };
+    let (candidates, _) =
+        collect_candidates(&conn, query, &hybrid_options, false, None, false, None).unwrap();
+    assert!(candidates.vec_scores.contains_key("semantic"));
+    assert!(candidates.fts_scores.contains_key("scattered"));
+    assert!(!candidates.fts_scores.contains_key("delivery"));
 }
 
 /// tachi#1143 kill-test: `simple` indexes a contiguous Han run as individual
