@@ -17,6 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -36,6 +37,15 @@ def _run(ctx, daemon, label: str, command: list[str], data: bytes | None = None)
 
 def _output(result) -> str:
     return (result.stdout + result.stderr).decode(errors="replace")
+
+
+def _origin_cli(ctx, daemon, config, mode, step, action, *args):
+    # Check names are comparison keys across runs; keep temporary paths and UUIDs in evidence.
+    label = f"{mode} CLI {action} for {step} succeeds"
+    command = [str(daemon.tachi), "a2a", "remote", action, "--config", str(config), *args]
+    result = _run(ctx, daemon, label, command)
+    ctx.require(label, result.returncode == 0, {"command": command, "output": _output(result)})
+    return json.loads(result.stdout)
 
 
 def _pki(ctx, daemon, root: Path) -> tuple[Path, dict]:
@@ -825,13 +835,9 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
         }
         _private_text(req_file, json.dumps(req_payload))
 
-        def orig_cli(*args):
-            res = _run(ctx, orig, f"admit-only cli {' '.join(args)}",
-                       [str(orig.tachi), "a2a", "remote", *args])
-            ctx.require(f"admit-only cli {' '.join(args)} succeeds", res.returncode == 0, _output(res))
-            return json.loads(res.stdout)
+        orig_cli = partial(_origin_cli, ctx, orig, orig_path, "admit-only")
 
-        submitted = orig_cli("submit", "--config", str(orig_path), "--request", str(req_file))
+        submitted = orig_cli("initial admission", "submit", "--request", str(req_file))
         prov = submitted["remote_receipt"]["metadata"][_PROVENANCE]
         ctx.check("admit_only admits valid commit into TASK_STATE_SUBMITTED with zero workers spawned",
                   submitted["current_state"] == "submitted"
@@ -846,7 +852,7 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
                   run_count == 1 and claim_count == 1 and exec_count == 0,
                   {"runs": run_count, "claims": claim_count, "dispatches": exec_count})
 
-        replayed = orig_cli("submit", "--config", str(orig_path), "--request", str(req_file))
+        replayed = orig_cli("admission replay", "submit", "--request", str(req_file))
         with closing(sqlite3.connect(gw_db)) as conn:
             after_replay_runs = conn.execute("SELECT COUNT(*) FROM a2a_remote_runs").fetchone()[0]
         ctx.check("admit_only replay returns original task without creating a second run",
@@ -897,7 +903,7 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
                   and [r.get("fact") for r in cancel_res.get("metadata", {}).get(_PROVENANCE, {}).get("receipts", [])]
                       == ["received", "admitted", "cancel_requested"], canceled)
 
-        reconciled = orig_cli("status", "--config", str(orig_path), "--submission", submitted["submission_id"], "--reconcile")
+        reconciled = orig_cli("canceled admission", "status", "--submission", submitted["submission_id"], "--reconcile")
         ctx.check("origin status --reconcile updates local snapshot via GetTask without resending",
                   reconciled["current_state"] == "submitted" and reconciled["attempts"] == 1
                   and reconciled["remote_receipt"]["metadata"][_PROVENANCE]["revision"] == 3, reconciled)
@@ -1190,17 +1196,13 @@ elif pr == 103:
 
         _start_gateway(ctx, gw, gw_path)
 
-        def orig_cli(*args):
-            res = _run(ctx, orig, f"execute-mode cli {' '.join(args)}",
-                       [str(orig.tachi), "a2a", "remote", *args])
-            ctx.require(f"execute-mode cli {' '.join(args)} succeeds", res.returncode == 0, _output(res))
-            return json.loads(res.stdout)
+        orig_cli = partial(_origin_cli, ctx, orig, orig_path, "execute-mode")
 
-        def poll_until(sub_id, predicate, timeout=15.0):
+        def poll_until(step, sub_id, predicate, timeout=15.0):
             deadline = time.monotonic() + timeout
             last = None
             while time.monotonic() < deadline:
-                last = orig_cli("status", "--config", str(orig_path), "--submission", sub_id, "--reconcile")
+                last = orig_cli(step, "status", "--submission", sub_id, "--reconcile")
                 if predicate(last):
                     return last
                 time.sleep(0.15)
@@ -1224,17 +1226,16 @@ elif pr == 103:
             "job": "review_revision",
             "question": "Check remote review execution.",
         }))
-        rev_sub = orig_cli("submit", "--config", str(orig_path), "--request", str(review_req))
+        rev_sub = orig_cli("review", "submit", "--request", str(review_req))
         rev_done = poll_until(
-            rev_sub["submission_id"],
+            "review completion", rev_sub["submission_id"],
             lambda s: s["current_state"] == "completed"
             and any(r["fact"] == "cleanup" for r in s["remote_receipt"]["metadata"][_PROVENANCE]["receipts"]),
         )
         rev_facts = [r["fact"] for r in rev_done["remote_receipt"]["metadata"][_PROVENANCE]["receipts"]]
         gw.stop()
         _start_gateway(ctx, gw, gw_path)
-        recovered = orig_cli("status", "--config", str(orig_path), "--submission",
-                             rev_sub["submission_id"], "--reconcile")
+        recovered = orig_cli("review after restart", "status", "--submission", rev_sub["submission_id"], "--reconcile")
         ctx.check("origin reads the complete UTF-8 review after cleanup and gateway restart",
                   rev_done.get("review_output") == recovered.get("review_output") == expected_review,
                   {"state": recovered["current_state"], "facts": rev_facts,
@@ -1243,14 +1244,14 @@ elif pr == 103:
             _, legacy = _rpc(client, "GetTask", {"id": rev_done["remote_task_id"]})
             _, listed = _rpc(client, "ListTasks", {},
                              headers={**_RPC_HEADERS, "Tachi-Include-Review-Output": "1"})
-        cached = orig_cli("status", "--config", str(orig_path), "--submission", rev_sub["submission_id"])
+        cached = orig_cli("offline review", "status", "--submission", rev_sub["submission_id"])
         ctx.check("receipt reads and listing keep review text out of lifecycle history",
                   legacy.get("result") == cached["remote_receipt"] == recovered["remote_receipt"]
                   and "review_output" not in cached and "artifacts" not in cached["remote_receipt"]
                   and listed.get("result", {}).get("tasks") == [cached["remote_receipt"]],
                   {"task_id": rev_done["remote_task_id"]})
         # Replay must not launch a second worker.
-        _ = orig_cli("submit", "--config", str(orig_path), "--request", str(review_req))
+        _ = orig_cli("review replay", "submit", "--request", str(review_req))
         with telemetry_lock:
             launches = [e for e in telemetry_events if e.get("kind") == "review_launch"]
         ctx.check("A3 review_revision executes once, sandboxes gateway secrets/DB, snapshots auth, and records completed+cleanup",
@@ -1275,8 +1276,8 @@ elif pr == 103:
                    "idempotency_key": question, "nonce": f"nonce-{question}"}
             request_path = exec_root / f"{question}.json"
             _private_text(request_path, json.dumps(job))
-            submitted = orig_cli("submit", "--config", str(orig_path), "--request", str(request_path))
-            finished = poll_until(submitted["submission_id"],
+            submitted = orig_cli(question, "submit", "--request", str(request_path))
+            finished = poll_until(question, submitted["submission_id"],
                                   lambda row: row["current_state"] in ("failed", "completed"))
             receipts = finished["remote_receipt"]["metadata"][_PROVENANCE]["receipts"]
             failure = next((row["detail"] for row in receipts if row["fact"] == "failed"), {})
@@ -1301,9 +1302,9 @@ elif pr == 103:
             "job": "verify_pr",
             "pull_request": 101,
         }))
-        v_ok_sub = orig_cli("submit", "--config", str(orig_path), "--request", str(v_ok_req))
+        v_ok_sub = orig_cli("exact-head verification", "submit", "--request", str(v_ok_req))
         v_ok_done = poll_until(
-            v_ok_sub["submission_id"],
+            "exact-head verification", v_ok_sub["submission_id"],
             lambda s: s["current_state"] == "completed"
             and any(r["fact"] == "cleanup" for r in s["remote_receipt"]["metadata"][_PROVENANCE]["receipts"]),
         )
@@ -1340,9 +1341,9 @@ elif pr == 103:
             "job": "verify_pr",
             "pull_request": 102,
         }))
-        v_bad_sub = orig_cli("submit", "--config", str(orig_path), "--request", str(v_bad_req))
+        v_bad_sub = orig_cli("mismatched-head verification", "submit", "--request", str(v_bad_req))
         v_bad_done = poll_until(
-            v_bad_sub["submission_id"],
+            "mismatched-head verification", v_bad_sub["submission_id"],
             lambda s: s["current_state"] == "failed"
             and any(r["fact"] == "cleanup" for r in s["remote_receipt"]["metadata"][_PROVENANCE]["receipts"]),
         )
@@ -1369,7 +1370,7 @@ elif pr == 103:
             "job": "verify_pr",
             "pull_request": 103,
         }))
-        v_slow_sub = orig_cli("submit", "--config", str(orig_path), "--request", str(v_slow_req))
+        v_slow_sub = orig_cli("slow verification", "submit", "--request", str(v_slow_req))
         deadline = time.monotonic() + 10.0
         slow_pid = None
         while time.monotonic() < deadline:
@@ -1380,10 +1381,10 @@ elif pr == 103:
                 break
             time.sleep(0.05)
         ctx.require("A4 slow verify_pr process started", slow_pid is not None, "slow verify_pr telemetry missing")
-        cancel_resp = orig_cli("cancel", "--config", str(orig_path), "--submission", v_slow_sub["submission_id"])
+        cancel_resp = orig_cli("slow verification", "cancel", "--submission", v_slow_sub["submission_id"])
         cancel_facts = [r["fact"] for r in cancel_resp["remote_receipt"]["metadata"][_PROVENANCE]["receipts"]]
         v_slow_done = poll_until(
-            v_slow_sub["submission_id"],
+            "canceled verification", v_slow_sub["submission_id"],
             lambda s: s["current_state"] == "canceled"
             and any(r["fact"] == "cleanup" for r in s["remote_receipt"]["metadata"][_PROVENANCE]["receipts"]),
         )
