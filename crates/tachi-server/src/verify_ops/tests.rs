@@ -306,15 +306,40 @@ fn verification_gate_rejects_contradictory_or_malformed_completion_flags() {
     let original = std::env::var_os("TACHI_RUN_ROOT");
     std::env::set_var("TACHI_RUN_ROOT", tmp.path());
 
-    for (flow_id, field, value) in [
-        ("flow_gate-timeout-zero", "timed_out", json!(true)),
-        ("flow_gate-abandoned-zero", "kill_abandoned", json!(true)),
-        ("flow_gate-invalid-timeout", "timed_out", json!("false")),
+    for (flow_id, field, value, reason) in [
+        (
+            "flow_gate-timeout-zero",
+            "timed_out",
+            json!(true),
+            "timed_out",
+        ),
+        (
+            "flow_gate-abandoned-zero",
+            "kill_abandoned",
+            json!(true),
+            "output_incomplete",
+        ),
+        (
+            "flow_gate-invalid-timeout",
+            "timed_out",
+            json!("false"),
+            "invalid_receipt",
+        ),
+        (
+            "flow_gate-legacy-failed",
+            "kill_abandoned",
+            json!(true),
+            "output_incomplete",
+        ),
     ] {
         write_gate_ledger(flow_id);
         let mut receipt = valid_receipt("fmt", "abc");
         receipt["flow_id"] = json!(flow_id);
         receipt[field] = value;
+        if flow_id == "flow_gate-legacy-failed" {
+            receipt["status"] = json!("failed");
+            receipt["reason"] = json!("failed");
+        }
         let home = seed_receipts(flow_id, &[("fmt", receipt)]);
         let server = gate_server(home.path());
         seed_gate_claim(&server, flow_id, "abc");
@@ -322,6 +347,10 @@ fn verification_gate_rejects_contradictory_or_malformed_completion_flags() {
             .unwrap()
             .unwrap();
         assert!(gate["failed"].as_array().unwrap().contains(&json!("fmt")));
+        assert!(gate["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(format!("verification:fmt:{reason}"))));
         assert!(!gate["passed"].as_array().unwrap().contains(&json!("fmt")));
     }
     if let Some(v) = original {

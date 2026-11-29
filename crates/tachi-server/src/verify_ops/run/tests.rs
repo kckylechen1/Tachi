@@ -570,9 +570,9 @@ async fn run_exit_nonzero_lands_in_failed_bucket() {
 #[allow(clippy::await_holding_lock)]
 async fn run_exit_zero_never_passes_when_timed_out_or_output_was_abandoned() {
     let (_root, _guard) = with_run_root();
-    for (flow_id, timed_out, kill_abandoned) in [
-        ("flow_run-timeout-zero", true, false),
-        ("flow_run-abandoned-zero", false, true),
+    for (flow_id, timed_out, kill_abandoned, reason) in [
+        ("flow_run-timeout-zero", true, false, "timed_out"),
+        ("flow_run-abandoned-zero", false, true, "output_incomplete"),
     ] {
         let server = make_server();
         let worktree = tempfile::tempdir().expect("worktree tempdir");
@@ -601,6 +601,11 @@ async fn run_exit_zero_never_passes_when_timed_out_or_output_was_abandoned() {
         assert_eq!(raw["exit_code"], 0);
         assert_eq!(raw["timed_out"], timed_out);
         assert_eq!(raw["kill_abandoned"], kill_abandoned);
+        assert_eq!(raw["reason"], reason);
+        assert!(raw["gate"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(format!("verification:fmt:{reason}"))));
         assert!(raw["gate"]["failed"]
             .as_array()
             .unwrap()
@@ -617,6 +622,7 @@ async fn run_exit_zero_never_passes_when_timed_out_or_output_was_abandoned() {
         )
         .expect("receipt JSON");
         assert_eq!(receipt["status"], "failed");
+        assert_eq!(receipt["reason"], reason);
     }
 }
 
@@ -1371,6 +1377,78 @@ fn registered_worktree_paths(claim: &Path) -> Vec<String> {
         .filter_map(|field| field.strip_prefix("worktree "))
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn completed_check_with_a_helper_holding_stdout_reports_incomplete_output() {
+    let (_root, _guard) = with_run_root();
+    let server = make_server();
+    let (_main, claim, _) = linked_claim_fixture(true);
+    std::fs::create_dir(claim.join("scripts")).unwrap();
+    let script = "scripts/check_release_versions.py";
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // The helper holds the inherited pipe until the handler has returned.
+    // Closing our control connection releases it even if an assertion fails.
+    std::fs::write(
+        claim.join(script),
+        format!(
+            r#"import subprocess, sys
+helper = """import os, socket
+with socket.create_connection(('127.0.0.1', {port}), timeout=60) as control:
+    control.recv(1)
+    os.close(1)
+"""
+subprocess.Popen([sys.executable, "-c", helper], stderr=subprocess.DEVNULL)
+"#
+        ),
+    )
+    .unwrap();
+    for args in [
+        &["add", script][..],
+        &["commit", "-qm", "version check with a helper"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&claim)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let head = ProcessCheckRunner.observe_head(&claim).await.unwrap();
+    let flow = "flow_output-helper";
+    seed_claim_at_head(&server, flow, claim.to_str().unwrap(), &head);
+    let params = serde_json::from_value(json!({
+        "action": "run", "format": "json", "flow_id": flow, "check_kind": "version-sync",
+    }))
+    .unwrap();
+    let (response, socket) = tokio::join!(
+        handle_tachi_verify(&server, params),
+        tokio::time::timeout(Duration::from_secs(30), listener.accept()),
+    );
+    let (mut socket, _) = socket.expect("helper connected").unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    socket.shutdown().await.unwrap();
+    let mut byte = [0];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), socket.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let response = response.unwrap();
+    let value: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(value["exit_code"], 0);
+    assert_eq!(value["status"], "failed");
+    assert_eq!(
+        value["gate"]["reasons"],
+        json!(["verification:version-sync:output_incomplete"])
+    );
 }
 
 /// #1454 slice 2 + G2 integration: `check_kind="fmt"` against a temp fixture

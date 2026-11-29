@@ -89,16 +89,17 @@ fn receipt_is_stale(receipt: &Value, head_sha: &str) -> bool {
 /// Per-kind classification of a server-run receipt against the evaluated
 /// head. The receipt is the authority (F1); the ledger plays no role here.
 fn classify_receipt(receipt: &Value, head_sha: &str) -> (&'static str, Option<String>) {
-    // An explicitly failed receipt (tree mutation, timeout, nonzero exit)
-    // is failed with its typed reason — never passed (F3).
-    if receipt.get("status").and_then(Value::as_str) == Some("failed") {
-        let reason = receipt
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("failed")
-            .to_string();
-        return ("failed", Some(reason));
+    let failed = receipt.get("status").and_then(Value::as_str) == Some("failed");
+    if failed {
+        if let Some(reason) = receipt["reason"]
+            .as_str()
+            .filter(|reason| *reason != "failed")
+        {
+            return ("failed", Some(reason.to_owned()));
+        }
     }
+    // Older writers recorded output loss as a generic failure. The stored
+    // completion flags still identify the cause without changing the outcome.
     for (field, reason) in [
         ("timed_out", "timed_out"),
         ("kill_abandoned", "output_incomplete"),
@@ -108,6 +109,9 @@ fn classify_receipt(receipt: &Value, head_sha: &str) -> (&'static str, Option<St
             Some(Value::Bool(true)) => return ("failed", Some(reason.to_string())),
             Some(_) => return ("failed", Some("invalid_receipt".to_string())),
         }
+    }
+    if failed {
+        return ("failed", Some("failed".to_owned()));
     }
     if !receipt_is_tree_bound(receipt) {
         return ("failed", Some("tree_mutation_during_run".to_string()));
