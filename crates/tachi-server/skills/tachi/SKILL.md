@@ -107,7 +107,9 @@ recent records can mean nothing was saved, not a search failure.
 A project hit ends the default library search. If the returned records do not
 answer a question about a shared decision or procedure, repeat the focused
 `search` once with `read_library="global"` and `content_scope="memory"`.
-Omit `project` on that follow-up. Check the returned record's source and date.
+Omit `project` on that follow-up. If the question and likely source use different
+languages, phrase the lookup in the source language and keep product names and
+identifiers intact. Check the returned record's source and date.
 
 Use compact briefing for orientation; fetch a specific record when its full
 content matters. Avoid loading a broad board or model-evaluation matrix merely
