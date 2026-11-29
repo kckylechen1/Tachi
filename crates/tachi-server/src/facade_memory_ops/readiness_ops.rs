@@ -27,7 +27,9 @@ pub(crate) async fn handle_memory_alerts(
     server: &MemoryServer,
     params: &TachiMemoryParams,
 ) -> Result<String, String> {
-    let mut warnings = crate::status_ops::collect_agent_warning_lines(server).await;
+    let mut warnings = crate::status_ops::collect_alert_health(server)
+        .await
+        .warnings;
     let wiki_counts = match crate::wiki_ops::wiki_hygiene_counts(server).await {
         Ok(counts) => counts,
         Err(err) => {

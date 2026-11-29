@@ -345,11 +345,8 @@ fn agent_status_warning_lines(
 /// How many warning lines the compact agent surfaces carry.
 const AGENT_STATUS_WARNING_CAP: usize = 8;
 
-/// Typed health projection for health-only consumers (compact briefing):
-/// the authoritative snapshot's score plus exactly the warning lines the
-/// agent status surface reports — derived from the same snapshot and the
-/// same warning assembly, without building or serializing the full status
-/// payload.
+/// Health score and the consumer's warning set from a single status snapshot.
+#[derive(Default)]
 pub(crate) struct AgentHealthDigest {
     pub(crate) health_score: u8,
     pub(crate) warnings: Vec<String>,

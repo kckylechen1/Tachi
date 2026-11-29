@@ -118,10 +118,7 @@ async fn compact_health_summary(server: &MemoryServer, wiki_counts: Value) -> Va
     // degradation shape (score 0, empty warnings) — no new warning lines.
     let digest = crate::status_ops::collect_agent_health_digest(server)
         .await
-        .unwrap_or(crate::status_ops::AgentHealthDigest {
-            health_score: 0,
-            warnings: Vec::new(),
-        });
+        .unwrap_or_default();
     json!({
         "health_score": digest.health_score,
         "warnings": digest.warnings,
@@ -542,12 +539,12 @@ async fn handle_memory_briefing_inner(
     } else {
         slim_memory_rows(wiki_rows)
     };
-    let (warnings_res, board_res, checkpoints_res, wiki_counts_res) = tokio::join!(
+    let (alert_health, board_res, checkpoints_res, wiki_counts_res) = tokio::join!(
         async {
             if compact {
-                Vec::<String>::new()
+                crate::status_ops::AgentHealthDigest::default()
             } else {
-                crate::status_ops::collect_agent_warning_lines(server).await
+                crate::status_ops::collect_alert_health(server).await
             }
         },
         crate::dispatch_ops::handle_tachi_board_for_context(
@@ -599,32 +596,12 @@ async fn handle_memory_briefing_inner(
     // a full status-warning list (#1761 review: empty wiki + dropped
     // warning is silent degradation).
     warnings.extend(priority_warnings.iter().cloned());
-    warnings.extend(warnings_res);
+    warnings.extend(alert_health.warnings);
     let mut health_summary = if compact {
         compact_health_summary(server, wiki_counts).await
     } else {
-        // Report the REAL health score — the same value tachi_status computes —
-        // instead of a placeholder, so the briefing and status surfaces never
-        // disagree (this used to hardcode 95/85 and diverged from the actual score).
-        // collect_snapshot does blocking SQLite I/O, so run it off the async
-        // executor via spawn_blocking.
-        let app_home = server.tachi_home_dir();
-        let global_db = server.global_db_path_buf();
-        let project_db = server.project_db_path_buf();
-        let llm = server.llm.clone();
-        let health_score = tokio::task::spawn_blocking(move || {
-            crate::status_ops::collect_snapshot(
-                &app_home,
-                &global_db,
-                project_db.as_deref(),
-                Some(&llm),
-            )
-            .health_score
-        })
-        .await
-        .unwrap_or(0);
         json!({
-            "health_score": health_score,
+            "health_score": alert_health.health_score,
             "warnings": warnings.iter().take(6).cloned().collect::<Vec<_>>(),
             "wiki": wiki_counts,
         })
