@@ -570,9 +570,9 @@ async fn run_exit_nonzero_lands_in_failed_bucket() {
 #[allow(clippy::await_holding_lock)]
 async fn run_exit_zero_never_passes_when_timed_out_or_output_was_abandoned() {
     let (_root, _guard) = with_run_root();
-    for (flow_id, timed_out, kill_abandoned) in [
-        ("flow_run-timeout-zero", true, false),
-        ("flow_run-abandoned-zero", false, true),
+    for (flow_id, timed_out, kill_abandoned, reason) in [
+        ("flow_run-timeout-zero", true, false, "timed_out"),
+        ("flow_run-abandoned-zero", false, true, "output_incomplete"),
     ] {
         let server = make_server();
         let worktree = tempfile::tempdir().expect("worktree tempdir");
@@ -601,6 +601,11 @@ async fn run_exit_zero_never_passes_when_timed_out_or_output_was_abandoned() {
         assert_eq!(raw["exit_code"], 0);
         assert_eq!(raw["timed_out"], timed_out);
         assert_eq!(raw["kill_abandoned"], kill_abandoned);
+        assert_eq!(raw["reason"], reason);
+        assert!(raw["gate"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(format!("verification:fmt:{reason}"))));
         assert!(raw["gate"]["failed"]
             .as_array()
             .unwrap()
@@ -617,6 +622,7 @@ async fn run_exit_zero_never_passes_when_timed_out_or_output_was_abandoned() {
         )
         .expect("receipt JSON");
         assert_eq!(receipt["status"], "failed");
+        assert_eq!(receipt["reason"], reason);
     }
 }
 

@@ -1133,6 +1133,8 @@ async fn run_with_runner<R: CheckRunner>(
         Some("tree_mutation_during_run")
     } else if outcome.timed_out {
         Some("timed_out")
+    } else if outcome.kill_abandoned {
+        Some("output_incomplete")
     } else if status == "failed" {
         Some("failed")
     } else {
