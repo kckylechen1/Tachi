@@ -92,6 +92,7 @@ impl MemoryServer {
             || !(crate::session_identity::project_defaults_to_bound_project(&request.name, args)
                 || request.name == "tachi_staff")
             || crate::session_identity::requested_global_scope(&request.name, args)?
+            || crate::session_identity::requested_global_read_library(&request.name, args)
             || (args
                 .get("project")
                 .and_then(serde_json::Value::as_str)
@@ -434,7 +435,7 @@ impl MemoryServer {
             return Ok(Some(self.with_request_project(canonical)));
         }
 
-        if global_scope {
+        if global_scope || crate::session_identity::requested_global_read_library(tool_name, args) {
             return Ok(None);
         }
 

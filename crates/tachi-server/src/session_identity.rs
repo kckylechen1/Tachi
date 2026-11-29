@@ -333,6 +333,22 @@ fn enforce_session_project_impl(
     Ok(())
 }
 
+/// A read-only lookup that needs no inferred workspace. Keep this separate
+/// from the global storage selector used to admit unbound writes.
+pub(crate) fn requested_global_read_library(tool_name: &str, args: &JsonObject) -> bool {
+    args.get("read_library").and_then(|value| value.as_str()) == Some("global")
+        && args.get("project").is_none_or(|value| value.is_null())
+        && args
+            .get("storage_scope")
+            .is_none_or(|value| value.is_null())
+        && (tool_name == "tachi_search"
+            || (tool_name == "tachi_memory"
+                && matches!(
+                    args.get("action").and_then(|value| value.as_str()),
+                    Some("search" | "ask")
+                )))
+}
+
 pub(crate) fn requested_global_scope(
     tool_name: &str,
     args: &JsonObject,
