@@ -234,6 +234,7 @@ mod tests {
             (45, MigrationScope::Product),
             (46, MigrationScope::Product),
             (47, MigrationScope::Product),
+            (48, MigrationScope::Product),
         ];
         for (migration, (expected_index, expected_scope)) in
             MIGRATIONS.iter().zip(expected_scopes.iter())
@@ -248,7 +249,7 @@ mod tests {
         assert_eq!(portable_version(&MIGRATIONS[..1]), 39);
         assert_eq!(expected_version(&MIGRATIONS[..1]), 39);
         assert_eq!(portable_version(MIGRATIONS), 44);
-        assert_eq!(expected_version(MIGRATIONS), 47);
+        assert_eq!(expected_version(MIGRATIONS), 48);
         let keys: std::collections::BTreeSet<_> =
             MIGRATIONS.iter().map(|entry| entry.sentinel).collect();
         assert_eq!(keys.len(), MIGRATIONS.len(), "sentinels are unique");
