@@ -118,82 +118,64 @@ fn expanded_fts_queries(query: &str, max_queries: usize) -> Vec<String> {
     queries
 }
 
-fn fts_or_fallback_match_query(query: &str, max_terms: usize) -> Option<String> {
+fn fts_or_fallback_match_query(
+    query: &str,
+    max_terms: usize,
+    has_vector_hits: bool,
+) -> Option<String> {
     let max_terms = max_terms.max(1);
     let mut terms = Vec::new();
+    let mut han_units = Vec::new();
+    let mut han_pairs = Vec::new();
+    let mut previous_han = None;
     let mut ascii = String::new();
-    let mut cjk = String::new();
 
-    let flush_ascii = |terms: &mut Vec<String>, ascii: &mut String| {
-        if ascii.len() >= 2 {
-            push_unique(terms, ascii);
-        }
-        ascii.clear();
-    };
-    let flush_cjk = |terms: &mut Vec<String>, cjk: &mut String| {
-        // The `simple` FTS tokenizer indexes a contiguous Han run as one
-        // token per CJK character. Feed the fallback those same quoted units,
-        // rather than treating the entire run as a phrase: a pure-Han query
-        // otherwise has one apparent term and is rejected by the >=2-term
-        // fallback guard before it can recover a primary FTS miss (tachi#1143).
-        for unit in cjk.chars() {
-            if terms.len() >= max_terms {
-                break;
-            }
-            let term = format!("\"{unit}\"");
-            if !terms.iter().any(|existing| existing == &term) {
-                terms.push(term);
-            }
-        }
-        cjk.clear();
-    };
-
-    for ch in query.chars() {
+    for ch in query.chars().chain(std::iter::once(' ')) {
         if ch.is_ascii_alphanumeric() {
-            flush_cjk(&mut terms, &mut cjk);
-            if terms.len() >= max_terms {
-                break;
-            }
             ascii.push(ch.to_ascii_lowercase());
-        } else if is_cjk(ch) {
-            flush_ascii(&mut terms, &mut ascii);
-            if terms.len() >= max_terms {
-                break;
-            }
-            cjk.push(ch);
         } else {
-            flush_ascii(&mut terms, &mut ascii);
-            flush_cjk(&mut terms, &mut cjk);
-            if terms.len() >= max_terms {
+            if ascii.len() >= 2 && terms.len() < max_terms {
+                push_unique(&mut terms, &format!("{ascii}*"));
+            }
+            ascii.clear();
+        }
+        // With semantic candidates, preserve the calibrated hybrid query's
+        // original token order and single-character Han evidence.
+        if has_vector_hits {
+            if terms.len() < max_terms && is_cjk(ch) {
+                push_unique(&mut terms, &format!("\"{ch}\""));
+            }
+            if terms.len() == max_terms {
                 break;
             }
+            continue;
+        }
+        if is_cjk(ch) {
+            if han_units.len() < max_terms {
+                push_unique(&mut han_units, &format!("\"{ch}\""));
+            }
+            if let Some(prev) = previous_han {
+                if han_pairs.len() < max_terms && prev != ch {
+                    push_unique(&mut han_pairs, &format!("\"{prev}{ch}\""));
+                }
+            }
+            previous_han = Some(ch);
+        } else {
+            previous_han = None;
         }
     }
-    if terms.len() < max_terms {
-        flush_ascii(&mut terms, &mut ascii);
-    }
-    if terms.len() < max_terms {
-        flush_cjk(&mut terms, &mut cjk);
-    }
-    terms.truncate(max_terms);
-    if terms.len() < 2 {
-        return None;
-    }
 
-    let query_terms = terms
-        .into_iter()
-        .map(|term| {
-            if term.starts_with('"') {
-                term
-            } else {
-                format!("{term}*")
-            }
-        })
-        .collect::<Vec<_>>();
-    if query_terms.len() < 2 {
-        return None;
-    }
-    Some(query_terms.join(" OR "))
+    // In mixed queries, reserve the bounded fallback for whole technical
+    // terms and contiguous Han pairs. Otherwise a long Han prefix exhausts
+    // the budget and unrelated prose wins on scattered characters alone.
+    // Pure Han and mixed queries without a pair retain tokenizer-unit recall.
+    let han_terms = if terms.is_empty() || han_pairs.is_empty() {
+        han_units
+    } else {
+        han_pairs
+    };
+    terms.extend(han_terms.into_iter().take(max_terms - terms.len()));
+    (terms.len() >= 2).then(|| terms.join(" OR "))
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -314,6 +296,7 @@ pub(super) fn search_fts_with_expansion_normalized(
         surface,
         wiki_corpus_store,
         None,
+        false,
     )
 }
 
@@ -331,6 +314,7 @@ pub(super) fn search_fts_with_expansion_normalized_and_domain(
     surface: Option<Surface>,
     wiki_corpus_store: bool,
     domain: Option<&str>,
+    has_vector_hits: bool,
 ) -> Result<FtsScoresWithGroups, MemoryError> {
     let mut merged = HashMap::new();
     let mut groups: Option<Vec<FtsExpansionGroupReceipt>> = sample.then(Vec::new);
@@ -376,9 +360,11 @@ pub(super) fn search_fts_with_expansion_normalized_and_domain(
         }
     }
     if merged.is_empty() && recall_config.or_fallback_fts_score_factor > 0.0 {
-        if let Some(or_query) =
-            fts_or_fallback_match_query(query, recall_config.or_fallback_fts_max_terms)
-        {
+        if let Some(or_query) = fts_or_fallback_match_query(
+            query,
+            recall_config.or_fallback_fts_max_terms,
+            has_vector_hits,
+        ) {
             let fallback_start = sample.then(Instant::now);
             let fallback_hits = search_fts_with_normalized_as_of_and_domain(
                 conn,

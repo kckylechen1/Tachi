@@ -113,8 +113,8 @@ fn tachi_skill_action_schema(
 
 mod memory;
 pub use memory::{
-    clamp_facade_top_k, TachiMemoryAction, TachiMemoryParams, TachiSaveParams, TachiSearchParams,
-    MAX_FACADE_TOP_K,
+    clamp_facade_top_k, ReadLibrary, TachiMemoryAction, TachiMemoryParams, TachiSaveParams,
+    TachiSearchParams, MAX_FACADE_TOP_K,
 };
 
 // ─── Facade: append-only continuity events ───────────────────────────────────

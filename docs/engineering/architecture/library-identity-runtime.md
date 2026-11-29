@@ -94,6 +94,14 @@ adds two fallback sources. Directory entries must be absolute, existing workspac
 directories with registered memory stores. Read fallback never creates a database
 or silently registers a new identity; bind a new directory once before listing it.
 
+If a workspace result does not answer the question, `tachi_memory` search/ask
+and `tachi_search` accept `read_library: "global"` for a second lookup. This
+selects layer 2 directly, with no workspace lookup, configured fallback, or
+access-count writes. For `content_scope: "memory"` it reads global memory.
+For `wiki` it reads the shared Wiki, and for `all` it reads both. The usual
+visibility and access rules apply. Supply either an explicit project or
+`read_library`. A transport-bound workspace may issue this lookup.
+
 An explicit `project` selects only that library. Transport-injected project defaults
 retain an internal provenance marker so they do not accidentally become explicit
 single-library requests. Duplicate aliases for one physical DB are searched once.

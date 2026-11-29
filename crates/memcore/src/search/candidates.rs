@@ -183,6 +183,7 @@ pub(super) fn collect_candidates_for_search(
         opts.surface,
         opts.wiki_corpus_store,
         opts.domain.as_deref(),
+        !vec_scores.is_empty(),
     )?;
     let fts_candidate_count = fts_scores.len();
 

@@ -415,6 +415,7 @@ fn minimal_params_for_project(project: Option<&str>) -> TachiMemoryParams {
         format: None,
         query: None,
         scope: None,
+        read_library: None,
         content_scope: None,
         storage_scope: None,
         top_k: 6,

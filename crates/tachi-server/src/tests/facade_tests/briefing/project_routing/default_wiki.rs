@@ -22,6 +22,7 @@ async fn tachi_memory_briefing_defaults_to_named_wiki_project_hits() {
             format: Some("json".to_string()),
             query: Some("BriefingDefaultWikiNeedle".to_string()),
             scope: None,
+            read_library: None,
             content_scope: None,
             storage_scope: None,
             top_k: 5,

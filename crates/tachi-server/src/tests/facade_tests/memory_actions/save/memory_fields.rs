@@ -82,6 +82,7 @@ async fn tachi_memory_save_persists_programming_agent_fields() {
             format: Some("markdown".to_string()),
             query: None,
             scope: Some("project".to_string()),
+            read_library: None,
             content_scope: None,
             storage_scope: None,
             top_k: 6,

@@ -104,6 +104,11 @@ source before using it. If the results do not answer the question, say there is
 no useful stored evidence; do not turn unrelated hits into an answer. Missing
 recent records can mean nothing was saved, not a search failure.
 
+A project hit ends the default library search. If the returned records do not
+answer a question about a shared decision or procedure, repeat the focused
+`search` once with `read_library="global"` and `content_scope="memory"`.
+Omit `project` on that follow-up. Check the returned record's source and date.
+
 Use compact briefing for orientation; fetch a specific record when its full
 content matters. Avoid loading a broad board or model-evaluation matrix merely
 to recall one decision. Verify changing claims against current code or runtime.

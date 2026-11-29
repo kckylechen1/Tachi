@@ -45,9 +45,26 @@ fn row_path(row: &Value) -> &str {
     row.get("path").and_then(Value::as_str).unwrap_or("")
 }
 
+fn row_library(row: &Value) -> Option<&Value> {
+    // Federated Wiki rows name the specific project in `store`; ordinary
+    // memory search merges one project with global and labels them with `db`.
+    row.get("store").or_else(|| row.get("db"))
+}
+
 /// Infer dominant conversation key from the first `probe` ranked hits.
 pub(crate) fn infer_conversation_scope(rows: &[Value], probe: usize) -> Option<String> {
-    if rows.is_empty() {
+    let (leader, rest) = rows.split_first()?;
+    let library = row_library(leader);
+    // Paths are local to each library. Applying a majority directory across
+    // a merged list can push a high-scoring hit behind every sibling of the
+    // leading hit, even when that directory is just a project's scratch area.
+    // When semantic evidence is available, retain the calibrated hybrid
+    // pack. The weak lexical fallback cannot establish a shared conversation.
+    if rest.iter().any(|row| row_library(row) != library)
+        && !rows
+            .iter()
+            .any(|row| row["score"]["vector"].as_f64().is_some_and(|v| v > 0.0))
+    {
         return None;
     }
     let probe = probe.clamp(1, rows.len());
@@ -282,11 +299,14 @@ mod tests {
     fn soft_auto_scope_prefers_dominant_conversation() {
         let mut rows = vec![
             hit("/facts/locomo/conv-26/D1-1", "26a"),
+            hit("/facts/locomo/conv-48/D9-1", "48a"),
             hit("/facts/locomo/conv-26/D1-2", "26b"),
             hit("/facts/locomo/conv-26/D1-3", "26c"),
-            hit("/facts/locomo/conv-48/D9-1", "48a"),
             hit("/facts/locomo/conv-48/D9-2", "48b"),
         ];
+        for row in &mut rows {
+            row["db"] = json!("project");
+        }
         apply_multi_evidence_pack(
             &mut rows,
             &MultiEvidencePackOpts {
@@ -299,6 +319,56 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|r| row_path(r).contains("conv-26")));
         assert_eq!(rows[0]["scope_applied"], json!("/facts/locomo/conv-26"));
+    }
+
+    #[test]
+    fn mixed_library_pack_keeps_a_high_ranked_hit_outside_the_leading_directory() {
+        let mut ranked = vec![
+            hit("/scratch/build/first", "leader"),
+            hit("/notes/decision", "runner-up"),
+            hit("/scratch/build/second", "sibling"),
+            hit("/scratch/build/third", "third"),
+            hit("/scratch/build/fourth", "fourth"),
+        ];
+        for row in &mut ranked {
+            row["db"] = json!("project");
+        }
+        // Ordinary cross-library recall, then two Wiki stores whose short
+        // db labels are identical. Both share the same ordered candidate list.
+        let mut ordinary = ranked.clone();
+        ordinary[1]["db"] = json!("global");
+        for row in &mut ranked {
+            row["store"] = json!({"kind": "bound_project"});
+        }
+        ranked[1]["store"] = json!({"kind": "named_project", "project": "shared"});
+        for mut rows in [ordinary, ranked] {
+            apply_multi_evidence_pack(
+                &mut rows,
+                &MultiEvidencePackOpts {
+                    top_k: 3,
+                    enabled: true,
+                    auto_conversation_scope: true,
+                    explicit_scope: None,
+                },
+            );
+            let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, ["leader", "runner-up", "sibling"]);
+            assert!(rows.iter().all(|row| row.get("scope_applied").is_none()));
+        }
+
+        let mut hybrid = vec![
+            hit("/scratch/build/first", "leader"),
+            hit("/notes/decision", "runner-up"),
+            hit("/scratch/build/second", "sibling"),
+        ];
+        hybrid[0]["db"] = json!("project");
+        hybrid[0]["score"] = json!({"vector": 0.6});
+        hybrid[1]["db"] = json!("global");
+        hybrid[2]["db"] = json!("project");
+        assert_eq!(
+            infer_conversation_scope(&hybrid, 3).as_deref(),
+            Some("/scratch/build")
+        );
     }
 
     #[test]

@@ -102,12 +102,12 @@ impl Default for RoutingConfig {
 /// errors, while aliases of an already searched physical DB are skipped.
 pub(crate) struct WorkspaceRecallPlan {
     current: Option<crate::tool_params::StoreRef>,
-    explicit_only: bool,
+    last_stage: u8,
     memory: bool,
     wiki: bool,
     stage: u8,
     fallback: Option<std::vec::IntoIter<RecallFallback>>,
-    had_workspace: bool,
+    record_global_access: bool,
     seen: Vec<PathBuf>,
 }
 
@@ -141,15 +141,27 @@ impl WorkspaceRecallPlan {
                     .then_some(crate::tool_params::StoreRef::BoundProject)
             });
         Self {
-            had_workspace: current.is_some(),
+            record_global_access: current.is_none(),
             current,
-            explicit_only: project.is_some() && project_explicit,
+            last_stage: if project.is_some() && project_explicit {
+                0
+            } else {
+                3
+            },
             memory,
             wiki,
             stage: 0,
             fallback: None,
             seen: Vec::new(),
         }
+    }
+
+    /// Select only the read-only global memory/shared Wiki layer, skipping
+    /// the workspace and configured fallbacks.
+    pub(crate) fn select_global_layer(&mut self) {
+        self.stage = 1;
+        self.last_stage = 2;
+        self.record_global_access = false;
     }
 
     pub(crate) fn next(
@@ -183,6 +195,9 @@ impl WorkspaceRecallPlan {
     ) -> Result<Option<RecallSource>, String> {
         use crate::tool_params::{StoreRef, LOGICAL_SHARED_WIKI_PROJECT};
         loop {
+            if self.stage > self.last_stage {
+                return Ok(None);
+            }
             let (store, memory, wiki, record_access) = match self.stage {
                 0 => {
                     self.stage = 1;
@@ -191,13 +206,17 @@ impl WorkspaceRecallPlan {
                     };
                     (current, self.memory, self.wiki, true)
                 }
-                _ if self.explicit_only => return Ok(None),
                 1 => {
                     self.stage = 2;
                     if !self.memory {
                         continue;
                     }
-                    (StoreRef::LegacyGlobal, true, false, !self.had_workspace)
+                    (
+                        StoreRef::LegacyGlobal,
+                        true,
+                        false,
+                        self.record_global_access,
+                    )
                 }
                 2 => {
                     self.stage = 3;

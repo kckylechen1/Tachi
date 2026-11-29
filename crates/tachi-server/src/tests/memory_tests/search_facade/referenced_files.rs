@@ -32,6 +32,7 @@ async fn tachi_search_surfaces_referenced_files() {
             top_k: 5,
             path_prefix: None,
             project: None,
+            read_library: None,
             project_explicit: true,
             domain: None,
             file_context: None,

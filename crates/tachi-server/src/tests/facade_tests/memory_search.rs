@@ -182,6 +182,7 @@ fn tachi_search_params(query: &str, scope: &str) -> crate::tool_params::TachiSea
         top_k: 5,
         path_prefix: None,
         project: None,
+        read_library: None,
         project_explicit: true,
         domain: None,
         file_context: None,

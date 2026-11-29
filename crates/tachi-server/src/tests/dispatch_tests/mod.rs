@@ -150,6 +150,7 @@ fn memory_params(action: &str) -> TachiMemoryParams {
         format: Some("json".to_string()),
         query: None,
         scope: None,
+        read_library: None,
         content_scope: None,
         storage_scope: None,
         top_k: 6,
