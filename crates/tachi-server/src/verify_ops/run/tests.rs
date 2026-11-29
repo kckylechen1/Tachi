@@ -1379,6 +1379,50 @@ fn registered_worktree_paths(claim: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn completed_check_with_a_helper_holding_stdout_reports_incomplete_output() {
+    let (_root, _guard) = with_run_root();
+    let server = make_server();
+    let (_main, claim, _) = linked_claim_fixture(true);
+    std::fs::create_dir(claim.join("scripts")).unwrap();
+    let script = "scripts/check_release_versions.py";
+    std::fs::write(
+        claim.join(script),
+        r#"import subprocess, sys
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)"], stderr=subprocess.DEVNULL)
+"#,
+    )
+    .unwrap();
+    for args in [
+        &["add", script][..],
+        &["commit", "-qm", "version check with a helper"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&claim)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let head = ProcessCheckRunner.observe_head(&claim).await.unwrap();
+    let flow = "flow_output-helper";
+    seed_claim_at_head(&server, flow, claim.to_str().unwrap(), &head);
+    let params = serde_json::from_value(json!({
+        "action": "run", "format": "json", "flow_id": flow, "check_kind": "version-sync",
+    }))
+    .unwrap();
+    let response = handle_tachi_verify(&server, params).await.unwrap();
+    let value: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(value["exit_code"], 0);
+    assert_eq!(value["status"], "failed");
+    assert_eq!(
+        value["gate"]["reasons"],
+        json!(["verification:version-sync:output_incomplete"])
+    );
+}
+
 /// #1454 slice 2 + G2 integration: `check_kind="fmt"` against a temp fixture
 /// crate served through a LINKED worktree claim. Goes through the HANDLER
 /// (`action='run'`) end-to-end: claim → server-observed HEAD → server-owned
