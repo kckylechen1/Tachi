@@ -5,6 +5,8 @@ mod remote;
 pub(crate) use remote::migrate_v45_remote_mailbox;
 mod submissions;
 pub(crate) use submissions::migrate_v46_remote_submissions;
+mod remote_reviews;
+pub(crate) use remote_reviews::migrate_v48_remote_review_results;
 mod remote_runs;
 pub(crate) use remote_runs::migrate_v47_remote_execution_runs;
 
@@ -58,6 +60,9 @@ pub(crate) fn validate_a2a_mailbox_v31_schema(conn: &Connection) -> Result<(), M
 
 pub(crate) fn validate_a2a_mailbox_schema(conn: &Connection) -> Result<(), MemoryError> {
     let stored = super::super::version_policy::VersionHeader::read(conn)?.stored;
+    if stored >= 48 {
+        return remote_reviews::validate(conn);
+    }
     if stored >= 47 {
         return remote_runs::validate(conn);
     }

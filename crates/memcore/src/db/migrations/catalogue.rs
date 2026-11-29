@@ -45,6 +45,7 @@ catalogue! {
     45, "v45_remote_job_mailbox", Product, |conn, context, _report| { if context.profile.includes_product() { crate::db::schema::migrate_v45_remote_mailbox(conn)?; } Ok(()) };
     46, "v46_remote_submissions", Product, |conn, context, _report| { if context.profile.includes_product() { crate::db::schema::migrate_v46_remote_submissions(conn)?; } Ok(()) };
     47, "v47_remote_execution_runs", Product, |conn, context, _report| { if context.profile.includes_product() { crate::db::schema::migrate_v47_remote_execution_runs(conn)?; } Ok(()) };
+    48, "v48_remote_review_results", Product, |conn, context, _report| { if context.profile.includes_product() { crate::db::schema::migrate_v48_remote_review_results(conn)?; } Ok(()) };
 }
 
 pub(super) const fn expected_version(entries: &[Migration]) -> u32 {

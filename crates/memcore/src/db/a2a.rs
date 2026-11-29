@@ -24,15 +24,17 @@ mod remote;
 #[cfg(feature = "admin")]
 pub use remote::{
     admit_remote_task, insert_remote_rejection, is_retained_task_quota_exceeded, list_remote_tasks,
-    read_remote_task, reconcile_active_remote_runs, reconcile_remote_run_if_expired,
+    read_remote_task, read_remote_task_with_review, reconcile_active_remote_runs,
+    reconcile_remote_run_if_expired, record_completed_remote_review,
     record_remote_task_cancel_requested, record_remote_task_cleanup, record_remote_task_started,
     record_remote_task_terminal, NewRemoteTask, RemoteAdapterKind, RemoteAdmissionDecision,
     RemoteCleanupStatus, RemoteJobGrant, RemoteLocalAdmissionSpec, RemoteReceiptDetail,
     RemoteRejectionReason, RemoteRunLifecycleState, RemoteTask, RemoteTaskAccess,
     RemoteTaskEnvelope, RemoteTaskHeader, RemoteTaskInsertOutcome, RemoteTaskPage,
     RemoteTaskReceipt, RemoteTaskRun, RemoteTerminalOutcome, RemoteTerminalTransition,
-    A2A_REMOTE_JOB_KIND, MAX_REMOTE_JOB_BYTES, MAX_RETAINED_REMOTE_TASKS_PER_PEER,
-    REMOTE_CLOCK_SKEW_TOLERANCE_SECS, RETAINED_TASK_QUOTA_EXCEEDED,
+    A2A_REMOTE_JOB_KIND, MAX_REMOTE_JOB_BYTES, MAX_REMOTE_REVIEW_BYTES,
+    MAX_RETAINED_REMOTE_TASKS_PER_PEER, REMOTE_CLOCK_SKEW_TOLERANCE_SECS,
+    RETAINED_TASK_QUOTA_EXCEEDED,
 };
 #[cfg(feature = "admin")]
 mod submissions;

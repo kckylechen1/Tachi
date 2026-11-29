@@ -1374,3 +1374,246 @@ fn expired_supervised_run_retains_slot_until_supervisor_records_terminal() {
         "remote_admitted"
     );
 }
+
+fn review_run(
+    conn: &Connection,
+    binding: &VerifiedAdmissionBinding,
+    gateway: &A2aTransitionActor,
+    access: &RemoteTaskAccess,
+    id: &str,
+) -> RemoteTaskRun {
+    let spec = RemoteLocalAdmissionSpec {
+        canonical_project: "d".repeat(64),
+        adapter_kind: RemoteAdapterKind::NativeReview,
+        policy_profile: "codex_sol_review".into(),
+        resource_slot: format!("slot-{id}"),
+        max_concurrent_runs: 1,
+        lease_ttl_secs: 600,
+        issue_ref: format!("owner/repo#{id}"),
+        worktree_path: "/fixture/repo".into(),
+        writable: false,
+    };
+    admit_remote_task(
+        conn,
+        binding,
+        gateway,
+        access,
+        &request(id, binding),
+        &RemoteAdmissionDecision::Admit(spec),
+    )
+    .unwrap();
+    record_remote_task_started(conn, gateway, id, None).unwrap()
+}
+
+#[test]
+fn completed_review_is_atomic_bounded_and_never_rewritten() {
+    let conn = memory_connection();
+    let (binding, gateway, access) = setup(&conn);
+    let run = review_run(&conn, &binding, &gateway, &access, "review-result");
+    let snapshot = read_remote_task(&conn, &binding, &access, "review-result").unwrap();
+    assert!(record_completed_remote_review(
+        &conn,
+        &gateway,
+        "review-result",
+        &"界".repeat(MAX_REMOTE_REVIEW_BYTES / 3 + 1),
+        None
+    )
+    .is_err());
+    let wrong_gateway = A2aTransitionActor {
+        connection_id: "wrong-connection".into(),
+        ..gateway.clone()
+    };
+    assert!(record_completed_remote_review(
+        &conn,
+        &wrong_gateway,
+        "review-result",
+        "private review",
+        None
+    )
+    .is_err());
+    assert_eq!(
+        read_remote_task(&conn, &binding, &access, "review-result").unwrap(),
+        snapshot
+    );
+
+    // An insertion failure occurs after terminal/claim mutations and must undo both.
+    conn.execute(
+        "INSERT INTO a2a_remote_review_results VALUES ('review-result','occupied')",
+        [],
+    )
+    .unwrap();
+    assert!(record_completed_remote_review(
+        &conn,
+        &gateway,
+        "review-result",
+        "private review",
+        None
+    )
+    .is_err());
+    assert_eq!(
+        read_remote_task(&conn, &binding, &access, "review-result").unwrap(),
+        snapshot
+    );
+    assert_eq!(
+        get_claim(&conn, &run.local_claim_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        ClaimState::Active
+    );
+    conn.execute("DELETE FROM a2a_remote_review_results", [])
+        .unwrap();
+
+    let output = format!("{}a", "界".repeat((MAX_REMOTE_REVIEW_BYTES - 1) / 3));
+    assert_eq!(output.len(), MAX_REMOTE_REVIEW_BYTES);
+    assert!(matches!(
+        record_completed_remote_review(
+            &conn,
+            &gateway,
+            "review-result",
+            &output,
+            Some("session:review")
+        )
+        .unwrap(),
+        RemoteTerminalTransition::Applied(_)
+    ));
+    let (task, body) = read_remote_task_with_review(&conn, &binding, &access, "review-result")
+        .unwrap()
+        .unwrap();
+    assert_eq!(body.as_deref(), Some(output.as_str()));
+    assert_eq!(
+        get_claim(&conn, &run.local_claim_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        ClaimState::Released
+    );
+    let terminal = task.receipts.last().unwrap().detail.as_ref().unwrap();
+    assert!(
+        matches!(terminal, RemoteReceiptDetail::Terminal {summary_digest: Some(digest), ..} if digest == &format!("{:x}", Sha256::digest(output.as_bytes())))
+    );
+    assert!(matches!(
+        record_completed_remote_review(&conn, &gateway, "review-result", "replacement", None)
+            .unwrap(),
+        RemoteTerminalTransition::AlreadyTerminal(_)
+    ));
+    assert_eq!(
+        read_remote_task_with_review(&conn, &binding, &access, "review-result")
+            .unwrap()
+            .unwrap(),
+        (task, body)
+    );
+
+    review_run(&conn, &binding, &gateway, &access, "historical-completed");
+    record_remote_task_terminal(
+        &conn,
+        &gateway,
+        "historical-completed",
+        RemoteTerminalOutcome::Completed,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        record_completed_remote_review(&conn, &gateway, "historical-completed", "late body", None)
+            .unwrap(),
+        RemoteTerminalTransition::AlreadyTerminal(_)
+    ));
+    assert!(
+        read_remote_task_with_review(&conn, &binding, &access, "historical-completed")
+            .unwrap()
+            .unwrap()
+            .1
+            .is_none()
+    );
+
+    review_run(&conn, &binding, &gateway, &access, "verify-only");
+    conn.execute(
+        "UPDATE a2a_remote_runs SET job='verify_pr',pull_request=7 WHERE envelope_id='verify-only'",
+        [],
+    )
+    .unwrap();
+    assert!(
+        record_completed_remote_review(&conn, &gateway, "verify-only", "not review", None).is_err()
+    );
+}
+
+#[test]
+fn review_read_obeys_current_binding_and_grants_and_retention_scrubs_atomically() {
+    let mut conn = memory_connection();
+    let (binding, gateway, access) = setup(&conn);
+    review_run(&conn, &binding, &gateway, &access, "scoped-review");
+    record_completed_remote_review(&conn, &gateway, "scoped-review", "# 原始 review\n", None)
+        .unwrap();
+    let foreign = verified(
+        &conn,
+        "other-origin",
+        "foreign-review",
+        "workspace:test",
+        "mtls-peer",
+    );
+    assert!(
+        read_remote_task_with_review(&conn, &foreign, &access, "scoped-review")
+            .unwrap()
+            .is_none()
+    );
+    let mut mismatched = binding.clone();
+    mismatched.connection_id = "not-bound".into();
+    assert!(read_remote_task_with_review(&conn, &mismatched, &access, "scoped-review").is_err());
+    let mut denied = access.clone();
+    denied.grants[0].repository = OTHER_REPOSITORY.into();
+    assert!(
+        read_remote_task_with_review(&conn, &binding, &denied, "scoped-review")
+            .unwrap()
+            .is_none()
+    );
+    denied = access.clone();
+    denied.destination_host_id = "foreign-host".into();
+    assert!(
+        read_remote_task_with_review(&conn, &binding, &denied, "scoped-review")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        read_remote_task_with_review(&conn, &binding, &access, "missing")
+            .unwrap()
+            .is_none()
+    );
+
+    crate::db::gc_tables(&mut conn, &GcConfig::default(), StoreProfile::TachiFull).unwrap();
+    assert!(
+        read_remote_task_with_review(&conn, &binding, &access, "scoped-review")
+            .unwrap()
+            .unwrap()
+            .1
+            .is_some()
+    );
+    conn.execute("UPDATE a2a_delivery_receipts SET occurred_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-91 days') WHERE envelope_id='scoped-review' AND state='remote_completed'", []).unwrap();
+    let report =
+        crate::db::gc_tables(&mut conn, &GcConfig::default(), StoreProfile::TachiFull).unwrap();
+    assert_eq!(report["a2a_bodies_scrubbed"], 1);
+    let (task, body) = read_remote_task_with_review(&conn, &binding, &access, "scoped-review")
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.envelope.current_state, "remote_completed");
+    assert!(body.is_none());
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM a2a_remote_review_results", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
+    assert!(matches!(
+        record_completed_remote_review(&conn, &gateway, "scoped-review", "revive", None).unwrap(),
+        RemoteTerminalTransition::AlreadyTerminal(_)
+    ));
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM a2a_remote_review_results", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
+}

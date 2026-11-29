@@ -901,6 +901,10 @@ fn apply_candidates(
             Mutation::ScrubA2a(ids) => {
                 for id in ids {
                     conn.execute(
+                        "DELETE FROM a2a_remote_review_results WHERE envelope_id=?1",
+                        [id],
+                    )?;
+                    conn.execute(
                         "UPDATE a2a_envelopes SET body=NULL WHERE envelope_id=?1",
                         [id],
                     )?;
