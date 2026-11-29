@@ -364,7 +364,44 @@ pub(super) fn run_sync(options: &SyncOptions) -> Result<HarnessSyncReport, Strin
 
     let mut summary = ctx.summary.clone();
     let mut reports = Vec::with_capacity(ctx.targets.len());
-    let mut symlink_backups: Vec<serde_json::Value> = Vec::new();
+    // Publish the complete recovery record before replacing any target. A later
+    // write failure must not strand an adopted symlink without its original bytes.
+    let symlink_backups: Vec<serde_json::Value> = ctx
+        .targets
+        .iter()
+        .filter_map(|target| match &target.condition {
+            TargetCondition::ConflictSymlink {
+                link_target,
+                link_target_b64,
+            } => Some(serde_json::json!({
+                "target": target.target_rel,
+                "symlink_target": link_target,
+                "symlink_target_bytes_base64": link_target_b64,
+            })),
+            _ => None,
+        })
+        .collect();
+    if !symlink_backups.is_empty() {
+        let backup_rel_root = backup_rel_dir
+            .as_ref()
+            .ok_or_else(|| "internal error: missing backup directory".to_string())?;
+        let manifest_rel = backup_rel_root.join("symlinks.json");
+        let payload = serde_json::json!({
+            "symlinks": symlink_backups,
+        });
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("serialize symlink backups: {e}"))?;
+        write_rel_file_anchored(
+            &ctx.home,
+            #[cfg(unix)]
+            &home_fd,
+            &manifest_rel,
+            &bytes,
+            true,
+            true,
+            None,
+        )?;
+    }
 
     for target in &ctx.targets {
         let previous_symlink_target = match &target.condition {
@@ -414,17 +451,7 @@ pub(super) fn run_sync(options: &SyncOptions) -> Result<HarnessSyncReport, Strin
                 .as_ref()
                 .ok_or_else(|| "internal error: missing backup directory".to_string())?;
             let backup_rel_file = match &target.condition {
-                TargetCondition::ConflictSymlink {
-                    link_target,
-                    link_target_b64,
-                } => {
-                    symlink_backups.push(serde_json::json!({
-                        "target": target.target_rel,
-                        "symlink_target": link_target,
-                        "symlink_target_bytes_base64": link_target_b64,
-                    }));
-                    backup_rel_root.join("symlinks.json")
-                }
+                TargetCondition::ConflictSymlink { .. } => backup_rel_root.join("symlinks.json"),
                 TargetCondition::ConflictUnmanaged | TargetCondition::ConflictModifiedManaged => {
                     let rel = backup_rel_root.join("files").join(&target.target_rel);
                     #[cfg(unix)]
@@ -486,28 +513,6 @@ pub(super) fn run_sync(options: &SyncOptions) -> Result<HarnessSyncReport, Strin
             previous_symlink_target,
             backup_path: recorded_backup,
         });
-    }
-
-    if !symlink_backups.is_empty() {
-        let backup_rel_root = backup_rel_dir
-            .as_ref()
-            .ok_or_else(|| "internal error: missing backup directory".to_string())?;
-        let manifest_rel = backup_rel_root.join("symlinks.json");
-        let payload = serde_json::json!({
-            "symlinks": symlink_backups,
-        });
-        let bytes = serde_json::to_vec_pretty(&payload)
-            .map_err(|e| format!("serialize symlink backups: {e}"))?;
-        write_rel_file_anchored(
-            &ctx.home,
-            #[cfg(unix)]
-            &home_fd,
-            &manifest_rel,
-            &bytes,
-            true,
-            true,
-            None,
-        )?;
     }
 
     let receipt_rel = Path::new(".tachi/harness-sync-receipt.json");
@@ -1637,6 +1642,9 @@ fn open_sub_dir_at(
                         return Err(format!("mkdirat '{}': {err}", seg.to_string_lossy()));
                     }
                 }
+                current
+                    .sync_all()
+                    .map_err(|e| format!("fsync directory parent: {e}"))?;
                 open_child(&current).map_err(|err| {
                     format!(
                         "symlink or unsafe directory segment '{}': {err}",
@@ -1672,7 +1680,9 @@ fn create_unique_dir_under_fd(
             std::io::Error::last_os_error()
         ));
     }
-    Ok(())
+    parent
+        .sync_all()
+        .map_err(|e| format!("fsync backup directory parent: {e}"))
 }
 
 #[cfg(unix)]
@@ -1758,6 +1768,11 @@ fn fstat_fingerprint_at(
     }))
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_SYNC_WRITE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(unix)]
 fn write_rel_file_anchored(
     _home: &Path,
@@ -1770,6 +1785,15 @@ fn write_rel_file_anchored(
 ) -> Result<(), String> {
     use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd};
+
+    #[cfg(test)]
+    if FAIL_SYNC_WRITE.with(|path| {
+        path.borrow()
+            .as_ref()
+            .is_some_and(|suffix| rel_path.ends_with(suffix))
+    }) {
+        return Err(format!("injected write failure: {}", rel_path.display()));
+    }
 
     let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
     let leaf = rel_path
@@ -2170,6 +2194,73 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_symlink_backup_survives_interrupted_sync() {
+        use base64::Engine;
+        use std::os::unix::ffi::OsStrExt;
+
+        for fail_path in ["symlinks.json", ".claude/CLAUDE.md"] {
+            let root = temp_dir("adopt-interrupted");
+            let home = root.join("home");
+            let bundle = root.join("bundle");
+            fs::create_dir_all(home.join(".codex")).unwrap();
+            write_six_surface_bundle(&bundle, "2026-11-28.1");
+            let original = Path::new("../original-codex.md");
+            fs::write(home.join("original-codex.md"), "original bytes\n").unwrap();
+            std::os::unix::fs::symlink(original, home.join(".codex/AGENTS.md")).unwrap();
+            let opts = SyncOptions {
+                source_dir: Some(bundle),
+                machine_local: None,
+                hosts: vec![],
+                home: Some(home.clone()),
+                adopt: true,
+            };
+            FAIL_SYNC_WRITE.with(|path| *path.borrow_mut() = Some(fail_path.to_string()));
+            let result = run_sync(&opts);
+            FAIL_SYNC_WRITE.with(|path| *path.borrow_mut() = None);
+            assert!(result.unwrap_err().contains("injected write failure"));
+            if fail_path == "symlinks.json" {
+                assert_eq!(
+                    fs::read_link(home.join(".codex/AGENTS.md")).unwrap(),
+                    original
+                );
+                assert!(!home.join(".agents/constitution/core.md").exists());
+            } else {
+                assert!(!fs::symlink_metadata(home.join(".codex/AGENTS.md"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                let runs = fs::read_dir(home.join(".tachi/backups/harness-sync")).unwrap();
+                let run = runs.map(Result::unwrap).next().unwrap().path();
+                let saved: serde_json::Value = serde_json::from_slice(
+                    &fs::read(run.join("symlinks.json"))
+                        .expect("backup persisted before replacement"),
+                )
+                .unwrap();
+                assert_eq!(saved["symlinks"][0]["target"], ".codex/AGENTS.md");
+                assert_eq!(
+                    saved["symlinks"][0]["symlink_target"],
+                    "../original-codex.md"
+                );
+                assert_eq!(
+                    saved["symlinks"][0]["symlink_target_bytes_base64"],
+                    base64::engine::general_purpose::STANDARD
+                        .encode(original.as_os_str().as_bytes())
+                );
+                let retry = run_sync(&opts).expect("resume interrupted sync");
+                assert_eq!(retry.summary.adopted, 0);
+                assert_eq!(run_plan(&opts).unwrap().summary.in_sync, 6);
+                assert!(run.join("symlinks.json").exists());
+            }
+            assert_eq!(
+                fs::read_to_string(home.join("original-codex.md")).unwrap(),
+                "original bytes\n"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
