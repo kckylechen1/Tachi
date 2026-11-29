@@ -1388,11 +1388,24 @@ async fn completed_check_with_a_helper_holding_stdout_reports_incomplete_output(
     let (_main, claim, _) = linked_claim_fixture(true);
     std::fs::create_dir(claim.join("scripts")).unwrap();
     let script = "scripts/check_release_versions.py";
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // The helper holds the inherited pipe until the handler has returned.
+    // Closing our control connection releases it even if an assertion fails.
     std::fs::write(
         claim.join(script),
-        r#"import subprocess, sys
-subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)"], stderr=subprocess.DEVNULL)
-"#,
+        format!(
+            r#"import subprocess, sys
+helper = """import os, socket
+with socket.create_connection(('127.0.0.1', {port}), timeout=60) as control:
+    control.recv(1)
+    os.close(1)
+"""
+subprocess.Popen([sys.executable, "-c", helper], stderr=subprocess.DEVNULL)
+"#
+        ),
     )
     .unwrap();
     for args in [
@@ -1413,7 +1426,22 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)"], stderr=su
         "action": "run", "format": "json", "flow_id": flow, "check_kind": "version-sync",
     }))
     .unwrap();
-    let response = handle_tachi_verify(&server, params).await.unwrap();
+    let (response, socket) = tokio::join!(
+        handle_tachi_verify(&server, params),
+        tokio::time::timeout(Duration::from_secs(30), listener.accept()),
+    );
+    let (mut socket, _) = socket.expect("helper connected").unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    socket.shutdown().await.unwrap();
+    let mut byte = [0];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), socket.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let response = response.unwrap();
     let value: Value = serde_json::from_str(&response).unwrap();
     assert_eq!(value["exit_code"], 0);
     assert_eq!(value["status"], "failed");
