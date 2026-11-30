@@ -10,13 +10,11 @@ mod validation;
 pub(crate) mod write_affinity;
 
 pub(crate) use handler::handle_save_memory_with_wiki_projection;
-pub(crate) use handler::{
-    handle_save_memory, handle_save_memory_from_caller, handle_save_memory_with_references,
-};
+pub(crate) use handler::{handle_save_memory, handle_save_memory_with_references};
 #[cfg(test)]
 pub(crate) use handler::{
-    install_pre_upsert_barrier, install_pre_upsert_identity_barrier,
-    install_pre_upsert_path_barrier, install_pre_upsert_pause,
+    handle_save_memory_from_caller, install_pre_upsert_barrier,
+    install_pre_upsert_identity_barrier, install_pre_upsert_path_barrier, install_pre_upsert_pause,
 };
 pub(crate) use remember::handle_remember;
 

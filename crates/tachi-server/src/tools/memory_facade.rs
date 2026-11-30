@@ -3,16 +3,18 @@ use rmcp::{tool, tool_router};
 use serde_json::json;
 
 use crate::facade_memory_ops::handle_runtime_info;
-use crate::memory_ops::{
-    handle_archive_memory, handle_get_memory, handle_list_memories, handle_memory_stats,
-};
-use crate::memory_search_ops::{
-    handle_find_similar_memory, handle_remember, handle_save_memory_from_caller,
-};
+#[cfg(test)]
+use crate::memory_ops::handle_get_memory;
+use crate::memory_ops::{handle_archive_memory, handle_list_memories, handle_memory_stats};
+#[cfg(test)]
+use crate::memory_search_ops::{handle_find_similar_memory, handle_save_memory_from_caller};
 use crate::project_db_ops::handle_tachi_init_project_db;
 use crate::tool_params::{
-    ArchiveMemoryParams, FindSimilarMemoryParams, GetMemoryParams, InitProjectDbParams,
-    ListMemoriesParams, RememberParams, SaveMemoryParams, SearchMemoryParams, TachiStatusParams,
+    ArchiveMemoryParams, InitProjectDbParams, ListMemoriesParams, TachiStatusParams,
+};
+#[cfg(test)]
+use crate::tool_params::{
+    FindSimilarMemoryParams, GetMemoryParams, SaveMemoryParams, SearchMemoryParams,
 };
 use crate::MemoryServer;
 
@@ -103,20 +105,13 @@ impl MemoryServer {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl MemoryServer {
     pub(crate) async fn save_memory(
         &self,
         Parameters(params): Parameters<SaveMemoryParams>,
     ) -> Result<String, String> {
         handle_save_memory_from_caller(self, params).await
-    }
-
-    pub(crate) async fn remember(
-        &self,
-        Parameters(params): Parameters<RememberParams>,
-    ) -> Result<String, String> {
-        handle_remember(self, params).await
     }
 
     pub(crate) async fn search_memory(

@@ -465,9 +465,7 @@ fn domain_affinity_note_json(note: &AffinityNote) -> serde_json::Value {
 
 /// In-process save. tachi#1446: [`SaveInitiator::System`], because most call
 /// sites of this entry point are in-process writers (`kanban_helpers`,
-/// `flow_link`, `complete_ops::lessons`, dispatch eval persistence). The one
-/// agent-facing caller — the `save_memory` tool wrapper — uses
-/// [`handle_save_memory_from_caller`] instead.
+/// `flow_link`, `complete_ops::lessons`, dispatch eval persistence).
 pub(crate) async fn handle_save_memory(
     server: &MemoryServer,
     params: SaveMemoryParams,
@@ -483,9 +481,8 @@ pub(crate) async fn handle_save_memory(
     .await
 }
 
-/// [`handle_save_memory`] for the agent-facing `save_memory` tool: identical
-/// except that a `params.id` naming an existing memory marks that memory used
-/// (tachi#1446 signal D — see `persist::mark_save_target_used`).
+/// Exercise caller-initiated saves through the legacy in-process test helper.
+#[cfg(test)]
 pub(crate) async fn handle_save_memory_from_caller(
     server: &MemoryServer,
     params: SaveMemoryParams,
