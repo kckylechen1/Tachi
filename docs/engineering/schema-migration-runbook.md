@@ -190,8 +190,8 @@ stops the normal CLI at `SchemaInitFunnel::check_before_commit`, after the
 migration bodies and version stamp, and kills that child. The rehearsal checks
 the authorization line, breakpoint, caller and killed PID, then compares the
 reopened version, schema, physical table row counts and migration markers
-with their pre-migration values. It retries the migration and checks that a
-second apply is a no-op. A second copy undergoes uninterrupted migration for
+with their pre-migration values. After retry, each crossed version must have
+added a previously absent migration marker. A second apply must be a no-op. A second copy undergoes uninterrupted migration for
 comparison, including the `doctor` classification. Record the JSON receipt,
 the source backup identity and the Mac version with the release evidence.
 An unresolved breakpoint or a source copy already at the target version

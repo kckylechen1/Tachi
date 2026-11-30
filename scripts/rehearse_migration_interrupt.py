@@ -34,7 +34,9 @@ def snapshot(db):
         require(stamp is None or json.loads(stamp[0])["value"] == "tachi_full",
                 "the staged database must have the Product profile")
         schema = conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").fetchall()
-        markers = conn.execute("SELECT key FROM hard_state WHERE namespace='migrations' ORDER BY key").fetchall()
+        markers = {
+            key for (key,) in conn.execute("SELECT key FROM hard_state WHERE namespace='migrations'")
+        }
         return {
             "version": conn.execute("PRAGMA user_version").fetchone()[0],
             "schema": schema, "counts": counts, "migration_markers": markers,
@@ -82,6 +84,13 @@ def run(binary, backup, directory, *, interrupt):
     before = snapshot(db)
     old, new = plan["stored_version"], plan["expected_version"]
     require(before["version"] == old < new, "unexpected source or target stamp")
+    # A current database with only user_version edited backwards would skip
+    # the migration bodies and merely restamp. Require every crossed version
+    # to leave a new catalogue sentinel on the uninterrupted and retried runs.
+    pending_versions = range(old + 1, new + 1)
+    prefixes = tuple(f"v{version}_" for version in pending_versions)
+    require(not any(key.startswith(prefixes) for key in before["migration_markers"]),
+            "backup already has a migration marker above its stored version")
     if interrupt:
         interrupt_before_commit(invoke, prefix, db, old, new)
         require(snapshot(db) == before, "version, schema, table counts or migration markers drifted after interruption")
@@ -92,6 +101,9 @@ def run(binary, backup, directory, *, interrupt):
     require(migration("--apply")["applied"] == "no_op_already_current", "second apply did not report a no-op")
     after = snapshot(db)
     require(after["version"] == new, "retry did not persist the target stamp")
+    added_markers = sorted(after["migration_markers"] - before["migration_markers"])
+    require(all(any(key.startswith(prefix) for key in added_markers) for prefix in prefixes),
+            "a crossed version did not record a new migration marker")
     doctor = json.loads(invoke([*prefix, "doctor", "--roots", str(db.parent), "--json"]))
     findings = [row for row in doctor["findings"] if Path(row["path"]) == db]
     require(len(findings) == 1, "doctor did not inspect the staged database")
@@ -100,6 +112,7 @@ def run(binary, backup, directory, *, interrupt):
     report = {
         "from": old, "to": new, "table_counts_verified": len(before["counts"]),
         "memories_before": before["counts"]["memories"], "memories_after": after["counts"]["memories"],
+        "added_migration_markers": added_markers,
         "apply": result["applied"], "second_apply": "no_op_already_current", "doctor": classification,
     }
     return report, after
