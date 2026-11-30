@@ -665,7 +665,8 @@ async fn handle_tachi_status_detail(
             project_db_path.as_deref(),
             &server_for_blocking,
         );
-        let readiness = status_health::agent_readiness_json(&app_home, &core.snapshot);
+        let readiness =
+            full.then(|| status_health::agent_readiness_json(&app_home, &core.snapshot));
         (core, readiness)
     })
     .await
@@ -997,7 +998,7 @@ async fn handle_tachi_status_detail(
                 "provider_pools": provider_pools_summary,
             },
             "provider_probe_cache": snapshot.provider_probe_cache,
-            "doctor_hint": readiness.get("doctor_hint"),
+            "doctor_hint": status_health::doctor_hint(&server.tachi_home_dir()),
             "component_governance": component_governance,
         });
         if total_outcome_events > 0 {

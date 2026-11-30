@@ -100,8 +100,15 @@ pub(crate) fn agent_readiness_json(
                 "errors": m.errors,
             }))
         }),
-        "doctor_hint": format!("tachi doctor --jobs --probe-keys --roots {}", shell_quote(&app_home.display().to_string())),
+        "doctor_hint": doctor_hint(app_home),
     })
+}
+
+pub(crate) fn doctor_hint(app_home: &std::path::Path) -> String {
+    format!(
+        "tachi doctor --jobs --probe-keys --roots {}",
+        shell_quote(&app_home.display().to_string())
+    )
 }
 
 pub(crate) fn format_backfill_command(db: &DbStatus) -> String {

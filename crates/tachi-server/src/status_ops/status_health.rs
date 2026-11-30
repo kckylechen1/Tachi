@@ -22,7 +22,7 @@ pub(crate) use probe_cache::{
     read_provider_probe_cache, refresh_provider_probe_cache, write_provider_probe_cache_report,
 };
 pub(crate) use probes::{run_provider_probe_report, PROVIDER_HEALTH_PERSIST_PHASE};
-pub(crate) use readiness::{agent_readiness_json, format_backfill_command};
+pub(crate) use readiness::{agent_readiness_json, doctor_hint, format_backfill_command};
 #[cfg(test)]
 pub(crate) use scoring::calculate_health_score;
 pub(crate) use scoring::{calculate_health_deductions, health_score_from_deductions};
