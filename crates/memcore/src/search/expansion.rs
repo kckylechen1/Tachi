@@ -86,7 +86,28 @@ fn phrase_expansion_variants(tokens: &[String]) -> Vec<String> {
     variants
 }
 
-fn expanded_fts_queries(query: &str, max_queries: usize) -> Vec<String> {
+/// A technical name followed by a Han question can stand in for its subject.
+/// Trailing keywords supplement an earlier question and keep the normal OR
+/// fallback, as do questions that name more than one independent component.
+fn mixed_technical_phrase(query: &str) -> Option<&str> {
+    let last_word = query.rfind(|ch: char| ch.is_ascii_alphabetic())?;
+    if !query[last_word + 1..].chars().any(is_cjk) {
+        return None;
+    }
+    let mut runs = query
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && !ch.is_ascii_whitespace())
+        .filter(|part| part.bytes().any(|byte| byte.is_ascii_alphabetic()));
+    let phrase = runs.next()?.trim();
+    if runs.next().is_some() {
+        return None;
+    }
+    let mut words = phrase.split_ascii_whitespace();
+    ((2..=4).contains(&words.clone().count())
+        && words.all(|word| word.len() >= 2 && word.bytes().any(|byte| byte.is_ascii_alphabetic())))
+    .then_some(phrase)
+}
+
+fn expanded_fts_queries(query: &str, max_queries: usize, has_vector_hits: bool) -> Vec<String> {
     let tokens = tokenize(query);
     if tokens.is_empty() {
         return Vec::new();
@@ -95,6 +116,16 @@ fn expanded_fts_queries(query: &str, max_queries: usize) -> Vec<String> {
 
     let mut queries = Vec::new();
     push_unique(&mut queries, query.trim());
+    // Without vector hits the OR fallback already reserves room for both
+    // whole ASCII words and Han pairs. Keep its complementary evidence.
+    if has_vector_hits && queries.len() < max_queries {
+        if let Some(phrase) = mixed_technical_phrase(query) {
+            push_unique(&mut queries, phrase);
+            if queries.len() == max_queries {
+                return queries;
+            }
+        }
+    }
     for (idx, token) in tokens.iter().enumerate() {
         for replacement in token_expansion_variants(token) {
             let mut expanded = Vec::with_capacity(tokens.len() + replacement.len());
@@ -118,12 +149,65 @@ fn expanded_fts_queries(query: &str, max_queries: usize) -> Vec<String> {
     queries
 }
 
+// Keep complete phrases, compound names and short queries intact. For long
+// plain-English descriptions, distinct content words supply stronger evidence
+// than matching several grammatical words in an unrelated note.
+fn english_content_terms(query: &str, tokens: &[String], minimum: usize) -> Option<Vec<String>> {
+    const FUNCTION_WORDS: &[&str] = &[
+        "an", "and", "are", "as", "at", "be", "been", "by", "for", "from", "how", "in", "is", "of",
+        "on", "or", "over", "that", "the", "these", "this", "those", "to", "under", "up", "was",
+        "we", "were", "what", "when", "where", "which", "who", "why", "with",
+    ];
+    if !query.is_ascii()
+        || tokens.len() <= minimum
+        || query.contains(['"', '\'', '`', '_'])
+        || query.contains("::")
+        || query.as_bytes().windows(3).any(|span| {
+            span[0].is_ascii_alphanumeric()
+                && matches!(span[1], b'-' | b'/' | b'.')
+                && span[2].is_ascii_alphanumeric()
+        })
+    {
+        return None;
+    }
+    let mut preceding_capital = false;
+    for word in query.split_ascii_whitespace() {
+        let capital = word.as_bytes().first().is_some_and(u8::is_ascii_uppercase);
+        if capital && preceding_capital {
+            return None;
+        }
+        preceding_capital = capital;
+    }
+    let mut content = Vec::new();
+    let mut removed = false;
+    for word in tokens {
+        if FUNCTION_WORDS.contains(&word.as_str()) {
+            removed = true;
+        } else if !content.contains(word) {
+            content.push(word.clone());
+        }
+    }
+    (removed && content.len() >= minimum).then_some(content)
+}
+
 fn fts_or_fallback_match_query(
     query: &str,
     max_terms: usize,
     has_vector_hits: bool,
 ) -> Option<String> {
     let max_terms = max_terms.max(1);
+    if query.is_ascii() {
+        if let Some(terms) = english_content_terms(query, &tokenize(query), max_terms) {
+            return (max_terms >= 2).then(|| {
+                terms
+                    .into_iter()
+                    .take(max_terms)
+                    .map(|word| format!("{word}*"))
+                    .collect::<Vec<_>>()
+                    .join(" OR ")
+            });
+        }
+    }
     let mut terms = Vec::new();
     let mut han_units = Vec::new();
     let mut han_pairs = Vec::new();
@@ -199,6 +283,8 @@ pub(super) fn symbolic_query_with_expansion(query: &str) -> String {
         return query.to_string();
     }
 
+    // At least eight distinct remaining words still describe the object.
+    let tokens = english_content_terms(query, &tokens, 8).unwrap_or(tokens);
     let mut terms = tokens.clone();
     for token in &tokens {
         for replacement in token_expansion_variants(token) {
@@ -318,9 +404,13 @@ pub(super) fn search_fts_with_expansion_normalized_and_domain(
 ) -> Result<FtsScoresWithGroups, MemoryError> {
     let mut merged = HashMap::new();
     let mut groups: Option<Vec<FtsExpansionGroupReceipt>> = sample.then(Vec::new);
-    for (idx, fts_query) in expanded_fts_queries(query, recall_config.max_expanded_fts_queries)
-        .into_iter()
-        .enumerate()
+    for (idx, fts_query) in expanded_fts_queries(
+        query,
+        recall_config.max_expanded_fts_queries,
+        has_vector_hits,
+    )
+    .into_iter()
+    .enumerate()
     {
         let factor = if idx == 0 {
             1.0

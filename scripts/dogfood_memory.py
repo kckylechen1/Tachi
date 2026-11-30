@@ -256,6 +256,26 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
             )
         ctx.done()
 
+    @scenario("memory", "fallback-term-budget")
+    def english_question_retrieves_the_subject_after_function_words(ctx: Context) -> None:
+        path = f"/scratch/dogfood/{ctx.tag}/gearbox"
+        ok, saved, raw = ctx.session.call(
+            "tachi_memory", action="save", path=path,
+            text="Bronze spindle alignment requires a shim.",
+            storage_scope="project", format="json",
+        )
+        memory_id = find_key(saved, "id")
+        ctx.require("spindle note saved", ok and bool(memory_id), raw)
+        ok, found, raw = ctx.session.call(
+            "tachi_memory", action="search", content_scope="memory", path_prefix=path,
+            query="What was the status of the pump in the monthly workshop assembly bronze spindle alignment?",
+            top_k=5, format="json", enable_rerank=False,
+        )
+        rows = [row for section in (found or {}).get("sections", []) for row in section["rows"]]
+        ctx.check("the subject at the end supplies full-text evidence",
+                  ok and any(row["id"] == memory_id and row["score"]["fts"] > 0 for row in rows), raw)
+        ctx.done()
+
     @scenario("memory", "cross-library-recall")
     def project_conversation_preserves_global_evidence(ctx: Context) -> None:
         query = "flywheel calibration spindle"

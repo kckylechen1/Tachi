@@ -5,7 +5,7 @@
 //! near-duplicate hits, without touching temporal/`as_of` ranking (#2125).
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Options for assembling a bounded multi-evidence pack.
 #[derive(Debug, Clone)]
@@ -91,9 +91,17 @@ fn in_scope(path: &str, scope: &str) -> bool {
     if scope.is_empty() {
         return true;
     }
-    path == scope
-        || path.starts_with(&(scope.to_string() + "/"))
-        || path.trim_end_matches('/') == scope
+    path.strip_prefix(scope)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+// An inferred directory can break a close call. Preserve an earlier
+// cross-directory result when both retrieval channels beat its competitors.
+fn stronger_hybrid_evidence(ranked: &Value, scoped: &Value) -> bool {
+    ["vector", "fts"].into_iter().all(|channel| {
+        let score = |row: &Value| row["score"][channel].as_f64().unwrap_or(0.0);
+        score(ranked) > score(scoped).max(0.0)
+    })
 }
 
 /// Reorder/select a path-diverse multi-evidence pack in place.
@@ -127,78 +135,63 @@ pub(crate) fn apply_multi_evidence_pack(rows: &mut Vec<Value>, opts: &MultiEvide
     } else {
         None
     };
-    let scope_applied = opts.explicit_scope.clone().or_else(|| inferred.clone());
-    let hard_scope = opts.explicit_scope.is_some();
-
-    let mut selected: Vec<Value> = Vec::with_capacity(top_k);
-    let mut selected_leaves: HashSet<String> = HashSet::new();
-    let mut used: HashSet<usize> = HashSet::new();
-
-    let prefer_scope = scope_applied.as_deref();
-
-    // Pass 1: novel path leaves, preferring in-scope hits (rank order).
-    while selected.len() < top_k {
-        let mut picked: Option<usize> = None;
-        for (idx, row) in rows.iter().enumerate() {
-            if used.contains(&idx) {
-                continue;
-            }
-            let path = row_path(row);
-            if hard_scope {
-                if let Some(scope) = prefer_scope {
-                    if !in_scope(path, scope) {
-                        continue;
-                    }
-                }
-            }
-            let leaf = path.to_string();
-            if selected_leaves.contains(&leaf) && !leaf.is_empty() {
-                continue;
-            }
-            if let Some(scope) = prefer_scope {
-                // Soft: skip out-of-scope while in-scope novel leaves remain.
-                if !in_scope(path, scope) {
-                    let has_in_scope_novel = rows.iter().enumerate().any(|(j, r)| {
-                        if used.contains(&j) {
-                            return false;
-                        }
-                        let p = row_path(r);
-                        in_scope(p, scope) && !selected_leaves.contains(p)
-                    });
-                    if has_in_scope_novel {
-                        continue;
-                    }
-                }
-            }
-            picked = Some(idx);
-            break;
-        }
-        let Some(idx) = picked else {
-            break;
-        };
-        used.insert(idx);
-        let path = row_path(&rows[idx]).to_string();
-        selected_leaves.insert(path);
-        selected.push(rows[idx].clone());
-    }
-
-    // Pass 2: fill remaining slots in rank order (allow leaf repeats / out-of-scope).
+    let scope_applied = opts.explicit_scope.as_deref().or(inferred.as_deref());
+    let mut seen = HashSet::new();
+    let mut scoped = VecDeque::new();
+    let mut other = VecDeque::new();
     for (idx, row) in rows.iter().enumerate() {
-        if selected.len() >= top_k {
-            break;
-        }
-        if used.contains(&idx) {
+        let path = row_path(row);
+        if !path.is_empty() && !seen.insert(path) {
             continue;
         }
-        if hard_scope {
-            if let Some(scope) = prefer_scope {
-                if !in_scope(row_path(row), scope) {
-                    continue;
-                }
-            }
+        if inferred
+            .as_deref()
+            .is_some_and(|scope| in_scope(path, scope))
+        {
+            scoped.push_back(idx);
+        } else {
+            other.push_back(idx);
         }
-        used.insert(idx);
-        selected.push(row.clone());
+    }
+
+    // Merge unique leaves in retrieval order within each group. A directory
+    // preference cannot displace a better-ranked hit that beats its next
+    // sibling on both the vector and full-text channels.
+    // Independent stores produce separate search scores. Preserve the
+    // existing cross-library grouping when the score scales are mixed.
+    let one_library = inferred.is_some()
+        && rows.first().is_some_and(|first| {
+            rows.iter()
+                .all(|row| row_library(row) == row_library(first))
+        });
+    let mut used = vec![false; rows.len()];
+    let mut selected = Vec::with_capacity(top_k.min(rows.len()));
+    while selected.len() < top_k {
+        let prefer_other = match (other.front(), scoped.front()) {
+            (Some(&a), Some(&b)) => {
+                one_library && a < b && stronger_hybrid_evidence(&rows[a], &rows[b])
+            }
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let group = if prefer_other {
+            &mut other
+        } else {
+            &mut scoped
+        };
+        let idx = group.pop_front().expect("selected a nonempty group");
+        used[idx] = true;
+        selected.push(rows[idx].take());
+    }
+    // Fill unused slots with repeated leaves in their original ranked order.
+    for (idx, row) in rows.iter_mut().enumerate() {
+        if selected.len() == top_k {
+            break;
+        }
+        if !used[idx] {
+            selected.push(row.take());
+        }
     }
 
     // Annotate pack metadata.
@@ -211,7 +204,7 @@ pub(crate) fn apply_multi_evidence_pack(rows: &mut Vec<Value>, opts: &MultiEvide
                 .to_string();
             obj.insert("conversation_key".into(), json!(conversation_key(&path)));
             obj.insert("pack_rank".into(), json!(rank));
-            if let Some(scope) = scope_applied.as_deref() {
+            if let Some(scope) = scope_applied {
                 obj.insert("scope_applied".into(), json!(scope));
             }
         }
@@ -319,6 +312,45 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|r| row_path(r).contains("conv-26")));
         assert_eq!(rows[0]["scope_applied"], json!("/facts/locomo/conv-26"));
+    }
+
+    #[test]
+    fn inferred_directory_cannot_displace_a_stronger_hybrid_hit() {
+        let mut rows = vec![
+            hit("/threads/alpha/start", "start"),
+            hit("/notes/decision", "decision"),
+            hit("/threads/alpha/detail", "detail"),
+            hit("/threads/alpha/archive", "archive"),
+        ];
+        for (row, (vector, fts)) in
+            rows.iter_mut()
+                .zip([(0.8, 0.4), (0.6, 0.5), (0.5, 0.4), (0.55, 0.0)])
+        {
+            row["score"] = json!({"vector": vector, "fts": fts});
+        }
+        let opts = MultiEvidencePackOpts {
+            top_k: 2,
+            enabled: true,
+            auto_conversation_scope: true,
+            explicit_scope: None,
+        };
+        let mut stronger = rows.clone();
+        apply_multi_evidence_pack(&mut stronger, &opts);
+        assert_eq!(stronger[1]["id"], "decision");
+
+        let mut mixed = rows.clone();
+        for row in &mut mixed {
+            row["db"] = json!("project");
+        }
+        mixed[1]["db"] = json!("global");
+        apply_multi_evidence_pack(&mut mixed, &opts);
+        assert_eq!(mixed[1]["id"], "detail");
+
+        // When a sibling has stronger lexical evidence, directory inference
+        // can still prefer it over the better vector match.
+        rows[2]["score"]["fts"] = json!(0.7);
+        apply_multi_evidence_pack(&mut rows, &opts);
+        assert_eq!(rows[1]["id"], "detail");
     }
 
     #[test]

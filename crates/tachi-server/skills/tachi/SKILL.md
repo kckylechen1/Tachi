@@ -97,19 +97,20 @@ ambiguous mutation blindly.
 
 ## Recall without adding noise
 
-Start with one focused query using the relevant identifier or concrete topic.
-Use a small result limit and the narrowest appropriate content scope. A returned
-hit or normalized score is not proof of relevance: inspect the text, date, and
-source before using it. If the results do not answer the question, say there is
-no useful stored evidence; do not turn unrelated hits into an answer. Missing
-recent records can mean nothing was saved, not a search failure.
+Start with a focused query, a small result limit and the narrowest appropriate
+content scope. Check the text, source and date before treating a hit as evidence.
+If the initial results miss the answer, try one compact reformulation in the
+same project. Keep the named component or issue number with the operation,
+measurement or decision being asked about. Use the vocabulary of the likely
+source, including English terms for an engineering record, without guessing the
+answer. A bare number or the full wording of the original question can miss it.
 
-A project hit ends the default library search. If the returned records do not
-answer a question about a shared decision or procedure, repeat the focused
-`search` once with `read_library="global"` and `content_scope="memory"`.
-Omit `project` on that follow-up. If the question and likely source use different
-languages, phrase the lookup in the source language and keep product names and
-identifiers intact. Check the returned record's source and date.
+A project hit ends the default library search. If the project results still miss
+the answer and it could concern a shared decision or procedure, search globally with
+`read_library="global"` and `content_scope="memory"`, omitting `project`.
+The compact query can also be used there. Stop once a record answers the
+question. If neither wording yields evidence in the relevant libraries, report
+the miss. A recent event may never have been saved.
 
 Use compact briefing for orientation; fetch a specific record when its full
 content matters. Avoid loading a broad board or model-evaluation matrix merely
