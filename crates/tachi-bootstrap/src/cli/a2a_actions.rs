@@ -35,7 +35,7 @@ pub enum RemoteA2aAction {
         #[arg(long)]
         submission: String,
     },
-    /// Inspect body-free origin state; unknown is not remote refusal or completion.
+    /// Inspect local submission state or reconcile receipts with the destination.
     Status {
         #[arg(long, value_name = "PATH")]
         config: PathBuf,
@@ -52,7 +52,7 @@ pub enum RemoteA2aAction {
         #[arg(long)]
         submission: String,
     },
-    /// Serve mutual-TLS admission only; this does not expose MCP or start jobs.
+    /// Serve the mTLS task gateway in refusal_only (default), admit_only, or execute mode.
     Serve {
         #[arg(long, value_name = "PATH")]
         config: PathBuf,

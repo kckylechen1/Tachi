@@ -1,10 +1,9 @@
-# Remote task admission and refusal receipts
+# Remote task admission, execution and receipts
 
-This implements origin submission and inbound refusal for #1940 on top of the
-[mutual-TLS gateway](remote-admission.md). It validates and durably records a
-bounded request, then returns an authenticated **execution-unavailable refusal**.
-It does not launch a worker, allocate a local WorkClaim, reserve resources or
-claim that the requested revision was fetched or verified.
+An origin submits a bounded `review_revision` or `verify_pr` job through the
+[mutual-TLS gateway](remote-admission.md). The destination's operator selects
+how it handles eligible jobs. The origin uses authenticated receipts to track
+admission, worker start, terminal outcome and cleanup.
 
 ## Configure the destination
 
@@ -31,8 +30,22 @@ tasks:
 This fragment extends the complete gateway configuration; it is not a standalone
 file. Missing `repositories` means no remote task grant. A repository identifier
 is an exact, case-sensitive `owner/name`, not a clone URL or filesystem path.
-Grants authorize only this request/receipt surface. They do not authorize local
-execution or establish an origin claim's validity.
+These peer grants control access to requests and receipts. For local admission,
+the gateway also checks its own repository and job policy. Select the top-level
+`execution_mode` in the protected destination configuration.
+
+| `execution_mode` | Effect on an eligible new request |
+| --- | --- |
+| `refusal_only` (default) | Returns a durable `execution_unavailable` refusal. No local claim, run or worker is created. |
+| `admit_only` | Checks the destination policy, local Git revision and resource slot. Success creates a local WorkClaim and run, and returns `TASK_STATE_SUBMITTED`. No worker starts. |
+| `execute` | Performs the same admission checks, then supervises the configured read-only native reviewer or the installed PR verifier. Its receipts distinguish start, cancellation request, terminal result and cleanup. |
+
+For either admission mode, configure `destinations` with the local
+repository-to-project mapping, allowed jobs, adapter policy, slot, concurrency
+limit and lease. For `verify_pr`, the requested commit must match the local
+`refs/pull/<N>/head`. In `execute` mode, supply a protected, disjoint
+`worker_runs_dir` and, for `verify_pr`, the operator's `verify_command`.
+The peer supplies neither the worker command nor the checkout path.
 
 Configuration is a process-start snapshot. To change enrollment, repository
 grants, host identity or the trust domain, update the protected operator file and
@@ -40,12 +53,13 @@ restart the gateway. Removing a grant hides historical tasks from that peer as
 well as refusing new submissions and replays. Key revocation remains the existing
 live, durable `a2a remote revoke` operation and does not wait for restart.
 
-The store is Product schema **46**; Portable remains **44**. A pre-existing Product
+The store is Product schema **48**. Portable remains **44**. An older Product
 store must cross the normal explicit migration gate. Use
 `tachi --allow-schema-migration a2a remote serve --config /absolute/gateway.json`
 only for the operator-selected store after normal backup/deployment preparation.
 Ordinary startup still denies implicit migrations. V45 extended the existing
-A2A envelope/receipt pair; v46 adds `a2a_remote_submissions` for origin intent.
+A2A envelope/receipt pair. V46 added `a2a_remote_submissions` for origin intent,
+v47 added durable destination runs, and v48 added bounded remote review results.
 The origin table does not claim a destination admission or receipt before a
 verified response exists. Existing local/inbound rows and constraints remain.
 
@@ -99,6 +113,12 @@ tachi a2a remote status --config /absolute/origin.json \
   --submission remote-submit-EXACT-ID
 ```
 
+Plain `status` reads the local submission snapshot. When it contains a remote
+task ID, add `--reconcile` to read the enrolled destination via `GetTask` and
+advance the stored snapshot without submitting the job again. To request
+cancellation, use `tachi a2a remote cancel --config /absolute/origin.json
+--submission remote-submit-EXACT-ID` and reconcile to observe the outcome.
+
 Omit `--prepare-only` to prepare and send in one command. Preparation checks the
 actual local holder, active lease, transition version, project and expected
 head, plus the operator's repository/job grant. It atomically freezes the body,
@@ -136,7 +156,9 @@ the attempt token. No database write lock is held during network I/O.
 | --- | --- |
 | `pending` | Frozen; no attempt reserved. Current policy and authority still need to pass. |
 | `in_flight` | An attempt was durably reserved. The destination result is not known yet; a crashed process can leave this until recovery. |
-| `refused` | A verified, exactly bound destination Task and both refusal receipts were saved. This slice only recognizes `execution_unavailable`. |
+| `refused` | A validated destination receipt names the reason, such as `execution_unavailable`, `head_not_found`, `policy_denied`, `resource_exhausted` or `claim_conflict`. |
+| `submitted` / `working` | The destination admitted the job / recorded a worker start. These states can also carry a later `cancel_requested` receipt. |
+| `completed` / `failed` / `canceled` | The destination recorded a terminal outcome. Read the separate `cleanup` receipt for the cleanup result. |
 | `blocked` | No attempt was made; the start window, claim or frozen destination binding prevented egress. |
 | `unknown` | At least one attempt was reserved, but no valid destination outcome is established. Includes lost replies, invalid receipts and exhausted retries. |
 
@@ -160,8 +182,8 @@ destination; do not change the key, nonce or destination to escape ambiguity.
 
 The authenticated routes are `GET /.well-known/agent-card.json` and `POST /rpc`.
 The gateway never mounts the local MCP router. AgentCard advertises the A2A 1.0
-JSON-RPC binding, owner mTLS, both required extension URIs and unavailable
-execution. Its JSON follows the normative
+JSON-RPC binding, owner mTLS, both required extension URIs and the configured
+destination mode's capabilities. Its JSON follows the normative
 [A2A v1.0.0 protobuf model](https://github.com/a2aproject/A2A/blob/v1.0.0/specification/a2a.proto),
 including `securityRequirements` and `mtlsSecurityScheme`.
 
@@ -220,7 +242,7 @@ canonicalizer or accept floating-point authority fields.
 
 The remote namespace is distinct from local mailbox project digests. A sender's
 `idempotency_key` identifies one durable remote task across repositories. An exact
-replay returns that same task and its original receipts; changed business bytes
+replay returns that same task and its current receipts; changed business bytes
 conflict. A nonce cannot be moved to a different key within a sender/domain.
 Admission, recipient binding, current repository/job grant and replay writes are
 checked in the same existing SQLite transaction. Expired first submissions are
@@ -231,13 +253,12 @@ One issuer may hold at most 5,000 tasks whose body is still retained. A further
 first submission is refused with `-32006 Peer task quota exceeded` until
 retention scrubs bodies; another issuer, and an exact replay, are unaffected.
 
-For a new allowed input, one transaction records the envelope, a `received`
-receipt and an `authorization_refused` receipt with reason
-`execution_unavailable`. The A2A state is `TASK_STATE_REJECTED`. The receipt includes
-the original input digest, origin/destination, repository/head, origin claim
-revision, local gateway admission reference and monotonic revision. Local claim
-and run references are explicitly absent. No start, terminal-process or cleanup
-fact is invented.
+The destination records the envelope and its first two receipts atomically.
+A durable refusal has `received` and `authorization_refused` receipts,
+`TASK_STATE_REJECTED` and no local claim/run IDs. Successful admission has
+`received` and `admitted` receipts and binds a local claim and run. In both
+cases the snapshot includes the input digest, origin/destination, repository and
+head, origin claim revision, gateway admission reference and monotonic revision.
 
 `GetTask` returns the current bounded receipt snapshot with `historyLength: 0`.
 `ListTasks` accepts `pageSize` (1–100, default 20), `pageToken`,
@@ -248,10 +269,11 @@ knowing or editing a cursor grants no authority, and reconnecting as the same
 principal can resume a page.
 
 Another enrolled peer cannot get, cancel or subscribe to a task by ID. Missing
-and unauthorized IDs have the same `TaskNotFoundError`. For an authorized task,
-`CancelTask` returns `TaskNotCancelableError` because this slice has already
-refused execution; `SubscribeToTask` reports unsupported streaming for the terminal
-task. Neither manufactures a cancellation or launch outcome.
+and unauthorized IDs have the same `TaskNotFoundError`. On an active task,
+`CancelTask` records `cancel_requested` and signals the supervisor when one
+exists. A refused or terminal task returns `TaskNotCancelableError`.
+`SubscribeToTask` reports unsupported streaming. Use `GetTask` to read the
+latest authorized receipts.
 
 Bodies use the existing maintenance class: terminal content is scrubbed after
 90 days, while immutable header/digest/receipt tombstones remain for replay.
@@ -282,8 +304,8 @@ gateway channel; an exported unsigned copy is not independent proof.
 The existing dogfood runner exercises real TLS, protocol negotiation, closed
 business input, concurrent first submission, cross-repository key collisions,
 nonce reuse, a deliberately unread acknowledgment, reconnect/restart recovery,
-cross-peer task/cursor access, grant removal, key revocation and no claim/execution
-artifact creation:
+cross-peer task/cursor access, grant removal and key revocation. It covers
+refusal with no local run, admission with no worker, and supervised execution:
 
 ```sh
 python3 scripts/dogfood_e2e.py --tachi /absolute/candidate --only remote-admission
@@ -297,15 +319,11 @@ claim release and gateway-key revocation across separate existing stores.
 Its TLS-terminating fault proxy is test infrastructure; deployment still uses
 the separately reviewed pass-through relay boundary.
 
-This code does not enable remote execution. The following remain required:
-
-- Destination repository-to-project mapping, fetched-object/PR head checks,
-  local claim/grant/resource reservation and an explicit execution admission
-  adapter that preserves canonical sealed-flow guards.
-- Managed native and externally owned DGX2 lifecycle adapters, with truthful
-  start, cancellation, terminal and cleanup evidence and crash reconciliation.
-- Named operator/relay/endpoints, gateway-versus-worker OS/API isolation and
-  actual owner-Mac/DGX2 acceptance. A private same-UID key does not prove this.
-
-The existing GitHub-owned DGX2 acceptance workflow remains in service. These
-refusal receipts do not grant merge or owner acceptance and do not replace it.
+The [A6/A7 handoff](https://github.com/kckylechen1/Tachi/issues/2428)
+retains the deployment checks: verify separate gateway/worker OS authority on
+the named hosts, enroll the owner-operated TLS pass-through endpoints, and
+exercise reconnect and key rotation/revocation. Run Cloud → Mac
+`review_revision` and Mac → DGX2 `verify_pr` on those hosts. Check one worker
+launch per accepted job, cancellation and cleanup. For DGX2 verify zero
+agent-memory reads and a GitHub receipt for the exact PR head. GitHub remains
+authoritative for acceptance.
