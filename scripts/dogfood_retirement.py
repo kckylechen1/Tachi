@@ -28,6 +28,38 @@ def register_scenarios(scenario, Daemon, McpSession, free_port, find_key, fixtur
                     })
         raise RuntimeError("owner receipt does not match the isolated fixture daemon")
 
+    @scenario("continuity", "wiki")
+    def pattern_review_points_to_a_callable_wiki_action(ctx):
+        adapter = f"review-wiki-{ctx.tag}"
+        events = owner(ctx.daemon, "tachi_event")
+        for suffix in ("candidate", "seen", "hit"):
+            ok, _, raw = events.call(
+                "tachi_event", action="emit", id=f"{adapter}-{suffix}",
+                source_repo="tachi-dogfood", adapter=adapter, domain="agent_os",
+                event_type=f"pattern.{suffix}", authority="collect_only",
+                projection_hints=["pattern"],
+                payload={"pattern_key": adapter, "summary": "Review a proposed Wiki draft",
+                         "text": "Review before publishing this observation."},
+            )
+            ctx.require(f"pattern {suffix} recorded", ok, raw)
+        ok, result, raw = events.call("tachi_event", action="project", adapter=adapter,
+                                      projection_hints=["pattern"])
+        candidates = result.get("promotion_candidates", []) if isinstance(result, dict) else []
+        ctx.require("projection returned one candidate", ok and len(candidates) == 1, raw)
+        review = candidates[0]["review_artifacts"]
+        draft = review["wiki_draft"]
+        ctx.require("Wiki draft awaits review", review["auto_promote"] is False
+                    and draft["review_status"] == "pending", draft)
+        tool, action = draft.get("tool"), draft.get("action")
+        ctx.require("draft identifies the Wiki write action",
+                    (tool, action) == ("tachi_wiki", "write"), draft)
+        ok, _, raw = owner(ctx.daemon, tool).call(
+            tool, action=action, title=draft["title"], path=draft["path"],
+            text="A reviewer supplied this Wiki draft body.", format="json",
+        )
+        ctx.check("reviewer can call the suggested action with the reviewed body", ok, raw)
+        ctx.done()
+
     @contextmanager
     def fixture(ctx, **overrides):
         requests = []

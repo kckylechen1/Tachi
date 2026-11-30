@@ -381,12 +381,9 @@ async fn tachi_event_promote_creates_review_artifacts_for_mature_pattern() {
         "projection output must not carry a retired skill_candidate review artifact: {projected_json}"
     );
     let candidate = &projected_json["promotion_candidates"][0];
-    assert!(
-        candidate["review_artifacts"]
-            .get("wiki_draft")
-            .is_some_and(Value::is_object),
-        "wiki_draft review artifact stays on the projection candidate: {candidate}"
-    );
+    let draft = &candidate["review_artifacts"]["wiki_draft"];
+    assert_eq!(draft["tool"], "tachi_wiki");
+    assert_eq!(draft["action"], "write");
     assert!(
         candidate["review_artifacts"]
             .get("agent_profile_proposal")
