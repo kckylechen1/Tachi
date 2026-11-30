@@ -542,19 +542,9 @@ fn run_clean_command_sync(action: CleanAction) -> Result<(), String> {
 
 /// CLI wrapper for the orphan build-artifact reaper (#894 S2b).
 ///
-/// # `--force` is RE-SHEATHED (`tachi#1379`). This command refuses `--force`.
-///
-/// Was `--force` is CERTIFIED (#1062): on 2026-07-17 the kill-test matrix was executed,
-/// its receipt checked in, and `DESTRUCTIVE_CERTIFIED` flipped to `true`, so this function
-/// proceeded past the gate, opened the ledger, and genuinely reclaimed on a healthy scan.
-/// That certification has been revoked: `tachi#1379` showed the 2026-07-17 matrix never
-/// staged an inode-reuse race against BUG 2's `(dev, ino)` fence, and that race defeats
-/// the fence on real hardware. So [`tachi_exec_env_reaper::certify_destructive`] rejects
-/// every `--force` request at the gate again, and the CLI prints the reason and exits
-/// non-zero. The gate call stays: the day #1379's handle-pinning fix lands, an
-/// inode-reuse scenario is added to the kill-test matrix, and a fresh receipt is checked
-/// in, this is the one place that starts letting `force` through again, and every caller
-/// already asks it instead of reading the constant directly.
+/// Destructive requests are refused before opening the ledger. Directory handle
+/// pinning is implemented. Issue #1379 tracks the outstanding ext4 certification.
+/// The CLI emits the same refusal as [`tachi_exec_env_reaper::certify_destructive`].
 ///
 /// Without `--force` it does what it has always done: a full accounting of the dead
 /// build artifacts on this machine — where they are, how big, how old, who (if anyone)

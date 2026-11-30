@@ -1,44 +1,15 @@
 //! Orphan build-artifact reaper (#894 S2b) — the bytes nobody is holding.
 //!
-//! # REPORT-ONLY. The destructive path is RE-SHEATHED and is REFUSED.
+//! # Report-only until ext4 re-certification (#1379)
 //!
-//! An adversarial review of the delete path (codex, audit `codex-g6f99`) returned
-//! **NOT-SAFE** against #1062; every defect it found was closed, pinned by this
-//! module's own standing test suite, kill-tested, and receipted on 2026-07-17 —
-//! [`DESTRUCTIVE_CERTIFIED`] flipped to `true` and `--force` reached the delete path
-//! for six days. On 2026-07-23, `tachi#1379` showed the one fence that receipt never
-//! exercised — the pinned `(dev, ino)` identity ([`FileIdentity`]) — can itself be
-//! defeated on ext4 by deleting and recreating a directory at the same path fast
-//! enough to land on the SAME reused inode, a scenario the 2026-07-17 matrix never
-//! staged. This module's own doctrine (below, and the const's own doc) is that
-//! touching the reap path invalidates a certification "morally if not mechanically";
-//! a hole in the exact fence the receipt certified is exactly that, so the knife is
-//! sheathed again: [`run_orphan_reap`] **refuses `--force`** and returns a typed
-//! [`DestructiveRefusal`]; the CLI prints that refusal and exits non-zero. Nothing is
-//! deleted, by any caller, on any path, until `tachi#1379`'s handle-pinning fix lands
-//! and an inode-reuse scenario is added to the kill-test matrix and re-run.
+//! The July 2026 certification covered the original orphan-reaper checks (#1062).
+//! It was revoked when #1379 identified missing ext4 inode-reuse coverage.
+//! The reaper now pins each candidate directory with an open handle (#1436).
+//! A fresh certification receipt must cover this implementation on ext4,
+//! including the inode-reuse case.
 //!
-//! This is the doctrine S2d applies to everything else in #894 — *a capability is
-//! fail-closed until a kill-test certifies it* — and it binds us too, most of all when
-//! the capability deletes 61 GB and the reviewer says it is wrong.
-//!
-//! ## The blocking defect (why the knife stays sheathed) — [`BLOCKING_DEFECTS`]
-//!
-//! * **The 2026-07-17 kill-test receipt never staged inode reuse, and `tachi#1379`
-//!   showed that gap is exploitable (2026-07-23).** BUGs 1, 2 and 4 below are closed in
-//!   source and pinned by this module's own standing test suite, and S2d's own doctrine
-//!   (*a capability is fail-closed until a kill-test certifies it*) — which does not
-//!   accept "the unit tests pass" as that certification — WAS satisfied: an executed
-//!   kill-test matrix, checked in as a receipt naming the binary version, the OS, the
-//!   matrix, and the git blob hash of the test source that ran (the same shape
-//!   `tachi-dispatch`'s codex sandbox certification uses,
-//!   `crates/tachi-dispatch/src/certification.rs`, #894 S2d), flipped
-//!   [`DESTRUCTIVE_CERTIFIED`] to `true` on 2026-07-17. That receipt's matrix
-//!   (`tests::kill_tests`) never staged an ext4 inode-reuse race against the `(dev, ino)`
-//!   fence BUG 2 added — and `tachi#1379`'s 2026-07-23 reproduction on real hardware
-//!   showed a delete-and-recreate-at-the-same-path race can land on the SAME reused
-//!   `(dev, ino)` pair the fence trusts, walking straight through it. The matrix needs
-//!   that scenario added and re-run before this module may claim BUG 2 is closed again.
+//! [`run_orphan_reap`] returns a typed [`DestructiveRefusal`] for `--force`.
+//! The CLI reports the refusal and exits before opening the ledger.
 //!
 //! ## Closed in this cut (#1062 — sol audit `codex-g6f99` / linear KYL-877)
 //!
@@ -77,16 +48,6 @@
 //!   regression the invariant exists to catch — breaks the law instead of hiding inside
 //!   it. Duplicate `--root`s are deduplicated too, so one subtree is no longer walked,
 //!   counted, and reported twice.
-//!
-//! Re-enabling the destructive path now means two things, not one: landing
-//! `tachi#1379`'s handle-pinning fix for the `(dev, ino)` fence, and adding an
-//! inode-reuse scenario to the kill-test matrix and re-running it for real, checked in
-//! as a fresh receipt. Until both land, everything below is still a **report** —
-//! [`DESTRUCTIVE_CERTIFIED`] does not flip on a green `cargo test` alone, on purpose
-//! (see the const's own doc), and the 2026-07-17 receipt does not carry over: this
-//! module's own doctrine is that touching the reap path invalidates a certification
-//! "morally if not mechanically," and a proven hole in the exact fence it certified is
-//! exactly that.
 //!
 //! ## What it is still for
 //!
@@ -256,32 +217,9 @@ const SECS_PER_DAY: u64 = 24 * 60 * 60;
 
 // ── Certification (the sheath) ──────────────────────────────────────────────
 
-/// Has the destructive path been certified safe to run? **No — not right now.** #1062
-/// closed BUGs 1, 2 and 4 (the module docs, and [`BLOCKING_DEFECTS`], have the detail),
-/// each pinned by a discriminating test in this module's own standing suite, and on
-/// 2026-07-17 the kill-test matrix (`tests::kill_tests`) was EXECUTED for real (Oz seat,
-/// all four #1062 scenarios pass) with a checked-in receipt at
-/// `crates/tachi-server/certifications/orphan-reaper.toml` — the shape
-/// `crates/tachi-dispatch/src/certification.rs` already ships for codex's sandbox. That
-/// flipped this const to `true`, and `--force` reached the delete path for six days.
-///
-/// **On 2026-07-23, `tachi#1379` showed the 2026-07-17 matrix never exercised the one
-/// scenario that mattered.** BUG 2's fence pins a real `(dev, ino)` identity
-/// ([`FileIdentity`]) at judgement and re-`stat`s it immediately before delete — proof
-/// against a symlink retarget or a plain `rm -rf && mkdir` at the judged path. It is not
-/// proof against ext4 handing the SAME inode back to a directory recreated fast enough
-/// at the same path: `tachi#1379` reproduced exactly that on real hardware, and the
-/// fence cannot tell the reused inode from the one it judged. This module's own rule —
-/// touching the reap path invalidates a certification "morally if not mechanically:
-/// re-run and re-receipt" — applies to a hole discovered IN the certified fence exactly
-/// as much as it applies to a code change, so the 2026-07-17 receipt no longer
-/// certifies anything and this const goes back to `false` until `tachi#1379`'s
-/// handle-pinning fix lands and an inode-reuse scenario is added to the kill-test
-/// matrix and re-run.
-///
-/// A `const` rather than a config flag, on purpose. A flag is something an operator can
-/// flip at 2 a.m. under disk pressure; the gate between a scan of `~/.cache` and
-/// `remove_dir_all` should cost a code change, a review, and a test suite.
+/// Enables destructive requests only after independent certification of this implementation.
+/// The historical #1062 receipt predates directory handle pinning and omits the
+/// ext4 inode-reuse case. The required re-certification is tracked in #1379.
 pub(crate) const DESTRUCTIVE_CERTIFIED: bool = false;
 
 /// The finding that sheathed it THIS time. `codex-g6f99` (#1062) is the audit that
@@ -289,24 +227,10 @@ pub(crate) const DESTRUCTIVE_CERTIFIED: bool = false;
 /// sheathed again.
 pub(crate) const BLOCKING_AUDIT: &str = "tachi#1379";
 
-/// Why the delete path may not run — verbatim in the refusal, in the report, and on the
-/// CLI's stderr. An operator who types `--force` is told exactly what is broken, not
-/// merely that they were denied.
-///
-/// #1062's BUGs 1, 2 and 4 are still closed in source (each pinned by a discriminating
-/// test — see the module docs for the detail on each); they are not what blocks
-/// `--force` today. The one line below is `tachi#1379`: the 2026-07-17 receipt
-/// certified BUG 2's `(dev, ino)` fence against a matrix that never staged an
-/// inode-reuse race, and #1379 proved that race beats the fence on real hardware.
+/// Outstanding certification reported by dry runs and destructive refusals.
 pub(crate) const BLOCKING_DEFECTS: &[&str] = &[
-    "the (dev, ino) fence (BUG 2, #1062) is beatable by inode reuse (tachi#1379): on ext4, \
-     a directory deleted and recreated at the judged path fast enough can land on the SAME \
-     (dev, ino) pair the fence trusts, so the re-stat immediately before delete cannot tell \
-     the reused inode from the one judged — reproduced on real hardware 2026-07-23. The \
-     2026-07-17 kill-test receipt (crates/tachi-server/certifications/orphan-reaper.toml) \
-     never exercised this scenario and does not certify against it. Re-enable requires \
-     tachi#1379's handle-pinning fix plus an inode-reuse scenario added to the kill-test \
-     matrix and re-run for a fresh receipt",
+    "Directory handle pinning is implemented (#1436). tachi#1379 requires a fresh \
+     certification receipt for the handle-pinned reaper on ext4, including inode-reuse coverage.",
 ];
 
 /// The typed refusal a destructive request gets. Not a silent skip, and not an empty
@@ -328,10 +252,8 @@ impl DestructiveRefusal {
             action: "reap-orphans",
             refused: true,
             reason: format!(
-                "orphan reap is report-only: the destructive path is not certified. Blocking \
-                 defects (adversarial audit `{BLOCKING_AUDIT}`): {}. Re-enable only when those \
-                 are closed and a kill-test suite certifies the destructive path. Run without \
-                 `--force` for the report.",
+                "orphan reap is report-only because the destructive path is not certified. {} \
+                 Run without `--force` for the report.",
                 BLOCKING_DEFECTS.join("; ")
             ),
             audit: BLOCKING_AUDIT,
@@ -2320,9 +2242,7 @@ fn run_orphan_reap_with_sources_and_probe(
 /// Kept rather than deleted, for one reason: the knife comes back. The delete path's
 /// fences (protection recomputed at delete time, the pinned-identity re-resolution, the
 /// holder re-probe, the ledger's reclaim ordering) stay pinned by tests that call this
-/// function directly, so un-sheathing it is *closing the four defects and kill-testing
-/// them* — not rebuilding the machine from scratch against a suite that rotted while it
-/// was gone.
+/// function directly. Certification of the handle-pinned implementation is tracked in #1379.
 ///
 /// It is private, and it stays private: `force` reaches it from this module's own tests
 /// and from nowhere else.
@@ -3198,7 +3118,7 @@ pub fn emit_reap_report(report: &ReapReport, output: OutputFormat) -> Result<(),
                      nothing here has been deleted, and --force is rejected."
                 );
                 for defect in &report.blocking_defects {
-                    println!("  blocking defect: {defect}");
+                    println!("  pending certification: {defect}");
                 }
             }
             println!("  max_age_days: {}", report.max_age_days);

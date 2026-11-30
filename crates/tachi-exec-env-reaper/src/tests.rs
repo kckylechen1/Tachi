@@ -2775,9 +2775,8 @@ fn a_late_refusal_relabels_the_candidate_refused_not_reclaimed() {
 ///   Because the entry point now refuses `--force`, this half bypasses the gate
 ///   via `reap_uncertified` (the sheathed body tests already use) so the fence
 ///   itself stays pinned: it still refuses the delete even though `force` is
-///   present. The day #1379's handle-pinning fix and an inode-reuse kill-test
-///   re-certify the path, this half is the existing regression test that the
-///   fence still works in the re-opened world.
+///   present. This check still applies after the handle-pinned implementation
+///   receives its ext4 certification (#1379).
 #[test]
 fn force_is_refused_at_the_entry_point_and_a_broken_fence_still_refuses_behind_it() {
     // Half 1: a healthy fixture, the real entry point, `--force` — refused
@@ -3362,10 +3361,8 @@ fn public_reap_entry_uses_only_the_real_holder_probe() {
 // `tachi#1379` showed that matrix never exercised the inode-reuse scenario that can
 // defeat BUG 2's `(dev, ino)` fence. The 2026-07-17 receipt therefore no longer
 // certifies the path; `DESTRUCTIVE_CERTIFIED` is `false` again and stays `false`
-// until #1379's handle-pinning fix lands, an inode-reuse scenario is added below,
-// and a fresh receipt is checked in by hand. No code in this module reads the
-// printed output back to flip it, on purpose: a receipt this crate wrote to itself
-// would recreate exactly the self-grading S2d exists to rule out.
+// pending a fresh receipt covering the handle-pinned implementation and inode reuse
+// on ext4 (#1379). The printed output cannot change the certification gate.
 mod kill_tests {
     use super::*;
 
