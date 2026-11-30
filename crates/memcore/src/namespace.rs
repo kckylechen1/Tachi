@@ -570,6 +570,19 @@ pub fn is_non_default_retrievable_wiki_row(entry: &MemoryEntry) -> bool {
     is_non_default_retrievable_wiki_row_projection(&NamespaceProjection::from(entry))
 }
 
+/// Public memory listings honor explicit namespace prefixes and show default-retrievable docs.
+pub fn is_listable_row(entry: &MemoryEntry, path_prefix: Option<&str>) -> bool {
+    is_listable_projection(&NamespaceProjection::from(entry), path_prefix)
+}
+
+pub(crate) fn is_listable_projection(
+    entry: &NamespaceProjection<'_>,
+    path_prefix: Option<&str>,
+) -> bool {
+    !is_namespace_search_noise_projection(entry, path_prefix)
+        && !is_non_default_retrievable_wiki_row_projection(entry)
+}
+
 pub(crate) fn is_non_default_retrievable_wiki_row_projection(
     entry: &NamespaceProjection<'_>,
 ) -> bool {

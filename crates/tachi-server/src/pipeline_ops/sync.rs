@@ -45,7 +45,7 @@ pub(crate) async fn handle_sync_memories(
     // SQL by `list_by_path_recent` itself. This stays as the second line —
     // it covers the classes the Wiki clause does not (kanban, handoff,
     // projections) and every store that is not the Wiki corpus.
-    all_entries.retain(|(entry, _)| crate::memory_ops::is_listable_row(entry, Some(path_prefix)));
+    all_entries.retain(|(entry, _)| memcore::namespace::is_listable_row(entry, Some(path_prefix)));
     all_entries.sort_by(|a, b| b.0.timestamp.cmp(&a.0.timestamp));
     all_entries.truncate(limit);
 

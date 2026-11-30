@@ -363,3 +363,47 @@ async fn sync_memories_does_not_ship_internal_rows_to_agents() {
         "internal row leaked through sync_memories: {response}"
     );
 }
+
+#[tokio::test]
+async fn visible_list_merges_per_store_recency_and_preserves_ties() {
+    let (server, _) = crate::tests::make_server_with_project_fixture("list-window");
+    let seed = |store: &mut memcore::MemoryStore, id: &str, suffix: &str, day: u8| {
+        let mut entry = ordinary_entry(id, &format!("/notes/list-window/{suffix}"));
+        entry.timestamp = format!("2026-07-{day:02}T00:00:00.000Z");
+        store.upsert(&entry).map_err(|e| e.to_string())
+    };
+    server
+        .with_global_store(|store| {
+            seed(store, "old-a", "a", 1)?;
+            seed(store, "old-b", "b", 2)?;
+            seed(store, "global-tie", "z", 3)
+        })
+        .unwrap();
+    server
+        .with_project_store(|store| {
+            seed(store, "project-tie", "c", 3)?;
+            seed(store, "newest", "d", 4)
+        })
+        .unwrap();
+
+    for project in [None, Some("list-window".to_string())] {
+        let raw = crate::memory_ops::handle_list_memories(
+            &server,
+            ListMemoriesParams {
+                path_prefix: "/notes/list-window".to_string(),
+                limit: 2,
+                include_archived: false,
+                project,
+            },
+        )
+        .await
+        .unwrap();
+        let rows: Vec<Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["newest", "global-tie"]
+        );
+    }
+}
