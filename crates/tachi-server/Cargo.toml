@@ -95,7 +95,6 @@ dirs = "5.0"
 dotenvy = "0.15"
 reqwest = { package = "reqwest", version = "0.13", default-features = false, features = ["charset", "json", "rustls-no-provider", "system-proxy"] }
 futures = "0.3"
-sse-stream = "0.2.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 libc = "0.2"

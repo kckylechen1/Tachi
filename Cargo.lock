@@ -2952,7 +2952,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sse-stream",
  "tachi-bootstrap",
  "tachi-build-broker",
  "tachi-clean",
