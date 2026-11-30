@@ -2,6 +2,7 @@ use super::gate::evaluate_verification_gate;
 use super::storage::read_json;
 use super::*;
 use crate::shared_defs::markup_status;
+use std::cmp::Reverse;
 
 fn parse_updated_at(value: &Value) -> Option<(i64, u32)> {
     value
@@ -23,7 +24,16 @@ fn parse_updated_at(value: &Value) -> Option<(i64, u32)> {
 /// (e.g. `unverified (caller-asserted: failed)`). Renderers use
 /// `overall_display`; JSON consumers keep `overall` as the machine verdict.
 pub(crate) fn recent_verification_summaries(server: &MemoryServer, limit: usize) -> Value {
-    let root = flow_runs_root();
+    recent_summaries_in(&flow_runs_root(), limit, |flow_id| {
+        evaluate_verification_gate(server, Some(flow_id))
+    })
+}
+
+fn recent_summaries_in(
+    root: &Path,
+    limit: usize,
+    mut evaluate_gate: impl FnMut(&str) -> Result<Option<Value>, String>,
+) -> Value {
     let Ok(read_dir) = std::fs::read_dir(root) else {
         return json!([]);
     };
@@ -47,7 +57,7 @@ pub(crate) fn recent_verification_summaries(server: &MemoryServer, limit: usize)
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
     candidates.truncate(scan_cap);
 
-    let mut rows: Vec<Value> = Vec::new();
+    let mut summaries = Vec::new();
     for (_, path) in candidates {
         let Ok(Some(ledger)) = read_json(&path) else {
             continue;
@@ -55,7 +65,7 @@ pub(crate) fn recent_verification_summaries(server: &MemoryServer, limit: usize)
         let items = ledger
             .get("items")
             .and_then(Value::as_array)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         let failed = items
             .iter()
@@ -70,17 +80,6 @@ pub(crate) fn recent_verification_summaries(server: &MemoryServer, limit: usize)
             })
             .count();
         let flow_id = ledger.get("flow_id").and_then(Value::as_str).unwrap_or("?");
-        // Authority verdict (F6/#1112): active WorkClaim → gate. Missing,
-        // ambiguous, or malformed claim authority stays fail-closed here.
-        let verdict = evaluate_verification_gate(server, Some(flow_id))
-            .ok()
-            .flatten()
-            .and_then(|gate| {
-                gate.get("overall")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| "unverified".to_string());
         // F6-adjudication: a caller-asserted ledger `overall` that EXISTS and
         // diverges from the gate verdict is surfaced as a marker on the
         // display string (never folded into the machine `overall`).
@@ -93,26 +92,118 @@ pub(crate) fn recent_verification_summaries(server: &MemoryServer, limit: usize)
             .get("overall")
             .and_then(Value::as_str)
             .map(markup_status);
+        let row = json!({
+            "flow_id": flow_id,
+            "pr_ref": ledger.get("pr_ref").cloned().unwrap_or(Value::Null),
+            "head_sha": ledger.get("head_sha").cloned().unwrap_or(Value::Null),
+            "updated_at": ledger.get("updated_at").cloned().unwrap_or(Value::Null),
+            "total": items.len(),
+            "failed": failed,
+            "pending": pending,
+        });
+        summaries.push((Reverse(parse_updated_at(&ledger)), ledger_overall, row));
+    }
+    // Preserve mtime order on equal logical timestamps. Only visible rows
+    // need another ledger read and the claim/receipt checks of the gate.
+    summaries.sort_by_key(|(recency, _, _)| *recency);
+    let mut rows = Vec::new();
+    for (_, ledger_overall, mut row) in summaries.into_iter().take(limit) {
+        // Authority verdict (F6/#1112): active WorkClaim → gate. Missing,
+        // ambiguous, or malformed claim authority stays fail-closed here.
+        let verdict = evaluate_gate(row["flow_id"].as_str().unwrap_or("?"))
+            .ok()
+            .flatten()
+            .and_then(|gate| {
+                gate.get("overall")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "unverified".to_string());
         let overall_display = match ledger_overall.as_deref() {
             Some(caller) if caller != verdict.as_str() => {
                 format!("{verdict} (caller-asserted: {caller})")
             }
             _ => verdict.clone(),
         };
-        rows.push(json!({
-            "flow_id": flow_id,
-            "pr_ref": ledger.get("pr_ref").cloned().unwrap_or(Value::Null),
-            "head_sha": ledger.get("head_sha").cloned().unwrap_or(Value::Null),
-            "overall": verdict,
-            "overall_display": overall_display,
-            "ledger_overall": ledger_overall.unwrap_or_else(|| "pending".to_string()),
-            "updated_at": ledger.get("updated_at").cloned().unwrap_or(Value::Null),
-            "total": items.len(),
-            "failed": failed,
-            "pending": pending,
-        }));
+        row["overall"] = Value::String(verdict);
+        row["overall_display"] = Value::String(overall_display);
+        row["ledger_overall"] = Value::String(ledger_overall.unwrap_or_else(|| "pending".into()));
+        rows.push(row);
     }
-    rows.sort_by(|a, b| parse_updated_at(b).cmp(&parse_updated_at(a)));
-    rows.truncate(limit);
-    json!(rows)
+    Value::Array(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn recent_gate_only_checks_visible_rows_in_ledger_order() {
+        let root = tempfile::tempdir().unwrap();
+        for n in 0..35 {
+            let flow_id = format!("flow-{n:02}");
+            let directory = root.path().join(&flow_id);
+            std::fs::create_dir(&directory).unwrap();
+            let path = directory.join(LEDGER_FILE);
+            let updated_at = match n {
+                0..=2 => "2027-01-01T00:00:00Z".to_owned(), // outside the mtime scan
+                4 | 5 => "2026-12-01T00:00:00Z".to_owned(), // stable tie uses mtime
+                32 | 33 => "invalid-date".to_owned(),
+                _ => format!("2026-11-01T00:00:{n:02}Z"),
+            };
+            let mut ledger = json!({
+                "flow_id": flow_id,
+                "updated_at": updated_at,
+                "items": [{"status":"failed"}, {"status":"running"}],
+            });
+            if n == 4 {
+                ledger["overall"] = json!("failed");
+            }
+            let data = if n == 34 {
+                "{".into()
+            } else {
+                ledger.to_string()
+            };
+            std::fs::write(&path, data).unwrap();
+            let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + n);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+        for limit in [3, 6] {
+            let mut calls = Vec::new();
+            let rows = recent_summaries_in(root.path(), limit, |flow_id| {
+                calls.push(flow_id.to_owned());
+                if flow_id == "flow-05" {
+                    return Err("claim unavailable".into());
+                }
+                Ok(Some(json!({"overall":"passed"})))
+            });
+            let expected = &[
+                "flow-05", "flow-04", "flow-31", "flow-30", "flow-29", "flow-28",
+            ][..limit];
+            assert_eq!(calls, expected);
+            let ids: Vec<_> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["flow_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, expected);
+            assert_eq!(rows[0]["overall"], "unverified");
+            assert_eq!(rows[0]["overall_display"], "unverified");
+            assert_eq!(rows[0]["ledger_overall"], "pending");
+            assert_eq!(
+                rows[1]["overall_display"],
+                "passed (caller-asserted: failed)"
+            );
+            assert_eq!(rows[1]["total"], 2);
+            assert_eq!(rows[1]["failed"], 1);
+            assert_eq!(rows[1]["pending"], 1);
+        }
+    }
 }
