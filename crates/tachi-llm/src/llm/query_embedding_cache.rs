@@ -3,9 +3,11 @@
 //! Only `input_type == "query"` is eligible. Document embeds bypass this
 //! module entirely. Errors are never stored in the LRU. No TTL in v1.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::hash::RandomState;
 use std::sync::Mutex;
 
+use hashlink::LinkedHashMap;
 use tokio::sync::watch;
 
 const ENABLED_ENV: &str = "TACHI_QUERY_EMBEDDING_CACHE";
@@ -30,48 +32,28 @@ impl CacheKey {
 }
 
 struct LruState {
-    map: HashMap<CacheKey, Vec<f32>>,
-    order: VecDeque<CacheKey>,
+    entries: LinkedHashMap<CacheKey, Vec<f32>, RandomState>,
     capacity: usize,
 }
 
 impl LruState {
     fn new(capacity: usize) -> Self {
         Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
+            entries: LinkedHashMap::with_hasher(RandomState::new()),
             capacity: capacity.max(1),
         }
     }
 
     fn get(&mut self, key: &CacheKey) -> Option<Vec<f32>> {
-        let value = self.map.get(key)?.clone();
-        // Move to most-recently-used.
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-            self.order.push_back(key.clone());
-        }
-        Some(value)
+        self.entries.to_back(key).cloned()
     }
 
     fn insert(&mut self, key: CacheKey, value: Vec<f32>) {
-        if self.map.contains_key(&key) {
-            self.map.insert(key.clone(), value);
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
-            }
-            self.order.push_back(key);
-            return;
+        // Both insertion and replacement make this the most recently used key.
+        self.entries.insert(key, value);
+        if self.entries.len() > self.capacity {
+            self.entries.pop_front();
         }
-        while self.map.len() >= self.capacity {
-            if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
-            } else {
-                break;
-            }
-        }
-        self.order.push_back(key.clone());
-        self.map.insert(key, value);
     }
 }
 
@@ -232,10 +214,14 @@ mod unit_tests {
         };
         cache.insert("m", "query", "a", vec![1.0]);
         cache.insert("m", "query", "b", vec![2.0]);
+        assert_eq!(cache.get("m", "query", "a"), Some(vec![1.0]));
         cache.insert("m", "query", "c", vec![3.0]);
-        assert!(cache.get("m", "query", "a").is_none());
-        assert_eq!(cache.get("m", "query", "b"), Some(vec![2.0]));
-        assert_eq!(cache.get("m", "query", "c"), Some(vec![3.0]));
+        assert!(cache.get("m", "query", "b").is_none());
+        cache.insert("m", "query", "a", vec![4.0]);
+        cache.insert("m", "query", "d", vec![5.0]);
+        assert!(cache.get("m", "query", "c").is_none());
+        assert_eq!(cache.get("m", "query", "a"), Some(vec![4.0]));
+        assert_eq!(cache.get("m", "query", "d"), Some(vec![5.0]));
     }
 
     #[test]
