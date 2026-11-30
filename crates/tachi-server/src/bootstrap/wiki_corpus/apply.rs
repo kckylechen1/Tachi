@@ -1267,7 +1267,7 @@ pub(crate) fn raw_from_entry(entry: &MemoryEntry) -> RawRow {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn apply_plan(
     scans: &[StoreScan],
     plan: &WikiCorpusPlan,
