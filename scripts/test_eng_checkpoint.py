@@ -2,8 +2,8 @@
 
 `EngCheckpointPureTests` need no binary and always run in CI.
 `EngCheckpointGlobalScopeIntegrationTests` drive a real `tachi` binary in a
-temp TACHI_HOME and are skipped unless one is available (`TACHI_BIN`, or
-`tachi` on PATH). They never touch the real ~/.tachi.
+temp TACHI_HOME. Local unittest runs skip them when no binary is available.
+The packaged-candidate gate supplies TACHI_BIN and requires every case to run.
 """
 
 from __future__ import annotations
@@ -510,5 +510,18 @@ class EngCheckpointGlobalScopeIntegrationTests(unittest.TestCase):
         self.assertEqual([r[0] for r in self.eng_rows(self.global_db)], [newer["id"]])
         self.assertEqual([r[0] for r in self.eng_rows(self.project_db)], [legacy_id])
 
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--require-binary"]:
+        if not os.environ.get("TACHI_BIN") or not _tachi_bin():
+            sys.exit("--require-binary needs an existing candidate binary in TACHI_BIN")
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(
+            EngCheckpointGlobalScopeIntegrationTests
+        )
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        if not result.testsRun or result.skipped:
+            sys.exit(
+                f"Checkpoint suite reported {result.testsRun} tests with {len(result.skipped)} skipped"
+            )
+        sys.exit(not result.wasSuccessful())
     unittest.main()
