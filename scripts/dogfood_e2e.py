@@ -2469,6 +2469,24 @@ def voyage_model_selection_reaches_memory_search_and_rerank(ctx: Context) -> Non
                         if section.get("name") == "Memory" for row in section.get("rows", [])]
                 if not search_ok:
                     error = raw
+                if case == "default":
+                    # The earlier rerank check needs tied unembedded notes. Add
+                    # their fixture vectors only after collecting its response.
+                    backfill = daemon.cli("backfill-vectors", "--db",
+                                          str(daemon.app_home / "global/tachi-memory.db"), cwd=daemon.home)
+                    ctx.require("synthetic notes received local fixture embeddings",
+                                backfill.returncode == 0, backfill.stderr[-500:])
+                    ok, mixed, raw = session.call(
+                        "tachi_memory", action="search", content_scope="memory",
+                        query="上次检修时园区记录了哪些 Garden rainfall 的维护做法？",
+                        path_prefix="/notes/scratch/voyage-models/", top_k=3, format="full",
+                        enable_rerank=False,
+                    )
+                    hits = [row for section in (mixed or {}).get("sections", []) for row in section["rows"]]
+                    ctx.check("mixed-language question retains full-text evidence alongside the vector",
+                              ok and any(row["id"] in saved_ids and row["score"]["vector"] > 0
+                                         and row["score"]["fts"] > 0 for row in hits),
+                              [row.get("score") for row in hits])
             except Exception as failure:
                 error = f"{type(failure).__name__}: {failure}"
             finally:

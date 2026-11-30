@@ -197,6 +197,29 @@ fn fts_or_fallback_cjk_phrase_recovers_when_ascii_term_is_missing() {
 }
 
 #[test]
+fn hybrid_fts_uses_the_single_technical_subject_in_a_han_question() {
+    use super::super::expansion::search_fts_with_expansion_normalized_and_domain;
+    let mut conn = setup();
+    insert(&mut conn, "both", "router matrix maintenance", &[]);
+    insert(&mut conn, "partial", "router workshop", &[]);
+    let config = RecallConfig {
+        or_fallback_fts_score_factor: 0.0,
+        ..RecallConfig::default()
+    };
+    let scores = |query| {
+        search_fts_with_expansion_normalized_and_domain(
+            &conn, query, 10, false, false, None, None, &config, false, None, false, None, true,
+        )
+        .unwrap()
+        .0
+    };
+    let single_subject = scores("历史里 Router Matrix 的启动逻辑移到了哪里？");
+    assert!(single_subject.contains_key("both"));
+    assert!(!single_subject.contains_key("partial"));
+    assert!(scores("Atlas 的 Router Matrix 有过什么变更？").is_empty());
+}
+
+#[test]
 fn mixed_fallback_preserves_late_words_and_does_not_reward_scattered_han() {
     let mut conn = setup();
     insert(
