@@ -25,18 +25,18 @@ Named after the Tachikomas from *Ghost in the Shell*: agents that evolve through
 ## Highlights
 
 - **Structured, persistent memory**: hierarchical `path` namespaces, free-text `domain` tags, and causal graph edges between memories, entities, and decisions.
-- **Hybrid recall**: semantic (sqlite-vec + Voyage), lexical (FTS5 with CJK tuning), temporal decay, and graph spreading activation, fused with RRF.
-- **Workspace-first**: Tachi works out which project a call comes from and searches that project's library before global memory and the shared Wiki.
+- **Hybrid recall**: FTS5 keyword search combines with optional Voyage embeddings, recency and links between entries.
+- **Workspace-first recall** stops at the first library with visible matches. An agent can explicitly consult global memory or the shared Wiki when local notes leave a question open.
 - **Task briefs and a shared work board**: compact briefings, who is working on what, and whether a task has only finished running or has actually been delivered.
 - **Encrypted local Vault**: scoped API and connection credentials stay encrypted and are materialized for admitted commands.
 - **One resident Tachi connection**: agents share Tachi's memory and work tools over HTTP. Configure third-party MCP servers directly in each host; Hub manages retained skill and plugin assets.
 - **Zero external database**: one Rust binary and one SQLite file per store.
 
-## Release status
+## Tachi v2.2.0
 
-- **Current release:** `v2.1.0` (store schema 41). See the [2.1.0 notes](CHANGELOG.md#210---2026-11-08).
-- **On `main`, not yet released:** first-party MCP is HTTP-only, the agent entry is a single default profile, and workspace binding, briefings, and CJK recall have improved. Hub's upstream MCP proxy and automatic advice producers have been retired. The capability descriptions below follow `main`; use the matching tag's documentation for a released binary. See [Unreleased](CHANGELOG.md#unreleased).
-- **Upgrading** from 1.9.x, or from a setup that launched Tachi as a stdio subprocess? Read [docs/UPGRADING.md](docs/UPGRADING.md) first.
+- **Recall across libraries.** Searches handle mixed Chinese and English terms. When a workspace result leaves a question open, an agent can run a second search against global notes or the shared Wiki.
+- **Remote review.** Enrolled peers can submit a revision for review and receive authenticated status and result receipts. The destination operator chooses whether the gateway may start a worker. [Remote task modes](docs/engineering/operations/remote-task-receipts.md).
+- **Upgrading from 2.1.0.** The daemon's Product schema advances from 41 to 48 and the portable kernel's schema from 41 to 44. Back up the old binary and databases before offline migration. Configure third-party MCP servers directly in each host. [Upgrade guide](docs/UPGRADING.md) · [Release notes](CHANGELOG.md).
 
 ---
 
@@ -48,14 +48,15 @@ Named after the Tachikomas from *Ghost in the Shell*: agents that evolve through
 brew tap kckylechen1/tachi && brew install tachi
 ```
 
-Or use the shell installer. The release tag publishes no OpenClaw plugin asset, so pass `--skip-plugin`:
+To install the current Homebrew formula and configure the macOS LaunchAgent, download the tagged installer, review it, then run it.
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/kckylechen1/tachi/v2.1.0/scripts/install.sh)" -- --skip-plugin
+curl -fsSLo install-tachi.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.2.0/scripts/install.sh
+bash install-tachi.sh
 ```
 
 - On macOS the installer also installs and restarts a user LaunchAgent (`~/Library/LaunchAgents/com.kckylechen.tachi.daemon.plist`). Add `--skip-daemon-service` if you only want the binary.
-- The tag pipeline ships one prebuilt archive, `tachi-v2.1.0-aarch64-apple-darwin` (Apple Silicon). Other platforms must build from source (unverified).
+- The release archive targets Apple Silicon macOS. For a source build, see [Local development](#local-development).
 
 Verify:
 
@@ -65,6 +66,8 @@ tachi daemon status
 ```
 
 ### 2. Start the daemon
+
+If you manage the daemon yourself, start it once with this command.
 
 ```sh
 tachi --daemon --no-project-db --port 6919 serve
@@ -125,7 +128,7 @@ The examples below show the JSON arguments passed to the MCP tools. Full schemas
     "query": "What is the frontend build policy?",
     "path_prefix": "/project",
     "top_k": 6,
-    "scope": "memory"
+    "content_scope": "memory"
   }
 }
 
@@ -172,11 +175,11 @@ Hosts that support the MCP Skills extension can load Tachi's usage guide on dema
 
 Memories live under `path` namespaces such as `/user/preferences` or `/project/architecture`, so project, user, and coordination context stay separate. Every memory carries a free-text `domain` tag that save and search can filter on. Saves can link entries that share entities, and recall's graph channel follows those links.
 
-Recall fuses five channels: semantic KNN, CJK-tuned FTS5 with query expansion, an ACT-R-style forgetting curve, graph spreading activation, and reciprocal rank fusion. Long Chinese queries need proportional phrase coverage, so scattered single-character matches no longer surface as noise.
+The default scorer uses reciprocal rank fusion (RRF) for vector, full-text and symbolic matches. Time decay and graph links also influence the final order. Long Chinese queries need proportional phrase coverage, so scattered single-character matches no longer surface as noise.
 
 ### Workspace-first libraries
 
-The global store lives at `~/.tachi/global/tachi-memory.db`; each project has its own store at `<git-root>/.tachi/tachi-memory.db`. A call is routed to its workspace from the connection header, per-call workspace metadata, or MCP Roots. Recall checks the project library first, then aggregates global memory and the shared Wiki. Calls from one host in different workspaces stay isolated from each other.
+The global store lives at `~/.tachi/global/tachi-memory.db`; each project has its own store at `<git-root>/.tachi/tachi-memory.db`. A call is routed to its workspace from the connection header, per-call workspace metadata, or MCP Roots. A search returns the first layer with visible matches. It starts with the workspace, then checks global memory and the shared Wiki according to `content_scope`, then any configured fallback libraries. If the workspace results leave the question open, repeat `tachi_memory` `search` or `ask` with `"read_library": "global"` and omit `project`. Use `"content_scope": "memory"` for global notes or `"content_scope": "wiki"` for shared Wiki pages. [Library routing](docs/engineering/architecture/library-identity-runtime.md#workspace-first-recall-and-writes).
 
 ### Briefings, board, and delivery state
 

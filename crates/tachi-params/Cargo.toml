@@ -1,6 +1,6 @@
 [package]
 name = "tachi-params"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 rust-version = { workspace = true }
 license = "AGPL-3.0-only"

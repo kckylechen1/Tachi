@@ -25,18 +25,18 @@ Tachi 是一个单二进制、本地优先的 AI Agent 记忆与协调后端。�
 ## 亮点
 
 - **结构化的持久记忆**：层级 `path` 命名空间、自由文本 `domain` 标签，以及连接记忆、实体和决策的因果图谱边。
-- **混合检索**：语义（sqlite-vec + Voyage）、词法（针对中文优化的 FTS5）、时间衰减和图谱激活蔓延，通过 RRF 融合。
-- **项目优先**：Tachi 能识别每次调用来自哪个项目，先查该项目的记忆库，再查全局记忆和共享 Wiki。
+- **混合检索**：将 FTS5 关键词检索与可选的 Voyage 向量检索结合，同时考虑记忆的新旧和条目间的关联。
+- **项目优先的检索**会停在第一个有可见结果的库。项目里的资料没答全时，Agent 可以主动补查全局记忆或共享 Wiki。
 - **任务简报与共享看板**：紧凑的简报、谁在做什么，以及任务是“跑完了”还是“结果真正交付了”。
 - **本地加密保险库**：限定范围的 API 和连接凭据保持加密，并按准入条件提供给具体命令。
 - **一个常驻 Tachi 连接**：Agent 通过 HTTP 共享 Tachi 的记忆和工作工具。第三方 MCP 服务器直接在各宿主中配置；Hub 管理保留的 skill 和 plugin 资产。
 - **无需外部数据库**：一个 Rust 二进制，每个库一个 SQLite 文件。
 
-## 发布状态
+## Tachi v2.2.0
 
-- **当前版本：** `v2.1.0`（存储 schema 41）。见 [2.1.0 发布说明](CHANGELOG.md#210---2026-11-08)。
-- **`main` 上尚未发布的变化：** 一方 MCP 只走 HTTP，Agent 入口统一为一个默认配置，项目绑定、简报和中文召回都有改进。Hub 的上游 MCP 代理和自动建议生产者已退役。下文能力说明对应 `main`；已发布的二进制请查阅对应 tag 的文档。见 [Unreleased](CHANGELOG.md#unreleased)。
-- **升级提示：** 从 1.9.x 升级，或者以前是让客户端以 stdio 子进程方式启动 Tachi，请先阅读 [docs/UPGRADING.md](docs/UPGRADING.md)（英文）。
+- **跨库检索**支持中英文混合查询。项目命中了相关笔记却没答全时，Agent 可以再查一次全局笔记或共享 Wiki。
+- **远端审阅**允许已登记的对端提交指定修订，并取得经过身份验证的状态和结果回执。是否启动审阅进程由接收端的运维者决定。[远端任务模式](docs/engineering/operations/remote-task-receipts.md)
+- **从 2.1.0 升级**时，守护进程的 Product schema 从 41 升到 48，可移植内核的 schema 从 41 升到 44。离线迁移前先备份旧二进制和数据库。第三方 MCP 服务改由各宿主直接连接。[升级指南](docs/UPGRADING.md) · [发布说明](CHANGELOG.md)
 
 ---
 
@@ -48,14 +48,15 @@ Tachi 是一个单二进制、本地优先的 AI Agent 记忆与协调后端。�
 brew tap kckylechen1/tachi && brew install tachi
 ```
 
-或者使用 shell 安装脚本。发布标签不附带 OpenClaw 插件资产，因此需要加 `--skip-plugin`：
+也可以用发布标签中的脚本安装当前 Homebrew 版本，并配置 macOS LaunchAgent。先下载，查看脚本后再运行。
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/kckylechen1/tachi/v2.1.0/scripts/install.sh)" -- --skip-plugin
+curl -fsSLo install-tachi.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.2.0/scripts/install.sh
+bash install-tachi.sh
 ```
 
 - 在 macOS 上，安装脚本还会安装并重启用户级 LaunchAgent（`~/Library/LaunchAgents/com.kckylechen.tachi.daemon.plist`）。只想要二进制的话，加 `--skip-daemon-service`。
-- 标签流水线只提供一个预编译包 `tachi-v2.1.0-aarch64-apple-darwin`（Apple Silicon）。其他平台需要从源码编译（未经验证）。
+- 发布包适用于 Apple Silicon Mac。源码构建步骤见[本地开发](#本地开发)。
 
 验证：
 
@@ -65,6 +66,8 @@ tachi daemon status
 ```
 
 ### 2. 启动守护进程
+
+自行管理守护进程时，用下面的命令启动一次。
 
 ```sh
 tachi --daemon --no-project-db --port 6919 serve
@@ -125,7 +128,7 @@ python3 scripts/setup_agent_mcp.py --agent claude-code --url http://127.0.0.1:69
     "query": "前端构建规范是什么？",
     "path_prefix": "/project",
     "top_k": 6,
-    "scope": "memory"
+    "content_scope": "memory"
   }
 }
 
@@ -172,11 +175,11 @@ Worker（`delegate`）会话拿到 `tachi_memory`、`tachi_task`、`tachi_staff`
 
 记忆存放在 `/user/preferences`、`/project/architecture` 这样的 `path` 命名空间下，项目、用户和协作上下文互不干扰。每条记忆都带一个自由文本 `domain` 标签，保存和检索时都可以按它过滤。保存时可以自动把共享实体的记忆连接起来，召回的图谱通道会沿着这些连接扩散。
 
-召回融合五个通道：语义 KNN、带查询扩展的中文优化 FTS5、ACT-R 风格的遗忘曲线、图谱激活蔓延，以及倒数排名融合（RRF）。长中文查询需要足够比例的词组覆盖才会命中，零散的单字匹配不再作为噪音出现。
+默认评分器用倒数排名融合（RRF）综合向量、全文和符号匹配。时间衰减和图谱关联也会影响最终排序。长中文查询需要足够比例的词组覆盖才会命中，零散的单字匹配不再作为噪音出现。
 
 ### 项目优先的记忆库
 
-全局库位于 `~/.tachi/global/tachi-memory.db`，每个项目有自己的库 `<git-root>/.tachi/tachi-memory.db`。每次调用会根据连接请求头、调用附带的项目元数据或 MCP Roots 路由到对应项目。召回先查项目库，再汇总全局记忆和共享 Wiki。同一个宿主在不同项目中的调用互相隔离。
+全局库位于 `~/.tachi/global/tachi-memory.db`，每个项目有自己的库 `<git-root>/.tachi/tachi-memory.db`。每次调用会根据连接请求头、调用附带的项目元数据或 MCP Roots 路由到对应项目。检索先查项目库，有可见结果就返回。没有命中时，才按 `content_scope` 查全局记忆或共享 Wiki，再按配置顺序查备用库。若项目结果没有回答问题，可在同一工作区再次调用 `tachi_memory` 的 `search` 或 `ask`，加上 `"read_library": "global"`，省略 `project`。查全局笔记用 `"content_scope": "memory"`，查共享 Wiki 用 `"content_scope": "wiki"`。[记忆库路由说明](docs/engineering/architecture/library-identity-runtime.md#workspace-first-recall-and-writes)
 
 ### 简报、看板与交付状态
 

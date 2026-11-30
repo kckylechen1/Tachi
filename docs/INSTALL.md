@@ -45,18 +45,24 @@ tachi status             # runtime.build.git_sha / runtime.binary
 
 ### macOS, Apple Silicon (Shell Installer)
 
-The tag pipeline publishes exactly one prebuilt CLI archive per release:
-`tachi-v<version>-aarch64-apple-darwin.tar.gz` (Apple Silicon macOS). There is
-no prebuilt Linux, Intel macOS, or Windows asset from this tag. A separate
-Windows native workflow exists, but is not this tag's prebuilt release asset.
-Other platforms can build from source (`cargo build --release`), without
-release verification here. The v2.0.0 tag
-also publishes **no OpenClaw plugin asset**, so binary-only installs must pass
-`--skip-plugin`:
+The v2.2.0 release packages the CLI for Apple Silicon macOS. For a fresh install using the current Homebrew formula, download the installer from the tagged source, inspect it, then run it:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/kckylechen1/tachi/v2.1.0/scripts/install.sh)" -- --skip-plugin
+curl -fL -o tachi-install.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.2.0/scripts/install.sh
+less tachi-install.sh
+bash tachi-install.sh
 ```
+
+For **exactly v2.2.0**, download the archive and checksum manifest from the [v2.2.0 release](https://github.com/kckylechen1/Tachi/releases/tag/v2.2.0) into one directory. Check both the archive checksum and the extracted binary's ad-hoc signature before installing it:
+
+```bash
+shasum -a 256 -c tachi-v2.2.0-SHASUMS256.txt &&
+  tar -xzf tachi-v2.2.0-aarch64-apple-darwin.tar.gz &&
+  codesign --verify --strict tachi-v2.2.0-aarch64-apple-darwin/tachi &&
+  ./tachi-v2.2.0-aarch64-apple-darwin/tachi --version
+```
+
+The tag workflow builds this one archive. Intel macOS, Linux and Windows users need a source build. For an existing installation, follow the offline procedure in Step 1b before replacing the binary at the path used by your service.
 
 On macOS, the shell installer also installs and restarts a user LaunchAgent for
 the global Tachi daemon:
@@ -92,7 +98,7 @@ the managed service because clients need a stable endpoint.
 
 ```bash
 tachi --version
-# Expected: tachi 2.0.0
+# For this release: tachi 2.2.0+git-<revision>
 
 tachi daemon status
 # Expected on macOS after the full installer: daemon running
@@ -135,24 +141,13 @@ The current installer configures the resident HTTP service only. OpenClaw plugin
 
 ---
 
-## Step 1b: Upgrading an Existing Install to 2.0.0 (schema 39)
+<a id="step-1b-upgrading-an-existing-install-to-200-schema-39"></a>
 
-v2.0.0 moves the on-disk schema from 28 (v1.9.x) to 39, and older binaries
-refuse to open a newer-stamped store, so the upgrade order matters: stop every
-writer and prevent restart, back up the whole stores and old binary, install the
-new binary **without letting it serve**, convert old filenames offline, migrate
-the schema, verify each finding, then restart. A `tachi migrate` exit
-code 0 only means the sweep ran; success is what the findings say. This section
-is the primary upgrade guidance; the README files and CHANGELOG link here.
+## Step 1b: Upgrade an existing installation to 2.2.0
 
-**Offline requirement:** Old binaries do not honor this release's filename
-conversion lock. The operator must stop **all** old and new readers/writers
-(including MCP clients), disable their supervisors and scheduled restarts, and
-keep them stopped until both filename conversion and schema migration finish.
-`--offline` records that attestation; it cannot enforce it. Prior automatic
-rename of only the main file could strand committed `memory.db-wal` rows.
-The explicit converter uses SQLite recovery/checkpoint before moving a
-self-contained main file; it refuses ambiguous/orphaned sidecars.
+Product libraries advance from schema 41 in v2.1.0 to 48 in v2.2.0. The same procedure covers Product stores at 39 in v2.0.0. Downstream Portable libraries use their host's pinned kernel and advance separately to 44. Compatibility changes and the older release history are in [UPGRADING.md](UPGRADING.md).
+
+A v1.9.x library still using the standalone `memory.db` filename also needs the offline filename conversion in step 4. Old binaries do not honor the conversion lock. Keep all readers, writers and supervisors stopped through conversion and migration. The converter recovers committed WAL pages before moving the main file and refuses ambiguous or orphaned sidecars.
 
 The procedure below applies to the arm64 macOS CLI release. Inventory all
 stores first: `~/.tachi/global/`, manifest-addressed projects, repo-local
@@ -184,17 +179,18 @@ copy a live WAL database.
 
 ### 2. Back up stores and the **old** binary, before any upgrade
 
-While the installed binary is still v1.9.x and all stores are quiescent, copy
+While the old binary is still installed and all stores are quiescent, copy
 the binary and the **whole** store directories (including SQLite sidecars,
 vault, manifest). Repeat the project copy for every inventoried repo; also
 copy every custom DB path and its sidecars. Choose a backup destination with
 enough free space and keep it separate from directories you will restore:
 
 ```bash
-backup_dir="$HOME/tachi-pre-v2.0.0-$(date +%Y%m%d-%H%M%S)"
+umask 077
+backup_dir="$HOME/tachi-pre-v2.2.0-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$backup_dir"
 tachi --version                    # confirm this is the OLD binary
-cp -p "$(command -v tachi)" "$backup_dir/tachi-old"
+cp -pL "$(command -v tachi)" "$backup_dir/tachi-old"
 cp -R "$HOME/.tachi" "$backup_dir/home.tachi"
 # Repeat for each repo: set repo to its absolute path and choose a unique destination.
 repo=/absolute/path/to/repo
@@ -202,7 +198,7 @@ cp -R "$repo/.tachi" "$backup_dir/project.tachi"
 ```
 
 The old binary is only for use against restored **pre-migration** backups; it
-cannot read schema 39.
+refuses stores stamped newer than its supported schema.
 
 ### 3. Install the new binary without starting the daemon
 
@@ -212,20 +208,11 @@ Homebrew users (after the service is stopped and old binary is backed up):
 brew update && brew upgrade tachi
 ```
 
-Or, for the shell installer, suppress daemon start and plugin download (no
-v2.0.0 plugin asset exists yet):
+If using the reviewed installer from Step 1, run `bash tachi-install.sh --skip-daemon-service` after stopping your service. To pin v2.2.0 independently of the tap, use the verified archive from Step 1. Install its binary at the path used by your service. Before migrating, check that the service remains stopped and `tachi --version` reports 2.2.0.
 
-```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/kckylechen1/tachi/v2.1.0/scripts/install.sh)" -- --skip-daemon-service --skip-plugin
-```
+### 4. Plan and apply the schema upgrade
 
-The standalone `tachi-v2.0.0-aarch64-apple-darwin.tar.gz` CLI archive is an
-alternative. Verify `tachi --version` says 2.0.0 **before** migrating, and
-check the service remains stopped.
-
-### 4. Convert old filenames offline, then plan and apply the schema
-
-First plan filename conversion, review every `phase`, then perform the
+For v2.1.0 stores already named `tachi-memory.db`, go directly to the **schema** plan/apply below. For older stores still using `memory.db` as the real file, first plan filename conversion, review every `phase`, then perform the
 **filename-only** operation under the offline attestation. A plan never opens
 SQLite for write. The apply verifies committed rows and schema stamp without
 upgrading the schema; `converted`, `recovered_link` and `already_converted`
@@ -236,8 +223,8 @@ source and target is not permission to create a replacement. Ordinary
 
 ```bash
 set -o pipefail   # preserve the conversion failure exit status through tee
-tachi migrate --rename-legacy --json | tee filename-plan-v2.0.0.json
-tachi migrate --rename-legacy --apply --offline --json | tee filename-apply-v2.0.0.json
+tachi migrate --rename-legacy --json | tee filename-plan-v2.2.0.json
+tachi migrate --rename-legacy --apply --offline --json | tee filename-apply-v2.2.0.json
 ```
 
 Next, run the independent **schema** plan/apply. An immutable plan refuses a
@@ -249,7 +236,7 @@ for any custom scope not included in this sweep.
 
 ```bash
 set -o pipefail
-tachi migrate --json | tee migrate-plan-v2.0.0.json
+tachi migrate --json | tee migrate-plan-v2.2.0.json
 ```
 
 Read the findings before applying:
@@ -270,7 +257,7 @@ Apply:
 
 ```bash
 set -o pipefail
-tachi migrate --apply --json | tee migrate-apply-v2.0.0.json
+tachi migrate --apply --json | tee migrate-apply-v2.2.0.json
 ```
 
 ### 5. Verify each finding, then restart the same service manager
@@ -279,10 +266,11 @@ Check the apply JSON, not just the exit code: every store the plan reported as
 `needs_migration` must now read `migrated` (or `no_op_already_current`).
 `skipped_locked` (a live daemon or lock held it), `failed`, and `not_attempted`
 are **not** successes. Re-run the plan and confirm every store reads
-`up_to_date` with expected version 39:
+`up_to_date` with Product version 48:
 
 ```bash
-tachi migrate --json   # every store up_to_date, expected_version 39
+tachi migrate --json   # every existing Product store up_to_date, expected_version 48
+tachi doctor           # inspect database classifications before restarting
 ```
 
 Then restart **only** the service manager stopped in step 1:
@@ -301,8 +289,8 @@ For an unmanaged daemon use its original start command. Then verify:
 
 ```bash
 tachi daemon status
-tachi --version        # expect 2.0.0
-tachi status           # runtime.build.git_sha matches the release
+tachi --version        # expect 2.2.0+git-<revision>
+curl -fsS http://127.0.0.1:6919/health   # check the configured port, git_sha and db_ready
 ```
 
 If a store was `skipped_locked`, stop the writer that held it and re-run

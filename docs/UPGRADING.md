@@ -1,11 +1,12 @@
 # Upgrading Tachi
 
-This guide explains what changes between versions and what you need to do. The exact, ordered commands for stopping services, backing up, and migrating stores live in [`docs/INSTALL.md` Step 1b](INSTALL.md). That procedure stays authoritative; this page tells you when you need it and what else to update.
+This guide explains what changes between versions and what you need to do. Use [INSTALL Step 1b](INSTALL.md#step-1b-upgrade-an-existing-installation-to-220) for the ordered commands to stop services, back up stores and the binary, migrate and restart.
 
 | You are coming from | Read |
 |---|---|
-| 1.9.x or earlier | [Part 1: 1.9.x to 2.0.0](#part-1-19x-to-200), then Part 2 if you track `main` |
-| 2.0.0, tracking `main` | [Part 2: changes on main since 2.0.0](#part-2-changes-on-main-since-200) |
+| 2.1.0 | [Part 3. Upgrade to 2.2.0](#part-3-210-to-220) |
+| 2.0.0 | [Part 2. Upgrade to 2.1.0](#part-2-200-to-210), then Part 3 for 2.2.0 |
+| 1.9.x or earlier | [Part 1. Upgrade to 2.0.0](#part-1-19x-to-200), then Parts 2 and 3 |
 | Any version, with scripts or prompts that name older tools | [Retired and removed surfaces](#retired-and-removed-surfaces) |
 
 ---
@@ -36,9 +37,11 @@ Follow [`docs/INSTALL.md` Step 1b](INSTALL.md) in order. In short:
 
 ---
 
-## Part 2: changes on main since 2.0.0
+<a id="part-2-changes-on-main-since-200"></a>
 
-These changes are merged to `main` but not yet in a tagged release. **They advance the store schema from 39 to 41**, so upgrading from 2.0.0 needs the same offline migration procedure as Part 1.
+## Part 2: 2.0.0 to 2.1.0
+
+v2.1.0 advanced the store schema from 39 to 41 and introduced the resident HTTP client configuration. The schema numbers in this section apply when installing v2.1.0.
 
 ### 0. Schema 39 to 41
 
@@ -75,7 +78,7 @@ To update an existing setup:
    By default it writes a project-level file. For `claude-code` that file is `.mcp.json` in the repository, which shows up as untracked. Commit it or add it to `.gitignore`, or pass `--config-scope user` to write `~/.claude.json` instead.
 3. Check with `tachi daemon status`.
 
-Third-party MCP servers registered in the Hub, and ACP harness protocol pipes, keep their own stdio transports.
+In v2.1.0, third-party MCP servers registered in the Hub and ACP harness protocol pipes kept their own transports. See Part 3 for the move to host-managed MCP connections in v2.2.0.
 
 ### 2. Workspace binding
 
@@ -95,23 +98,32 @@ Ordinary agents connect without a profile and see six tools: `tachi_memory`, `ta
 
 Public `operate`/`ops` and `admin`/`emergency` selectors and their aliases are retired. A client configuration, environment variable, or HTTP header that still selects one now refuses to start. Remove the selector and run maintenance through supported owner CLI commands such as `tachi status`, `tachi doctor`, `tachi gc`, and `tachi hub ...`. Each owner call authenticates separately and never widens the agent catalog. `standard`, `observe`, and `coordinate` keep working as before.
 
-### 4. Hub MCP proxy retired
-
-The upstream MCP proxy, connection pool, OAuth login and virtual capabilities
-are retired. Configure third-party MCP servers and authentication directly in
-the host. Hub retains only `skill` and `plugin`; existing database schema and
-migrations remain unchanged. Vault API/SSH connections still support explicit
-local CLI launches.
-
-### 5. Usage guidance as an MCP Skill
+### 4. Usage guidance as an MCP Skill
 
 Hosts that support the MCP Skills extension can load `skill://tachi/SKILL.md` on demand. The always-loaded server instructions shrank from 3,556 to 1,478 bytes. Hosts without the extension still get concise fallback guidance. No action is needed.
 
-### 6. Briefings
+### 5. Briefings
 
 Compact task briefs are more focused, and briefs show execution, adjudication, and delivery state separately. `tachi_memory(action="briefing")` accepts an opt-in `metadata.knowledge_context` manifest so clients can avoid re-receiving unchanged Wiki and Guide bodies. Calls without it behave as before.
 
-### 7. Dispatch planning belongs to the host
+---
+
+## Part 3: 2.1.0 to 2.2.0
+
+### Schema 41 to 48 for Product, 41 to 44 for Portable
+
+Product stores gain coordination mailboxes, adjudication provenance, remote submissions, execution runs and review results. The shared v44 migration adds erasure for typed records.
+
+1. Stop all readers, writers and their service managers. Back up the old executable and complete store directories, including sidecars, the manifest and project libraries. [INSTALL Step 1b](INSTALL.md#step-1b-upgrade-an-existing-installation-to-220) has the exact commands.
+2. Install the v2.2.0 binary with the service stopped. For each Product scope, run `tachi migrate --json`, inspect the plan, then run `tachi migrate --apply --json`. A v2.1.0 store already named `tachi-memory.db` needs only the schema migration.
+3. Confirm every existing Product store is `up_to_date` at 48 on a new plan. Run `tachi doctor`. Restart the same service manager and verify the running daemon's version, Git revision and database readiness. For Portable stores, use the downstream application's pinned kernel and its backup/upgrade procedure; its expected stamp is 44.
+4. To roll back after migration, stop the new binary and all other writers. Restore the matching old store directories and old executable before restarting v2.1.0. Preserve a copy of any post-upgrade writes you need before restoring.
+
+### Third-party MCP connections move to the host
+
+The `server__tool` entries that v2.1.0 exposed through Tachi, their upstream OAuth login and virtual capabilities have retired. Register each upstream server in its calling host and authenticate there. Update prompts and scripts to use the tool names advertised by that host. Tachi's own resident HTTP endpoint stays in place. Hub manages skill and plugin assets; Vault API and SSH connections still support explicit local launches.
+
+### Dispatch planning belongs to the host
 
 New dispatches no longer call a server-side model to generate a plan. Supply the task or approved plan in the worker assignment. An omitted `stage` still uses the selected profile's existing default; it is not changed to `execute`.
 
@@ -120,7 +132,7 @@ New dispatches no longer call a server-side model to generate a plan. Supply the
 - Native profiles retain their fixed review/execute stages and continue to exclude the legacy planner regardless of its environment switches.
 - Historical `status.json#/model_plan` content, invocation receipts and `plan_failure` facts remain readable. They are not regenerated or migrated, and a committed planner failure still prevents a contradictory completion.
 
-### 8. A checkout's env files no longer configure the daemon
+### A checkout's env files no longer configure the daemon
 
 Tachi no longer applies a project's `.env`, `.tachi/config.env` or `.sigil/config.env` to the daemon, for any command. Nor does it read `secrets.env` or `config.env` from a `data/tachi` home that it found by walking up from the working directory: that home holds data (databases, logs, runs), not configuration. Before, a checkout could set provider keys and endpoints, `MEMORY_DB_PATH`, `TACHI_PROJECT`, and any other `TACHI_*` setting the daemon reads.
 
@@ -145,22 +157,33 @@ What this does not change: other files a checkout holds keep their own effects. 
 
 If a script, prompt, or host instruction still names one of these, it now gets `tool not found` or a refusal. Every name below is retired; use the replacement column instead.
 
-### Removed after 2.0.0 (on main)
+### Removed in 2.2.0
 
 | Retired surface | Replacement |
 |---|---|
-| Tachi launched as a stdio subprocess, `TACHI_DISABLE_STDIO_PROXY` | Resident HTTP daemon (Part 2, section 1) |
-| Public `ops`/`operate`/`admin`/`emergency` selectors | Owner CLI commands |
 | Tune facade | Retired from both agent and authenticated owner MCP channels; route/recall proposal handlers and route simulation are removed. Labeled recall replay remains available through local `tachi eval recall` |
 | Research facade | The host owns research and report generation; existing research run files remain on disk |
 | Hub automatic skill descriptions | Supply `description` when registering a skill. Static and model security scanning remain active |
 | Feature briefing `next_action` / Markdown “Next Action” | Use the retained stage, canonical documents, board and evidence to make the next decision in the host |
 | Continuity automatic labeling and `TACHI_CONTINUITY_PIPELINE` | Capture still emits `session.captured`; explicitly supplied typed events, projections and label evaluation remain available. Capture responses no longer include `pipeline` |
 | Daily model health/routing advice and automatic health Wiki writes | Scheduled deterministic maintenance and factual statistics remain. `tachi status --json` still validates and reads historical daily reports |
-| Weekly Wiki synthesis | The weekly daemon task only recovers existing pending operations; it no longer clusters sources or creates drafts. Existing drafts and their review state remain |
-| Per-capture `MemoryDistill` executor | Daily batch distillation remains. Replayed old jobs become `skipped` with `unsupported_foundry_job_kind:memory_distill`; the stored job kind and source memories are preserved |
+| Weekly Wiki synthesis and one-shot legacy adoption/repair | Read existing entries and drafts. For normal corpus reconciliation, preview with `tachi wiki corpus`. Review and submit new Wiki content explicitly |
+| Per-capture `MemoryDistill` executor | Use daily batch distillation. Existing source memories remain in the store |
+| Hub-proxied upstream tools and OAuth | Configure upstream tools and authentication in their host (Part 3) |
+| Standalone Wiki write, search and browse tools | Use the corresponding `write`, `search` or `browse` action on `tachi_wiki` where authorized |
+| Standalone fact extraction | Use `tachi_memory(action="extract_facts")` or the `tachi extract` CLI |
+| `tachi skill-surface` links and OpenClaw skill export | Manage projections in the host. Existing links stay on disk until removed by their owner |
+| Native Node binding (`memory-node`) | Applications can use the resident HTTP MCP endpoint from a client that supports it. No native Node package is built for this tag |
+| Clanker CLI intake | Remove calls to the Clanker intake CLI from automation. The agent evaluation ledger remains available |
+
+### Removed in 2.1.0
+
+| Retired surface | Replacement |
+|---|---|
+| Tachi launched as a stdio subprocess, `TACHI_DISABLE_STDIO_PROXY` | Resident HTTP daemon (Part 2, section 1) |
+| Public `ops`/`operate`/`admin`/`emergency` selectors | Owner CLI commands |
 | GitHub write facade | Retired along with its GitHub write actions; GitHub is a read-only source for `tachi_task` intake and status |
-| `hub_call`, gateway/flatten modes, `hub_set_active_version` | Retired Hub MCP proxy; configure third-party MCP directly in the host |
+| `hub_call`, gateway/flatten modes, `hub_set_active_version` | v2.1.0 exposed upstream tools directly through the Hub. In v2.2.0 configure them in the host |
 | Worker-decision helpers | Standalone unstick, wiki-organization, and skill-chaining helpers, plus heuristic worker selection — no replacement; the host owns these decisions |
 | Tachi-owned Prompt Skill execution | `tachi_skill(action="run")` returns declared document content for the host to follow |
 | OpenClaw plugin | None. Disable existing installs before upgrading; data is not removed |
@@ -183,8 +206,8 @@ If a script, prompt, or host instruction still names one of these, it now gets `
 
 ## After upgrading: checklist
 
-- [ ] `tachi --version` shows the expected version and `tachi daemon status` reports the daemon running.
-- [ ] With the daemon stopped, a re-run `tachi migrate` plan shows every store `up_to_date` at the expected schema (41 for current `main`).
+- [ ] `tachi --version` shows the intended build. The daemon’s `/health` reports the matching Git revision and `db_ready: true`.
+- [ ] With the daemon stopped, a re-run `tachi migrate` plan shows every existing Product store `up_to_date` at the expected schema (48 for v2.2.0).
 - [ ] Each agent host connects over HTTP and lists the expected tools.
 - [ ] A memory search from inside a project returns that project's memories.
 - [ ] No client configuration still contains a subprocess command, a retired profile selector, or plaintext MCP credentials.
