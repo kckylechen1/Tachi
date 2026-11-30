@@ -162,7 +162,7 @@ async fn native_backend_protocol_and_sandbox_use_the_opened_directory() {
     let _lock = crate::utils::global_test_lock()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    assert!(tachi_dispatch::native_sandbox_available());
+    let has_confinement = crate::test_support::expect_native_confinement();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let workspace = root.join("workspace");
@@ -223,6 +223,20 @@ for line in sys.stdin:
     .with_profile("opencode_sol_review")
     .with_model("openai/gpt-6.1-sol");
     let authority = AnchoredDirectory::open_absolute(&workspace).unwrap();
+    if !has_confinement {
+        let result = tachi_dispatch::native_sandbox_command(
+            std::ffi::OsStr::new("/bin/true"),
+            &[],
+            &workspace,
+            &run.join("runtime"),
+            false,
+        );
+        assert!(
+            matches!(result, Err(ref err) if err.contains("filesystem confinement is unavailable"))
+        );
+        assert!(!run.join("runtime/home/cwd-observation.json").exists());
+        return;
+    }
     let mut backend = prepare(&run, &assignment, &grant, &[], "acp_native");
     finalize_dispatch_backend(
         &mut backend.execution,

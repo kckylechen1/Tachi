@@ -482,7 +482,8 @@ mod export_dir_unix {
                 }
                 // SAFETY: `root` is freshly opened.
                 let mut current = unsafe { OwnedFd::from_raw_fd(root) };
-                let mut depth = 0usize;
+                #[cfg(target_os = "macos")]
+                let mut at_root = true;
                 for component in path.components() {
                     if let Component::Normal(part) = component {
                         // On macOS, `/var`, `/tmp`, and `/etc` are top-level OS
@@ -490,7 +491,7 @@ mod export_dir_unix {
                         // `O_NOFOLLOW` only at depth 0; every deeper component
                         // rejects symlinks without exception.
                         #[cfg(target_os = "macos")]
-                        if depth == 0
+                        if std::mem::take(&mut at_root)
                             && (part == OsStr::new("var")
                                 || part == OsStr::new("tmp")
                                 || part == OsStr::new("etc"))
@@ -498,7 +499,6 @@ mod export_dir_unix {
                             match open_existing_child_dir(&current, part) {
                                 Ok(dir) => {
                                     current = dir;
-                                    depth += 1;
                                     continue;
                                 }
                                 Err(err)
@@ -515,14 +515,12 @@ mod export_dir_unix {
                                     let private =
                                         open_existing_child_dir(&current, OsStr::new("private"))?;
                                     current = open_existing_child_dir(&private, part)?;
-                                    depth += 1;
                                     continue;
                                 }
                                 Err(err) => return Err(err),
                             }
                         }
                         current = open_or_create_child_dir(&current, part)?;
-                        depth += 1;
                     }
                 }
                 current

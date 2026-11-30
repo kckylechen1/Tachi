@@ -841,12 +841,14 @@ mod tests {
 
     /// Services a confined child must not reach. None is one a native adapter
     /// was measured to need, and a denylist leaves each of them open.
+    #[cfg(target_os = "macos")]
     const UNREACHABLE_SERVICES: [&str; 4] = [
         "com.apple.tccd.system",
         "com.apple.system.notification_center",
         "com.apple.windowserver.active",
         "com.apple.dock.server",
     ];
+    #[cfg(target_os = "macos")]
     const SERVICE_PROBE: &str = "TACHI_NATIVE_SANDBOX_SERVICE_PROBE";
 
     /// Two roles. Started by the test below with `SERVICE_PROBE` set, this is

@@ -358,6 +358,19 @@ pub(crate) fn spawn_opencode_probe_server() -> (String, std::thread::JoinHandle<
     (format!("http://127.0.0.1:{port}"), handle)
 }
 
+/// Hosted Linux provisions bubblewrap before the suite. A minimal Linux host
+/// without the executable must exercise the refusal path. A broken installed
+/// primitive still fails the positive checks.
+pub(crate) fn expect_native_confinement() -> bool {
+    let missing = cfg!(target_os = "linux")
+        && std::env::var_os("GITHUB_ACTIONS").is_none()
+        && std::fs::symlink_metadata("/usr/bin/bwrap")
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let expected = cfg!(target_os = "macos") || (cfg!(target_os = "linux") && !missing);
+    assert_eq!(tachi_dispatch::native_sandbox_available(), expected);
+    expected
+}
+
 /// Discovery-only executable fixtures. Authentication/model support is not
 /// fabricated, and confinement still runs its actual host probe.
 pub(crate) struct NativeAdapterFixture {
