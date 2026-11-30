@@ -669,42 +669,91 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteTask> {
     })
 }
 
+const RECEIPT_COLUMNS: &str =
+    "receipt_id,envelope_id,envelope_version,state,actor_agent_identity_id,
+    actor_admission_id,identity_assurance,trust_domain,trust_basis,occurred_at,detail";
+
+fn row_to_receipt(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteTaskReceipt> {
+    let raw_detail: Option<String> = row.get(10)?;
+    let detail = raw_detail
+        .map(|detail| serde_json::from_str(&detail))
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                10,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+    Ok(RemoteTaskReceipt {
+        receipt: A2aDeliveryReceipt {
+            receipt_id: row.get(0)?,
+            envelope_id: row.get(1)?,
+            envelope_version: row.get(2)?,
+            state: row.get(3)?,
+            actor_agent_identity_id: row.get(4)?,
+            actor_admission_id: row.get(5)?,
+            identity_assurance: row.get(6)?,
+            trust_domain: row.get(7)?,
+            trust_basis: row.get(8)?,
+            occurred_at: row.get(9)?,
+        },
+        detail,
+    })
+}
+
 fn read_receipts(conn: &Connection, task: &mut RemoteTask) -> Result<(), MemoryError> {
-    let mut statement = conn.prepare(
-        "SELECT receipt_id,envelope_id,envelope_version,state,actor_agent_identity_id,
-                actor_admission_id,identity_assurance,trust_domain,trust_basis,occurred_at,detail
-         FROM a2a_delivery_receipts WHERE envelope_id=?1 ORDER BY envelope_version",
-    )?;
+    let mut statement = conn.prepare(&format!(
+        "SELECT {RECEIPT_COLUMNS} FROM a2a_delivery_receipts
+         WHERE envelope_id=?1 ORDER BY envelope_version"
+    ))?;
     task.receipts = statement
-        .query_map([&task.envelope.envelope_id], |row| {
-            let raw_detail: Option<String> = row.get(10)?;
-            let detail = raw_detail
-                .map(|detail| serde_json::from_str(&detail))
-                .transpose()
-                .map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        10,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?;
-            Ok(RemoteTaskReceipt {
-                receipt: A2aDeliveryReceipt {
-                    receipt_id: row.get(0)?,
-                    envelope_id: row.get(1)?,
-                    envelope_version: row.get(2)?,
-                    state: row.get(3)?,
-                    actor_agent_identity_id: row.get(4)?,
-                    actor_admission_id: row.get(5)?,
-                    identity_assurance: row.get(6)?,
-                    trust_domain: row.get(7)?,
-                    trust_basis: row.get(8)?,
-                    occurred_at: row.get(9)?,
-                },
-                detail,
-            })
-        })?
+        .query_map([&task.envelope.envelope_id], row_to_receipt)?
         .collect::<Result<Vec<_>, _>>()?;
+    Ok(())
+}
+
+fn hydrate_page(conn: &Connection, tasks: &mut [RemoteTask]) -> Result<(), MemoryError> {
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    // json_each.key is the index in this already-scoped page. Keep the page
+    // as the outer side of both joins so each ID probes the existing index.
+    let ids: Vec<&str> = tasks
+        .iter()
+        .map(|task| task.envelope.envelope_id.as_str())
+        .collect();
+    let page = serde_json::to_string(&ids)?;
+    let mut receipts = conn.prepare(&format!(
+        "SELECT {RECEIPT_COLUMNS},page.key AS task_index
+         FROM json_each(?1) AS page CROSS JOIN a2a_delivery_receipts AS r
+         WHERE r.envelope_id=page.value ORDER BY page.key,r.envelope_version"
+    ))?;
+    let mut rows = receipts.query([&page])?;
+    while let Some(row) = rows.next()? {
+        let index = usize::from(row.get::<_, u16>("task_index")?);
+        tasks[index].receipts.push(row_to_receipt(row)?);
+    }
+
+    if tasks
+        .iter()
+        .all(|task| task.envelope.current_state == "remote_rejected")
+    {
+        return Ok(());
+    }
+    let mut runs = conn.prepare(&format!(
+        "SELECT {RUN_COLUMNS},page.key AS task_index
+         FROM json_each(?1) AS page CROSS JOIN a2a_remote_runs AS r
+         WHERE r.envelope_id=page.value"
+    ))?;
+    let mut rows = runs.query([&page])?;
+    while let Some(row) = rows.next()? {
+        let index = usize::from(row.get::<_, u16>("task_index")?);
+        let task = &mut tasks[index];
+        if task.envelope.current_state != "remote_rejected" {
+            task.run = Some(row_to_run(row)?);
+        }
+    }
     Ok(())
 }
 
@@ -1817,9 +1866,15 @@ pub fn list_remote_tasks(
             ],
             |row| row.get(0),
         )?;
+        // A nullable OR predicate prevents SQLite from seeking the cursor in
+        // the issuer/created index. LIMIT stays at ?8 for both shapes.
+        let seek = if cursor_created.is_some() {
+            "AND (e.created_at,e.envelope_id)<(?6,?7)"
+        } else {
+            ""
+        };
         let mut statement = conn.prepare(&format!(
-            "SELECT {TASK_COLUMNS} FROM a2a_envelopes e WHERE {SCOPE}
-               AND (?6 IS NULL OR (e.created_at,e.envelope_id)<(?6,?7))
+            "SELECT {TASK_COLUMNS} FROM a2a_envelopes e WHERE {SCOPE} {seek}
              ORDER BY e.created_at DESC,e.envelope_id DESC LIMIT ?8"
         ))?;
         let mut tasks = statement
@@ -1844,9 +1899,7 @@ pub fn list_remote_tasks(
         } else {
             None
         };
-        for task in &mut tasks {
-            hydrate_task(conn, task)?;
-        }
+        hydrate_page(conn, &mut tasks)?;
         Ok(RemoteTaskPage {
             tasks,
             total_size: usize::try_from(count)
