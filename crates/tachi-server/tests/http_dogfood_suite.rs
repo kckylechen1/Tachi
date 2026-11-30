@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::{path::Path, process::Command};
+
 fn linux_without_bubblewrap() -> bool {
     cfg!(target_os = "linux")
         && std::env::var_os("GITHUB_ACTIONS").is_none()
@@ -34,6 +36,20 @@ fn packaged_shared_daemon_memory_and_binding_http_dogfood() {
         "project_mailbox_delivers_at_a_host_turn_boundary,",
         "retired_tools_are_not_listed_or_callable",
     ));
+}
+
+#[test]
+fn packaged_engineering_checkpoint_scope() {
+    let status = Command::new("python3")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args(["-m", "scripts.test_eng_checkpoint", "--require-binary"])
+        .env("TACHI_BIN", env!("CARGO_BIN_EXE_tachi-server"))
+        .status()
+        .expect("run the checkpoint scope contracts against the packaged candidate");
+    assert!(
+        status.success(),
+        "checkpoint scope contracts failed: {status}"
+    );
 }
 
 #[test]
