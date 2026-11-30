@@ -41,7 +41,7 @@ const REMOVED_TASK_ACTIONS: &[&str] = &[
     "cycle_status",
 ];
 
-const OPERATOR_ONLY_INTERNAL_FIELDS: &[&str] = &[
+const INTERNAL_FIELDS: &[&str] = &[
     "env_id",
     "unmanaged_cwd",
     "skills",
@@ -62,6 +62,7 @@ const OPERATOR_ONLY_INTERNAL_FIELDS: &[&str] = &[
     "allowed_mcp_servers",
     "proposal_id",
     "review_status",
+    "project_explicit",
 ];
 
 /// Map a live `schemars` property key on `TachiTaskParams` to its canonical
@@ -185,20 +186,30 @@ fn validate_census(
             _ => errors.push(format!("field {name} has empty or missing rationale")),
         }
 
+        match entry.get("schema_visibility") {
+            Some(visibility) if visibility == "transport_internal" => {
+                internal_fixture_fields.insert(name.as_str());
+            }
+            Some(unknown) => errors.push(format!(
+                "field {name} has unknown schema_visibility {unknown}"
+            )),
+            None if disposition == "operator_only_internal" => {
+                internal_fixture_fields.insert(name.as_str());
+            }
+            None => {
+                public_fixture_fields.insert(name.clone());
+            }
+        }
         if disposition == "operator_only_internal" {
-            internal_fixture_fields.insert(name.as_str());
             if !action_names.is_empty() {
                 errors.push(format!(
                     "operator_only_internal field {name} must not name live actions: {action_names:?}"
                 ));
             }
-        } else {
-            public_fixture_fields.insert(name.clone());
-            if action_names.is_empty() {
-                errors.push(format!(
-                    "public schema field {name} ({disposition}) must list at least one surviving action"
-                ));
-            }
+        } else if action_names.is_empty() {
+            errors.push(format!(
+                "field {name} ({disposition}) must list at least one surviving action"
+            ));
         }
     }
 
@@ -207,7 +218,7 @@ fn validate_census(
         if !public_fixture_fields.contains(live) {
             if internal_fixture_fields.contains(live.as_str()) {
                 errors.push(format!(
-                    "operator_only_internal field {live} leaked into live public TachiTaskParams schema"
+                    "internal field {live} leaked into live public TachiTaskParams schema"
                 ));
             } else {
                 errors.push(format!(
@@ -224,18 +235,18 @@ fn validate_census(
         }
     }
 
-    // Internal (#[schemars(skip)]) fields <-> operator_only_internal fixture entries must match.
+    // Every internal fixture entry must match a typed field marked #[schemars(skip)].
     for internal in internal_fields {
         if !internal_fixture_fields.contains(*internal) {
             errors.push(format!(
-                "typed internal TachiTaskParams field {internal} missing operator_only_internal census entry"
+                "typed internal TachiTaskParams field {internal} missing internal census entry"
             ));
         }
     }
     for claimed in &internal_fixture_fields {
         if !internal_fields.contains(claimed) {
             errors.push(format!(
-                "census fixture claims operator_only_internal field {claimed} not in typed internal inventory"
+                "census fixture claims internal field {claimed} not in typed internal inventory"
             ));
         }
     }
@@ -288,7 +299,7 @@ fn task_field_disposition_census_matches_live_schema_and_typed_contract() {
         !live_public.is_empty(),
         "live TachiTaskParams schema must expose properties"
     );
-    let internal: BTreeSet<&str> = OPERATOR_ONLY_INTERNAL_FIELDS.iter().copied().collect();
+    let internal: BTreeSet<&str> = INTERNAL_FIELDS.iter().copied().collect();
     let live_actions = live_primary_actions();
     let fixture = load_fixture();
 
@@ -301,12 +312,12 @@ fn task_field_disposition_census_matches_live_schema_and_typed_contract() {
 }
 
 #[test]
-fn operator_only_internal_fields_remain_hidden_from_schema_and_deserializable() {
+fn internal_fields_remain_hidden_from_schema_and_deserializable() {
     let live_public = live_public_schema_fields();
-    for field in OPERATOR_ONLY_INTERNAL_FIELDS {
+    for field in INTERNAL_FIELDS {
         assert!(
             !live_public.contains(*field),
-            "operator_only_internal field {field} must stay hidden (#[schemars(skip)]) from public MCP schema"
+            "internal field {field} must stay hidden (#[schemars(skip)]) from public MCP schema"
         );
     }
 
@@ -333,9 +344,10 @@ fn operator_only_internal_fields_remain_hidden_from_schema_and_deserializable() 
         "mcp_access": {"inject_tachi_mcp": false},
         "allowed_mcp_servers": ["tachi"],
         "proposal_id": "prop-1",
-        "review_status": "pending"
+        "review_status": "pending",
+        "__tachi_project_explicit": true
     }))
-    .expect("all operator_only_internal back-compat fields deserialize");
+    .expect("all internal fields deserialize");
 
     assert_eq!(params.env_id.as_deref(), Some("env-1"));
     assert_eq!(params.unmanaged_cwd, Some(true));
@@ -360,13 +372,14 @@ fn operator_only_internal_fields_remain_hidden_from_schema_and_deserializable() 
     assert_eq!(params.allowed_mcp_servers, vec!["tachi"]);
     assert_eq!(params.proposal_id.as_deref(), Some("prop-1"));
     assert_eq!(params.review_status.as_deref(), Some("pending"));
+    assert!(params.project_explicit);
 }
 
 #[test]
 fn census_rejects_missing_disposition_phantom_field_leak_and_summary_drift() {
     let fixture = load_fixture();
     let live_public = live_public_schema_fields();
-    let internal: BTreeSet<&str> = OPERATOR_ONLY_INTERNAL_FIELDS.iter().copied().collect();
+    let internal: BTreeSet<&str> = INTERNAL_FIELDS.iter().copied().collect();
     let live_actions = live_primary_actions();
 
     // 1. Live schema gains a field not present in the fixture -> rejected.

@@ -274,15 +274,10 @@ pub struct TachiTaskParams {
         description = "Named project DB. Shared across actions; omit for the daemon-bound workspace DB."
     )]
     pub project: Option<String>,
-    /// #1041 B7: wire explicitness signal. When `action='complete'`, tells
-    /// the downstream eval/lesson/precedent writes whether `project` came
-    /// from the caller's own wire input or was transport-injected by
-    /// `session_identity::enforce_session_project` — `project.is_some()`
-    /// alone cannot distinguish deliberate intent (#1041 B7).
+    /// The session boundary records whether the caller supplied `project`
+    /// before it applies the session's default project (#1041).
     #[serde(default, rename = "__tachi_project_explicit")]
-    #[schemars(
-        description = "[action=complete] True when the caller explicitly set project on the wire; distinguishes deliberate intent from a transport-injected bound-project default (#1041 B7)."
-    )]
+    #[schemars(skip)]
     pub project_explicit: bool,
     #[serde(default)]
     #[schemars(description = "[action=brief] Workflow stage hint, e.g. plan, build, review.")]

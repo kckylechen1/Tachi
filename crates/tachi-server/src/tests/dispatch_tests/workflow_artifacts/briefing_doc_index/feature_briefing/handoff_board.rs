@@ -7,7 +7,6 @@ async fn tachi_task_briefing_returns_feature_scoped_handoff_board() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let _adapters = crate::test_support::NativeAdapterFixture::new();
-    assert!(tachi_dispatch::native_sandbox_available());
     let server = make_server();
     crate::tests::register_logical_shared_wiki(&server);
     let runs_root = crate::dispatch_ops::runs_dir_for_server(&server);

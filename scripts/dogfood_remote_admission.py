@@ -890,6 +890,14 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
                   and sf_task.get("metadata", {}).get(_PROVENANCE, {}).get("receipts", [{}])[-1].get("detail")
                       == {"reason": "resource_exhausted"}, sf_res)
 
+        expected = [submitted["remote_receipt"], wh_task, pr98_task, sf_task]
+        _, listed = _rpc(alpha, "ListTasks", {"pageSize": len(expected)})
+        page = listed.get("result", {})
+        ctx.check("mixed ListTasks page preserves each task's run identity and ordered receipts",
+                  page.get("totalSize") == len(expected) and page.get("nextPageToken") == ""
+                  and sorted(page.get("tasks", []), key=lambda task: task["id"])
+                  == sorted(expected, key=lambda task: task["id"]), listed)
+
         task_id = submitted["remote_task_id"]
         for method in ("GetTask", "CancelTask"):
             _, foreign = _rpc(beta, method, {"id": task_id})

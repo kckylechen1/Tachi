@@ -97,19 +97,19 @@ ambiguous mutation blindly.
 
 ## Recall without adding noise
 
-Start with one focused query using the relevant identifier or concrete topic.
-Use a small result limit and the narrowest appropriate content scope. A returned
-hit or normalized score is not proof of relevance: inspect the text, date, and
-source before using it. If the results do not answer the question, say there is
-no useful stored evidence; do not turn unrelated hits into an answer. Missing
-recent records can mean nothing was saved, not a search failure.
+Start with a focused query, a small result limit and the narrowest appropriate
+content scope. Check each hit's text, source and date. Stop when a record
+answers the question.
 
-A project hit ends the default library search. If the returned records do not
-answer a question about a shared decision or procedure, repeat the focused
-`search` once with `read_library="global"` and `content_scope="memory"`.
-Omit `project` on that follow-up. If the question and likely source use different
-languages, phrase the lookup in the source language and keep product names and
-identifiers intact. Check the returned record's source and date.
+If the project results miss the answer, make one compact reformulation from
+the question alone. Use the likely source language. Keep named objects, quoted
+phrases, identifiers and the operation or measurement. Drop repeated words and
+connecting words outside those names so the important terms fit in the query.
+Do not guess the answer or add new facts. Search the same project with that
+wording. If it still misses and the answer could be shared, reuse exactly that
+wording once with `read_library="global"` and `content_scope="memory"`,
+omitting `project`. The normal workspace search remains project-first.
+Stop after that follow-up and report missing evidence if no record answers.
 
 Use compact briefing for orientation; fetch a specific record when its full
 content matters. Avoid loading a broad board or model-evaluation matrix merely

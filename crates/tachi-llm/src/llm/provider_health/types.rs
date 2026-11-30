@@ -137,12 +137,6 @@ impl Drop for ProviderAuthProbeResult {
     }
 }
 
-impl ProviderAuthProbeResult {
-    pub fn clears_configured_model(&self) -> bool {
-        self.auth_class.is_auth_ok() && self.selected_model_present == Some(true)
-    }
-}
-
 /// Internal receipt for one successful provider HTTP completion. It names the
 /// endpoint and provider-reported identity, but deliberately never carries a
 /// secret value, request body, or response body. Persisted provenance must use

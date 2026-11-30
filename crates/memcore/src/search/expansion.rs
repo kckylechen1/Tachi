@@ -86,7 +86,28 @@ fn phrase_expansion_variants(tokens: &[String]) -> Vec<String> {
     variants
 }
 
-fn expanded_fts_queries(query: &str, max_queries: usize) -> Vec<String> {
+/// A technical name followed by a Han question can stand in for its subject.
+/// Trailing keywords supplement an earlier question and keep the normal OR
+/// fallback, as do questions that name more than one independent component.
+fn mixed_technical_phrase(query: &str) -> Option<&str> {
+    let last_word = query.rfind(|ch: char| ch.is_ascii_alphabetic())?;
+    if !query[last_word + 1..].chars().any(is_cjk) {
+        return None;
+    }
+    let mut runs = query
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && !ch.is_ascii_whitespace())
+        .filter(|part| part.bytes().any(|byte| byte.is_ascii_alphabetic()));
+    let phrase = runs.next()?.trim();
+    if runs.next().is_some() {
+        return None;
+    }
+    let mut words = phrase.split_ascii_whitespace();
+    ((2..=4).contains(&words.clone().count())
+        && words.all(|word| word.len() >= 2 && word.bytes().any(|byte| byte.is_ascii_alphabetic())))
+    .then_some(phrase)
+}
+
+fn expanded_fts_queries(query: &str, max_queries: usize, has_vector_hits: bool) -> Vec<String> {
     let tokens = tokenize(query);
     if tokens.is_empty() {
         return Vec::new();
@@ -95,6 +116,16 @@ fn expanded_fts_queries(query: &str, max_queries: usize) -> Vec<String> {
 
     let mut queries = Vec::new();
     push_unique(&mut queries, query.trim());
+    // Without vector hits the OR fallback already reserves room for both
+    // whole ASCII words and Han pairs. Keep its complementary evidence.
+    if has_vector_hits && queries.len() < max_queries {
+        if let Some(phrase) = mixed_technical_phrase(query) {
+            push_unique(&mut queries, phrase);
+            if queries.len() == max_queries {
+                return queries;
+            }
+        }
+    }
     for (idx, token) in tokens.iter().enumerate() {
         for replacement in token_expansion_variants(token) {
             let mut expanded = Vec::with_capacity(tokens.len() + replacement.len());
@@ -318,9 +349,13 @@ pub(super) fn search_fts_with_expansion_normalized_and_domain(
 ) -> Result<FtsScoresWithGroups, MemoryError> {
     let mut merged = HashMap::new();
     let mut groups: Option<Vec<FtsExpansionGroupReceipt>> = sample.then(Vec::new);
-    for (idx, fts_query) in expanded_fts_queries(query, recall_config.max_expanded_fts_queries)
-        .into_iter()
-        .enumerate()
+    for (idx, fts_query) in expanded_fts_queries(
+        query,
+        recall_config.max_expanded_fts_queries,
+        has_vector_hits,
+    )
+    .into_iter()
+    .enumerate()
     {
         let factor = if idx == 0 {
             1.0
