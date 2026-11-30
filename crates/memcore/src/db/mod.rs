@@ -222,7 +222,6 @@ pub use hub_db::{
     hub_record_feedback, hub_search, hub_search_limited, hub_set_enabled, hub_set_review,
     hub_update_definition_with, hub_upsert, HubDefinitionUpdate,
 };
-pub(crate) use memory_crud::list_by_path_recent_for_recall;
 #[cfg(test)]
 pub(crate) use memory_crud::query_hash;
 #[cfg(test)]
@@ -289,6 +288,7 @@ pub(crate) use memory_crud::{
     insert_if_absent, insert_if_absent_within_tx, insert_rem_operation_if_absent_within_tx, upsert,
     upsert_idless, upsert_within_tx, upsert_within_tx_allowing_reserved_anchor_ids,
 };
+pub(crate) use memory_crud::{list_by_path_recent_for_recall, list_visible_by_path};
 #[cfg(any(test, feature = "test-support"))]
 pub use memory_crud::{supersede_memory, supersede_memory_if_revision};
 #[cfg(feature = "admin")]

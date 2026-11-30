@@ -291,6 +291,34 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                   and all(row["store"]["kind"] == "legacy_global" for row in global_rows), [r["id"] for r in global_rows])
         ctx.done()
 
+    @scenario("memory", "list")
+    def visible_memory_list_keeps_the_same_first_row_at_any_limit(ctx: Context) -> None:
+        prefix = f"/notes/list-window-{ctx.tag}"
+        writer = ctx.connect()
+        for suffix, category, body in (
+            ("a", "decision", "Use the shared project calendar for planned maintenance."),
+            ("z", "experience", "The inventory report is reconciled before the monthly close."),
+            ("0-hidden", "handoff", "Internal handoff about the replacement backup schedule."),
+        ):
+            ok, _, raw = writer.call(
+                "tachi_memory", action="save", path=f"{prefix}/{suffix}", text=body,
+                category=category, storage_scope="global", force=True,
+            )
+            ctx.require(f"saved list fixture {suffix}", ok, raw)
+
+        receipt_path, = ctx.daemon.app_home.glob("daemon-*.pid")
+        owner = McpSession(ctx.daemon.url, {
+            "X-Tachi-Internal-Proxy-Token": json.loads(receipt_path.read_text())["internal_proxy_token"],
+            "X-Tachi-Owner-Tool": "list_memories",
+        })
+        for limit, expected in ((1, ["z"]), (2, ["z", "a"])):
+            ok, rows, raw = owner.call("list_memories", path_prefix=prefix, limit=limit)
+            ctx.check(f"visible rows newest first at limit {limit}",
+                      ok and isinstance(rows, list)
+                      and [row.get("path") for row in rows] == [f"{prefix}/{key}" for key in expected],
+                      raw)
+        ctx.done()
+
     @scenario("memory", "ledger-snapshots")
     def retired_ledger_snapshots_stay_out_of_default_recall(ctx: Context) -> None:
         """#2305 finding 3: retired /cards/* lane mirrors and dated

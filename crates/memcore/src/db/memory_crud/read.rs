@@ -387,6 +387,70 @@ pub fn list_by_path(
     Ok(out)
 }
 
+/// Scan only classification fields in recency order, then hydrate the visible prefix.
+pub(crate) fn list_visible_by_path(
+    conn: &Connection,
+    path_prefix: &str,
+    limit: usize,
+    include_archived: bool,
+    wiki_corpus_store: bool,
+) -> Result<Vec<MemoryEntry>, MemoryError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (normalized, like_prefix) = normalize_path_prefix(path_prefix);
+    let wiki = wiki_list_and_clause(wiki_corpus_store, Some(path_prefix), false);
+    let active = if include_archived {
+        ""
+    } else {
+        " AND archived = 0"
+    };
+    let sql = format!(
+        "SELECT id, path, source, category, topic, domain, metadata FROM memories
+         WHERE (path = ?1 OR path LIKE ?2 ESCAPE '\\'){wiki}{active}
+         ORDER BY timestamp DESC, path ASC, rowid ASC"
+    );
+
+    // The ID scan and the batched body fetch must observe the same revisions.
+    let _snapshot = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![normalized, like_prefix])?;
+    let mut ids = Vec::new();
+    while ids.len() < limit {
+        let Some(row) = rows.next()? else { break };
+        if let Some(id) = visible_list_id(row, path_prefix)? {
+            ids.push(id);
+        }
+    }
+    let mut entries = fetch_by_ids_with_vector_table(conn, &ids, include_archived, false, false)?;
+    ids.iter()
+        .map(|id| {
+            entries
+                .remove(id)
+                .ok_or_else(|| MemoryError::NotFound(id.clone()))
+        })
+        .collect()
+}
+
+fn visible_list_id(row: &rusqlite::Row<'_>, path_prefix: &str) -> rusqlite::Result<Option<String>> {
+    use crate::namespace::{is_listable_projection, NamespaceProjection};
+    let id = row.get_ref(0)?.as_str()?;
+    let metadata = crate::db::common::decode_memory_metadata(id, row.get_ref(6)?.as_str()?);
+    let entry = NamespaceProjection {
+        id,
+        path: row.get_ref(1)?.as_str()?,
+        source: row.get_ref(2)?.as_str()?,
+        category: row.get_ref(3)?.as_str()?,
+        topic: row.get_ref(4)?.as_str()?,
+        domain: row.get_ref(5)?.as_str().ok(),
+        metadata: &metadata,
+    };
+    Ok(is_listable_projection(&entry, Some(path_prefix)).then(|| id.to_owned()))
+}
+
 /// Fetch active, unsuperseded entries under a path prefix.
 ///
 /// This intentionally does not change [`list_by_path`]: audit callers still

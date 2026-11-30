@@ -6,7 +6,7 @@
 //! (`review_status: "pending"`, the historical REM draft marker).
 //!
 //! `list_memories` has no `requested_lifecycle` escape hatch of its own (see
-//! `memory_ops::is_listable_row`'s doc comment), so unlike the Wiki search
+//! `memcore::namespace::is_listable_row`'s doc comment), so unlike the Wiki search
 //! leg the exclusion here is unconditional — there is no explicit-scope case
 //! to also exercise.
 

@@ -28,6 +28,7 @@ fn packaged_shared_daemon_memory_and_binding_http_dogfood() {
         "search_markdown_labels_scores_and_documents_the_order,",
         "global_library_rows_are_not_labeled_legacy,",
         "retired_ledger_snapshots_stay_out_of_default_recall,",
+        "visible_memory_list_keeps_the_same_first_row_at_any_limit,",
         "synthetic_recall_is_opt_in_and_real_lessons_remain_visible,",
         "checkpoint_freshness_respects_agent_and_project,",
         "two_identities_contend_for_a_scope,",

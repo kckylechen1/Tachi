@@ -44,7 +44,9 @@ pub use read::{
     list_by_path_recent, list_user_facing_wiki_entries, list_wiki_duplicate_candidates,
 };
 pub(crate) use read::{fetch_by_ids_with_vector_table, fetch_embeddings_by_ids};
-pub(crate) use read::{get_active_resource_entry, list_by_path_recent_for_recall};
+pub(crate) use read::{
+    get_active_resource_entry, list_by_path_recent_for_recall, list_visible_by_path,
+};
 #[cfg(test)]
 pub(crate) use search::search_fts_raw_match;
 pub(crate) use search::search_fts_with_normalized_as_of_and_domain;

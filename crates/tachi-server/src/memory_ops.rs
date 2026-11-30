@@ -63,42 +63,6 @@ fn outside_validity_miss(entry: &MemoryEntry, as_of: &str) -> Result<String, Str
     .map_err(|e| format!("Failed to serialize: {}", e))
 }
 
-/// tachi#1561 (L2/L7): server-side list surfaces (`list_memories` here,
-/// `sync_memories` in `pipeline_ops::sync`) return raw `list_by_path` rows.
-/// They filter through the same namespace predicate search uses, passing the
-/// caller's `path_prefix` so every existing explicit opt-in survives:
-/// `/recall-cache*` (see `memcore::path_prefix_opts_into_recall_cache`, and
-/// its server-side mirror `recall_cache_recall_opted_in`), `/kanban*`,
-/// `/handoff*`, and the continuity-projection prefixes. Scoped browsing keeps
-/// working; unscoped listing stops dumping bookkeeping rows.
-///
-/// The `retain` call stays at each site (the surfaces differ in how they
-/// obtain the prefix and in what they wrap the entry in); only the predicate
-/// is shared, so there is still exactly one definition of "listable".
-///
-/// tachi#1569 made this the **second** line, not the only one: the list
-/// routes in `memcore` now exclude the Wiki store's internal rows in SQL,
-/// keyed on store identity, so those rows no longer consume the caller's
-/// `LIMIT` before this filter runs. This filter is deliberately kept — it is
-/// wider (kanban, handoff and continuity projections are noise on a listing
-/// surface but are not Wiki-corpus bookkeeping), and it is the only line for
-/// stores that are not the Wiki corpus.
-///
-/// tachi#1561 residual: also drops a Wiki/guide-classified row (`/wiki`
-/// path, `category`/`domain` "wiki"/"guide", or `metadata.wiki` — see
-/// `memcore::namespace::Surface::Docs`) whose derived lifecycle is not
-/// default-retrievable (drafts, etc — see
-/// `memcore::is_non_default_retrievable_wiki_row`). Unlike the Wiki search
-/// leg (`memcore::SearchOptions::bypass_wiki_lifecycle_gate`), `list_memories`
-/// has no `requested_lifecycle` escape hatch of its own, so this check is
-/// unconditional here — there is no wiki_ops caller of this function that
-/// needs to see drafts (wiki_ops's own listing goes through
-/// `list_user_facing_wiki_entries`, not this route).
-pub(crate) fn is_listable_row(entry: &MemoryEntry, path_prefix: Option<&str>) -> bool {
-    !memcore::is_namespace_search_noise(entry, path_prefix)
-        && !memcore::is_non_default_retrievable_wiki_row(entry)
-}
-
 pub(crate) async fn handle_get_memory(
     server: &MemoryServer,
     params: GetMemoryParams,
@@ -218,61 +182,34 @@ pub(crate) async fn handle_list_memories(
     server: &MemoryServer,
     params: ListMemoriesParams,
 ) -> Result<String, String> {
-    let mut combined_entries: Vec<(MemoryEntry, DbScope)> = Vec::new();
-
-    if let Some(ref project_name) = params.project {
-        let global_entries = server.with_global_store_read(|store| {
-            store
-                .list_by_path(&params.path_prefix, params.limit, params.include_archived)
-                .map_err(|e| format!("Failed to list memories from global DB: {}", e))
-        })?;
-        combined_entries.extend(global_entries.into_iter().map(|e| (e, DbScope::Global)));
-
-        let project_entries = server.with_named_project_store_read(project_name, |store| {
-            store
-                .list_by_path(&params.path_prefix, params.limit, params.include_archived)
-                .map_err(|e| {
-                    format!(
-                        "Failed to list memories from project '{}': {}",
-                        project_name, e
-                    )
-                })
-        })?;
-        combined_entries.extend(project_entries.into_iter().map(|e| (e, DbScope::Project)));
-        // tachi#1561 (L2): drop internal rows *before* the limit, so a prefix
-        // dense in bookkeeping rows cannot starve the caller's budget.
-        // tachi#1569 moved the Wiki-corpus half of that job into SQL (the
-        // named-project store above is where `project = "wiki"` lands); this
-        // remains as the wider second line — see `is_listable_row`.
-        combined_entries
-            .retain(|(entry, _)| is_listable_row(entry, Some(params.path_prefix.as_str())));
-        combined_entries.sort_by(|a, b| b.0.timestamp.cmp(&a.0.timestamp));
-        combined_entries.truncate(params.limit);
-        let slim: Vec<serde_json::Value> = combined_entries
-            .iter()
-            .map(|(e, db_scope)| slim_entry(e, *db_scope))
-            .collect();
-        return serde_json::to_string(&slim).map_err(|e| format!("Failed to serialize: {}", e));
-    }
-
+    let visible = |store: &memcore::MemoryStore| {
+        store.list_visible_by_path(&params.path_prefix, params.limit, params.include_archived)
+    };
     let global_entries = server.with_global_store_read(|store| {
-        store
-            .list_by_path(&params.path_prefix, params.limit, params.include_archived)
-            .map_err(|e| format!("Failed to list memories from global DB: {}", e))
+        visible(store).map_err(|e| format!("Failed to list memories from global DB: {e}"))
     })?;
-    combined_entries.extend(global_entries.into_iter().map(|e| (e, DbScope::Global)));
-
-    if server.has_project_db() {
-        let project_entries = server.with_project_store_read(|store| {
-            store
-                .list_by_path(&params.path_prefix, params.limit, params.include_archived)
-                .map_err(|e| format!("Failed to list memories from project DB: {}", e))
-        })?;
-        combined_entries.extend(project_entries.into_iter().map(|e| (e, DbScope::Project)));
-    }
-
-    // tachi#1561 (L2): see the note in the named-project branch above.
-    combined_entries.retain(|(entry, _)| is_listable_row(entry, Some(params.path_prefix.as_str())));
+    let project_entries = if let Some(project_name) = &params.project {
+        server.with_named_project_store_read(project_name, |store| {
+            visible(store)
+                .map_err(|e| format!("Failed to list memories from project '{project_name}': {e}"))
+        })?
+    } else if server.has_project_db() {
+        server.with_project_store_read(|store| {
+            visible(store).map_err(|e| format!("Failed to list memories from project DB: {e}"))
+        })?
+    } else {
+        Vec::new()
+    };
+    // Stable sorting retains global-before-project precedence on equal timestamps.
+    let mut combined_entries: Vec<_> = global_entries
+        .into_iter()
+        .map(|entry| (entry, DbScope::Global))
+        .chain(
+            project_entries
+                .into_iter()
+                .map(|entry| (entry, DbScope::Project)),
+        )
+        .collect();
     combined_entries.sort_by(|a, b| b.0.timestamp.cmp(&a.0.timestamp));
     combined_entries.truncate(params.limit);
 

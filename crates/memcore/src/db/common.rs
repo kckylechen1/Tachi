@@ -170,13 +170,17 @@ fn optional_text_column(row: &rusqlite::Row<'_>, entry_id: &str, column: &str) -
     })
 }
 
+pub(super) fn decode_memory_metadata(id: &str, raw: &str) -> serde_json::Value {
+    serde_json::from_str(raw).unwrap_or_else(|err| {
+        tracing::warn!(entry_id = %id, column = "metadata", error = %err, "memory row JSON object fallback");
+        serde_json::json!({})
+    })
+}
+
 pub fn row_to_entry(row: &rusqlite::Row<'_>) -> SqlResult<MemoryEntry> {
     let id: String = row.get("id")?;
     let metadata_str: String = row.get("metadata")?;
-    let metadata: serde_json::Value = serde_json::from_str(&metadata_str).unwrap_or_else(|err| {
-        tracing::warn!(entry_id = %id, column = "metadata", error = %err, "memory row JSON object fallback");
-        serde_json::json!({})
-    });
+    let metadata = decode_memory_metadata(&id, &metadata_str);
 
     let last_access = row.get("last_access").unwrap_or(None);
 

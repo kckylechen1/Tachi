@@ -456,6 +456,23 @@ impl MemoryStore {
         )
     }
 
+    /// User-visible rows under a prefix, newest first. Explicit namespace opt-ins
+    /// apply before the requested limit; only accepted rows have their bodies read.
+    pub fn list_visible_by_path(
+        &self,
+        path_prefix: &str,
+        limit: usize,
+        include_archived: bool,
+    ) -> Result<Vec<MemoryEntry>, MemoryError> {
+        db::list_visible_by_path(
+            &self.conn,
+            path_prefix,
+            limit,
+            include_archived,
+            self.is_wiki_corpus_store(),
+        )
+    }
+
     /// List active, unsuperseded entries under a path (exact + descendants).
     pub fn list_by_path_active_unsuperseded(
         &self,
