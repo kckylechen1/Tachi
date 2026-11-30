@@ -127,10 +127,7 @@ async fn c3_agents_profiles_carry_no_mbit_card() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let _adapters = crate::test_support::NativeAdapterFixture::new();
-    assert!(
-        tachi_dispatch::native_sandbox_available(),
-        "this discovery test requires real native confinement"
-    );
+    let has_confinement = crate::test_support::expect_native_confinement();
     let server = make_server();
     let raw = server
         .tachi_agents(Parameters(TachiAgentsParams {
@@ -142,7 +139,7 @@ async fn c3_agents_profiles_carry_no_mbit_card() {
     let profiles = agents["dispatch_profiles"]
         .as_array()
         .expect("dispatch_profiles array");
-    assert!(!profiles.is_empty(), "profiles list is populated: {agents}");
+    assert_eq!(!profiles.is_empty(), has_confinement, "{agents}");
     for profile in profiles {
         assert!(
             profile.get("mbit_card").is_none(),
@@ -215,10 +212,7 @@ async fn c3_legacy_add_weak_against_overlay_is_inert() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let _adapters = crate::test_support::NativeAdapterFixture::new();
-    assert!(
-        tachi_dispatch::native_sandbox_available(),
-        "this discovery test requires real native confinement"
-    );
+    let has_confinement = crate::test_support::expect_native_confinement();
     let server = make_server();
     server
         .with_global_store(|store| {
@@ -247,29 +241,34 @@ async fn c3_legacy_add_weak_against_overlay_is_inert() {
         .await
         .expect("agents profiles should succeed");
     let agents: Value = serde_json::from_str(&raw_agents).expect("agents JSON");
-    let codex_sol_review = agents["dispatch_profiles"]
+    let profiles = agents["dispatch_profiles"]
         .as_array()
-        .expect("dispatch_profiles array")
-        .iter()
-        .find(|profile| profile["name"] == json!("codex_sol_review"))
-        .expect("codex_sol_review profile present");
-    let weak_against = codex_sol_review["weak_against"]
-        .as_array()
-        .expect("weak_against array");
-    assert!(
-        !weak_against
+        .expect("dispatch_profiles array");
+    if has_confinement {
+        let codex_sol_review = profiles
             .iter()
-            .any(|entry| entry == &json!("review_request")),
-        "legacy add_weak_against must not project into the agents card: {codex_sol_review}"
-    );
-    assert_eq!(
-        weak_against
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>(),
-        vec!["unbounded_redesign"],
-        "the static reviewed weak_against baseline stays on the card: {codex_sol_review}"
-    );
+            .find(|profile| profile["name"] == json!("codex_sol_review"))
+            .expect("codex_sol_review profile present");
+        let weak_against = codex_sol_review["weak_against"]
+            .as_array()
+            .expect("weak_against array");
+        assert!(
+            !weak_against
+                .iter()
+                .any(|entry| entry == &json!("review_request")),
+            "legacy add_weak_against must not project into the agents card: {codex_sol_review}"
+        );
+        assert_eq!(
+            weak_against
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>(),
+            vec!["unbounded_redesign"],
+            "the static reviewed weak_against baseline stays on the card: {codex_sol_review}"
+        );
+    } else {
+        assert!(profiles.is_empty(), "{agents}");
+    }
 
     // Recommend scoring: the seeded weakness must not reach the scored
     // reasons of a review_request route (pre-repair it fires

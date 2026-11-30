@@ -1469,6 +1469,33 @@ def native_fixture(daemon: Daemon, root: Path) -> Path:
     return bins
 
 
+@scenario("staff", "native-admission", shared_daemon=False)
+def unavailable_native_staff_refuses_before_launch(ctx: Context) -> None:
+    root = ctx.daemon.home / f"native-refusal-{ctx.tag}"
+    daemon = Daemon(ctx.daemon.tachi, root, free_port())
+    repo = make_fixture_repo(root)
+    bins = native_fixture(daemon, root)
+    # On minimal Linux the missing isolation primitive is the only missing
+    # prerequisite. On equipped hosts exercise the missing-adapter case.
+    if not (sys.platform == "linux" and not Path("/usr/bin/bwrap").exists()):
+        (bins / "codex").unlink()
+        daemon.env["TACHI_CODEX_APP_SERVER_COMMAND"] = str(bins / "missing-codex")
+    try:
+        daemon.start()
+        session = McpSession(daemon.url, {"X-Tachi-Workspace-Root": str(repo)})
+        ok, receipt, raw = session.call("tachi_staff", action="start", profile="codex_sol_review",
+                                        task="Read README.md", staffing_reason="explicit_user_request",
+                                        submission_id=f"refusal-{ctx.tag}", format="json")
+        ctx.require("unavailable native profile refuses a bound start",
+                    not ok and "profile 'codex_sol_review' is unavailable" in raw, raw)
+        ctx.check("native refusal has no dispatch or worker launch",
+                  not find_key(receipt, "dispatch_id")
+                  and not any((daemon.app_home / "runs").glob("*/runtime/home/protocol.jsonl")), raw)
+    finally:
+        daemon.stop()
+    ctx.done()
+
+
 @scenario("staff", "prompt-boundary", shared_daemon=False)
 def recalled_data_cannot_forge_worker_prompt_sections(ctx: Context) -> None:
     """A recalled memory path reaches the worker prompt only as single-line data."""
