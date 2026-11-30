@@ -98,19 +98,18 @@ ambiguous mutation blindly.
 ## Recall without adding noise
 
 Start with a focused query, a small result limit and the narrowest appropriate
-content scope. Check the text, source and date before treating a hit as evidence.
-If the initial results miss the answer, try one compact reformulation in the
-same project. Keep the named component or issue number with the operation,
-measurement or decision being asked about. Use the vocabulary of the likely
-source, including English terms for an engineering record, without guessing the
-answer. A bare number or the full wording of the original question can miss it.
+content scope. Check each hit's text, source and date. Stop when a record
+answers the question.
 
-A project hit ends the default library search. If the project results still miss
-the answer and it could concern a shared decision or procedure, search globally with
-`read_library="global"` and `content_scope="memory"`, omitting `project`.
-The compact query can also be used there. Stop once a record answers the
-question. If neither wording yields evidence in the relevant libraries, report
-the miss. A recent event may never have been saved.
+If the project results miss the answer, make one compact reformulation from
+the question alone. Use the likely source language. Keep named objects, quoted
+phrases, identifiers and the operation or measurement. Drop repeated words and
+connecting words outside those names so the important terms fit in the query.
+Do not guess the answer or add new facts. Search the same project with that
+wording. If it still misses and the answer could be shared, reuse exactly that
+wording once with `read_library="global"` and `content_scope="memory"`,
+omitting `project`. The normal workspace search remains project-first.
+Stop after that follow-up and report missing evidence if no record answers.
 
 Use compact briefing for orientation; fetch a specific record when its full
 content matters. Avoid loading a broad board or model-evaluation matrix merely

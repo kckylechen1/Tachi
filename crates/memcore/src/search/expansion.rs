@@ -149,65 +149,12 @@ fn expanded_fts_queries(query: &str, max_queries: usize, has_vector_hits: bool) 
     queries
 }
 
-// Keep complete phrases, compound names and short queries intact. For long
-// plain-English descriptions, distinct content words supply stronger evidence
-// than matching several grammatical words in an unrelated note.
-fn english_content_terms(query: &str, tokens: &[String], minimum: usize) -> Option<Vec<String>> {
-    const FUNCTION_WORDS: &[&str] = &[
-        "an", "and", "are", "as", "at", "be", "been", "by", "for", "from", "how", "in", "is", "of",
-        "on", "or", "over", "that", "the", "these", "this", "those", "to", "under", "up", "was",
-        "we", "were", "what", "when", "where", "which", "who", "why", "with",
-    ];
-    if !query.is_ascii()
-        || tokens.len() <= minimum
-        || query.contains(['"', '\'', '`', '_'])
-        || query.contains("::")
-        || query.as_bytes().windows(3).any(|span| {
-            span[0].is_ascii_alphanumeric()
-                && matches!(span[1], b'-' | b'/' | b'.')
-                && span[2].is_ascii_alphanumeric()
-        })
-    {
-        return None;
-    }
-    let mut preceding_capital = false;
-    for word in query.split_ascii_whitespace() {
-        let capital = word.as_bytes().first().is_some_and(u8::is_ascii_uppercase);
-        if capital && preceding_capital {
-            return None;
-        }
-        preceding_capital = capital;
-    }
-    let mut content = Vec::new();
-    let mut removed = false;
-    for word in tokens {
-        if FUNCTION_WORDS.contains(&word.as_str()) {
-            removed = true;
-        } else if !content.contains(word) {
-            content.push(word.clone());
-        }
-    }
-    (removed && content.len() >= minimum).then_some(content)
-}
-
 fn fts_or_fallback_match_query(
     query: &str,
     max_terms: usize,
     has_vector_hits: bool,
 ) -> Option<String> {
     let max_terms = max_terms.max(1);
-    if query.is_ascii() {
-        if let Some(terms) = english_content_terms(query, &tokenize(query), max_terms) {
-            return (max_terms >= 2).then(|| {
-                terms
-                    .into_iter()
-                    .take(max_terms)
-                    .map(|word| format!("{word}*"))
-                    .collect::<Vec<_>>()
-                    .join(" OR ")
-            });
-        }
-    }
     let mut terms = Vec::new();
     let mut han_units = Vec::new();
     let mut han_pairs = Vec::new();
@@ -283,8 +230,6 @@ pub(super) fn symbolic_query_with_expansion(query: &str) -> String {
         return query.to_string();
     }
 
-    // At least eight distinct remaining words still describe the object.
-    let tokens = english_content_terms(query, &tokens, 8).unwrap_or(tokens);
     let mut terms = tokens.clone();
     for token in &tokens {
         for replacement in token_expansion_variants(token) {
