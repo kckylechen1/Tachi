@@ -331,7 +331,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: RescueAction,
     },
-    /// Quick-capture a memory note. Mirrors the `remember` MCP tool.
+    /// Quick-capture a memory note. The MCP equivalent is `tachi_memory(action="save")`.
     /// Forwards to a running daemon if one is detected; otherwise runs in-process.
     /// `--project` binds the (one-time) daemon session to that project at
     /// initialize, so the write lands in that project's DB — it is not a
@@ -397,7 +397,7 @@ pub enum Commands {
         #[arg(long, value_delimiter = ',')]
         supersedes: Vec<String>,
     },
-    /// Search the wiki bucket. Mirrors the `tachi_wiki_search` MCP tool.
+    /// Search the wiki bucket. Daemon forwarding uses the owner-only `tachi_wiki(action="search")`.
     WikiSearch {
         /// Search query.
         query: String,
@@ -411,7 +411,7 @@ pub enum Commands {
         #[arg(long)]
         project: Option<String>,
     },
-    /// Write a wiki entry. Mirrors the `tachi_wiki_write` MCP tool.
+    /// Write a wiki entry. Daemon forwarding uses the owner-only `tachi_wiki(action="write")`.
     /// `--project` binds the (one-time) daemon session to that project at
     /// initialize, so the write lands in that project's DB — it is not a
     /// project param on an otherwise-unbound session.
@@ -459,7 +459,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: WikiAction,
     },
-    /// List memories under a path prefix. Mirrors the `list_memories` MCP tool.
+    /// List memories under a path prefix. Daemon forwarding uses the owner-only `list_memories` tool.
     List {
         /// Path prefix filter. Defaults to "/".
         #[arg(long, default_value = "/")]
@@ -471,7 +471,7 @@ pub enum Commands {
         #[arg(long)]
         include_archived: bool,
     },
-    /// Get a single memory by ID. Mirrors the `get_memory` MCP tool.
+    /// Get a single memory by ID. The MCP equivalent is `tachi_memory(action="get")`.
     Get {
         /// Memory entry ID.
         id: String,
@@ -482,7 +482,7 @@ pub enum Commands {
         #[arg(long)]
         include_archived: bool,
     },
-    /// Extract structured facts from text. Mirrors the `extract_facts` MCP tool.
+    /// Extract structured facts from text. The MCP equivalent is `tachi_memory(action="extract_facts")`.
     Extract {
         /// Text to extract facts from.
         text: String,

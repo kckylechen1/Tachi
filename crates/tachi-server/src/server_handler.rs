@@ -367,10 +367,6 @@ fn narrow_gated_action_schemas(
                 }
             }
             "tachi_memory" => {
-                // The memory action enum is not profile-narrowed elsewhere, so
-                // only append the compact action-parameter guide here (filtered
-                // by the same allow-list used everywhere else). No enum or
-                // property is removed — the guide is purely additive.
                 let allowed: Vec<&str> = tachi_params::TACHI_MEMORY_ACTIONS
                     .iter()
                     .copied()
@@ -382,6 +378,17 @@ fn narrow_gated_action_schemas(
                         )
                     })
                     .collect();
+                if allowed.len() < tachi_params::TACHI_MEMORY_ACTIONS.len() {
+                    narrow_action_enum_property(
+                        tool,
+                        &allowed,
+                        "Memory action allowed by this profile.",
+                    );
+                    tool.description = Some(std::borrow::Cow::Owned(format!(
+                        "Unified memory facade. Actions: {}.",
+                        allowed.join(", ")
+                    )));
+                }
                 if is_agent_facing_guide_profile(profile) {
                     append_action_param_guide(
                         tool,

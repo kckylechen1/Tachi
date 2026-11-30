@@ -88,6 +88,40 @@ fn projected_a2a_schema_matches_profile_action_gate() {
 }
 
 #[test]
+fn projected_memory_actions_match_call_admission() {
+    use tachi_hub::ToolProfile;
+
+    let native = native_tools()
+        .into_iter()
+        .find(|tool| tool.name == "tachi_memory")
+        .expect("registered memory tool");
+    for profile in [
+        None,
+        Some(ToolProfile::standard()),
+        Some(ToolProfile::delegate()),
+        Some(ToolProfile::observe()),
+        Some(ToolProfile::remember()),
+        Some(ToolProfile::coordinate()),
+        Some(ToolProfile::admin()),
+    ] {
+        let projected = project_tool_definitions(vec![native.clone()], profile, None);
+        let memory = projected.first().expect("profile-visible memory tool");
+        let allowed: Vec<_> = tachi_params::TachiMemoryAction::ALL
+            .iter()
+            .map(|action| action.as_str())
+            .filter(|action| {
+                tachi_hub::facade_action_allowed("tachi_memory", Some(action), profile)
+            })
+            .collect();
+        assert_eq!(
+            memory.input_schema["properties"]["action"]["enum"],
+            json!(allowed),
+            "memory discovery differs from call admission for {profile:?}"
+        );
+    }
+}
+
+#[test]
 fn projected_agent_eval_schema_matches_session_spine_action_gate() {
     let agent_eval_tool = || {
         native_tools()
