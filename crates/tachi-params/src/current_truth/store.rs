@@ -595,30 +595,6 @@ impl CurrentTruthSqliteStore {
         Ok(())
     }
 
-    /// Atomically append one fresh subject-slice observation and advance only
-    /// that slice's posture.
-    #[allow(clippy::too_many_arguments)]
-    pub fn append_all_and_record_subject_refresh(
-        &self,
-        assertions: &[AssertionV1],
-        repo: &str,
-        subject_token: &str,
-        last_fresh_revision: &str,
-        last_fresh_at: &str,
-        recorded_at: &str,
-    ) -> Result<usize, CurrentTruthStoreError> {
-        self.append_subject_refresh_and_consume(
-            assertions,
-            repo,
-            subject_token,
-            last_fresh_revision,
-            last_fresh_at,
-            recorded_at,
-            None,
-            |_, appended| Ok(appended),
-        )
-    }
-
     /// Commit fresh assertions, subject posture and observed visibility only
     /// after complete consumption succeeds. A consumer failure rolls back all
     /// of this attempt, allowing its original timestamp to record refresh debt
@@ -993,16 +969,6 @@ impl CurrentTruthSqliteStore {
         Ok(self
             .refresh_posture_row(repo)?
             .and_then(|row| row.repository_visibility))
-    }
-
-    /// Refresh-debt count over all repositories (content-free health).
-    pub fn refresh_debt_repos(&self) -> Result<usize, CurrentTruthStoreError> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(DISTINCT lower(repo)) FROM current_truth_refresh WHERE fresh = 0",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(count as usize)
     }
 
     fn validate(assertion: &AssertionV1) -> Result<(), CurrentTruthStoreError> {

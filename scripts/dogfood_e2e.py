@@ -1501,6 +1501,34 @@ def native_fixture(daemon: Daemon, root: Path) -> Path:
     return bins
 
 
+@scenario("staff", "native-admission", shared_daemon=False)
+def unavailable_native_staff_refuses_before_launch(ctx: Context) -> None:
+    root = ctx.daemon.home / f"native-refusal-{ctx.tag}"
+    daemon = Daemon(ctx.daemon.tachi, root, free_port())
+    repo = make_fixture_repo(root)
+    bins = native_fixture(daemon, root)
+    # On minimal Linux the missing isolation primitive is the only missing
+    # prerequisite. On equipped hosts exercise the missing-adapter case.
+    if not (sys.platform == "linux" and not Path("/usr/bin/bwrap").exists()):
+        (bins / "codex").unlink()
+        daemon.env["TACHI_CODEX_APP_SERVER_COMMAND"] = str(bins / "missing-codex")
+    try:
+        daemon.start()
+        session = McpSession(daemon.url, {"X-Tachi-Workspace-Root": str(repo),
+                                          "X-Tachi-Agent-Identity": f"native-owner-{ctx.tag}"})
+        ok, receipt, raw = session.call("tachi_staff", action="start", profile="codex_sol_review",
+                                        task="Read README.md", staffing_reason="explicit_user_request",
+                                        submission_id=f"refusal-{ctx.tag}", format="json")
+        ctx.require("unavailable native profile refuses a bound start",
+                    not ok and "profile 'codex_sol_review' is unavailable" in raw, raw)
+        ctx.check("native refusal has no dispatch ID or worker protocol",
+                  not find_key(receipt, "dispatch_id")
+                  and not any((daemon.app_home / "runs").glob("*/runtime/home/protocol.jsonl")), raw)
+    finally:
+        daemon.stop()
+    ctx.done()
+
+
 @scenario("staff", "prompt-boundary", shared_daemon=False)
 def recalled_data_cannot_forge_worker_prompt_sections(ctx: Context) -> None:
     """A recalled memory path reaches the worker prompt only as single-line data."""
@@ -2473,6 +2501,24 @@ def voyage_model_selection_reaches_memory_search_and_rerank(ctx: Context) -> Non
                         if section.get("name") == "Memory" for row in section.get("rows", [])]
                 if not search_ok:
                     error = raw
+                if case == "default":
+                    # The earlier rerank check needs tied unembedded notes. Add
+                    # their fixture vectors only after collecting its response.
+                    backfill = daemon.cli("backfill-vectors", "--db",
+                                          str(daemon.app_home / "global/tachi-memory.db"), cwd=daemon.home)
+                    ctx.require("synthetic notes received local fixture embeddings",
+                                backfill.returncode == 0, backfill.stderr[-500:])
+                    ok, mixed, raw = session.call(
+                        "tachi_memory", action="search", content_scope="memory",
+                        query="上次检修时园区记录了哪些 Garden rainfall 的维护做法？",
+                        path_prefix="/notes/scratch/voyage-models/", top_k=3, format="full",
+                        enable_rerank=False,
+                    )
+                    hits = [row for section in (mixed or {}).get("sections", []) for row in section["rows"]]
+                    ctx.check("mixed-language question retains full-text evidence alongside the vector",
+                              ok and any(row["id"] in saved_ids and row["score"]["vector"] > 0
+                                         and row["score"]["fts"] > 0 for row in hits),
+                              [row.get("score") for row in hits])
             except Exception as failure:
                 error = f"{type(failure).__name__}: {failure}"
             finally:
@@ -2718,6 +2764,27 @@ def maintenance_candidates_preserve_active_pinned_and_references(ctx: Context) -
                   isinstance(missing, dict) and missing.get("found") is False, raw)
     finally:
         daemon.stop()
+    ctx.done()
+
+
+@scenario("mcp-profiles")
+def facade_discovery_matches_the_calling_profile(ctx: Context) -> None:
+    catalog = {tool["name"]: tool["inputSchema"] for tool in ctx.session.list_tools()}
+    task_fields = catalog["tachi_task"]["properties"]
+    ctx.check("ordinary Task discovery exposes project and hides its transport marker",
+              "project" in task_fields and "__tachi_project_explicit" not in task_fields,
+              sorted(task_fields))
+    for profile, denied in (("observe", "save"), ("delegate", "consolidate")):
+        session = McpSession(ctx.daemon.url, {**ctx.workspace_headers, "X-Tachi-Profile": profile})
+        memory = next(tool for tool in session.list_tools() if tool["name"] == "tachi_memory")
+        actions = memory["inputSchema"]["properties"]["action"]["enum"]
+        ctx.check(f"{profile} Memory discovery offers briefing and omits {denied}",
+                  "briefing" in actions and denied not in actions, actions)
+        ok, _, raw = session.call("tachi_memory", action="briefing", format="json")
+        ctx.check(f"{profile} can call the advertised briefing action", ok, raw)
+        ok, _, raw = session.call("tachi_memory", action=denied)
+        ctx.check(f"{profile} still rejects an explicit {denied} call",
+                  not ok and "not allowed" in raw, raw)
     ctx.done()
 
 

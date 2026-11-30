@@ -466,12 +466,6 @@ impl VaultTestServer {
         self.inner().vault_write()
     }
 
-    pub fn clear_cached_vault_key(&self) {
-        let mut vault = self.inner().vault_write();
-        vault.key = None;
-        vault.unlock_time = None;
-    }
-
     pub fn unlocked_key_bytes(&self) -> [u8; 32] {
         let vault = self.inner().vault_read();
         *vault.key.as_ref().expect("unlocked key").bytes()

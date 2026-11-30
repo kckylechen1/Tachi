@@ -422,7 +422,8 @@
       ],
       "canonical_future_owner": "Staff",
       "disposition": "move_to_staff",
-      "rationale": "#1041 B7 wire-explicitness signal for transport-injected project default; travels with project ownership into Staff."
+      "schema_visibility": "transport_internal",
+      "rationale": "The session boundary records whether the caller supplied project. Task completion reads this marker after session binding. It travels with project ownership into Staff."
     },
     "stage": {
       "used_by_actions": [
