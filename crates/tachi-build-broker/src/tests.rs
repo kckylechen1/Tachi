@@ -724,7 +724,10 @@ fn a_doomed_ticket_is_dead_lettered_and_never_blocks_the_tickets_behind_it() {
 
     // The doomed ticket is still retryable (bounded), not silently dropped.
     assert_eq!(
-        super::ticket::ticket_state(&store, "t-doomed").unwrap(),
+        super::ticket::load_status(&store, "t-doomed")
+            .unwrap()
+            .unwrap()
+            .state,
         TicketState::Queued
     );
 
@@ -736,7 +739,10 @@ fn a_doomed_ticket_is_dead_lettered_and_never_blocks_the_tickets_behind_it() {
         assert_eq!(step.failures.len(), 1);
     }
     assert_eq!(
-        super::ticket::ticket_state(&store, "t-doomed").unwrap(),
+        super::ticket::load_status(&store, "t-doomed")
+            .unwrap()
+            .unwrap()
+            .state,
         TicketState::Failed,
         "after {MAX_TICKET_ATTEMPTS} failed attempts the ticket must be DEAD-LETTERED"
     );
@@ -895,9 +901,10 @@ fn a_seat_never_drains_another_repos_ticket() {
 
     // The other repo's ticket is untouched — still queued, for ITS seat.
     assert!(load_receipt(&store, "t-other-repo").unwrap().is_none());
-    assert_eq!(
-        super::ticket::ticket_state(&store, "t-other-repo").unwrap(),
-        TicketState::Queued,
+    assert!(
+        super::ticket::load_status(&store, "t-other-repo")
+            .unwrap()
+            .is_none(),
         "the other repo's ticket must not even be attempted (an attempt would book a failure \
          against a ticket this seat had no business touching)"
     );
@@ -1002,6 +1009,101 @@ fn queue_order_preserves_offsets_stable_ties_and_invalid_timestamp_placement() {
         .map(|ticket| ticket.ticket_id)
         .collect();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn pending_queue_decodes_only_the_first_applicable_record_in_fifo_order() {
+    use super::ticket::{STATUS_NS, TICKET_NS};
+    use super::RECEIPT_NS;
+
+    let mut store = store();
+    let built = ticket("built", MAIN_SHA);
+    submit_ticket(&store, &built).unwrap();
+    run_next(
+        &mut store,
+        &seat(),
+        REPO,
+        &FakeRunner::new(BuildOutcome::Success),
+        &FakeLineage::with(&[(MAIN_SHA, MAIN_SHA)]),
+    )
+    .unwrap()
+    .receipt
+    .unwrap();
+    store.set_state(STATUS_NS, "built", "{}").unwrap();
+
+    let mut older = ticket("older", MAIN_SHA);
+    older.created_at = "2026-07-01T00:00:00Z".into();
+    let mut later = ticket("later", MAIN_SHA);
+    later.created_at = "2026-07-02T00:00:00Z".into();
+    // Historical rows can have a storage key different from their payload ID.
+    store
+        .set_state(
+            TICKET_NS,
+            "old-key",
+            &serde_json::to_string(&older).unwrap(),
+        )
+        .unwrap();
+    store.set_state(RECEIPT_NS, "old-key", "{}").unwrap();
+    submit_ticket(&store, &later).unwrap();
+    submit_ticket(&store, &ticket_in("/other/repo", "foreign", MAIN_SHA)).unwrap();
+    store.set_state(RECEIPT_NS, "foreign", "{}").unwrap();
+    store.set_state(STATUS_NS, "orphan", "{}").unwrap();
+    assert_eq!(
+        pending_tickets(&store, Some(REPO)).unwrap(),
+        vec![older, later]
+    );
+    assert_eq!(
+        pending_tickets(&store, None).unwrap_err(),
+        load_receipt(&store, "foreign").unwrap_err()
+    );
+
+    store.set_state(STATUS_NS, "older", "{}").unwrap();
+    store.set_state(RECEIPT_NS, "later", "{}").unwrap();
+    assert_eq!(
+        pending_tickets(&store, Some(REPO)).unwrap_err(),
+        super::ticket::load_status(&store, "older").unwrap_err()
+    );
+    store.delete_state(STATUS_NS, "older").unwrap();
+    assert_eq!(
+        pending_tickets(&store, Some(REPO)).unwrap_err(),
+        load_receipt(&store, "later").unwrap_err()
+    );
+    // All ticket payloads are validated before the first lifecycle lookup.
+    store.set_state(TICKET_NS, "bad-ticket", "{}").unwrap();
+    assert_eq!(
+        pending_tickets(&store, Some(REPO)).unwrap_err(),
+        super::ticket::list_tickets(&store).unwrap_err()
+    );
+}
+
+#[test]
+fn pending_queue_shares_a_callers_snapshot_and_checks_persisted_versions() {
+    use super::ticket::STATUS_NS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    let store = MemoryStore::open(path.to_str().unwrap()).unwrap();
+    let other = MemoryStore::open(path.to_str().unwrap()).unwrap();
+    let t = ticket("snapshot", MAIN_SHA);
+    submit_ticket(&store, &t).unwrap();
+    let snapshot = store.connection().unchecked_transaction().unwrap();
+    assert_eq!(
+        pending_tickets(&store, None).unwrap().as_slice(),
+        std::slice::from_ref(&t)
+    );
+    other
+        .connection()
+        .execute(
+            "INSERT INTO hard_state(namespace,key,value_json,version) VALUES (?1,?2,'{}',-1)",
+            rusqlite::params![STATUS_NS, t.ticket_id],
+        )
+        .unwrap();
+    assert_eq!(pending_tickets(&store, None).unwrap(), [t]);
+    snapshot.commit().unwrap();
+    assert_eq!(
+        pending_tickets(&store, None).unwrap_err(),
+        super::ticket::load_status(&store, "snapshot").unwrap_err()
+    );
 }
 
 #[test]
