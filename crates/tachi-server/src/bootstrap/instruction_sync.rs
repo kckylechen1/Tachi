@@ -20,7 +20,7 @@ const STAMP_PREFIX: &str = "<!-- tachi:instruction-sync v1 ";
 const STAMP_SUFFIX: &str = " -->";
 const MACHINE_LOCAL_START: &str = "<!-- tachi:machine-local:start -->";
 const MACHINE_LOCAL_END: &str = "<!-- tachi:machine-local:end -->";
-const MAX_INPUT_FILE_BYTES: u64 = 256 * 1024;
+pub(super) const MAX_INPUT_FILE_BYTES: u64 = 256 * 1024;
 const MAX_TARGET_BUDGET_BYTES: u64 = 65_536;
 
 pub(super) const SUPPORTED_SYNC_HOSTS: &[&str] = &[
