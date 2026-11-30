@@ -765,6 +765,38 @@ def workspace_header_binds_and_briefing_stays_small(ctx: Context) -> None:
         size <= COMPACT_BRIEF_BUDGET_BYTES,
         f"{size} bytes (budget {COMPACT_BRIEF_BUDGET_BYTES})",
     )
+    path = f"/wiki/briefings/{ctx.tag}/release"
+    needle = f"KnowledgeBrief{ctx.tag}"
+    source = ctx.repo / "README.md"
+    ok, saved, raw = ctx.session.call(
+        "tachi_memory", action="save", kind="wiki", storage_scope="project",
+        format="json", path=path, title=needle, text=f"{needle} describes the release checklist.",
+        references=[str(source)],
+    )
+    wiki_id = find_key(saved, "id")
+    ctx.require("project Wiki page is saved for a knowledge briefing", ok and bool(wiki_id), raw)
+    manifest = ctx.daemon.home / f"wiki-review-{ctx.tag}.json"
+    manifest.write_text(json.dumps({"version": 1, "sources": [{
+        "ref": str(source), "snapshot": str(source), "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+    }]}))
+    review = ("wiki", "review", "--project", ctx.bound_project, "--id", wiki_id,
+              "--source-manifest", str(manifest))
+    preview = ctx.daemon.cli(*review)
+    ctx.require("review preview binds the project Wiki page", preview.returncode == 0, preview.stderr)
+    binding = json.loads(preview.stdout)["apply"]
+    applied = ctx.daemon.cli(*review, "--apply", "--approver", "dogfood",
+                             "--expected-revision", str(binding["expected_revision"]),
+                             "--review-digest", binding["review_digest"])
+    ctx.require("the reviewed Wiki page is active", applied.returncode == 0, applied.stderr)
+    ok, brief, raw = ctx.session.call(
+        "tachi_memory", action="briefing", format="json", query=needle, path_prefix=path,
+        metadata={"knowledge_context": {"context_epoch": "briefing-dogfood"}}, enable_rerank=False,
+    )
+    units = brief.get("knowledge", {}).get("units", []) if isinstance(brief, dict) else []
+    ctx.require("compact briefing returns the requested Wiki unit",
+                ok and any(unit["version"]["id"] == wiki_id for unit in units), raw)
+    ctx.check("Wiki-only briefing has no empty reason",
+              not brief.get("memories") and not brief.get("wiki") and "empty_reason" not in brief, raw)
     ctx.done()
 
 

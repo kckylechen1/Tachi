@@ -282,6 +282,11 @@ impl Reader<'_> {
     }
 }
 
+pub(super) struct BriefingKnowledge {
+    pub(super) packet: Value,
+    pub(super) query_matched: bool,
+}
+
 /// Selection happens before delivery deduplication; retained entries are also
 /// checked by exact identity, independently of the current query/top-k.
 pub(super) async fn build(
@@ -292,7 +297,7 @@ pub(super) async fn build(
     wiki_params: &SearchMemoryParams,
     wiki_rows: &[Value],
     mut warnings: Vec<String>,
-) -> Result<Value, String> {
+) -> Result<BriefingKnowledge, String> {
     let current_scope = scope(server, params, project);
     let reset_reason = match &request.retained {
         None => Some("no_manifest"),
@@ -404,6 +409,7 @@ pub(super) async fn build(
         }
     }
 
+    let query_matched = !selected.is_empty();
     let mut confirmed = Vec::new();
     let mut withdrawn = Vec::new();
     let mut unverified = Vec::new();
@@ -479,7 +485,7 @@ pub(super) async fn build(
     if scope(server, params, project) != current_scope {
         return Err("project binding changed during knowledge briefing; retry".to_string());
     }
-    Ok(json!({
+    let packet = json!({
         "protocol": "wiki-guide-context-v1",
         "reset_reason": reset_reason,
         "units": units,
@@ -491,5 +497,9 @@ pub(super) async fn build(
         "warnings": warnings,
         "content_budget_bytes": CONTENT_BYTES,
         "manifest": Manifest { context_epoch: request.context_epoch.clone(), scope: current_scope, entries: delivered },
-    }))
+    });
+    Ok(BriefingKnowledge {
+        packet,
+        query_matched,
+    })
 }

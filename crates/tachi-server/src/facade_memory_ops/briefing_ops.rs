@@ -251,11 +251,12 @@ fn readiness_markdown(readiness: &Value) -> Option<String> {
 fn briefing_empty_reason(
     memories: &Value,
     wiki: &Value,
+    knowledge: Option<&super::knowledge_context::BriefingKnowledge>,
     project_bound: bool,
     named: bool,
 ) -> Option<&'static str> {
     let empty = |v: &Value| v.as_array().is_none_or(Vec::is_empty);
-    if !(empty(memories) && empty(wiki)) {
+    if !empty(memories) || !empty(wiki) || knowledge.is_some_and(|context| context.query_matched) {
         return None;
     }
     Some(if !project_bound && !named {
@@ -695,6 +696,7 @@ async fn handle_memory_briefing_inner(
     let empty_reason = briefing_empty_reason(
         &memories,
         &wiki,
+        knowledge.as_ref(),
         readiness["project_bound"].as_bool().unwrap_or(false),
         named_project.is_some(),
     );
@@ -714,7 +716,7 @@ async fn handle_memory_briefing_inner(
             insert_non_empty_compact_section(&mut response, "memories", memories);
             insert_non_empty_compact_section(&mut response, "wiki", wiki);
             if let Some(knowledge) = knowledge {
-                response.insert("knowledge".to_string(), knowledge);
+                response.insert("knowledge".to_string(), knowledge.packet);
             }
             insert_non_empty_compact_section(&mut response, "verification", json!(verification));
             insert_non_empty_compact_section(&mut response, "kanban", board);
@@ -773,7 +775,7 @@ async fn handle_memory_briefing_inner(
             },
         });
         if let Some(knowledge) = knowledge {
-            response["knowledge"] = knowledge;
+            response["knowledge"] = knowledge.packet;
         }
         return json_string(&response);
     }
@@ -814,7 +816,7 @@ async fn handle_memory_briefing_inner(
         // Markdown truncation may turn a body receipt into a summary receipt.
         markdown.push_str("\n\n## Wiki / Guide context\n\n```json\n");
         markdown.push_str(
-            &serde_json::to_string_pretty(&knowledge).map_err(|error| error.to_string())?,
+            &serde_json::to_string_pretty(&knowledge.packet).map_err(|error| error.to_string())?,
         );
         markdown.push_str("\n```\n");
     }
@@ -860,12 +862,11 @@ mod tests {
     fn empty_briefing_says_why() {
         let none = json!([]);
         let some = json!([{"id": "m1"}]);
-        assert!(briefing_empty_reason(&some, &none, false, false).is_none());
-        assert!(briefing_empty_reason(&none, &none, false, false)
+        assert!(briefing_empty_reason(&some, &none, None, false, false).is_none());
+        assert!(briefing_empty_reason(&none, &none, None, false, false)
             .is_some_and(|r| r.contains("no project binding")));
-        assert!(
-            briefing_empty_reason(&none, &none, true, true).is_some_and(|r| r.contains("matched"))
-        );
+        assert!(briefing_empty_reason(&none, &none, None, true, true)
+            .is_some_and(|r| r.contains("matched")));
     }
 
     #[tokio::test]
