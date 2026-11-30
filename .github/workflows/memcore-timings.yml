@@ -1,0 +1,49 @@
+name: Memcore workload timings
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/memcore/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'scripts/memcore_timing_report.py'
+      - '.github/workflows/memcore-timings.yml'
+  pull_request:
+    paths:
+      - 'scripts/memcore_timing_report.py'
+      - '.github/workflows/memcore-timings.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  timings:
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: ./.github/actions/setup-rust
+      - name: Find the previous main measurements
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh run list --workflow memcore-timings.yml --branch main --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [[ -n "$run_id" ]]; then
+            gh run download "$run_id" --name memcore-timings --dir "$RUNNER_TEMP/prior-timings"
+          fi
+      - name: Measure the three release workloads
+        run: |
+          python3 scripts/memcore_timing_report.py "$RUNNER_TEMP/timings" \
+            --previous "$RUNNER_TEMP/prior-timings/timings.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive timings and fixture receipts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: memcore-timings
+          path: ${{ runner.temp }}/timings/
+          if-no-files-found: error
