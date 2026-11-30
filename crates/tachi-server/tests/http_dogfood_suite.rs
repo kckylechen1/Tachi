@@ -77,6 +77,7 @@ fn packaged_private_daemon_search_and_maintenance_http_dogfood() {
 #[test]
 fn packaged_private_daemon_recovery_and_staff_http_dogfood() {
     let mut scenarios = vec![
+        "first_build_run_returns_one_json_document",
         "interrupted_legacy_copy_refuses_then_recovers",
         "clean_clone_manifest_init_defers_plan_c_alias",
     ];
