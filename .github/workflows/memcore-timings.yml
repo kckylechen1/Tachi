@@ -27,16 +27,23 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/setup-rust
       - name: Find the previous main measurements
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          run_id=$(gh run list --workflow memcore-timings.yml --branch main --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-          if [[ -n "$run_id" ]]; then
-            gh run download "$run_id" --name memcore-timings --dir "$RUNNER_TEMP/prior-timings"
-          fi
+          gh run list --workflow memcore-timings.yml --branch main --event push --status success \
+            --limit 100 --json databaseId,headSha --jq '.[] | [.headSha, .databaseId] | @tsv' > "$RUNNER_TEMP/timing-runs"
+          head=$(git rev-parse HEAD)
+          while read -r sha run_id; do
+            if [[ "$sha" != "$head" ]] && git merge-base --is-ancestor "$sha" HEAD; then
+              gh run download "$run_id" --name memcore-timings --dir "$RUNNER_TEMP/prior-timings"
+              break
+            fi
+          done < "$RUNNER_TEMP/timing-runs"
       - name: Measure the three release workloads
         run: |
           python3 scripts/memcore_timing_report.py "$RUNNER_TEMP/timings" \

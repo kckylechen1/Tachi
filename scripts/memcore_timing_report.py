@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import statistics
 import subprocess
 from pathlib import Path
@@ -65,8 +66,12 @@ def main():
     previous = {}
     if args.previous and args.previous.exists():
         candidate = json.loads(args.previous.read_text())
-        if all(candidate.get(k) == report[k] for k in ("schema", "host", "rustc")):
-            previous = candidate
+        prior_sha = candidate.get("commit", "")
+        comparable = all(candidate.get(k) == report[k] for k in ("schema", "host", "rustc"))
+        if comparable and re.fullmatch(r"[0-9a-f]{40}", prior_sha) and prior_sha != sha:
+            ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", prior_sha, sha])
+            if ancestry.returncode == 0:
+                previous = candidate
     baseline = previous.get("metrics_ms", {})
     print(f"Release-mode memcore workloads on {' / '.join(host)} at `{sha[:12]}`.")
     if previous:
