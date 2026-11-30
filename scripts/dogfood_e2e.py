@@ -2936,6 +2936,30 @@ def exact_ties_within_top_k_reach_the_reranker(ctx: Context) -> None:
         ctx.done()
 
 
+@scenario("build", shared_daemon=False)
+def first_build_run_returns_one_json_document(ctx: Context) -> None:
+    with tempfile.TemporaryDirectory(prefix="build-json-", dir=ctx.daemon.home) as directory:
+        root = Path(directory)
+        cli = Daemon(ctx.daemon.tachi, root, 0)
+        repo = str(make_fixture_repo(root))
+        cli.env["TACHI_BUILD_SEAT_ROOT"] = str(root / "seat")
+        ticket = "first-build-json"
+        submitted = cli.cli("build", "submit", "--repo", repo, "--ticket-id", ticket, "--", "true")
+        ctx.require("a no-op build ticket is queued", submitted.returncode == 0, submitted.stderr)
+        run = cli.cli("build", "run", "--repo", repo, "--json")
+        ctx.require("the first drain succeeds", run.returncode == 0, run.stderr)
+        try:
+            report = json.loads(run.stdout)
+        except json.JSONDecodeError:
+            report = {}
+        receipts = report.get("receipts") if isinstance(report, dict) else None
+        ctx.check("fresh checkout emits one JSON document with its build receipt",
+                  isinstance(receipts, list) and len(receipts) == 1
+                  and receipts[0].get("ticket_id") == ticket and receipts[0].get("exit_code") == 0,
+                  run.stdout)
+        ctx.done()
+
+
 @scenario("alias", "plan-c", "maintenance", shared_daemon=False)
 def clean_clone_manifest_init_defers_plan_c_alias(ctx: Context) -> None:
     """#2341: `manifest init` in a clean clone (no `.tachi/` DB yet) must not

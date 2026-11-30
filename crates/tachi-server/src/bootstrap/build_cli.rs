@@ -117,7 +117,7 @@ fn run_build_command_sync(action: BuildAction) -> Result<(), String> {
             let repo_id = repo_identity(&repo)?;
             let repo_path = PathBuf::from(&repo_id);
             let seat = resolve_seat(&repo_id)?;
-            ensure_seat_checkout(&repo_path, &seat)?;
+            ensure_seat_checkout(&repo_path, &seat, json)?;
             let mut store = open_global_store()?;
             let runner = ProcessBuildRunner;
             let lineage = GitLineage;
@@ -435,14 +435,19 @@ fn resolve_seat(repo_identity: &str) -> Result<ExecutorSeat, String> {
 /// the repo). Never touches it once it exists — `prepare_checkout` refuses to
 /// check out over a dirty seat, so an operator poking around in there gets a
 /// loud failure rather than having their work clobbered.
-fn ensure_seat_checkout(repo_root: &Path, seat: &ExecutorSeat) -> Result<(), String> {
+fn ensure_seat_checkout(repo_root: &Path, seat: &ExecutorSeat, json: bool) -> Result<(), String> {
     if seat.checkout.exists() {
         return Ok(());
     }
     if let Some(parent) = seat.checkout.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    let status = std::process::Command::new("git")
+    let mut git = std::process::Command::new("git");
+    if json {
+        // worktree add writes its initial HEAD summary to stdout.
+        git.stdout(std::io::stderr());
+    }
+    let status = git
         .arg("-C")
         .arg(repo_root)
         .arg("worktree")
