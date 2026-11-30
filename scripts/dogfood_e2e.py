@@ -2735,6 +2735,27 @@ def maintenance_candidates_preserve_active_pinned_and_references(ctx: Context) -
     ctx.done()
 
 
+@scenario("mcp-profiles")
+def facade_discovery_matches_the_calling_profile(ctx: Context) -> None:
+    catalog = {tool["name"]: tool["inputSchema"] for tool in ctx.session.list_tools()}
+    task_fields = catalog["tachi_task"]["properties"]
+    ctx.check("ordinary Task discovery exposes project and hides its transport marker",
+              "project" in task_fields and "__tachi_project_explicit" not in task_fields,
+              sorted(task_fields))
+    for profile, denied in (("observe", "save"), ("delegate", "consolidate")):
+        session = McpSession(ctx.daemon.url, {**ctx.workspace_headers, "X-Tachi-Profile": profile})
+        memory = next(tool for tool in session.list_tools() if tool["name"] == "tachi_memory")
+        actions = memory["inputSchema"]["properties"]["action"]["enum"]
+        ctx.check(f"{profile} Memory discovery offers briefing and omits {denied}",
+                  "briefing" in actions and denied not in actions, actions)
+        ok, _, raw = session.call("tachi_memory", action="briefing", format="json")
+        ctx.check(f"{profile} can call the advertised briefing action", ok, raw)
+        ok, _, raw = session.call("tachi_memory", action=denied)
+        ctx.check(f"{profile} still rejects an explicit {denied} call",
+                  not ok and "not allowed" in raw, raw)
+    ctx.done()
+
+
 @scenario("retired-surface")
 def retired_tools_are_not_listed_or_callable(ctx: Context) -> None:
     def check_session(label: str, session: McpSession) -> None:

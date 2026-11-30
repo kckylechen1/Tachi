@@ -959,17 +959,12 @@ fn tachi_task_schema_excludes_relocated_closure_fields() {
     }
 }
 
-/// #1319-C2 discriminator (positive): fields still READ by surviving public
-/// Task actions must remain visible in the public `tachi_task` schema —
-/// hiding them would make their live readers unactionable no-ops.
+/// Caller-supplied inputs for surviving Task actions must remain visible in
+/// the public schema. The session boundary supplies the project marker.
 /// - `agent` is read by the Complete arm (task_router.rs, with
 ///   dispatch-defaults fallback);
 /// - `cwd` is shared by brief and lifecycle/closure readers for relative doc
 ///   path resolution (feature_briefing/docs.rs and task_lifecycle);
-/// - `project_explicit` is read by the Complete arm for the #1041 B7 wire
-///   explicitness signal (task_router.rs complete arm); its schema property
-///   name is the serde rename `__tachi_project_explicit`, which IS the wire
-///   name clients send;
 /// - `timeout_secs` is read by the Status arm for the acpx control command
 ///   timeout (task_facade.rs handle_tachi_task_status).
 #[test]
@@ -977,9 +972,9 @@ fn tachi_task_schema_keeps_fields_read_by_surviving_actions() {
     let schema = rmcp::schemars::schema_for!(TachiTaskParams);
     let value = serde_json::to_value(schema).expect("schema serializes");
     let properties = value["properties"].as_object().expect("task properties");
+    assert!(!properties.contains_key("__tachi_project_explicit"));
     for (field, reader_hint) in [
         ("agent", "action=complete"),
-        ("__tachi_project_explicit", "action=complete"),
         ("timeout_secs", "action=status"),
     ] {
         let property = properties.get(field).unwrap_or_else(|| {
