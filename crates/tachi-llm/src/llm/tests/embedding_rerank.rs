@@ -7,14 +7,14 @@ fn embedding_values(seed: f64) -> Vec<f64> {
 }
 
 #[test]
-fn voyage_batch_embeddings_accept_matching_response_indexes() {
+fn voyage_batch_embeddings_accept_matching_and_omitted_indexes() {
     let data = vec![
         json!({"index": 0, "embedding": embedding_values(0.0)}),
-        json!({"index": 1, "embedding": embedding_values(1000.0)}),
+        json!({"embedding": embedding_values(1000.0)}),
     ];
 
-    let embeddings =
-        parse_voyage_batch_embeddings(&data, 2, 1024).expect("matching indexes should parse");
+    let embeddings = parse_voyage_batch_embeddings(&json!({ "data": data }).to_string(), 2, 1024)
+        .expect("matching indexes should parse");
 
     assert_eq!(embeddings.len(), 2);
     assert_eq!(embeddings[0][0], 0.0);
@@ -28,10 +28,26 @@ fn voyage_batch_embeddings_reject_mismatched_response_index() {
         json!({"index": 0, "embedding": embedding_values(0.0)}),
     ];
 
-    let err = parse_voyage_batch_embeddings(&data, 2, 1024)
+    let err = parse_voyage_batch_embeddings(&json!({ "data": data }).to_string(), 2, 1024)
         .expect_err("out-of-order response indexes should fail");
 
     assert!(err.contains("index mismatch"));
+}
+
+#[test]
+fn voyage_batch_rejects_malformed_coordinates_and_wire_shapes() {
+    for response in [
+        json!({"data": [{"embedding": [0.5, "private-provider-value", -0.5]}]}),
+        json!({"data": [{"embedding": [0.5, 1e100]}]}),
+        json!({"data": [{"index": null, "embedding": [0.5, -0.5]}]}),
+        json!({"data": [[0, [0.5, -0.5]]]}),
+        json!([[{"embedding": [0.5, -0.5]}]]),
+    ] {
+        let body = response.to_string();
+        let error = parse_voyage_batch_embeddings(&body, 1, 2)
+            .expect_err("malformed embeddings must not be delivered as usable vectors");
+        assert!(!error.contains("private-provider-value"));
+    }
 }
 
 #[test]

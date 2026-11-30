@@ -2398,6 +2398,7 @@ def voyage_model_selection_reaches_memory_search_and_rerank(ctx: Context) -> Non
         }, "voyage-4", "rerank-3"),
     )
     query = "garden rainfall planning"
+    malformed_query = "garden rainfall planning for orchards"
     for case, overrides, embedding_model, rerank_model in cases:
         requests: list[tuple[str, dict]] = []
         requests_lock = threading.Lock()
@@ -2425,6 +2426,8 @@ def voyage_model_selection_reaches_memory_search_and_rerank(ctx: Context) -> Non
                             raise ValueError("input must be an array of strings")
                         response = {"data": [{"index": index, "embedding": [1.0] + [0.0] * 1023}
                                              for index in range(len(inputs))]}
+                        if inputs == [malformed_query]:
+                            response["data"][0]["embedding"].append("invalid coordinate")
                     elif self.path == "/v1/rerank":
                         documents = body["documents"]
                         if not isinstance(documents, list) or not documents or not all(
@@ -2519,6 +2522,22 @@ def voyage_model_selection_reaches_memory_search_and_rerank(ctx: Context) -> Non
                               ok and any(row["id"] in saved_ids and row["score"]["vector"] > 0
                                          and row["score"]["fts"] > 0 for row in hits),
                               [row.get("score") for row in hits])
+                    for limit in (2, 3):
+                        ok, degraded, raw = session.call(
+                            "tachi_memory", action="search", content_scope="memory",
+                            query=malformed_query, path_prefix="/notes/scratch/voyage-models/",
+                            top_k=limit, format="full", enable_rerank=False,
+                        )
+                        degraded_hits = [row for section in (degraded or {}).get("sections", [])
+                                         for row in section["rows"] if row["id"] in saved_ids]
+                        ctx.check(f"malformed embedding falls back to lexical recall (top_k={limit})",
+                                  ok and bool(degraded_hits) and all(
+                                      row.get("recall_quality", {}).get("degraded", "").startswith("lexical_only:")
+                                      for row in degraded_hits), [row.get("recall_quality") for row in degraded_hits] or raw[:500])
+                    with requests_lock:
+                        malformed_posts = sum(path == "/v1/embeddings" and body.get("input") == [malformed_query]
+                                              for path, body in requests)
+                    ctx.check("failed query embedding is fetched again", malformed_posts == 2, malformed_posts)
             except Exception as failure:
                 error = f"{type(failure).__name__}: {failure}"
             finally:
