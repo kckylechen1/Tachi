@@ -169,20 +169,33 @@ in this section runs against a copy; the real store is only touched in §4.
 the migrating process mid-transaction against a rehearsal copy (not a real
 store) and confirm the same three properties the accidental SIGTERM
 demonstrated: the gate/log line fires, `PRAGMA user_version` does not
-advance, and row counts do not drift. `run_data_migrations` and
-`check_db_open_context_gate` are transactional (`BEGIN IMMEDIATE`, commit
-only after every migration and the version stamp succeed —
-`crates/memcore/src/db/migrations.rs:438-448`), so a mid-transaction kill
-should leave the copy exactly at its pre-migration stamp; this test is what
-confirms that design intent under a real kill signal instead of only under
-test-harness assumptions.
+advance, and row counts do not drift. The normal Product open path applies the
+migration bodies and version stamp in one transaction. The CLI emits its
+authorization line inside that transaction.
 
-GAP: no documented mechanism exists yet for deterministically hitting the
-migration window with a kill signal (the v28 note explicitly says "the
-window is not deterministically hittable" — #1560). Whoever runs this gate
-next needs to either find or build a way to pause/slow the migration long
-enough to land the kill inside the transaction, rather than relying on
-another accidental SIGTERM.
+On the owner Mac, build the candidate with the default dev profile to retain
+LLDB symbols. Run this from the candidate checkout with Python 3 and Xcode
+Command Line Tools. Set `TACHI_TARGET` to the assigned Cargo target directory
+and `BACKUP_DB` to a standalone, offline Product backup that needs a forward
+migration.
+
+```bash
+cargo build --locked -p tachi-server --bin tachi --target-dir "$TACHI_TARGET"
+python3 scripts/rehearse_migration_interrupt.py \
+  --tachi "$TACHI_TARGET/debug/tachi" --backup "$BACKUP_DB"
+```
+
+The script gives the CLI one disposable database in a fresh Tachi home. LLDB
+stops the normal CLI at `SchemaInitFunnel::check_before_commit`, after the
+migration bodies and version stamp, and kills that child. The rehearsal checks
+the authorization line, breakpoint, caller and killed PID, then compares the
+reopened version, schema, physical table row counts and migration markers
+with their pre-migration values. After retry, each crossed version must have
+added a previously absent migration marker. A second apply must be a no-op. A second copy undergoes uninterrupted migration for
+comparison, including the `doctor` classification. Record the JSON receipt,
+the source backup identity and the Mac version with the release evidence.
+An unresolved breakpoint or a source copy already at the target version
+leaves this gate unverified.
 
 ## 4. Live-swap sequence
 
