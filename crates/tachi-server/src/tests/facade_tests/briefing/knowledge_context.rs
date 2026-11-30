@@ -112,6 +112,12 @@ async fn packet(server: &crate::MemoryServer, args: Value) -> Value {
         rows(&knowledge, key);
     }
     rows(&knowledge["manifest"], "entries");
+    if !rows(&knowledge, "units").is_empty() || !rows(&knowledge, "unchanged").is_empty() {
+        assert!(
+            response["empty_reason"].is_null(),
+            "selected knowledge should not mark the briefing empty: {response}"
+        );
+    }
     knowledge
 }
 
@@ -359,14 +365,19 @@ async fn knowledge_retains_a_revalidated_unit_absent_from_current_query_results(
     only_unit(&first);
     let mut unrelated = retaining(context("held-context"), &first);
     unrelated["query"] = json!("ZqxvUnrelatedNoKnowledgeMatch");
-    let next = packet(&server, unrelated).await;
+    let response: Value = serde_json::from_str(&call(&server, unrelated).await.unwrap()).unwrap();
+    assert!(
+        response["empty_reason"].is_string(),
+        "an off-query retained entry cannot make the query a hit: {response}"
+    );
+    let next = &response["knowledge"];
     assert!(
         next["reset_reason"].is_null(),
         "query text is not retention scope"
     );
-    assert!(rows(&next, "units").is_empty());
-    assert!(rows(&next, "withdrawn").is_empty());
-    assert!(rows(&next, "unchanged").is_empty());
+    assert!(rows(next, "units").is_empty());
+    assert!(rows(next, "withdrawn").is_empty());
+    assert!(rows(next, "unchanged").is_empty());
     assert_eq!(next["manifest"], first["manifest"]);
 }
 
@@ -531,6 +542,7 @@ async fn knowledge_markdown_embeds_the_same_complete_content_and_manifest_json()
     let markdown = call(&server, markdown_args)
         .await
         .expect("Markdown briefing");
+    assert!(!markdown.contains("_Empty briefing:"), "{markdown}");
     let embedded = markdown
         .split("```json")
         .skip(1)
