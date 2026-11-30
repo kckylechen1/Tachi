@@ -279,7 +279,7 @@ class Daemon:
 
     def cli(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [str(self.tachi), *args], env=self.env, cwd=cwd, capture_output=True, text=True
+            [str(self.tachi), *args], env=self.env, cwd=cwd or self.home, capture_output=True, text=True
         )
 
     def start(self) -> None:
@@ -1232,10 +1232,12 @@ def lost_staff_start_response_recovers_original_run(ctx: Context) -> None:
 @scenario("alias", "binding")
 def repository_short_name_addresses_the_library(ctx: Context) -> None:
     bound = ctx.bound_project  # registers the repo-local library first
-    apply = ctx.daemon.cli("migrate", "--git-identity", "--apply", cwd=ctx.repo)
-    recorded = REPO_SHORT_NAME in apply.stdout and apply.returncode == 0
-    ctx.check("migrate --git-identity --apply records the repo alias", recorded,
-              (apply.stdout or apply.stderr).strip().splitlines()[-1:] or "")
+    apply = ctx.daemon.cli("migrate", "--git-identity", "--apply", "--json", cwd=ctx.repo)
+    aliases = json.loads(apply.stdout)["aliases"] if apply.returncode == 0 else []
+    fixture_db = (ctx.repo / ".tachi/tachi-memory.db").resolve()
+    recorded = any(row["alias"] == REPO_SHORT_NAME and Path(row["db"]).resolve() == fixture_db
+                   and row["status"] in ("recorded", "already_recorded") for row in aliases)
+    ctx.check("migrate --git-identity --apply records the repo alias", recorded, aliases or apply.stderr)
     if not recorded:
         ctx.check("X-Tachi-Project: <short name> binds the same library", False,
                   "not evaluated: the repo alias was not recorded")
