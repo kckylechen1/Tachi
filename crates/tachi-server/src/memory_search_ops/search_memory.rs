@@ -5,6 +5,7 @@ mod exact;
 mod filters;
 mod handlers;
 mod rows;
+#[cfg(test)]
 mod similar;
 mod store;
 #[cfg(test)]
@@ -25,4 +26,5 @@ pub(crate) use rows::{
     annotate_wiki_exact_token_matches, memory_query_skip_reason, search_memory_rows,
     search_memory_rows_with_recall_config, search_wiki_store_candidates, WikiStoreSearchCandidate,
 };
+#[cfg(test)]
 pub(crate) use similar::handle_find_similar_memory;

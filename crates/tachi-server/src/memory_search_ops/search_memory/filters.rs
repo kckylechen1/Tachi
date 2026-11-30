@@ -1,6 +1,6 @@
 use crate::memory_search_ops::routing_config::RoutingConfig;
 use crate::memory_search_ops::search_helpers::infer_search_project;
-use crate::tool_params::{FindSimilarMemoryParams, SearchMemoryParams};
+use crate::tool_params::SearchMemoryParams;
 
 fn is_training_path(path: &str) -> bool {
     path == "/sft" || path.starts_with("/sft/")
@@ -52,7 +52,10 @@ pub(super) fn training_recall_opted_in(params: &SearchMemoryParams) -> bool {
             .is_some_and(|prefix| is_training_path(prefix.trim_end_matches('/')))
 }
 
-pub(super) fn find_similar_training_opted_in(params: &FindSimilarMemoryParams) -> bool {
+#[cfg(test)]
+pub(super) fn find_similar_training_opted_in(
+    params: &crate::tool_params::FindSimilarMemoryParams,
+) -> bool {
     params.include_training
         || params
             .path_prefix

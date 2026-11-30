@@ -256,10 +256,6 @@ def cargo_package(path: str) -> tuple[str, str]:
     return name, version
 
 
-def cargo_version(path: str) -> str:
-    return cargo_package(path)[1]
-
-
 def cargo_lock_versions(names: set[str]) -> dict[str, str]:
     versions: dict[str, str] = {}
     for block in read("Cargo.lock").split("[[package]]")[1:]:

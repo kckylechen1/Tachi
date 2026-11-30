@@ -90,11 +90,8 @@ impl MemoryServer {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl MemoryServer {
-    /// Preserve the direct in-process text facade used by non-MCP callers.
-    /// The registered MCP tool is `tachi_memory_with_resource_links`, which
-    /// retains this text as its first content block and adds ResourceLinks.
     pub(crate) async fn tachi_memory(
         &self,
         Parameters(params): Parameters<TachiMemoryParams>,

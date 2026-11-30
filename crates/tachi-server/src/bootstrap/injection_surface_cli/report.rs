@@ -26,8 +26,8 @@ struct FleetRegistryFile {
 #[derive(Debug, Deserialize)]
 struct HarnessEntry {
     harness_id: String,
-    #[serde(default)]
-    audience: Option<String>,
+    #[serde(default, rename = "audience")]
+    _audience: Option<String>,
     #[serde(default)]
     expected_tachi_profile: Option<String>,
     #[serde(default)]
@@ -106,8 +106,6 @@ struct InjectedContract {
 
 struct LoadedHarness {
     harness_id: String,
-    #[allow(dead_code)]
-    audience: Option<String>,
     expected_tachi_profile: Option<String>,
     retired_path_prefixes: Vec<String>,
     planes: BTreeMap<String, PlaneSpec>,
@@ -272,7 +270,6 @@ fn parse_registry(text: &str) -> Result<Vec<LoadedHarness>, String> {
             }
             LoadedHarness {
                 harness_id: entry.harness_id,
-                audience: entry.audience,
                 expected_tachi_profile: entry.expected_tachi_profile,
                 retired_path_prefixes: retired,
                 planes: entry.planes,

@@ -35,6 +35,7 @@ pub(crate) use rerank::{
 };
 pub(crate) use save_memory::handle_remember;
 pub(crate) use save_memory::handle_save_memory;
+#[cfg(test)]
 pub(crate) use save_memory::handle_save_memory_from_caller;
 pub(crate) use save_memory::handle_save_memory_with_references;
 pub(crate) use save_memory::save_eval_memory;
@@ -55,6 +56,7 @@ pub(crate) fn scrub_generated_memory_text(text: &str) -> String {
     let text = text_scrub::scrub_think_tags(text);
     text_scrub::scrub_secrets(&text).0
 }
+#[cfg(test)]
 pub(crate) use search_memory::handle_find_similar_memory;
 pub(crate) use search_memory::handle_search_memory;
 pub(crate) use search_memory::handle_search_memory_with_access;
