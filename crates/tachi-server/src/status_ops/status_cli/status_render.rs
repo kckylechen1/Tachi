@@ -101,9 +101,12 @@ async fn render_one(
         )
     };
 
+    // Disk usage is an operator CLI diagnostic. Health scores and warnings do not consume it.
+    let disk = crate::status_ops::disk::collect_disk_status(global_db_path);
     if json_out {
         let mut v = serde_json::to_value(&snapshot)?;
         if let Some(obj) = v.as_object_mut() {
+            obj.insert("disk".to_string(), serde_json::to_value(&disk)?);
             obj.insert(
                 "host_profile".to_string(),
                 crate::host_profile::runtime_json(),
@@ -611,9 +614,9 @@ async fn render_one(
     println!();
 
     println!("Disk (#484)");
-    render_disk_volume(&snapshot.disk.worktrees_root);
-    render_disk_volume(&snapshot.disk.shared_target_dir);
-    render_top_consumers(&snapshot.disk.top_consumers);
+    render_disk_volume(&disk.worktrees_root);
+    render_disk_volume(&disk.shared_target_dir);
+    render_top_consumers(&disk.top_consumers);
     println!();
 
     if !snapshot.project_warnings.is_empty() {

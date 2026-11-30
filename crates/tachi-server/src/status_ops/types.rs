@@ -68,7 +68,6 @@ pub(crate) struct StatusSnapshot {
     pub(crate) plan_c_alias_integrity: Vec<crate::path_utils::PlanCAliasIntegrity>,
     pub(crate) health_deductions: Vec<status_health::HealthDeduction>,
     pub(crate) health_score: u8,
-    pub(crate) disk: disk::DiskStatus,
 }
 
 #[derive(Debug, serde::Serialize)]
