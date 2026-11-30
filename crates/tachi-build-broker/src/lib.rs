@@ -137,12 +137,16 @@ pub(crate) fn load_receipt(
     let row = source
         .state(RECEIPT_NS, ticket_id)
         .map_err(|e| format!("load receipt {ticket_id}: {e}"))?;
-    match row {
-        None => Ok(None),
-        Some((json, _version)) => serde_json::from_str(&json)
-            .map(Some)
-            .map_err(|e| format!("decode receipt {ticket_id}: {e}")),
-    }
+    row.map(|(json, _)| decode_ticket_record("receipt", ticket_id, &json))
+        .transpose()
+}
+
+fn decode_ticket_record<T: serde::de::DeserializeOwned>(
+    kind: &str,
+    ticket_id: &str,
+    json: &str,
+) -> Result<T, String> {
+    serde_json::from_str(json).map_err(|e| format!("decode {kind} {ticket_id}: {e}"))
 }
 
 fn write_receipt(store: &MemoryStore, receipt: &BuildReceipt) -> Result<(), String> {
@@ -165,20 +169,91 @@ pub fn pending_tickets(
     store: &MemoryStore,
     repo: Option<&str>,
 ) -> Result<Vec<BuildTicket>, String> {
+    let conn = store.connection();
+    // Keep the ticket list and every detail batch on the same snapshot. Direct
+    // callers inside a transaction already have one.
+    let _snapshot = conn
+        .is_autocommit()
+        .then(|| rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred))
+        .transpose()
+        .map_err(|e| format!("list tickets: {}", memcore::error::MemoryError::from(e)))?;
+    let mut tickets = ticket::list_tickets(store)?;
+    tickets.retain(|t| repo::same_repo(&t.source.repo_root, repo));
+    if tickets.is_empty() {
+        return Ok(tickets);
+    }
+
+    // Use the decoded ID, as in a single-ticket lookup. A receipt shadows
+    // status, including malformed old status records that were never read.
+    let list_error = |e| format!("list pending ticket details: {e}");
+    let mut query = conn
+        .prepare(
+            "SELECT coalesce(r.value_json, s.value_json) AS value_json,
+                    coalesce(r.version, s.version) AS version,
+                    CASE WHEN r.key IS NOT NULL THEN 1 WHEN s.key IS NOT NULL THEN 0 END
+             FROM json_each(?1) AS ids
+             LEFT JOIN hard_state AS r ON r.namespace = ?2 AND r.key = ids.value
+             LEFT JOIN hard_state AS s ON r.key IS NULL AND s.namespace = ?3 AND s.key = ids.value
+             ORDER BY ids.key",
+        )
+        .map_err(list_error)?;
+
+    const BATCH_SIZE: usize = 256;
+    let mut tickets = tickets.into_iter();
     let mut pending = Vec::new();
-    for t in ticket::list_tickets(store)? {
-        if !repo::same_repo(&t.source.repo_root, repo) {
-            continue;
+    while !tickets.as_slice().is_empty() {
+        let ids: Vec<_> = tickets
+            .as_slice()
+            .iter()
+            .take(BATCH_SIZE)
+            .map(|t| t.ticket_id.as_str())
+            .collect();
+        let count = ids.len();
+        let keys =
+            serde_json::to_string(&ids).map_err(|e| format!("encode pending ticket IDs: {e}"))?;
+        let mut rows = query
+            .query(rusqlite::params![keys, RECEIPT_NS, ticket::STATUS_NS])
+            .map_err(list_error)?;
+        for t in tickets.by_ref().take(count) {
+            let row = rows
+                .next()
+                .map_err(list_error)?
+                .ok_or("missing pending ticket detail row")?;
+            if pending_detail_is_runnable(row, &t.ticket_id)? {
+                pending.push(t);
+            }
         }
-        if load_receipt(store, &t.ticket_id)?.is_some() {
-            continue;
-        }
-        if ticket::ticket_state(store, &t.ticket_id)?.is_terminal() {
-            continue;
-        }
-        pending.push(t);
     }
     Ok(pending)
+}
+
+fn pending_detail_is_runnable(row: &rusqlite::Row<'_>, ticket_id: &str) -> Result<bool, String> {
+    let Some(is_receipt) = row
+        .get::<_, Option<bool>>(2)
+        .map_err(|e| format!("read pending ticket detail {ticket_id}: {e}"))?
+    else {
+        return Ok(true);
+    };
+    let kind = if is_receipt {
+        "receipt"
+    } else {
+        "ticket status"
+    };
+    let load_error = |e| {
+        format!(
+            "load {kind} {ticket_id}: {}",
+            memcore::error::MemoryError::from(e)
+        )
+    };
+    let json: String = row.get(0).map_err(load_error)?;
+    let _: u32 = row.get(1).map_err(load_error)?;
+    if is_receipt {
+        decode_ticket_record::<BuildReceipt>(kind, ticket_id, &json)?;
+        Ok(false)
+    } else {
+        let status: TicketStatus = decode_ticket_record(kind, ticket_id, &json)?;
+        Ok(!status.state.is_terminal())
+    }
 }
 
 /// What one drain step did.

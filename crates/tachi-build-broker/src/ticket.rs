@@ -355,22 +355,8 @@ pub(crate) fn load_status(
     let row = source
         .state(STATUS_NS, ticket_id)
         .map_err(|e| format!("load ticket status {ticket_id}: {e}"))?;
-    match row {
-        None => Ok(None),
-        Some((json, _version)) => serde_json::from_str(&json)
-            .map(Some)
-            .map_err(|e| format!("decode ticket status {ticket_id}: {e}")),
-    }
-}
-
-/// The effective state of a ticket (a missing status row = `Queued`).
-pub(crate) fn ticket_state(
-    source: &impl StateReader,
-    ticket_id: &str,
-) -> Result<TicketState, String> {
-    Ok(load_status(source, ticket_id)?
-        .map(|s| s.state)
-        .unwrap_or(TicketState::Queued))
+    row.map(|(json, _)| super::decode_ticket_record("ticket status", ticket_id, &json))
+        .transpose()
 }
 
 fn write_status(tx: &StateTransaction<'_>, status: &TicketStatus) -> Result<(), String> {
