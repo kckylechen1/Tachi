@@ -7,7 +7,7 @@ use super::instruction_drift_sentinel::{build_instruction_drift_report, Instruct
 use super::instruction_manifest::{scan_instruction_manifest, InstructionManifestStatus};
 use super::instruction_sync::{
     inspect_sync_stamp, print_sync_report, read_regular_file_bytes_nofollow, run_plan, run_sync,
-    SyncOptions, SyncStampState,
+    SyncOptions, SyncStampState, MAX_INPUT_FILE_BYTES,
 };
 use super::setup_wizard::agent_rules::has_legacy_tachi_block;
 use crate::shared_defs::is_managed_agent_rules;
@@ -33,6 +33,7 @@ struct HarnessTargetStatus {
     host: String,
     kind: String,
     path: String,
+    // True only when metadata confirmed the target exists.
     exists: bool,
     status: String,
     managed: bool,
@@ -57,6 +58,7 @@ struct HarnessSummary {
     managed: usize,
     legacy_tachi: usize,
     unmanaged: usize,
+    unreadable: usize,
     duplicate_groups: usize,
     issue_count: usize,
 }
@@ -184,6 +186,7 @@ fn build_harness_report_with_manifest(
             "managed" => summary.managed += 1,
             "legacy_tachi" => summary.legacy_tachi += 1,
             "unmanaged" => summary.unmanaged += 1,
+            "unreadable" => summary.unreadable += 1,
             _ => {}
         }
         summary.issue_count += target.issues.len();
@@ -319,62 +322,82 @@ fn antigravity_specs(home: &Path) -> Vec<HarnessTargetSpec> {
 }
 
 fn inspect_harness_target(spec: &HarnessTargetSpec) -> HarnessTargetStatus {
-    let path = spec.path.display().to_string();
-    let Ok(metadata) = std::fs::symlink_metadata(&spec.path) else {
-        return HarnessTargetStatus {
+    let without_content =
+        |exists, bytes, status: &str, issue: &str, action: &str| HarnessTargetStatus {
             host: spec.host.to_string(),
             kind: spec.kind.to_string(),
-            path,
-            exists: false,
-            status: "missing".to_string(),
+            path: spec.path.display().to_string(),
+            exists,
+            status: status.to_string(),
             managed: false,
             mentions_tachi: false,
             hash: None,
-            bytes: None,
+            bytes,
             lines: None,
-            issues: vec!["missing_target".to_string()],
-            recommended_action: "create_managed_projection".to_string(),
+            issues: vec![issue.to_string()],
+            recommended_action: action.to_string(),
         };
+    let metadata = match std::fs::symlink_metadata(&spec.path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return without_content(
+                false,
+                None,
+                "missing",
+                "missing_target",
+                "create_managed_projection",
+            );
+        }
+        Err(_) => {
+            return without_content(
+                false,
+                None,
+                "unreadable",
+                "target_metadata_failed",
+                "inspect_target",
+            )
+        }
     };
 
     if metadata.file_type().is_symlink() {
-        return HarnessTargetStatus {
-            host: spec.host.to_string(),
-            kind: spec.kind.to_string(),
-            path,
-            exists: true,
-            status: "unmanaged".to_string(),
-            managed: false,
-            mentions_tachi: false,
-            hash: None,
-            bytes: None,
-            lines: None,
-            issues: vec!["symlink_target".to_string()],
-            recommended_action: "adopt_or_replace_symlink_target".to_string(),
-        };
+        return without_content(
+            true,
+            None,
+            "unmanaged",
+            "symlink_target",
+            "adopt_or_replace_symlink_target",
+        );
+    }
+    if !metadata.is_file() {
+        return without_content(
+            true,
+            None,
+            "unmanaged",
+            "non_regular_target",
+            "inspect_non_regular_target",
+        );
     }
 
-    if !metadata.file_type().is_file() {
-        return HarnessTargetStatus {
-            host: spec.host.to_string(),
-            kind: spec.kind.to_string(),
-            path,
-            exists: true,
-            status: "unmanaged".to_string(),
-            managed: false,
-            mentions_tachi: false,
-            hash: None,
-            bytes: None,
-            lines: None,
-            issues: vec!["non_regular_target".to_string()],
-            recommended_action: "inspect_non_regular_target".to_string(),
-        };
+    let unreadable = |issue| {
+        without_content(
+            true,
+            Some(metadata.len()),
+            "unreadable",
+            issue,
+            "inspect_target",
+        )
+    };
+    if metadata.len() > MAX_INPUT_FILE_BYTES {
+        return unreadable("target_too_large");
     }
-
-    let content = read_regular_file_bytes_nofollow(&spec.path)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .unwrap_or_default();
+    let bytes = match read_regular_file_bytes_nofollow(&spec.path) {
+        Ok(bytes) => bytes,
+        Err(_) => return unreadable("target_read_failed"),
+    };
+    let content = match String::from_utf8(bytes) {
+        Ok(content) => content,
+        Err(_) => return unreadable("target_invalid_utf8"),
+    };
     let lower = content.to_ascii_lowercase();
     let sync_stamp = inspect_sync_stamp(&content);
     let managed = match &sync_stamp {
@@ -410,13 +433,13 @@ fn inspect_harness_target(spec: &HarnessTargetSpec) -> HarnessTargetStatus {
     HarnessTargetStatus {
         host: spec.host.to_string(),
         kind: spec.kind.to_string(),
-        path,
+        path: spec.path.display().to_string(),
         exists: true,
         status: status.to_string(),
         managed,
         mentions_tachi,
         hash: Some(crate::utils::stable_hash(&content)),
-        bytes: Some(metadata.len()),
+        bytes: Some(content.len() as u64),
         lines: Some(content.lines().count()),
         issues,
         recommended_action,
@@ -492,12 +515,13 @@ fn print_harness_report(report: &HarnessStatusReport) {
     println!("  home: {}", report.home);
     println!("  hosts: {}", report.hosts.join(", "));
     println!(
-        "  targets: {} (managed {}, legacy_tachi {}, unmanaged {}, missing {})",
+        "  targets: {} (managed {}, legacy_tachi {}, unmanaged {}, missing {}, unreadable {})",
         report.summary.targets,
         report.summary.managed,
         report.summary.legacy_tachi,
         report.summary.unmanaged,
-        report.summary.missing
+        report.summary.missing,
+        report.summary.unreadable
     );
     println!(
         "  issues: {} across {} duplicate group(s)",
@@ -679,6 +703,76 @@ mod tests {
             .contains(&"stale_or_host_specific_hardcode".to_string())));
 
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn harness_status_only_groups_targets_with_readable_utf8_content() {
+        let home = temp_home("harness-unreadable");
+        let fixtures = [
+            (".codex/AGENTS.md", vec![0xff]),
+            (
+                ".gemini/GEMINI.md",
+                vec![b'x'; MAX_INPUT_FILE_BYTES as usize + 1],
+            ),
+            (".claude/CLAUDE.md", Vec::new()),
+            (".claude/AGENTS.md", Vec::new()),
+        ];
+        for (relative, bytes) in fixtures {
+            let path = home.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        let report =
+            build_harness_report(&home, &["codex".into(), "gemini".into(), "claude".into()])
+                .unwrap();
+        assert_eq!(report.summary.unreadable, 2);
+        assert_eq!(report.summary.unmanaged, 2);
+        assert_eq!(report.duplicate_groups.len(), 1);
+        assert_eq!(report.duplicate_groups[0].paths.len(), 2);
+        for target in &report.targets {
+            if target.host == "claude" {
+                assert_eq!(target.lines, Some(0));
+                assert!(target.hash.is_some());
+                assert!(target
+                    .issues
+                    .iter()
+                    .any(|issue| issue == "duplicate_content"));
+                continue;
+            }
+            assert!(target.exists);
+            assert_eq!(target.status, "unreadable");
+            let (issue, bytes) = match target.host.as_str() {
+                "codex" => ("target_invalid_utf8", 1),
+                "gemini" => ("target_too_large", MAX_INPUT_FILE_BYTES + 1),
+                unexpected => panic!("unexpected host {unexpected}"),
+            };
+            assert_eq!(target.issues, [issue]);
+            assert_eq!(target.bytes, Some(bytes));
+            assert!(target.hash.is_none() && target.lines.is_none());
+            assert_eq!(target.recommended_action, "inspect_target");
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harness_status_distinguishes_metadata_errors_from_missing_targets() {
+        let home = temp_home("harness-metadata");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".codex"), "parent is a regular file").unwrap();
+
+        let report = build_harness_report(&home, &["codex".into(), "gemini".into()]).unwrap();
+        assert_eq!(report.summary.unreadable, 1);
+        assert_eq!(report.summary.missing, 1);
+        let target = report.targets.iter().find(|t| t.host == "codex").unwrap();
+        assert_eq!(target.issues, ["target_metadata_failed"]);
+        assert!(!target.exists);
+        assert!(target.hash.is_none() && target.bytes.is_none() && target.lines.is_none());
+        let missing = report.targets.iter().find(|t| t.host == "gemini").unwrap();
+        assert!(!missing.exists);
+        assert_eq!(missing.issues, ["missing_target"]);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
