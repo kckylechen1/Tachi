@@ -53,11 +53,17 @@ def register_scenarios(scenario, Daemon, McpSession, free_port, find_key, fixtur
         tool, action = draft.get("tool"), draft.get("action")
         ctx.require("draft identifies the Wiki write action",
                     (tool, action) == ("tachi_wiki", "write"), draft)
-        ok, _, raw = owner(ctx.daemon, tool).call(
+        body = "A reviewer supplied this Wiki draft body."
+        ok, receipt, raw = owner(ctx.daemon, tool).call(
             tool, action=action, title=draft["title"], path=draft["path"],
-            text="A reviewer supplied this Wiki draft body.", format="json",
+            text=body, format="json",
         )
-        ctx.check("reviewer can call the suggested action with the reviewed body", ok, raw)
+        ctx.require("reviewer's Wiki write returned an entry ID",
+                    ok and isinstance(receipt, dict) and bool(receipt.get("id")), raw)
+        ok, entry, raw = ctx.connect().call("tachi_memory", **receipt["read"], format="json")
+        ctx.check("reviewed Wiki draft can be read back",
+                  ok and isinstance(entry, dict) and entry.get("id") == receipt["id"]
+                  and entry.get("path") == draft["path"] and entry.get("text") == body, raw)
         ctx.done()
 
     @contextmanager
