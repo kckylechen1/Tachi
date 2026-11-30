@@ -52,6 +52,7 @@ REPO_ORIGIN = "https://github.com/kckylechen1/Tachi.git"
 REPO_SHORT_NAME = "Tachi"
 COMPACT_BRIEF_BUDGET_BYTES = 16 * 1024
 RETIRED_TOOLS = ("tachi_tune",)
+WINDOWS_SMOKE = frozenset({"headerless_connector_learns_what_is_missing", "save_get_and_miss"})
 
 
 # ── MCP over HTTP ─────────────────────────────────────────────────────────────
@@ -271,6 +272,24 @@ class Daemon:
             "GIT_CONFIG_KEY_0": "protocol.allow",
             "GIT_CONFIG_VALUE_0": "never",
         }
+        if os.name == "nt":
+            system_root = Path(os.environ["SystemRoot"])
+            git = shutil.which("git")
+            if git is None:
+                raise RuntimeError("Git for Windows is required for the fixture checkout")
+            tmp = self.home / "temp"
+            tmp.mkdir()
+            self.env.update({
+                "SystemRoot": str(system_root),
+                "PATH": os.pathsep.join((str(system_root / "System32"), str(Path(git).parent))),
+                "USERPROFILE": str(self.home),
+                "APPDATA": str(self.home / "AppData" / "Roaming"),
+                "LOCALAPPDATA": str(self.home / "AppData" / "Local"),
+                "TEMP": str(tmp),
+                "TMP": str(tmp),
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+            })
         self.process: subprocess.Popen | None = None
 
     @property
@@ -291,14 +310,19 @@ class Daemon:
                 cwd=self.home,
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
+                **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
+                   else {"start_new_session": True}),
             )
         deadline = time.monotonic() + 60
         probes = 0
         probe_wait = 0.0
         while time.monotonic() < deadline:
             try:
+                if self.port == 0:
+                    self.port = self.discover_owned_port()
                 with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2):
+                    if self.process.poll() is not None:
+                        break
                     self.ready_probes = (probes, probe_wait, time.monotonic() - (deadline - 60))
                     return
             except OSError:
@@ -310,8 +334,30 @@ class Daemon:
                 probe_wait += time.monotonic() - nap
         raise RuntimeError(f"daemon did not become healthy; see {self.log}")
 
+    def discover_owned_port(self) -> int:
+        # Windows lets the daemon bind atomically to an unused port instead of
+        # probing a free port and potentially talking to an unrelated process.
+        for path in self.app_home.glob("daemon-*.pid"):
+            try:
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                continue
+            if not isinstance(receipt, dict) or not self.process or receipt.get("pid") != self.process.pid:
+                continue
+            port = receipt.get("port")
+            if (type(port) is int and 1 <= port <= 65535
+                    and receipt.get("url") == f"http://127.0.0.1:{port}/mcp"):
+                return port
+        raise FileNotFoundError("owned daemon discovery receipt is not ready")
+
     def stop(self) -> None:
         if self.process and self.process.poll() is None:
+            if os.name == "nt":
+                # This is fixture cleanup, not Staff/task cancellation. The
+                # Windows smoke only runs scenarios that spawn no worker.
+                self.process.terminate()
+                self.process.wait(timeout=15)
+                return
             os.killpg(self.process.pid, signal.SIGTERM)
             try:
                 self.process.wait(timeout=15)
@@ -3226,8 +3272,9 @@ def run_binary(tachi: Path, chosen: list[Scenario], keep: bool) -> Run:
     t_func = time.monotonic()
     timing: dict[str, float] = {}
     root = Path(tempfile.mkdtemp(prefix="tachi-dogfood-"))
-    daemon = Daemon(tachi, root, free_port())
+    daemon = None
     try:
+        daemon = Daemon(tachi, root, 0 if os.name == "nt" else free_port())
         mark = time.monotonic()
         run.binary = daemon.cli("--version").stdout.strip() or str(tachi)
         timing["cli-version"] = time.monotonic() - mark
@@ -3264,7 +3311,11 @@ def run_binary(tachi: Path, chosen: list[Scenario], keep: bool) -> Run:
         run.checks.append(Check("harness", "harness", "FAIL", f"{type(error).__name__}: {error}"))
     finally:
         mark = time.monotonic()
-        daemon.stop()
+        if daemon is not None:
+            try:
+                daemon.stop()
+            except (OSError, subprocess.TimeoutExpired) as error:
+                run.checks.append(Check("harness", "daemon stop", "FAIL", str(error)))
         timing["daemon-stop"] = time.monotonic() - mark
         phases = " ".join(f"{k}={v:.2f}s" for k, v in timing.items())
         print(f"[timing] phases: {phases} total={time.monotonic() - t_func:.2f}s", flush=True)
@@ -3306,6 +3357,8 @@ def main() -> int:
     chosen = selected(only)
     if not chosen:
         parser.error(f"no scenario matches --only {arguments.only}")
+    if os.name == "nt" and any(item.name not in WINDOWS_SMOKE for item in chosen):
+        parser.error("Windows supports only --only " + ",".join(sorted(WINDOWS_SMOKE)))
 
     binaries = [("candidate", arguments.tachi)]
     if arguments.baseline:
