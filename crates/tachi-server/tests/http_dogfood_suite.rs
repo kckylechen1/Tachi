@@ -2,22 +2,21 @@
 
 mod common;
 
-#[test]
-fn packaged_native_staff_http_dogfood() {
-    let missing_bubblewrap = cfg!(target_os = "linux")
+fn linux_without_bubblewrap() -> bool {
+    cfg!(target_os = "linux")
         && std::env::var_os("GITHUB_ACTIONS").is_none()
         && std::fs::symlink_metadata("/usr/bin/bwrap")
-            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
-    if missing_bubblewrap {
-        common::assert_dogfood_scenario("unavailable_native_staff_refuses_before_launch");
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[test]
+fn packaged_native_staff_http_dogfood() {
+    let scenario = if linux_without_bubblewrap() {
+        "unavailable_native_staff_refuses_before_launch"
     } else {
-        common::assert_dogfood_scenario(concat!(
-            "native_session_supervision_and_mailbox,",
-            "lost_staff_start_response_recovers_original_run,",
-            "recalled_data_cannot_forge_worker_prompt_sections,",
-            "unavailable_native_staff_refuses_before_launch",
-        ));
-    }
+        "native_session_supervision_and_mailbox"
+    };
+    common::assert_dogfood_scenario(scenario);
 }
 
 #[test]
@@ -60,9 +59,17 @@ fn packaged_private_daemon_search_and_maintenance_http_dogfood() {
 }
 
 #[test]
-fn packaged_private_daemon_recovery_http_dogfood() {
-    common::assert_dogfood_scenario(concat!(
-        "interrupted_legacy_copy_refuses_then_recovers,",
+fn packaged_private_daemon_recovery_and_staff_http_dogfood() {
+    let mut scenarios = vec![
+        "interrupted_legacy_copy_refuses_then_recovers",
         "clean_clone_manifest_init_defers_plan_c_alias",
-    ));
+    ];
+    if !linux_without_bubblewrap() {
+        scenarios.extend([
+            "lost_staff_start_response_recovers_original_run",
+            "recalled_data_cannot_forge_worker_prompt_sections",
+            "unavailable_native_staff_refuses_before_launch",
+        ]);
+    }
+    common::assert_dogfood_scenario(&scenarios.join(","));
 }
