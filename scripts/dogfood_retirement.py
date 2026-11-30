@@ -67,7 +67,7 @@ def register_scenarios(scenario, Daemon, McpSession, free_port, find_key, fixtur
         ctx.done()
 
     @contextmanager
-    def fixture(ctx, **overrides):
+    def fixture(ctx, *, reported_models=(), **overrides):
         requests = []
 
         class Provider(BaseHTTPRequestHandler):
@@ -82,15 +82,19 @@ def register_scenarios(scenario, Daemon, McpSession, free_port, find_key, fixtur
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
                 requests.append((self.path, body))
-                content = "[]" if self.path == "/extract" else json.dumps({
+                content = "[]" if self.path == "/extract" and not reported_models else json.dumps({
                     "risk": "low", "blocked": False, "findings": [], "reason": "fixture vote",
                 })
-                encoded = json.dumps({
+                response = {
                     "id": "retirement-fixture", "object": "chat.completion",
                     "choices": [{"index": 0, "finish_reason": "stop",
                                  "message": {"role": "assistant", "content": content}}],
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-                }).encode()
+                }
+                index = len(requests) - 1
+                if index < len(reported_models) and reported_models[index] is not None:
+                    response["model"] = reported_models[index]
+                encoded = json.dumps(response).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(encoded)))
@@ -171,21 +175,37 @@ def register_scenarios(scenario, Daemon, McpSession, free_port, find_key, fixtur
 
     @scenario("retirement", "hub-security")
     def hub_model_security_votes_remain_active(ctx):
-        with fixture(ctx, SKILL_SECURITY_SCAN_USE_LLM="1",
-                     SKILL_SECURITY_SCAN_BACKEND="claude_cli") as (daemon, requests):
-            ok, registered, raw = owner(daemon, "hub_register").call(
-                "hub_register", id=f"skill:security-votes-{ctx.tag}", cap_type="skill",
-                name="Security vote fixture", description="Caller supplied", scope="global",
-                definition=json.dumps({"execution": "document", "prompt": "Explain the supplied text."}),
-            )
-            ctx.require("Hub registration completes with model security enabled", ok, raw)
-            ctx.check("retained security scanning obtains two reasoning votes",
-                      [path for path, _ in requests] == ["/reasoning", "/reasoning"],
-                      [path for path, _ in requests])
-            scan = registered.get("skill_scan", {}) if isinstance(registered, dict) else {}
-            ctx.check("two safe votes remain visible without description analysis",
-                      find_key(scan, "backend") == "provider_two_vote"
-                      and scan.get("blocked") is False and "analysis" not in registered, registered)
+        for selector, backend, path, wanted, reported in (
+            ("claude_cli", "provider_two_vote", "/reasoning", "strong-requested", ["served-a", None]),
+            ("raw_api", "raw_api", "/extract", "fast-requested", ["served-fast"]),
+        ):
+            with fixture(ctx, reported_models=reported, SKILL_SECURITY_SCAN_USE_LLM="1",
+                         SKILL_SECURITY_SCAN_BACKEND=selector, SKILL_SECURITY_SCAN_MODEL="fast-requested",
+                         SKILL_SECURITY_SCAN_STRONG_MODEL="strong-requested") as (daemon, requests):
+                cap_id = f"skill:security-votes-{ctx.tag}"
+                ok, registered, raw = owner(daemon, "hub_register").call(
+                    "hub_register", id=cap_id, cap_type="skill",
+                    name="Security vote fixture", description="Caller supplied", scope="global",
+                    definition=json.dumps({"execution": "document", "prompt": "Explain the supplied text."}),
+                )
+                ctx.require(f"{backend} registration completes", ok, raw)
+                sent = [(route, body.get("model")) for route, body in requests]
+                ctx.check(f"{backend} calls the selected model for each vote",
+                          sent == [(path, wanted)] * len(reported), sent)
+                scan = registered["skill_scan"]
+                ctx.check(f"{backend} safe verdict remains visible without description analysis",
+                          scan["llm"].get("backend") == backend and scan.get("blocked") is False
+                          and "analysis" not in registered, scan)
+                ok, stored, raw = owner(daemon, "hub_get").call("hub_get", id=cap_id)
+                ctx.require(f"{backend} skill is readable", ok, raw)
+                definition = stored["definition"]
+                if isinstance(definition, str):
+                    definition = json.loads(definition)
+                for surface, llm in (("registration", scan["llm"]),
+                                     ("readback", definition["security_scan"]["llm"])):
+                    ctx.check(f"{backend} {surface} distinguishes requested and reported models",
+                              llm.get("model") == llm.get("requested_model") == wanted
+                              and llm.get("effective_models") == reported, llm)
         ctx.done()
 
     @scenario("retirement", "continuity-capture")

@@ -27,62 +27,65 @@ pub(in crate::hub_ops) async fn scan_skill_definition_with_llm(
     // portion (callers still receive the static heuristic scan via
     // merge_skill_scans). No selector launches a Claude subprocess here.
     let backend = resolve_security_scan_backend();
-    if backend == SecurityScanBackend::Disabled {
-        return None;
-    }
-
-    let model = std::env::var("SKILL_SECURITY_SCAN_MODEL")
-        .unwrap_or_else(|_| "Qwen/Qwen3.5-27B".to_string());
+    let requested_model = match backend {
+        SecurityScanBackend::ClaudeCli => std::env::var(STRONG_TIER_MODEL_ENV)
+            .ok()
+            .filter(|model| !model.trim().is_empty()),
+        SecurityScanBackend::RawApi => Some(
+            std::env::var("SKILL_SECURITY_SCAN_MODEL")
+                .unwrap_or_else(|_| "Qwen/Qwen3.5-27B".to_string()),
+        ),
+        SecurityScanBackend::Disabled => return None,
+    };
     let payload = serde_json::to_string(def).ok()?;
-
-    let llm_call_result: Result<(String, &'static str), String> = match backend {
+    let scan = match backend {
         SecurityScanBackend::ClaudeCli => {
-            // #1087 rollout (completed in #1261 step 2/3): security scan is
-            // the strong-tier, two-vote, fail-closed provider path — never a
-            // single vote, and never a silent LLM-error-becomes-"skipped"
-            // merge, both of which are fail-OPEN for a security surface.
-            // The CLI fallback that used to live here was removed; the
-            // backend name `ClaudeCli` is now historical (a rename is
-            // tracked with the rest of the ClaudePool decommission).
-            Ok(two_vote_provider_scan(server, &payload).await)
+            let (verdict, models) =
+                two_vote_provider_scan(server, &payload, requested_model.as_deref()).await;
+            Ok(("provider_two_vote", verdict, models))
         }
         SecurityScanBackend::RawApi => server
             .llm
-            .call_extract_llm(
+            .call_extract_llm_with_receipt(
                 crate::prompts::SKILL_SECURITY_SCAN_PROMPT,
                 &payload,
-                Some(&model),
+                requested_model.as_deref(),
                 0.1,
                 800,
             )
             .await
-            .map(|text| (text, "raw_api")),
+            .map(|outcome| {
+                let verdict = parse_vote(&outcome.value).unwrap_or_else(|| {
+                    serde_json::json!({
+                        "risk": "medium",
+                        "blocked": false,
+                        "findings": ["Failed to parse LLM security scan JSON output"],
+                        "reason": outcome.value,
+                    })
+                });
+                let model = outcome.invocation.effective_model().map(str::to_owned);
+                ("raw_api", verdict, vec![model])
+            }),
         SecurityScanBackend::Disabled => unreachable!("handled above"),
     };
 
-    match llm_call_result {
-        Ok((raw, source)) => {
-            let parsed: serde_json::Value = serde_json::from_str(
-                tachi_llm::LlmClient::strip_code_fence(&raw),
-            )
-            .unwrap_or_else(|_| {
-                serde_json::json!({
-                    "risk": "medium",
-                    "blocked": false,
-                    "findings": ["Failed to parse LLM security scan JSON output"],
-                    "reason": raw
-                })
-            });
-            Some(serde_json::json!({
-                "status": "ok",
-                "model": model,
-                "backend": source,
-                "result": parsed,
-            }))
-        }
+    // Keep the legacy model field as the scanner's requested override. A null
+    // override delegates selection to the lane. Each vote's reported identity
+    // comes exclusively from its serving receipt, including after fallback.
+    match scan {
+        Ok((source, verdict, effective_models)) => Some(serde_json::json!({
+            "status": "ok",
+            "model": requested_model,
+            "requested_model": requested_model,
+            "effective_models": effective_models,
+            "backend": source,
+            "result": verdict,
+        })),
         Err(e) => Some(serde_json::json!({
             "status": "error",
-            "model": model,
+            "model": requested_model,
+            "requested_model": requested_model,
+            "effective_models": [null],
             "backend": backend.as_str(),
             "error": e,
         })),
@@ -98,25 +101,13 @@ pub(in crate::hub_ops) async fn scan_skill_definition_with_llm(
 /// missing/errored LLM scan as "skipped" (fail-OPEN for the LLM component,
 /// acceptable for a best-effort CLI call, NOT acceptable for a security
 /// surface's primary path).
-async fn two_vote_provider_scan(server: &MemoryServer, payload: &str) -> (String, &'static str) {
-    let strong_model = std::env::var(STRONG_TIER_MODEL_ENV)
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-
-    let vote_a = one_vote(
-        server,
-        payload,
-        strong_model.as_deref(),
-        "security-scan-vote-a",
-    )
-    .await;
-    let vote_b = one_vote(
-        server,
-        payload,
-        strong_model.as_deref(),
-        "security-scan-vote-b",
-    )
-    .await;
+async fn two_vote_provider_scan(
+    server: &MemoryServer,
+    payload: &str,
+    model: Option<&str>,
+) -> (serde_json::Value, Vec<Option<String>>) {
+    let (vote_a, model_a) = one_vote(server, payload, model, "security-scan-vote-a").await;
+    let (vote_b, model_b) = one_vote(server, payload, model, "security-scan-vote-b").await;
 
     let merged = match (vote_a, vote_b) {
         (Ok(a), Ok(b)) => fail_closed_merge(a, b),
@@ -127,10 +118,7 @@ async fn two_vote_provider_scan(server: &MemoryServer, payload: &str) -> (String
         (Err(e1), Err(e2)) => fail_closed_default(&format!("both votes unavailable: {e1}; {e2}")),
     };
 
-    (
-        serde_json::to_string(&merged).unwrap_or_else(|_| merged.to_string()),
-        "provider_two_vote",
-    )
+    (merged, vec![model_a, model_b])
 }
 
 /// One strong-tier vote through the configured reasoning provider only.
@@ -144,7 +132,7 @@ async fn one_vote(
     payload: &str,
     model: Option<&str>,
     label: &str,
-) -> Result<serde_json::Value, String> {
+) -> (Result<serde_json::Value, String>, Option<String>) {
     let prompt = format!(
         "<system>\n{}\n</system>\n\n{}",
         crate::prompts::SKILL_SECURITY_SCAN_PROMPT,
@@ -156,8 +144,8 @@ async fn one_vote(
     let payload_owned = payload.to_string();
     let provider_result = server
         .llm_recorder
-        .record_call(label, &prompt, move || async move {
-            llm.call_reasoning_llm_provider_only(
+        .record_call_with_receipt(label, &prompt, move || async move {
+            llm.call_reasoning_llm_provider_only_with_serving_receipt(
                 crate::prompts::SKILL_SECURITY_SCAN_PROMPT,
                 &payload_owned,
                 model_owned.as_deref(),
@@ -169,20 +157,19 @@ async fn one_vote(
         .await;
 
     match provider_result {
-        Ok(outcome) => parse_vote(&outcome.text).ok_or_else(|| {
-            format!(
-                "vote returned unparsable JSON: {}",
-                outcome.text.chars().take(200).collect::<String>()
+        Ok(outcome) => {
+            let verdict = parse_vote(&outcome.text).ok_or_else(|| {
+                format!(
+                    "vote returned unparsable JSON: {}",
+                    outcome.text.chars().take(200).collect::<String>()
+                )
+            });
+            (
+                verdict,
+                outcome.invocation.effective_model().map(str::to_owned),
             )
-        }),
-        // #1261 step 2/3: CLI fallback removed. A provider failure now goes
-        // straight to Err, which the caller maps to `fail_closed_sentinel`
-        // (maximally risky, blocked:true) — this is STRICTER than the old
-        // two-stage fallback, not weaker: the old CLI fallback could rescue
-        // a failed provider vote into a non-blocked verdict, while a pure
-        // provider failure now always fails closed. The fail-closed
-        // security property is preserved and tightened.
-        Err(provider_err) => Err(format!("provider vote failed: {provider_err}")),
+        }
+        Err(error) => (Err(format!("provider vote failed: {error}")), None),
     }
 }
 

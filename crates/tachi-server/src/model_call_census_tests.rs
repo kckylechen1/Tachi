@@ -696,7 +696,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             "hub_ops/security_scan/llm_scan.rs",
             "one_vote",
             CallReasoningLlmProviderOnly,
-            CallReasoningLlmProviderOnlyWithReceipt,
+            CallReasoningLlmProviderOnlyWithServingReceipt,
             1,
             "hub capability security scan vote model call inside recorder closure",
             RecorderRunDirectory,
