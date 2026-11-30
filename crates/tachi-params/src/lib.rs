@@ -10,12 +10,6 @@ pub mod current_truth;
 mod dlq;
 mod facade;
 mod foundry;
-/// Deterministic gh-JSON → typed-`*V1`-snapshot parser used by the Issue
-/// Refinery (`tachi-server`). Exposed as a named module rather than glob
-/// re-exported at the crate root: its item names (`parse_relation_lines`,
-/// `RelationLine`, …) are parser-shaped, not param-shaped, and callers read
-/// better qualified (#1611 Track T3, carve 1).
-pub mod gh_json_parse;
 mod hub;
 mod knowledge_artifact;
 mod lane_card_governance;

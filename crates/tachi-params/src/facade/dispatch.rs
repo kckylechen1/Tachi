@@ -477,11 +477,6 @@ impl ResolvedStaffAssignment {
         self
     }
 
-    pub fn with_recommendation_ref(mut self, recommendation_ref: impl Into<String>) -> Self {
-        self.recommendation_ref = Some(recommendation_ref.into());
-        self
-    }
-
     pub fn with_host_adapter(mut self, adapter: impl Into<String>) -> Self {
         self.host_adapter = Some(adapter.into());
         self

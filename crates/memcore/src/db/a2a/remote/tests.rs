@@ -503,10 +503,18 @@ fn retained_task_quota_bounds_one_issuer_and_never_blocks_replay() {
 fn reads_counts_cursors_and_replay_recheck_principal_domain_destination_host_and_grants() {
     let conn = memory_connection();
     let (binding, gateway, access) = setup(&conn);
-    for id in ["visible-a", "visible-b"] {
-        insert_remote_rejection(&conn, &binding, &gateway, &access, &request(id, &binding))
-            .unwrap();
-    }
+    insert_remote_rejection(
+        &conn,
+        &binding,
+        &gateway,
+        &access,
+        &request("visible-b", &binding),
+    )
+    .unwrap();
+    review_run(&conn, &binding, &gateway, &access, "visible-c");
+    record_completed_remote_review(&conn, &gateway, "visible-c", "review output", None).unwrap();
+    record_remote_task_cleanup(&conn, &gateway, "visible-c", true, None).unwrap();
+    review_run(&conn, &binding, &gateway, &access, "visible-a");
     let mut broad = access.clone();
     broad.grants.push(RemoteJobGrant {
         repository: OTHER_REPOSITORY.into(),
@@ -516,9 +524,28 @@ fn reads_counts_cursors_and_replay_recheck_principal_domain_destination_host_and
     hidden.header.repository = OTHER_REPOSITORY.into();
     body(&mut hidden, &binding);
     insert_remote_rejection(&conn, &binding, &gateway, &broad, &hidden).unwrap();
-    let page = list_remote_tasks(&conn, &binding, &access, 1, None).unwrap();
-    assert_eq!(page.total_size, 2);
-    assert_eq!(page.tasks.len(), 1);
+    // Tie the timestamps so the envelope ID determines page order and cursor continuation.
+    conn.execute(
+        "UPDATE a2a_envelopes SET created_at=(SELECT MIN(created_at) FROM a2a_envelopes)",
+        [],
+    )
+    .unwrap();
+    // A future receipt variant outside this grant must not break this peer's list.
+    conn.execute(
+        "UPDATE a2a_delivery_receipts SET detail=json_set(detail,'$.reason','future_reason')
+         WHERE envelope_id='other-repository' AND state='remote_rejected'",
+        [],
+    )
+    .unwrap();
+    let snapshot = |id| {
+        read_remote_task(&conn, &binding, &access, id)
+            .unwrap()
+            .unwrap()
+    };
+    let page = list_remote_tasks(&conn, &binding, &access, 2, None).unwrap();
+    assert_eq!(page.total_size, 3);
+    assert_eq!(page.tasks, [snapshot("visible-c"), snapshot("visible-b")]);
+    assert_eq!(page.next_cursor.as_deref(), Some("visible-b"));
     let reconnect = verified(
         &conn,
         "origin",
@@ -527,13 +554,9 @@ fn reads_counts_cursors_and_replay_recheck_principal_domain_destination_host_and
         "mtls-peer",
     );
     let next =
-        list_remote_tasks(&conn, &reconnect, &access, 1, page.next_cursor.as_deref()).unwrap();
-    assert_eq!(next.total_size, 2);
-    assert_eq!(next.tasks.len(), 1);
-    assert_ne!(
-        page.tasks[0].envelope.envelope_id,
-        next.tasks[0].envelope.envelope_id
-    );
+        list_remote_tasks(&conn, &reconnect, &access, 2, page.next_cursor.as_deref()).unwrap();
+    assert_eq!(next.total_size, 3);
+    assert_eq!(next.tasks, [snapshot("visible-a")]);
     assert_eq!(next.next_cursor, None);
     assert_eq!(
         read_remote_task(&conn, &binding, &access, "other-repository").unwrap(),
