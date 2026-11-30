@@ -3,7 +3,8 @@
 // Rerank lives in `rerank.rs` (provider-selectable seam).
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
-use serde_json::{json, Value};
+use serde::{Deserialize, Deserializer};
+use serde_json::json;
 
 use super::catalog_import::{DeploymentAttribution, ENV_EMBEDDING_LANE};
 use super::embedding_config::EmbeddingConfig;
@@ -32,6 +33,48 @@ pub(in crate::llm) fn voyage_endpoint(path: &str) -> String {
     format!("{base}{path}")
 }
 
+// Serde's derived structs also accept positional arrays. The Voyage envelope
+// and each item are JSON objects; an array must not stand in for either.
+struct JsonObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = JsonObject<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(JsonObject)
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+struct VoyageBatch {
+    data: Vec<JsonObject<VoyageEmbedding>>,
+}
+
+#[derive(Deserialize)]
+struct VoyageEmbedding {
+    // Omission means response order. Explicit null is an invalid index.
+    #[serde(default, deserialize_with = "present_index")]
+    index: Option<u64>,
+    embedding: Vec<f64>,
+}
+
+fn present_index<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(deserializer).map(Some)
+}
+
 /// Parse a Voyage batch response.
 ///
 /// `expected_dimension` is the width the *configured* model declares
@@ -40,10 +83,18 @@ pub(in crate::llm) fn voyage_endpoint(path: &str) -> String {
 /// declaration is wrong, and it has to be caught here — before the vectors
 /// reach a store that would happily write them at the wrong width.
 pub(super) fn parse_voyage_batch_embeddings(
-    data: &[Value],
+    body: &str,
     expected_count: usize,
     expected_dimension: usize,
 ) -> Result<Vec<Vec<f32>>, String> {
+    let JsonObject(VoyageBatch { data }) = serde_json::from_str(body).map_err(|e| {
+        // Typed serde errors may quote the offending provider value. Emit
+        // its location without copying provider-controlled text into logs.
+        format!(
+            "Invalid Voyage batch response at line {}, column {}: expected a data array of numeric embeddings with optional unsigned indexes",
+            e.line(), e.column()
+        )
+    })?;
     if data.len() != expected_count {
         return Err(format!(
             "Voyage batch returned {} embeddings for {} inputs",
@@ -53,35 +104,27 @@ pub(super) fn parse_voyage_batch_embeddings(
     }
 
     let mut embeddings = Vec::with_capacity(expected_count);
-    for (expected_index, item) in data.iter().enumerate() {
-        if let Some(index) = item.get("index") {
-            let actual_index = index
-                .as_u64()
-                .ok_or("Invalid Voyage batch response: index is not an unsigned integer")?
-                as usize;
-            if actual_index != expected_index {
+    for (expected_index, JsonObject(item)) in data.into_iter().enumerate() {
+        if let Some(actual_index) = item.index {
+            if actual_index != expected_index as u64 {
                 return Err(format!(
                     "Voyage batch response index mismatch: expected {expected_index}, got {actual_index}"
                 ));
             }
         }
 
-        let embedding = item["embedding"]
-            .as_array()
-            .ok_or("Invalid Voyage batch response: missing embedding in item")?;
-
-        let vec: Vec<f32> = embedding
-            .iter()
-            .filter_map(|v| v.as_f64().map(|f| f as f32))
-            .collect();
-
-        if vec.len() != expected_dimension {
+        if item.embedding.len() != expected_dimension {
             return Err(format!(
                 "Expected {expected_dimension}-dim embedding, got {}",
-                vec.len()
+                item.embedding.len()
             ));
         }
-
+        let vec: Vec<f32> = item.embedding.into_iter().map(|v| v as f32).collect();
+        if let Some(coordinate) = vec.iter().position(|v| !v.is_finite()) {
+            return Err(format!(
+                "Invalid Voyage batch response: embedding {expected_index} coordinate {coordinate} exceeds finite f32 range"
+            ));
+        }
         embeddings.push(vec);
     }
 
@@ -463,33 +506,12 @@ impl super::LlmClient {
                         redact_provider_response(&text)
                     ));
                 }
-                let json: Value = serde_json::from_str(&text).map_err(|e| {
-                    // Protocol failure: a 2xx body that is not the protocol.
-                    self.note_deployment_unusable_body(attribution);
-                    format!("Failed to parse Voyage batch response: {}", e)
-                })?;
-                // Read **before** the success is recorded, not after it. A
-                // body that parses as JSON and is not a batch — no `data`
-                // array, the wrong number of embeddings, mismatched indexes,
-                // the wrong width — is an unusable response, and the deployment
-                // authority has to hear about it as one. Validating after
-                // `mark_secret_success` recorded `Served`, which clears the
-                // cooldown and resets the error count, while the caller was
-                // handed an error: the seam's own accounting said the
-                // deployment was fine at the moment it demonstrably was not
-                // (codex re-review of PR-C, CP6). This is the chat lane's rule
-                // too — an empty completion is `note_deployment_unusable_body`
-                // and no success (`lane_calls.rs`).
-                let embeddings = match json["data"]
-                    .as_array()
-                    .ok_or_else(|| "Invalid Voyage batch response: missing data array".to_string())
-                    .and_then(|data| {
-                        parse_voyage_batch_embeddings(
-                            data,
-                            chunk.len(),
-                            embedding.dimension() as usize,
-                        )
-                    }) {
+                // Only a validated batch is evidence of a served request.
+                let embeddings = match parse_voyage_batch_embeddings(
+                    &text,
+                    chunk.len(),
+                    embedding.dimension() as usize,
+                ) {
                     Ok(embeddings) => embeddings,
                     Err(err) => {
                         self.note_deployment_unusable_body(attribution);
