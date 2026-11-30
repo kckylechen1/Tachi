@@ -24,16 +24,11 @@ This guide explains what changes between versions and what you need to do. Use [
 
 ### What to do
 
-Follow [`docs/INSTALL.md` Step 1b](INSTALL.md) in order. In short:
+For an upgrade from a Product store at schema 1–38 to today's v2.2.0, use the archived v2.1.0 binary as an intermediate step. The v2.2.0 migrator requires schema 39 or later.
 
-1. Stop the actual service manager and every old or new reader and writer, and keep them from restarting.
-2. Back up whole store directories **and the old binary**.
-3. Install the new binary without starting the service. For the shell installer, pass `--skip-daemon-service --skip-plugin`.
-4. Plan with `tachi migrate --rename-legacy`, then convert filenames with `tachi migrate --rename-legacy --apply --offline`.
-5. Upgrade the schema with `tachi migrate --apply`.
-6. Read every finding. Exit code 0 only means the sweep ran: `skipped_locked`, `failed`, and `not_attempted` need attention, and a re-run plan should show every store `up_to_date` at the binary's expected schema.
-
-`--offline` is your attestation that nothing else is running. It does not stop an old binary from restarting.
+1. Record the running service's actual binary, absolute Tachi home, global/project DB paths and resolved symlink targets. Stop every reader, writer and supervisor. Back up the old executable, the complete effective home and every physical store directory, including external DBs and SQLite sidecars.
+2. Download and verify the Apple Silicon CLI from the [v2.1.0 release](https://github.com/kckylechen1/Tachi/releases/tag/v2.1.0). Use its full path; Homebrew supplies the current version. With the verified service home and DB scope selected, use this archived CLI to plan and convert any legacy standalone filenames offline, then plan and apply the schema migration.
+3. While still stopped, use the same v2.1.0 executable and scope to confirm each bridged Product store is at 41. Only then switch to v2.2.0 and follow Part 3. [INSTALL Step 1b](INSTALL.md#step-1b-upgrade-an-existing-installation-to-220) gives the commands and the findings to check at each stage.
 
 ---
 
@@ -50,11 +45,11 @@ v2.1.0 advanced the store schema from 39 to 41 and introduced the resident HTTP 
 | 40 | `v40_work_claim_project_binding` | Product | Project binding columns for work claims |
 | 41 | `v41_host_typed_records` | Portable | Host-defined immutable typed records |
 
-What to do:
+For a historical upgrade specifically to **v2.1.0**:
 
-1. Stop every reader and writer, back up whole store directories and the 2.0.0 binary, and install the new binary without starting the service, as in [INSTALL Step 1b](INSTALL.md).
-2. Run `tachi migrate --apply` and read every finding. With the daemon still stopped, a re-run plan should show every store `up_to_date` at 41. A running daemon holds a pending WAL, so the plan reports its stores as `Unreadable` until the daemon stops.
-3. A 2.0.0 binary refuses to open a store stamped 41. Roll back by restoring the backup, not by reinstalling 2.0.0.
+1. Stop all readers, writers and supervisors. Back up the verified home, actual store directories and v2.0.0 service executable as described in [INSTALL Step 1b](INSTALL.md#step-1b-upgrade-an-existing-installation-to-220).
+2. Use the verified v2.1.0 archive and the full-path `bridge_cli` and `scoped` invocation in Step 1b. Run `scoped "$bridge_cli" migrate --json`; inspect its paths against the inventory, then run `scoped "$bridge_cli" migrate --apply --json`. With the daemon stopped, a new scoped plan must show every existing store `up_to_date` at 41.
+3. A v2.0.0 binary refuses a store stamped 41. To roll back, restore the old executable, complete stores and original bindings before restarting v2.0.0.
 
 Because v41 is a Portable migration, Portable-profile stores (for example, downstream consumers of `portable-kernel`) also advance to 41 when opened by a kernel that includes it. Pin downstream kernels deliberately and keep a backup of any store you replay against a newer kernel.
 
@@ -114,10 +109,10 @@ Compact task briefs are more focused, and briefs show execution, adjudication, a
 
 Product stores gain coordination mailboxes, adjudication provenance, remote submissions, execution runs and review results. The shared v44 migration adds erasure for typed records.
 
-1. Stop all readers, writers and their service managers. Back up the old executable and complete store directories, including sidecars, the manifest and project libraries. [INSTALL Step 1b](INSTALL.md#step-1b-upgrade-an-existing-installation-to-220) has the exact commands.
-2. Install the v2.2.0 binary with the service stopped. For each Product scope, run `tachi migrate --json`, inspect the plan, then run `tachi migrate --apply --json`. A v2.1.0 store already named `tachi-memory.db` needs only the schema migration.
+1. Stop all readers, writers and their service managers. Record the actual service executable, absolute Tachi home, configured global and project paths, and their physical targets. Back up that executable and home, including the manifest, and complete physical store directories and sidecars outside it. [INSTALL Step 1b](INSTALL.md#step-1b-upgrade-an-existing-installation-to-220) has the exact commands.
+2. Install the v2.2.0 binary with the service stopped. Using the verified service home and DB arguments from the inventory, run the v2.2.0 plan for each Product scope, verify every reported path, then apply with that same scope. A v2.1.0 store already named `tachi-memory.db` needs only the schema migration.
 3. Confirm every existing Product store is `up_to_date` at 48 on a new plan. Run `tachi doctor`. Restart the same service manager and verify the running daemon's version, Git revision and database readiness. For Portable stores, use the downstream application's pinned kernel and its backup/upgrade procedure; its expected stamp is 44.
-4. To roll back after migration, stop the new binary and all other writers. Restore the matching old store directories and old executable before restarting v2.1.0. Preserve a copy of any post-upgrade writes you need before restoring.
+4. To roll back after migration, stop the new binary and all other writers. Preserve any post-upgrade writes you need. Restore the matching old home, executable and complete store directories to the physical paths in your inventory. Verify symlink and service bindings before restarting v2.1.0.
 
 ### Third-party MCP connections move to the host
 
