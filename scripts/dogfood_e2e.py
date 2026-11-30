@@ -1482,13 +1482,14 @@ def unavailable_native_staff_refuses_before_launch(ctx: Context) -> None:
         daemon.env["TACHI_CODEX_APP_SERVER_COMMAND"] = str(bins / "missing-codex")
     try:
         daemon.start()
-        session = McpSession(daemon.url, {"X-Tachi-Workspace-Root": str(repo)})
+        session = McpSession(daemon.url, {"X-Tachi-Workspace-Root": str(repo),
+                                          "X-Tachi-Agent-Identity": f"native-owner-{ctx.tag}"})
         ok, receipt, raw = session.call("tachi_staff", action="start", profile="codex_sol_review",
                                         task="Read README.md", staffing_reason="explicit_user_request",
                                         submission_id=f"refusal-{ctx.tag}", format="json")
         ctx.require("unavailable native profile refuses a bound start",
                     not ok and "profile 'codex_sol_review' is unavailable" in raw, raw)
-        ctx.check("native refusal has no dispatch or worker launch",
+        ctx.check("native refusal has no dispatch ID or worker protocol",
                   not find_key(receipt, "dispatch_id")
                   and not any((daemon.app_home / "runs").glob("*/runtime/home/protocol.jsonl")), raw)
     finally:
