@@ -28,6 +28,44 @@ def register_scenarios(scenario, Daemon, McpSession, free_port, find_key, fixtur
                     })
         raise RuntimeError("owner receipt does not match the isolated fixture daemon")
 
+    @scenario("continuity", "wiki")
+    def pattern_review_points_to_a_callable_wiki_action(ctx):
+        adapter = f"review-wiki-{ctx.tag}"
+        events = owner(ctx.daemon, "tachi_event")
+        for suffix in ("candidate", "seen", "hit"):
+            ok, _, raw = events.call(
+                "tachi_event", action="emit", id=f"{adapter}-{suffix}",
+                source_repo="tachi-dogfood", adapter=adapter, domain="agent_os",
+                event_type=f"pattern.{suffix}", authority="collect_only",
+                projection_hints=["pattern"],
+                payload={"pattern_key": adapter, "summary": "Review a proposed Wiki draft",
+                         "text": "Review before publishing this observation."},
+            )
+            ctx.require(f"pattern {suffix} recorded", ok, raw)
+        ok, result, raw = events.call("tachi_event", action="project", adapter=adapter,
+                                      projection_hints=["pattern"])
+        candidates = result.get("promotion_candidates", []) if isinstance(result, dict) else []
+        ctx.require("projection returned one candidate", ok and len(candidates) == 1, raw)
+        review = candidates[0]["review_artifacts"]
+        draft = review["wiki_draft"]
+        ctx.require("Wiki draft awaits review", review["auto_promote"] is False
+                    and draft["review_status"] == "pending", draft)
+        tool, action = draft.get("tool"), draft.get("action")
+        ctx.require("draft identifies the Wiki write action",
+                    (tool, action) == ("tachi_wiki", "write"), draft)
+        body = "A reviewer supplied this Wiki draft body."
+        ok, receipt, raw = owner(ctx.daemon, tool).call(
+            tool, action=action, title=draft["title"], path=draft["path"],
+            text=body, format="json",
+        )
+        ctx.require("reviewer's Wiki write returned an entry ID",
+                    ok and isinstance(receipt, dict) and bool(receipt.get("id")), raw)
+        ok, entry, raw = ctx.connect().call("tachi_memory", **receipt["read"], format="json")
+        ctx.check("reviewed Wiki draft can be read back",
+                  ok and isinstance(entry, dict) and entry.get("id") == receipt["id"]
+                  and entry.get("path") == draft["path"] and entry.get("text") == body, raw)
+        ctx.done()
+
     @contextmanager
     def fixture(ctx, **overrides):
         requests = []

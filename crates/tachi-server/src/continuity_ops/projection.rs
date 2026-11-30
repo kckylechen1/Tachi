@@ -685,7 +685,8 @@ fn maturity_review_artifacts(entry: &MemoryEntry, reason: &str) -> Value {
         "auto_promote": false,
         "gate": gate,
         "wiki_draft": {
-            "tool": "tachi_wiki_write",
+            "tool": "tachi_wiki",
+            "action": "write",
             "path": format!("/wiki/drafts/patterns/{slug}"),
             "title": format!("Pattern Review: {}", entry.summary),
             "include_patterns": true,
