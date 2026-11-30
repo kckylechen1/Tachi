@@ -26,7 +26,9 @@
 
 ## 版次
 
-今版 `v2.1.0`，藏库卷册之 schema 为四十一。此版之法：一方之契唯走 HTTP，入门归于一途，宗门辨识、简报、汉文搜魂皆有精进。`main` 之上未刊之更，详询 [CHANGELOG.md](CHANGELOG.md)。
+此版 `v2.2.0`，可杂用中西文检索。宗门所藏若不足以释疑，可另查总库或共享 Wiki。亦可托已登籍之同道于异机审阅，凭回执验其始末；启用与否，由受托方自定。[更录](CHANGELOG.md) · [异机审阅之法](docs/engineering/operations/remote-task-receipts.md)
+
+自 `v2.1.0` 升此版，守护所用 Product 库式由四十一进至四十八，Portable 库式由四十一进至四十四。先备旧器与库，停机而迁。外部 MCP 之器，由各宿主自接之。[升册之法](docs/UPGRADING.md)
 
 自 1.9.x 升册，或旧以 stdio 子进程唤起本阁者，必先读 [docs/UPGRADING.md](docs/UPGRADING.md)，再依 [`docs/INSTALL.md` Step 1b](docs/INSTALL.md) 之序：先停守护，备份库册与旧器，离线改名，乃升册，逐条核其结果。旧器拒不启新册，回退当以备份为本。
 
@@ -38,17 +40,18 @@
 brew tap kckylechen1/tachi && brew install tachi
 ```
 
-或颁此符诏：
+Apple Silicon Mac 亦可取已刊脚本，阅毕而行。其法以 Homebrew 装现版，并立 LaunchAgent 以常驻。
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/kckylechen1/tachi/v2.1.0/scripts/install.sh)" -- --skip-plugin
+curl -fsSLo install-tachi.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.2.0/scripts/install.sh
+bash install-tachi.sh
 ```
 
 ---
 
 ## 启阵
 
-先启常驻之阵：
+若自行掌守护，则以此令启之。
 
 ```sh
 tachi --daemon --no-project-db --port 6919 serve
@@ -76,14 +79,14 @@ tachi --daemon --no-project-db --port 6919 serve
 
 ## 镇派绝学
 
-- **⚡ 玄铁剑心**：Rust 纯血核心，SQLite + sqlite-vec，亚十毫秒级五脉混合检索（设计目标）。
+- **⚡ 玄铁剑心**　以 Rust 铸器，以 SQLite 藏卷，以 sqlite-vec 求其义之相近者。
 - **🗂️ 藏经阁流**：以 `path` 分层（如 `/user/preferences`、`/project/architecture`），各阁互不沾染。
-- **🔍 五脉归元**：语义、词法、时间衰减、图谱激活蔓延、RRF 融合五路合一；汉文长句须词组足覆方得入选，零散单字不复为噪。
+- **🔍 合参诸证**　合诸路之序，又察新旧与图中因缘。汉文长句，须有相应词组，方堪入选。
 - **🕸️ 因果千丝**：存录之时，同实体者自相牵丝；搜魂之时，图谱一脉循丝蔓延。
-- **🔌 宗门为先**：大千识海 `~/.tachi/global/tachi-memory.db`，宗门密库 `<git-root>/.tachi/tachi-memory.db`；先查宗门，后汇大千与共享 Wiki，诸宗互不相扰。
+- **🔌 宗门为先**　先索本门所藏，有所得即止；无所得，乃循总库与所设诸库次第求之。本门之说未足释疑，可再以 `tachi_memory` 之 `search` 或 `ask`，置 `"read_library": "global"`，略去 `project`。欲索总库笔记，置 `"content_scope": "memory"`；欲索共享 Wiki，则置 `"content_scope": "wiki"`。
 - **📜 简报与工务榜**：谁司何事、事至何阶，一览可知；“行毕”与“交付”分而记之；未改之典籍不复重送，以省 token。
-- **🔐 藏经密室**：Argon2id + AES-256-GCM 本地加密宝库，逐秘 ACL，多钥轮换；外部 MCP 之钥与 OAuth 之令亦藏于此，不入 Agent 道籍。
-- **🎯 万宝楼**：外部 MCP 之器登记一次，诸 Agent 经同一连接即见其器，名作 `server__tool`。
+- **🔐 藏经密室**　以 Argon2id 与 AES-256-GCM 护本地凭据，各有其用权，密钥可轮替。
+- **🎯 万宝楼**　Hub 掌 skill 与 plugin 之藏。外部 MCP 之器，由各宿主自接之。
 
 ---
 

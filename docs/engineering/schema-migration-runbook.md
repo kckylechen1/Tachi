@@ -20,11 +20,11 @@ runbook's live-swap procedure was transcribed from).
 
 - **Squashed baseline:** Historical `v1`–`v38` migrations are squashed into
   `BASELINE_SCHEMA_VERSION = 39` (`crates/memcore/src/db/migrations.rs`),
-  aligned with `PORTABLE_COMPAT_FLOOR = 39`, `PORTABLE_EXPECTED_SCHEMA_VERSION = 41`,
-  and `EXPECTED_SCHEMA_VERSION = 43`.
+  aligned with `PORTABLE_COMPAT_FLOOR = 39`, `PORTABLE_EXPECTED_SCHEMA_VERSION = 44`,
+  and `EXPECTED_SCHEMA_VERSION = 48`.
 - **Fresh databases (`user_version == 0`):** Initialize the complete baseline
-  schema directly and stamp `43` (Full) or `41` (Portable).
-- **Upgrades from `v39+`:** Active migrations `v39`–`v43` remain intact in
+  schema directly and stamp `48` (Product) or `44` (Portable).
+- **Upgrades from `v39+`:** The v39 baseline and subsequent migrations through v48 remain intact in
   `crates/memcore/src/db/migrations/catalogue.rs` and upgrade cleanly under
   explicit `MigrationAuthority::Allow`.
 - **Fail-closed pre-v39 bridge gate:** Opening any existing database with

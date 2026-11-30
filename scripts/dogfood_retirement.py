@@ -51,19 +51,27 @@ def register_scenarios(scenario, Daemon, McpSession, free_port, find_key, fixtur
         ctx.require("Wiki draft awaits review", review["auto_promote"] is False
                     and draft["review_status"] == "pending", draft)
         tool, action = draft.get("tool"), draft.get("action")
-        ctx.require("draft identifies the Wiki write action",
-                    (tool, action) == ("tachi_wiki", "write"), draft)
+        ctx.check("draft identifies the Wiki write action",
+                  (tool, action) == ("tachi_wiki", "write"), draft)
         body = "A reviewer supplied this Wiki draft body."
-        ok, receipt, raw = owner(ctx.daemon, tool).call(
-            tool, action=action, title=draft["title"], path=draft["path"],
-            text=body, format="json",
-        )
-        ctx.require("reviewer's Wiki write returned an entry ID",
-                    ok and isinstance(receipt, dict) and bool(receipt.get("id")), raw)
-        ok, entry, raw = ctx.connect().call("tachi_memory", **receipt["read"], format="json")
+        wiki = owner(ctx.daemon, "tachi_wiki")
+        args = {"title": draft["title"], "path": draft["path"], "text": body, "format": "json"}
+        if action is not None:
+            args["action"] = action
+        ok, receipt, raw = wiki.call(tool, **args)
+        entry_id = receipt.get("id") if isinstance(receipt, dict) else None
+        ctx.check("reviewer's Wiki write returned an entry ID", ok and bool(entry_id), raw)
+        locator = receipt.get("read") if isinstance(receipt, dict) else None
+        if isinstance(locator, dict):
+            ok, entry, raw = ctx.connect().call("tachi_memory", **locator, format="json")
+        else:
+            # Probe the draft path even when an older writer returned no receipt.
+            ok, result, raw = wiki.call("tachi_wiki", action="read", path=draft["path"], format="json")
+            entry = result.get("entry") if isinstance(result, dict) else None
         ctx.check("reviewed Wiki draft can be read back",
-                  ok and isinstance(entry, dict) and entry.get("id") == receipt["id"]
-                  and entry.get("path") == draft["path"] and entry.get("text") == body, raw)
+                  ok and isinstance(locator, dict) and bool(entry_id) and isinstance(entry, dict)
+                  and entry.get("id") == entry_id and entry.get("path") == draft["path"]
+                  and entry.get("text") == body, raw)
         ctx.done()
 
     @contextmanager
