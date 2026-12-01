@@ -1005,13 +1005,16 @@ fn file_object_identity(metadata: &std::fs::Metadata) -> FileObjectIdentity {
 #[derive(Debug)]
 struct OwnedFile {
     path: PathBuf,
-    object_identity: FileObjectIdentity,
+    object_identity: RegularFileIdentity,
     contents: Vec<u8>,
     handle: std::fs::File,
 }
 
 impl OwnedFile {
     fn snapshot(path: PathBuf) -> Result<Self, String> {
+        #[cfg(windows)]
+        let handle = open_windows_artifact(&path, false)?;
+        #[cfg(not(windows))]
         let handle = std::fs::OpenOptions::new()
             .read(true)
             .open(&path)
@@ -1025,12 +1028,7 @@ impl OwnedFile {
     }
 
     fn from_open_file(path: PathBuf, handle: std::fs::File) -> Result<Self, String> {
-        let object_identity = file_object_identity(&handle.metadata().map_err(|error| {
-            format!(
-                "inspect held created DB artifact {}: {error}",
-                path.display()
-            )
-        })?);
+        let object_identity = held_regular_file_identity(&handle, &path)?;
         let mut owned = Self {
             path,
             object_identity,
@@ -1042,12 +1040,7 @@ impl OwnedFile {
     }
 
     fn stable_current_contents(&self) -> Result<Vec<u8>, String> {
-        let held_identity = file_object_identity(&self.handle.metadata().map_err(|error| {
-            format!(
-                "inspect held created DB artifact {}: {error}",
-                self.path.display()
-            )
-        })?);
+        let held_identity = held_regular_file_identity(&self.handle, &self.path)?;
         let path_identity_before = regular_file_identity(&self.path)?;
         if held_identity != self.object_identity || path_identity_before != self.object_identity {
             return Err(format!(
@@ -1113,6 +1106,11 @@ impl OwnedFile {
 
     fn remove_if_unchanged(self) -> Result<(), String> {
         self.assert_unchanged()?;
+        #[cfg(windows)]
+        {
+            remove_windows_artifact(&self.path, &self.object_identity)
+        }
+        #[cfg(not(windows))]
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1141,7 +1139,7 @@ impl OwnedDbArtifact {
         if metadata.file_type().is_file() {
             return OwnedFile::snapshot(path).map(Self::File);
         }
-        if metadata.file_type().is_symlink() {
+        if !cfg!(windows) && metadata.file_type().is_symlink() {
             return OwnedSymlink::snapshot(path).map(Self::Symlink);
         }
         Err(format!(
@@ -1314,7 +1312,128 @@ impl OwnedDirectory {
     }
 }
 
-fn regular_file_identity(path: &std::path::Path) -> Result<FileObjectIdentity, String> {
+#[cfg(not(windows))]
+type RegularFileIdentity = FileObjectIdentity;
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+struct RegularFileIdentity {
+    volume: u64,
+    file: [u8; 16],
+}
+
+#[cfg(not(windows))]
+fn held_regular_file_identity(
+    file: &std::fs::File,
+    path: &std::path::Path,
+) -> Result<RegularFileIdentity, String> {
+    file.metadata()
+        .map(|metadata| file_object_identity(&metadata))
+        .map_err(|error| format!("inspect held created DB artifact {}: {error}", path.display()))
+}
+
+#[cfg(windows)]
+fn held_regular_file_identity(
+    file: &std::fs::File,
+    path: &std::path::Path,
+) -> Result<RegularFileIdentity, String> {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO, FileIdInfo,
+        GetFileInformationByHandleEx,
+    };
+
+    let inspect_error =
+        |error| format!("inspect held created DB artifact {}: {error}", path.display());
+    let metadata = file.metadata().map_err(inspect_error)?;
+    if !metadata.is_file()
+        || metadata.file_attributes() & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    // Unlike file size and mtime, the filesystem ID survives SQLite writes.
+    let mut information = FILE_ID_INFO::default();
+    // SAFETY: the handle is live and the output buffer matches FileIdInfo.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut information as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(inspect_error(std::io::Error::last_os_error()));
+    }
+    if information.FileId.Identifier == [0; 16] {
+        return Err(inspect_error(std::io::Error::other(
+            "no stable filesystem file ID",
+        )));
+    }
+    Ok(RegularFileIdentity {
+        volume: information.VolumeSerialNumber,
+        file: information.FileId.Identifier,
+    })
+}
+
+#[cfg(windows)]
+fn open_windows_artifact(path: &std::path::Path, delete: bool) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    };
+
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ | if delete { DELETE } else { 0 })
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|error| format!("open created DB artifact {}: {error}", path.display()))
+}
+
+#[cfg(windows)]
+fn remove_windows_artifact(
+    path: &std::path::Path,
+    expected: &RegularFileIdentity,
+) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    let file = open_windows_artifact(path, true)?;
+    if &held_regular_file_identity(&file, path)? != expected {
+        return Err(format!(
+            "{} changed before rollback; preserving foreign data",
+            path.display()
+        ));
+    }
+    let information = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the checked handle has DELETE access and this buffer matches FileDispositionInfo.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&information as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(format!(
+            "remove transaction-owned DB artifact {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn regular_file_identity(path: &std::path::Path) -> Result<RegularFileIdentity, String> {
+    held_regular_file_identity(&open_windows_artifact(path, false)?, path)
+}
+
+#[cfg(not(windows))]
+fn regular_file_identity(path: &std::path::Path) -> Result<RegularFileIdentity, String> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| format!("inspect {}: {error}", path.display()))?;
     if !metadata.file_type().is_file() {
