@@ -11,6 +11,8 @@ import sqlite3
 import subprocess
 import tempfile
 
+from rehearse_archive_restore import stage_archive
+
 
 def require(condition, message):
     if not condition:
@@ -125,13 +127,9 @@ def main():
     args = parser.parse_args()
     binary = args.tachi.resolve(strict=True)
     backup = args.backup.resolve(strict=True)
-    # An active journal can contain pages needed to recover the main file.
-    for suffix in ("-wal", "-journal"):
-        sidecar = Path(str(backup) + suffix)
-        require(not sidecar.exists() or sidecar.stat().st_size == 0, "supply a standalone cold backup")
     with tempfile.TemporaryDirectory(prefix="tachi-migration-rehearsal-") as temp:
         seed = Path(temp) / "seed.sqlite"
-        shutil.copyfile(backup, seed)
+        stage_archive(backup, seed)
         retry, retry_state = run(binary, seed, Path(temp) / "interrupted", interrupt=True)
         control, control_state = run(binary, seed, Path(temp) / "control", interrupt=False)
         require(retry == control and retry_state == control_state, "retry differs from uninterrupted migration")

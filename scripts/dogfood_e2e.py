@@ -880,8 +880,7 @@ def workspace_header_binds_and_briefing_stays_small(ctx: Context) -> None:
 
 @scenario("memory")
 def save_get_and_miss(ctx: Context) -> None:
-    # Windows smoke admits the isolated global store, not project binding.
-    # Keep the production-shaped project scenario on Unix.
+    # Exercise explicit global access and fresh project binding separately on Windows.
     session = ctx.connect() if os.name == "nt" else ctx.session
     scope = {"storage_scope": "global"} if os.name == "nt" else {}
     ok, saved, raw = session.call(
@@ -898,7 +897,39 @@ def save_get_and_miss(ctx: Context) -> None:
         isinstance(missing, dict) and missing.get("found") is False and bool(missing.get("reason")),
         missing,
     )
+    if os.name == "nt":
+        check_first_windows_project_binding(ctx, session)
     ctx.done()
+
+
+def check_first_windows_project_binding(ctx: Context, unbound: McpSession) -> None:
+    db = ctx.repo / ".tachi" / "tachi-memory.db"
+    ctx.require("Windows project store starts absent", not db.exists(), db.name)
+    project = ctx.session
+    ok, briefing, raw = project.call("tachi_memory", action="briefing", format="json")
+    bound = find_key(briefing, "session_project")
+    ctx.require("Windows workspace binds and creates the project store",
+                ok and bool(bound) and db.is_file(), raw)
+    note = f"Windows project fixture {ctx.tag} has a distinct scope."
+    ok, saved, raw = project.call(
+        "tachi_memory", action="save", storage_scope="project", text=note,
+        path=f"/scratch/dogfood/{ctx.tag}/project", format="json",
+    )
+    row = find_key(saved, "id")
+    ctx.require("Windows project write returns an id", ok and bool(row), raw)
+    ok, got, raw = project.call("tachi_memory", action="get", id=row, format="json")
+    ctx.check("Windows project read returns its record", ok and find_key(got, "id") == row
+              and note in raw, raw)
+    ok, missing, raw = unbound.call("tachi_memory", action="get", id=row, format="json")
+    ctx.check("Windows project record is absent from the global session",
+              ok and find_key(missing, "found") is False, raw)
+    ctx.daemon.stop()
+    ctx.daemon.port = 0
+    ctx.daemon.start()
+    rebound = ctx.connect(**ctx.workspace_headers)
+    ok, got, raw = rebound.call("tachi_memory", action="get", id=row, format="json")
+    ctx.check("Windows project record survives an owned daemon restart",
+              ok and find_key(got, "id") == row and note in raw, raw)
 
 
 @scenario("memory", "score-display")
