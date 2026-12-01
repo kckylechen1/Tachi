@@ -1029,6 +1029,18 @@ impl OwnedFile {
 
     fn from_open_file(path: PathBuf, handle: std::fs::File) -> Result<Self, String> {
         let object_identity = held_regular_file_identity(&handle, &path)?;
+        #[cfg(windows)]
+        let handle = {
+            // Retain a read-only handle so rollback can refuse active writers.
+            let read_handle = open_windows_artifact(&path, false)?;
+            if held_regular_file_identity(&read_handle, &path)? != object_identity {
+                return Err(format!(
+                    "{} changed before recording ownership; preserving foreign data",
+                    path.display()
+                ));
+            }
+            read_handle
+        };
         let mut owned = Self {
             path,
             object_identity,
@@ -1108,7 +1120,7 @@ impl OwnedFile {
         self.assert_unchanged()?;
         #[cfg(windows)]
         {
-            remove_windows_artifact(&self.path, &self.object_identity)
+            remove_windows_artifact(&self.path, &self.object_identity, &self.contents)
         }
         #[cfg(not(windows))]
         match std::fs::remove_file(&self.path) {
@@ -1380,12 +1392,19 @@ fn held_regular_file_identity(
 fn open_windows_artifact(path: &std::path::Path, delete: bool) -> Result<std::fs::File, String> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+        FILE_SHARE_READ,
     };
 
-    std::fs::OpenOptions::new()
+    let mut options = std::fs::OpenOptions::new();
+    options
         .access_mode(FILE_GENERIC_READ | if delete { DELETE } else { 0 })
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    if delete {
+        // Keep writers out between the final content comparison and disposition.
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    }
+    options
         .open(path)
         .map_err(|error| format!("open created DB artifact {}: {error}", path.display()))
 }
@@ -1394,16 +1413,27 @@ fn open_windows_artifact(path: &std::path::Path, delete: bool) -> Result<std::fs
 fn remove_windows_artifact(
     path: &std::path::Path,
     expected: &RegularFileIdentity,
+    expected_contents: &[u8],
 ) -> Result<(), String> {
+    use std::io::Read;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
     };
 
-    let file = open_windows_artifact(path, true)?;
+    let mut file = open_windows_artifact(path, true)?;
     if &held_regular_file_identity(&file, path)? != expected {
         return Err(format!(
             "{} changed before rollback; preserving foreign data",
+            path.display()
+        ));
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)
+        .map_err(|error| format!("recheck rollback contents {}: {error}", path.display()))?;
+    if contents != expected_contents {
+        return Err(format!(
+            "{} changed contents before rollback; preserving foreign data",
             path.display()
         ));
     }
