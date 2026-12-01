@@ -40,6 +40,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from contextlib import closing
@@ -98,9 +99,14 @@ class McpSession:
         request = urllib.request.Request(
             self.url, data=json.dumps(body).encode(), headers=headers, method="POST"
         )
-        with urllib.request.urlopen(request, timeout=120) as response:
-            raw = response.read().decode()
-            response_headers = dict(response.headers)
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                raw = response.read().decode()
+                response_headers = dict(response.headers)
+        except urllib.error.HTTPError as error:
+            with error:
+                detail = error.read(512).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"MCP {body['method']} returned HTTP {error.code}: {detail}") from error
         events = [
             line[5:].strip()
             for line in raw.splitlines()
@@ -870,15 +876,19 @@ def workspace_header_binds_and_briefing_stays_small(ctx: Context) -> None:
 
 @scenario("memory")
 def save_get_and_miss(ctx: Context) -> None:
-    ok, saved, raw = ctx.session.call(
+    # Windows smoke admits the isolated global store, not project binding.
+    # Keep the production-shaped project scenario on Unix.
+    session = ctx.connect() if os.name == "nt" else ctx.session
+    scope = {"storage_scope": "global"} if os.name == "nt" else {}
+    ok, saved, raw = session.call(
         "tachi_memory", action="save", text=f"dogfood {ctx.tag} the release train leaves on Thursday",
-        path=f"/scratch/dogfood/{ctx.tag}/fact",
+        path=f"/scratch/dogfood/{ctx.tag}/fact", **scope,
     )
     saved_id = saved.get("id") if isinstance(saved, dict) else None
-    ctx.check("save returns an id", ok and bool(saved_id), saved if ok else raw)
-    ok, got, raw = ctx.session.call("tachi_memory", action="get", id=saved_id)
+    ctx.require("save returns an id", ok and bool(saved_id), saved if ok else raw)
+    ok, got, raw = session.call("tachi_memory", action="get", id=saved_id)
     ctx.check("get reads the row back", ok and find_key(got, "id") == saved_id, raw[:100])
-    _, missing, _ = ctx.session.call("tachi_memory", action="get", id=str(uuid.uuid4()))
+    _, missing, _ = session.call("tachi_memory", action="get", id=str(uuid.uuid4()))
     ctx.check(
         "get miss has found=false + reason",
         isinstance(missing, dict) and missing.get("found") is False and bool(missing.get("reason")),

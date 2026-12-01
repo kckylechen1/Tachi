@@ -125,7 +125,7 @@ python scripts/dogfood_e2e.py --tachi ./target/debug/tachi.exe --only headerless
 
 This runs only against the freshly built binary, a disposable local store, and
 an ephemeral loopback port. It checks MCP startup, connector readiness, and
-memory save/read. The Windows CI server job retains its successful executable
+global memory save/read (project binding is not covered). The Windows CI server job retains its successful executable
 as a short-lived artifact, not a release. On the owner host, run the same
 Python command with the downloaded executable and verify the build SHA.
 Neither run installs a Windows service, enrolls a remote execution seat, or
