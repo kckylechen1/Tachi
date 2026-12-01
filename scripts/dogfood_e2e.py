@@ -40,6 +40,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from contextlib import closing
@@ -52,6 +53,7 @@ REPO_ORIGIN = "https://github.com/kckylechen1/Tachi.git"
 REPO_SHORT_NAME = "Tachi"
 COMPACT_BRIEF_BUDGET_BYTES = 16 * 1024
 RETIRED_TOOLS = ("tachi_tune",)
+WINDOWS_SMOKE = frozenset({"headerless_connector_learns_what_is_missing", "save_get_and_miss"})
 
 
 # ── MCP over HTTP ─────────────────────────────────────────────────────────────
@@ -97,9 +99,14 @@ class McpSession:
         request = urllib.request.Request(
             self.url, data=json.dumps(body).encode(), headers=headers, method="POST"
         )
-        with urllib.request.urlopen(request, timeout=120) as response:
-            raw = response.read().decode()
-            response_headers = dict(response.headers)
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                raw = response.read().decode()
+                response_headers = dict(response.headers)
+        except urllib.error.HTTPError as error:
+            with error:
+                detail = error.read(512).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"MCP {body['method']} returned HTTP {error.code}: {detail}") from error
         events = [
             line[5:].strip()
             for line in raw.splitlines()
@@ -271,6 +278,24 @@ class Daemon:
             "GIT_CONFIG_KEY_0": "protocol.allow",
             "GIT_CONFIG_VALUE_0": "never",
         }
+        if os.name == "nt":
+            system_root = Path(os.environ["SystemRoot"])
+            git = shutil.which("git")
+            if git is None:
+                raise RuntimeError("Git for Windows is required for the fixture checkout")
+            tmp = self.home / "temp"
+            tmp.mkdir()
+            self.env.update({
+                "SystemRoot": str(system_root),
+                "PATH": os.pathsep.join((str(system_root / "System32"), str(Path(git).parent))),
+                "USERPROFILE": str(self.home),
+                "APPDATA": str(self.home / "AppData" / "Roaming"),
+                "LOCALAPPDATA": str(self.home / "AppData" / "Local"),
+                "TEMP": str(tmp),
+                "TMP": str(tmp),
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+            })
         self.process: subprocess.Popen | None = None
 
     @property
@@ -282,23 +307,31 @@ class Daemon:
             [str(self.tachi), *args], env=self.env, cwd=cwd or self.home, capture_output=True, text=True
         )
 
+    def daemon_args(self, port: int) -> list[str]:
+        return [str(self.tachi), "--daemon", "--port", str(port),
+                "--no-project-db", "--allow-schema-migration"]
+
     def start(self) -> None:
-        with open(self.log, "w") as log:
+        with open(self.log, "w", encoding="utf-8") as log:
             self.process = subprocess.Popen(
-                [str(self.tachi), "--daemon", "--port", str(self.port),
-                 "--no-project-db", "--allow-schema-migration"],
+                self.daemon_args(self.port),
                 env=self.env,
                 cwd=self.home,
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
+                **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
+                   else {"start_new_session": True}),
             )
         deadline = time.monotonic() + 60
         probes = 0
         probe_wait = 0.0
         while time.monotonic() < deadline:
             try:
+                if self.port == 0:
+                    self.port = self.discover_owned_port()
                 with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2):
+                    if self.process.poll() is not None:
+                        break
                     self.ready_probes = (probes, probe_wait, time.monotonic() - (deadline - 60))
                     return
             except OSError:
@@ -308,10 +341,51 @@ class Daemon:
                 nap = time.monotonic()
                 time.sleep(0.05)
                 probe_wait += time.monotonic() - nap
-        raise RuntimeError(f"daemon did not become healthy; see {self.log}")
+        code = self.process.poll()
+        with self.log.open("rb") as log:
+            log.seek(max(0, self.log.stat().st_size - 4096))
+            tail = log.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"daemon did not become healthy (exit={code}); log tail: {tail}")
+
+    def discover_owned_port(self) -> int:
+        # Windows lets the daemon bind atomically to an unused port instead of
+        # probing a free port and potentially talking to an unrelated process.
+        for path in self.app_home.glob("daemon-*.pid"):
+            try:
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                continue
+            if not isinstance(receipt, dict) or not self.process or receipt.get("pid") != self.process.pid:
+                continue
+            port = receipt.get("port")
+            if (type(port) is int and 1 <= port <= 65535
+                    and receipt.get("url") == f"http://127.0.0.1:{port}/mcp"):
+                return port
+        raise FileNotFoundError("owned daemon discovery receipt is not ready")
+
+    def check_windows_singleton(self) -> None:
+        # Launch a real second process with the same store, but a new socket.
+        # A port conflict must not be able to satisfy the singleton test.
+        contender = subprocess.run(
+            self.daemon_args(0), env=self.env, cwd=self.home,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if not contender.returncode or "singleton lock unavailable" not in contender.stderr:
+            raise RuntimeError(f"second daemon was not refused by the singleton lock: {contender.stderr}")
+        if not self.process or self.process.poll() is not None:
+            raise RuntimeError("the first daemon stopped during the second process's start")
+        if self.discover_owned_port() != self.port:
+            raise RuntimeError("the second daemon changed the first process's discovery receipt")
 
     def stop(self) -> None:
         if self.process and self.process.poll() is None:
+            if os.name == "nt":
+                # This is fixture cleanup, not Staff/task cancellation. The
+                # Windows smoke only runs scenarios that spawn no worker.
+                self.process.terminate()
+                self.process.wait(timeout=15)
+                return
             os.killpg(self.process.pid, signal.SIGTERM)
             try:
                 self.process.wait(timeout=15)
@@ -802,15 +876,19 @@ def workspace_header_binds_and_briefing_stays_small(ctx: Context) -> None:
 
 @scenario("memory")
 def save_get_and_miss(ctx: Context) -> None:
-    ok, saved, raw = ctx.session.call(
+    # Windows smoke admits the isolated global store, not project binding.
+    # Keep the production-shaped project scenario on Unix.
+    session = ctx.connect() if os.name == "nt" else ctx.session
+    scope = {"storage_scope": "global"} if os.name == "nt" else {}
+    ok, saved, raw = session.call(
         "tachi_memory", action="save", text=f"dogfood {ctx.tag} the release train leaves on Thursday",
-        path=f"/scratch/dogfood/{ctx.tag}/fact",
+        path=f"/scratch/dogfood/{ctx.tag}/fact", **scope,
     )
     saved_id = saved.get("id") if isinstance(saved, dict) else None
-    ctx.check("save returns an id", ok and bool(saved_id), saved if ok else raw)
-    ok, got, raw = ctx.session.call("tachi_memory", action="get", id=saved_id)
+    ctx.require("save returns an id", ok and bool(saved_id), saved if ok else raw)
+    ok, got, raw = session.call("tachi_memory", action="get", id=saved_id)
     ctx.check("get reads the row back", ok and find_key(got, "id") == saved_id, raw[:100])
-    _, missing, _ = ctx.session.call("tachi_memory", action="get", id=str(uuid.uuid4()))
+    _, missing, _ = session.call("tachi_memory", action="get", id=str(uuid.uuid4()))
     ctx.check(
         "get miss has found=false + reason",
         isinstance(missing, dict) and missing.get("found") is False and bool(missing.get("reason")),
@@ -3228,8 +3306,9 @@ def run_binary(tachi: Path, chosen: list[Scenario], keep: bool) -> Run:
     t_func = time.monotonic()
     timing: dict[str, float] = {}
     root = Path(tempfile.mkdtemp(prefix="tachi-dogfood-"))
-    daemon = Daemon(tachi, root, free_port())
+    daemon = None
     try:
+        daemon = Daemon(tachi, root, 0 if os.name == "nt" else free_port())
         mark = time.monotonic()
         run.binary = daemon.cli("--version").stdout.strip() or str(tachi)
         timing["cli-version"] = time.monotonic() - mark
@@ -3262,11 +3341,29 @@ def run_binary(tachi: Path, chosen: list[Scenario], keep: bool) -> Run:
                 else:
                     run.completed.append(item.name)
             print(f"[timing] scenario {item.name}: {time.monotonic() - mark:.2f}s", flush=True)
+        if os.name == "nt" and daemon.process is not None:
+            daemon.check_windows_singleton()
+            run.checks.append(Check("harness", "second daemon refused", "PASS", "same store; new port"))
+            with tempfile.TemporaryDirectory(prefix="tachi-independent-") as other_root:
+                other = Daemon(tachi, Path(other_root), 0)
+                try:
+                    other.start()
+                    run.checks.append(Check("harness", "independent store starts", "PASS", "separate home"))
+                finally:
+                    other.stop()
+            daemon.stop()
+            daemon.port = 0
+            daemon.start()
+            run.checks.append(Check("harness", "same store restarts", "PASS", "prior owned process exited"))
     except Exception as error:
         run.checks.append(Check("harness", "harness", "FAIL", f"{type(error).__name__}: {error}"))
     finally:
         mark = time.monotonic()
-        daemon.stop()
+        if daemon is not None:
+            try:
+                daemon.stop()
+            except (OSError, subprocess.TimeoutExpired) as error:
+                run.checks.append(Check("harness", "daemon stop", "FAIL", str(error)))
         timing["daemon-stop"] = time.monotonic() - mark
         phases = " ".join(f"{k}={v:.2f}s" for k, v in timing.items())
         print(f"[timing] phases: {phases} total={time.monotonic() - t_func:.2f}s", flush=True)
@@ -3308,6 +3405,8 @@ def main() -> int:
     chosen = selected(only)
     if not chosen:
         parser.error(f"no scenario matches --only {arguments.only}")
+    if os.name == "nt" and any(item.name not in WINDOWS_SMOKE for item in chosen):
+        parser.error("Windows supports only --only " + ",".join(sorted(WINDOWS_SMOKE)))
 
     binaries = [("candidate", arguments.tachi)]
     if arguments.baseline:
