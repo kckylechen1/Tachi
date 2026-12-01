@@ -38,7 +38,10 @@ class DevInstallTests(unittest.TestCase):
             """#!/bin/sh
 set -eu
 printf '%s\\n' \"$*\" > \"$FAKE_CARGO_ARGS\"
-if [ \"$#\" -ne 7 ] || [ \"$6\" != --target-dir ] || [ \"$7\" != \"$CARGO_TARGET_DIR\" ]; then
+if [ "$#" -ne 7 ] ||
+   [ "$1" != build ] || [ "$2" != --locked ] || [ "$3" != --release ] ||
+   [ "$4" != --bin ] || [ "$5" != tachi ] ||
+   [ "$6" != --target-dir ] || [ "$7" != "$CARGO_TARGET_DIR" ]; then
   echo \"unexpected cargo invocation: $*\" >&2
   exit 64
 fi
