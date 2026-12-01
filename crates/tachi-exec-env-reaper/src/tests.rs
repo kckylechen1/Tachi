@@ -3343,53 +3343,238 @@ fn public_reap_entry_uses_only_the_real_holder_probe() {
     );
 }
 
-// ── #1062/#1379 kill-test matrix (S2d shape) — #[ignore]d, not yet re-run ────
+// ── #1062/#1379 ignored host certification matrix ─────────────────────────
 //
-// Everything above this line is the STANDING suite: it runs on every `cargo test`,
-// and every assertion in it is discriminating (red on the pre-#1062 code, green
-// after — see the individual test docs). It is not, on its own, what S2d's doctrine
-// calls a certification: "the unit tests pass" is this crate believing its own code.
-//
-// This is the separate thing S2d asks for — an EXECUTED run, checked in as a
-// receipt. `orphan_reaper_kill_test_matrix` below drives the four scenarios #1062
-// names as the minimum bar, back to back, against real directories, under REAL
-// `--force` — and PRINTS a receipt in the certification.rs shape when it passes. It
-// never writes one; that is a human/Oz decision, made by reading the printed output
-// and checking a TOML file in by hand (`crates/tachi-dispatch/certifications/
-// codex-cli.toml` is the precedent for the shape). A receipt WAS checked in for
-// 2026-07-17 (`crates/tachi-server/certifications/orphan-reaper.toml`), but
-// `tachi#1379` showed that matrix never exercised the inode-reuse scenario that can
-// defeat BUG 2's `(dev, ino)` fence. The 2026-07-17 receipt therefore no longer
-// certifies the path; `DESTRUCTIVE_CERTIFIED` is `false` again and stays `false`
-// pending a fresh receipt covering the handle-pinned implementation and inode reuse
-// on ext4 (#1379). The printed output cannot change the certification gate.
+// This exercises the private, uncertified body against owned fixture resources.
+// Linux additionally requires an identified ext4 mount and observed inode reuse;
+// inability to establish either fails the run instead of silently skipping it.
+// Capture the output with the exact source/test-binary identities as external
+// evidence for independent review. It never writes a receipt or changes the
+// production certification gate. The historical July receipt remains historical.
 mod kill_tests {
     use super::*;
 
-    /// One line of the matrix: what was exercised, and whether it survived / was
-    /// refused as required. Printed, not asserted into a struct anyone parses —
-    /// the human checking in the receipt reads this.
+    #[cfg(target_os = "linux")]
+    fn ext4_inode_reuse_control_and_pinned_refusal() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        const MAX_REPLACEMENTS: usize = 4096;
+        let root = unique_temp_dir("tachi-reaper-kt-ext4-reuse")
+            .canonicalize()
+            .expect("canonical fixture root");
+        let root_identity = FileIdentity::of(&root).expect("fixture root identity");
+        let (major, minor) = lsof_device_numbers(root_identity.dev).expect("Linux device identity");
+        let device = format!("{major}:{minor}");
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+            .expect("infra_blocked: cannot identify the fixture filesystem");
+        let mounts: Vec<&str> = mountinfo
+            .lines()
+            .filter(|line| line.split_whitespace().nth(2) == Some(device.as_str()))
+            .collect();
+        assert!(
+            !mounts.is_empty()
+                && mounts.iter().all(|line| {
+                    line.split_once(" - ")
+                        .and_then(|(_, filesystem)| filesystem.split_whitespace().next())
+                        == Some("ext4")
+                }),
+            "infra_blocked: #1379 requires actual ext4, device {device}: {mounts:?}"
+        );
+        println!(
+            "ext4_fixture = {}",
+            serde_json::json!({
+                "root": root,
+                "device": device,
+                "root_inode": root_identity.ino,
+                "mountinfo": mounts,
+                "replacement_limit": MAX_REPLACEMENTS,
+            })
+        );
+
+        // Control: release the directory without a handle, then require the
+        // filesystem to actually reuse its inode at the same canonical path.
+        let target = make_target_dir(&root, "inode-reuse-target");
+        let judged = FileIdentity::of(&target).expect("control identity");
+        let canonical = target.canonicalize().unwrap();
+        std::fs::remove_dir_all(&target).unwrap();
+        let mut reused_at = None;
+        for attempt in 1..=MAX_REPLACEMENTS {
+            std::fs::create_dir(&target).unwrap();
+            if FileIdentity::of(&target) == Some(judged) {
+                reused_at = Some(attempt);
+                break;
+            }
+            std::fs::remove_dir(&target).unwrap();
+        }
+        let reused_at = reused_at.unwrap_or_else(|| {
+            panic!("incomplete: ext4 did not reuse {judged:?} within {MAX_REPLACEMENTS} attempts")
+        });
+        std::fs::write(target.join("replacement"), b"not the judged object").unwrap();
+        assert_eq!(target.canonicalize().unwrap(), canonical);
+        assert_eq!(FileIdentity::of(&target), Some(judged));
+        assert!(!target.join("debug/artifact.rlib").exists());
+        println!(
+            "unpinned_control = {}",
+            serde_json::json!({"device": judged.dev, "inode": judged.ino, "reused_at": reused_at})
+        );
+
+        // The only directory handle in this arm is the real scan's pin. After
+        // unlink, fstat via /proc proves that handle still names the old inode.
+        let mut store = open_store(&root);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls = calls.clone();
+        let replacement = target.clone();
+        let swapping_probe = move |_path: &Path, ignored: Option<HolderExclusion>| {
+            assert_eq!(probe_calls.fetch_add(1, Ordering::SeqCst), 0);
+            let pin = ignored.expect("the scan must supply its live directory pin");
+            assert_eq!(pin.pid, std::process::id());
+            assert_eq!(pin.ino, judged.ino);
+            std::fs::remove_dir_all(&replacement).unwrap();
+            let pinned_meta = std::fs::metadata(format!("/proc/self/fd/{}", pin.fd))
+                .expect("scan pin must remain open after unlink");
+            assert_eq!(FileIdentity::from_metadata(&pinned_meta), judged);
+            assert_eq!(
+                pinned_meta.nlink(),
+                0,
+                "the original directory was unlinked"
+            );
+            for attempt in 1..=MAX_REPLACEMENTS {
+                std::fs::create_dir(&replacement).unwrap();
+                assert_ne!(
+                    FileIdentity::of(&replacement),
+                    Some(judged),
+                    "the pinned inode was reused on replacement {attempt}"
+                );
+                if attempt < MAX_REPLACEMENTS {
+                    std::fs::remove_dir(&replacement).unwrap();
+                }
+            }
+            std::fs::write(replacement.join("replacement"), b"must survive the reaper").unwrap();
+            HolderCheck::None
+        };
+        let report = reap_uncertified(
+            store.connection_mut(),
+            &opts(&root, true),
+            aged_now(30),
+            &swapping_probe,
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the first identity fence must refuse"
+        );
+        assert_eq!(
+            std::fs::read(target.join("replacement")).unwrap(),
+            b"must survive the reaper"
+        );
+        assert!(report.reclaimed.is_empty(), "{report:?}");
+        assert_eq!(report.reclaimed_bytes, 0, "{report:?}");
+        assert_eq!(report.candidates.len(), 1, "{report:?}");
+        assert_eq!(report.candidates[0].decision, "refused", "{report:?}");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("pinned directory handle")),
+            "the directory identity fence must explain the refusal: {report:?}"
+        );
+        assert!(reap_exit_status(&report).is_err(), "{report:?}");
+        println!("pinned_replacements_refused = {MAX_REPLACEMENTS}");
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn real_held_fd_survives_and_unheld_control_is_reclaimed() {
+        let root = unique_temp_dir("tachi-reaper-kt-real-holder");
+        let target = make_target_dir(&root, "held-target");
+        let mut store = open_store(&root);
+        let held = std::fs::File::open(target.join("debug/artifact.rlib")).unwrap();
+        assert!(
+            matches!(lsof_holder_probe(&target, None), HolderCheck::Held(_)),
+            "infra_blocked: real lsof must identify the owned open file"
+        );
+        let report = reap_uncertified(
+            store.connection_mut(),
+            &opts(&root, true),
+            aged_now(30),
+            &lsof_holder_probe,
+        );
+        assert!(target.join("debug/artifact.rlib").exists(), "{report:?}");
+        assert!(report.reclaimed.is_empty(), "{report:?}");
+        assert_eq!(report.candidates.len(), 1, "{report:?}");
+        assert_eq!(report.candidates[0].decision, "skip", "{report:?}");
+        drop(held);
+
+        let report = reap_uncertified(
+            store.connection_mut(),
+            &opts(&root, true),
+            aged_now(30),
+            &lsof_holder_probe,
+        );
+        assert!(
+            !target.exists(),
+            "unheld positive control must be deleted: {report:?}"
+        );
+        assert_eq!(report.reclaimed.len(), 1, "{report:?}");
+        assert!(report.reclaimed_bytes >= 2048, "{report:?}");
+        assert!(reap_exit_status(&report).is_ok(), "{report:?}");
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// One completed scenario for the external execution evidence.
     struct MatrixResult {
         label: &'static str,
         outcome: &'static str,
     }
 
-    /// The four scenarios #1062 names as the minimum kill-test bar, run back to
-    /// back against real directories under real `--force`. Each panics (failing
-    /// the test, and printing nothing) if the reaper does not behave exactly as
-    /// required; only a run where all four survive prints the receipt.
+    /// The retained #1062 cases plus root/late-swap/real-holder discrimination.
+    /// Linux also requires the #1379 ext4 inode-reuse control and scan-pin case.
+    /// Only a complete run prints a passing summary; earlier observations are
+    /// diagnostic evidence if a later assertion fails.
     ///
     /// `#[ignore]`: this is the out-of-band event S2d's own module doc describes
     /// — it deletes real directories on the machine that runs it (inside its own
     /// temp roots only) and is not something an ordinary `cargo test` should run
     /// unattended. Run explicitly: `cargo test --offline -p tachi-exec-env-reaper --lib \
-    /// tests::kill_tests:: -- --ignored --nocapture`.
+    /// tests::kill_tests::orphan_reaper_kill_test_matrix -- --exact --ignored --nocapture`.
+    /// Set TMPDIR to an owned isolated directory before running: the standing
+    /// fixture helper garbage-collects its suite root below that directory.
     #[cfg(unix)]
-    #[ignore = "#1062 kill-test: real deletes under real --force; run explicitly, not on every cargo test"]
+    #[ignore = "#1062/#1379 host matrix: deletes owned fixtures; Linux requires ext4 inode reuse"]
     #[test]
     fn orphan_reaper_kill_test_matrix() {
         let started = std::time::Instant::now();
         let mut results = Vec::new();
+
+        let (live_targets, process_warnings) = live_build_target_dirs();
+        assert!(
+            process_warnings.is_empty(),
+            "infra_blocked: real process probe is incomplete: {process_warnings:?}"
+        );
+        println!("real_process_probe_target_count = {}", live_targets.len());
+        results.push(MatrixResult {
+            label: "real_process_probe_available",
+            outcome: "PASS: actual ps scan completed without protection-source gaps",
+        });
+
+        #[cfg(target_os = "linux")]
+        {
+            ext4_inode_reuse_control_and_pinned_refusal();
+            results.push(MatrixResult {
+                label: "ext4_unpinned_inode_reuse_observed",
+                outcome:
+                    "PASS: a different directory reused the captured device/inode and pathname",
+            });
+            results.push(MatrixResult {
+                label: "ext4_scan_pin_prevents_reuse_and_refuses_replacement",
+                outcome:
+                    "PASS: unlinked scan FD stayed live; bounded replacements survived refusal",
+            });
+        }
 
         // 1. A live build holding a target via env-var-only MUST survive. The
         //    process table is empty for the whole run — no argv ever names the
@@ -3548,21 +3733,72 @@ mod kill_tests {
             let _ = std::fs::remove_dir_all(&root);
             results.push(MatrixResult {
                 label: "ps_unavailable_aborts_the_run",
-                outcome: "PASS: fail-closed, non-zero exit, nothing deleted",
+                outcome: "PASS: injected process-scan failure, non-zero exit, nothing deleted",
+            });
+        }
+
+        a_root_symlink_retargeted_after_the_verdict_cannot_redirect_the_delete();
+        results.push(MatrixResult {
+            label: "root_symlink_retarget_refused",
+            outcome: "PASS: canonical-root identity change preserved both directories",
+        });
+        a_directory_replaced_between_the_deleters_own_probe_and_unlink_is_refused();
+        results.push(MatrixResult {
+            label: "post_probe_same_path_replacement_refused",
+            outcome: "PASS: the second identity check preserved the replacement",
+        });
+        real_held_fd_survives_and_unheld_control_is_reclaimed();
+        results.push(MatrixResult {
+            label: "real_held_fd_survives_unheld_control_reclaimed",
+            outcome: "PASS: real lsof excluded only the scan pin and preserved the held file",
+        });
+
+        // Exercise the real probe's spawn-error path without changing PATH or
+        // the process environment, then require its fail-closed run outcome.
+        {
+            let root = unique_temp_dir("tachi-reaper-kt-missing-lsof");
+            let target = make_target_dir(&root, "missing-probe-target");
+            let mut store = open_store(&root);
+            let missing_lsof = root.join("nonexistent-lsof");
+            let probe = move |path: &Path, ignored| {
+                lsof_holder_probe_with(missing_lsof.as_os_str(), path, ignored)
+            };
+            assert!(matches!(probe(&target, None), HolderCheck::Unknown(_)));
+            let report = reap_uncertified(
+                store.connection_mut(),
+                &opts(&root, true),
+                aged_now(30),
+                &probe,
+            );
+            assert!(target.join("debug/artifact.rlib").exists(), "{report:?}");
+            assert!(report.reclaimed.is_empty(), "{report:?}");
+            assert_eq!(report.reclaimed_bytes, 0, "{report:?}");
+            assert_eq!(report.candidates.len(), 1, "{report:?}");
+            assert_eq!(report.candidates[0].decision, "skip", "{report:?}");
+            assert!(
+                report.candidates[0].reason.contains("inconclusive"),
+                "{report:?}"
+            );
+            drop(store);
+            std::fs::remove_dir_all(&root).unwrap();
+            results.push(MatrixResult {
+                label: "missing_lsof_exec_refuses_reclaim",
+                outcome: "PASS: actual probe spawn failure preserved the candidate",
             });
         }
 
         let duration_secs = started.elapsed().as_secs_f64();
 
-        // Printed, never written — see the section doc above for why checking in
-        // the receipt is a human act, not something this test does to itself.
-        println!("\n─── #1062 orphan reaper kill-test receipt (S2d shape) ───");
+        println!("\n─── #1062/#1379 orphan reaper host-matrix evidence ───");
         println!("kill_test = \"crates/tachi-exec-env-reaper/src/tests.rs\"");
         println!("kill_test_fn = \"tests::kill_tests::orphan_reaper_kill_test_matrix\"");
         println!("binary = \"tachi-exec-env-reaper\"");
+        println!("binary_kind = \"Rust test executable; private uncertified body\"");
         println!("binary_version = \"{}\"", env!("CARGO_PKG_VERSION"));
         println!("host_os = \"{}\"", std::env::consts::OS);
         println!("result = \"pass\"");
+        println!("destructive_certified = {DESTRUCTIVE_CERTIFIED}");
+        println!("ext4_inode_reuse_covered = {}", cfg!(target_os = "linux"));
         println!("duration_secs = \"{duration_secs:.2}\"");
         println!("matrix = [");
         for result in &results {
@@ -3570,10 +3806,9 @@ mod kill_tests {
         }
         println!("]");
         println!(
-            "# executed_by / executed_at / executed_on_commit / kill_test_source_blob: fill \
-             in by hand from the environment that ran this, then check in as \
-             crates/tachi-server/certifications/orphan-reaper.toml — see \
-             crates/tachi-dispatch/certifications/codex-cli.toml for the shape."
+            "# Retain stdout with the exact source commit, test-binary digest and host metadata \
+             as external evidence. Independent review and any production certification \
+             decision remain separate; this test does not enable deletion."
         );
         println!("───────────────────────────────────────────────────────\n");
     }
