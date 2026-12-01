@@ -10,6 +10,7 @@ Upgrade steps for each version are collected in [docs/UPGRADING.md](docs/UPGRADI
 ## Quick Navigation
 
 - [Unreleased](#unreleased)
+- [2.2.0](#220---2026-11-30) — Product schema 48, Portable schema 44, mixed-language recall, supervised native and remote jobs, Hub proxy retirement
 - [2.1.0](#210---2026-11-08): schema 39→41, HTTP-only first-party MCP, one default agent profile, workspace-first binding, Vault-managed upstream MCP credentials, CJK recall precision
 - [2.0.0](#200---2026-09-25): six-facade Lead surface, CurrentTruth task status, schema 28→39, model broker SSE, dispatch V2 atomic plans
 - [1.9.2](#192---2026-08-05): wiki legacy adoption, contract-tests carve-out, pooled-client proxy fix
@@ -53,38 +54,38 @@ Earlier releases are archived in the [full historical changelog](https://github.
 
 > **Note to maintainers**: Add unreleased changes here during development. Before cutting a release, move the content under a new `## [X.Y.Z] - YYYY-MM-DD` header and update the Quick Navigation above.
 
+## [2.2.0] - 2026-11-30
+
+Tachi 2.2.0 lets an agent follow a project search with an explicit global lookup, supervise native sessions, and request a review or verification from an enrolled machine. The owner retained the 2.x line for this single-operator release. Upgrading from 2.1.0 requires a store migration and changes to hosts that used Tachi's Hub proxy or server-side planning.
+
+### Upgrade from 2.1.0
+
+- **Store formats.** Product stores advance from schema 41 to **48** for coordination mail, adjudication evidence, remote submissions, runs and review results. Portable stores advance from 41 to **44** for typed-record erasure. Back up the old binary and complete store directories with all readers and writers stopped. For Product stores, inspect each finding from `tachi migrate --json`, apply the migration with `tachi migrate --apply --json`, and verify that a second plan reports the stores up to date before restarting. Rollback requires the matching pre-upgrade stores and binary. See the [upgrade guide](docs/UPGRADING.md).
+- **Older archives.** Existing stores stamped 1–38 need an archived pre-squash binary to bring them to schema 39 or later before this version can open them. Portable snapshots retain their native lifecycle state across upgrade (#2387, #2436).
+- **Daemon configuration.** Move provider keys and endpoints out of a checkout's `.env`, `.tachi/config.env` or `.sigil/config.env` and into operator configuration before restarting. Tachi reads the operator's `secrets.env` and `config.env` from an absolute `TACHI_HOME` or `~/.tachi`. `tachi host set` and `tachi setup` write there. Commands inspecting a checkout identify ignored files on stderr (#2441).
+- **Third-party MCP and task planning.** Move third-party MCP server connections and OAuth into the host that uses them. The Hub proxy, upstream tool catalog and virtual capabilities have retired. Hub continues to manage skills and plugins. Supply a task or an approved plan to Staff. New requests using `auto` or `plan_execute` stages are rejected before a worker starts. See the [host migration table](docs/UPGRADING.md#retired-and-removed-surfaces).
+
 ### Added
 
-- A2A: an enrolled mutual TLS admission gateway (#2405), authenticated remote refusal and replay receipts (#2406), and bounded origin submissions with current-claim egress (#2412).
-- memcore: scoped typed record queries and erasure (#2404).
-- Per-call workspace routing for admitted unbound HTTP sessions (#2397).
-- Owner-scoped task SSE notifications that wake ReiClaw (#2408).
-- Live native clarifications are answered with owned revision fencing (#2410).
-- OpenCode models configured through `staff.json`, with an allowlisted override (#2416).
+- **Project libraries and recall.** Admitted unbound HTTP sessions can resolve a workspace per call. After a project hit leaves a question unanswered, repeat the Memory `search` or `ask` with `read_library="global"` to search global memory and the shared Wiki. Project-first lookup remains the default. `tachi migrate --git-identity` previews repository short-name aliases and `--apply` records unambiguous ones (#2258, #2275, #2397, #2455).
+- **Native Staff.** Tachi supervises Codex app-server and OpenCode ACP sessions with bounded turns, read-only review or managed writing worktrees, and owner-scoped answers to live clarifications. OpenCode profiles can select a model permitted by the operator's `staff.json`. Run receipts report the canonical action state, explain incomplete verifier output and distinguish a review from explicit closure (#2296, #2318, #2399, #2400, #2410, #2416, #2452).
+- **Remote A2A.** Enrolled peers can submit a bounded `review_revision` or `verify_pr` job over mutual TLS. The default `refusal_only` mode records the refusal. Operators can choose `admit_only` to reserve a run, or `execute` to start a sandboxed reviewer or verifier. The origin can reconcile or cancel a job and retrieve its review text after destination cleanup or restart. See [remote task receipts](docs/engineering/operations/remote-task-receipts.md).
+- **Operator tools.** `tachi harness plan` previews layered host instructions before `tachi harness sync` writes them. Explicit adoption backs up existing files and records symlink targets for recovery. Vault's `tachi env set` and `tachi env seal` bind project settings to stored secrets. Owner-scoped task SSE events wake ReiClaw. In memcore, hosts can query and erase typed records within scope (#2229, #2404, #2408, #2446, #2451).
 
-### Changed
+### Changed and fixed
 
-- A checkout's env files no longer configure the daemon. A project's `.env`, `.tachi/config.env` and `.sigil/config.env` are not applied, and `secrets.env` and `config.env` are read only from the operator's home: the absolute `TACHI_HOME`, or `~/.tachi`. Each checkout file that holds a daemon setting is named once on stderr. `tachi host set` and `tachi setup` write to the operator's home. Steps are in [UPGRADING.md](docs/UPGRADING.md), Part 2, section 8.
-
-### Fixed
-
-- Verified admission windows are compared with nanosecond timestamps (#2421).
-- On a clean daemon exit the read pools close before the write store and the WAL is drained (#2419).
-- Route attribution and policy rules are scoped by the resolved model (#2417).
-- Acceptance verifies injected MCP calls through the daemon audit log and supports model overrides (#2415).
-- Native action receipts expose the canonical state (#2399).
-- Global and historical result parity is retained for MCP (#2409).
-- Legacy opencode `auth.json` credentials are filtered to the pinned provider (#2414).
-- Explicit closure is separated from review evidence (#2400).
-- Aged `identity_admissions` are pruned, the WAL vacuum is hardened and freelist bloat is surfaced (Refs #2297).
-- Quoted credentials are redacted in the shared secret scanner (#2381).
-- `url` is bumped to 2.5.9 for RUSTSEC-2026-0592 (#2411).
+- **Recall and briefings.** Mixed Chinese/English questions retain technical terms and stronger results across directories. Synthetic fixtures and retired ledger snapshots are excluded from ordinary recall. Public memory lists apply visibility and recency before the result limit. Wiki and Guide hits count toward a nonempty briefing, and a pending pattern review points to the callable Wiki write action (#2288, #2347, #2455, #2459, #2463, #2472, #2474).
+- **Embeddings and model evidence.** Invalid Voyage vectors fall back to lexical recall and are excluded from the query cache, so a later query can retry. Cache hits update recency without scanning all entries. Hub skill scans record the requested model separately from the serving model each vote actually reported. Routing rules and attribution follow the resolved model (#2417, #2471, #2475, #2476).
+- **Operator commands and speed.** Build Broker reads pending tickets in FIFO batches. On first checkout, `tachi build run --json` sends Git progress to stderr and leaves a single JSON document on stdout. Compact briefings avoid disk-ranking work and check verification gates only for visible rows. Orphan-cleanup diagnostics identify the outstanding ext4 certification and keep deletion disabled (#2458, #2469, #2470, #2473, #2477).
+- **Storage and upgrades.** Clean daemon shutdown drains the WAL after closing read pools. Maintenance prunes aged verified admissions, compares admission windows at nanosecond precision, and reports freelist bloat. The macOS installer verifies the running LaunchAgent's PID and database scope before replacing it. Release checks exercise migration interruption and checkpoint scope against a built CLI (#2398, #2419, #2421, #2445, #2448, #2465, #2467).
+- **Credentials and MCP.** OpenCode legacy credentials are filtered to the pinned provider, quoted credentials are redacted in the shared scanner, and `url` 2.5.9 addresses RUSTSEC-2026-0592. Native acceptance verifies injected MCP calls in the daemon audit log and supports model overrides. Global and historical results stay available through MCP. Tool discovery lists the Memory actions a restricted caller can invoke (#2381, #2409, #2411, #2414, #2415, #2466).
 
 ### Removed
 
-- The OpenClaw skill export target; an unsupported empty target is refused (#2392).
-- `tachi skill-surface` (`status`, `sources`, `sync-plan`, `link`, `unlink`, `links`) and the retired `scripts/tachi-skill.sh` stub. Host skill projections are no longer managed through Tachi (#871 closed as not planned). The `tachi_skill` MCP facade and builtin skills are unchanged. Links previously created with `tachi skill-surface link` stay in place; remove them manually, since `unlink` no longer exists.
-- Dead recall tooling: `scripts/check-bootstrap-test-split.py` (uninvoked #1714 guard), `tools/zvec-shadow/` (#683 sidecar experiment, closed), and `tools/recall-eval/` (July personal-corpus toolchain that depended on the sidecar; recall-quality evaluation now runs outside this repo, see #2113). The in-repo synthetic golden-corpus regression test is unchanged.
+- The Research and Tune facades, automatic advice writers, weekly Wiki synthesis and per-capture distillation have retired. Hosts own research and planning. Explicit continuity events, daily batch distillation, factual status and stored evidence remain available. The one-time Wiki legacy-adoption and repair modes have also retired (#2336, #2382, #2386).
+- Replace standalone calls to `tachi_wiki_write`, `tachi_wiki_search` and `tachi_browse` with the corresponding `write`, `search` and `browse` actions on `tachi_wiki`. Use `tachi_memory(action="extract_facts")` for the former standalone `extract_facts` tool. The native Node.js binding and its package workflow have retired (#2375, #2377).
+- The OpenClaw skill export target, `tachi skill-surface` CLI and its `scripts/tachi-skill.sh` stub have retired. Remove links previously made with `skill-surface link` manually. `tachi_skill` and built-in skills remain available (#2332, #2392).
+- Removed unused recall tooling (`scripts/check-bootstrap-test-split.py`, `tools/zvec-shadow/`, `tools/recall-eval/`). The in-repository synthetic recall regression corpus remains in use (#2279).
 
 ## [2.1.0] - 2026-11-08
 
