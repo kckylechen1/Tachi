@@ -708,7 +708,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build -p tachi-server --locked --bin tachi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/dogfood_e2e.py --tachi ./target/debug/tachi.exe --only headerless_connector_learns_what_is_missing,save_get_and_miss
+          python scripts/dogfood_e2e.py --tachi ./target/debug/tachi.exe --only headerless_connector_learns_what_is_missing,save_get_and_miss,skill_host_lists_gets_and_loads_the_tachi_skill
 
       - name: Retain the Windows smoke binary for owner-host verification
         if: matrix.crate == 'tachi-server'
