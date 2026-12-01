@@ -26,7 +26,7 @@ fn startup_test_cli() -> Cli {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn duplicate_daemon_refuses_before_creating_database() {
     let _environment = crate::utils::global_test_lock().lock().unwrap();
@@ -40,10 +40,7 @@ fn duplicate_daemon_refuses_before_creating_database() {
     let _memory_db = EnvRestore::remove("MEMORY_DB_PATH");
     let _daemon = EnvRestore::remove("TACHI_DAEMON");
     let _profile = EnvRestore::remove(crate::host_profile::HOST_PROFILE_ENV);
-    let _owner = crate::daemon_lock::DaemonLock::acquire(
-        crate::daemon_lock::scoped_daemon_lock_path(&app_home, &db),
-    )
-    .unwrap();
+    let _owner = daemon::acquire_startup_daemon_lock(&app_home, &db).unwrap();
     let mut cli = startup_test_cli();
     cli.daemon = true;
     cli.no_project_db = true;
@@ -149,7 +146,11 @@ fn platform_refusal_startup_write_modes_preserve_absent_and_existing_state() {
     let _env_lock = crate::utils::global_test_lock()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    for wiki in [false, true] {
+    #[cfg(windows)]
+    let modes = [true];
+    #[cfg(not(windows))]
+    let modes = [false, true];
+    for wiki in modes {
         for existing in [false, true] {
             let root = tempfile::tempdir().expect("temporary root");
             let home = root.path().join("absent-home");

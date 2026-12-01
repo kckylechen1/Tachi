@@ -301,11 +301,14 @@ class Daemon:
             [str(self.tachi), *args], env=self.env, cwd=cwd or self.home, capture_output=True, text=True
         )
 
+    def daemon_args(self, port: int) -> list[str]:
+        return [str(self.tachi), "--daemon", "--port", str(port),
+                "--no-project-db", "--allow-schema-migration"]
+
     def start(self) -> None:
-        with open(self.log, "w") as log:
+        with open(self.log, "w", encoding="utf-8") as log:
             self.process = subprocess.Popen(
-                [str(self.tachi), "--daemon", "--port", str(self.port),
-                 "--no-project-db", "--allow-schema-migration"],
+                self.daemon_args(self.port),
                 env=self.env,
                 cwd=self.home,
                 stdout=log,
@@ -332,7 +335,11 @@ class Daemon:
                 nap = time.monotonic()
                 time.sleep(0.05)
                 probe_wait += time.monotonic() - nap
-        raise RuntimeError(f"daemon did not become healthy; see {self.log}")
+        code = self.process.poll()
+        with self.log.open("rb") as log:
+            log.seek(max(0, self.log.stat().st_size - 4096))
+            tail = log.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"daemon did not become healthy (exit={code}); log tail: {tail}")
 
     def discover_owned_port(self) -> int:
         # Windows lets the daemon bind atomically to an unused port instead of
@@ -349,6 +356,21 @@ class Daemon:
                     and receipt.get("url") == f"http://127.0.0.1:{port}/mcp"):
                 return port
         raise FileNotFoundError("owned daemon discovery receipt is not ready")
+
+    def check_windows_singleton(self) -> None:
+        # Launch a real second process with the same store, but a new socket.
+        # A port conflict must not be able to satisfy the singleton test.
+        contender = subprocess.run(
+            self.daemon_args(0), env=self.env, cwd=self.home,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if not contender.returncode or "singleton lock unavailable" not in contender.stderr:
+            raise RuntimeError(f"second daemon was not refused by the singleton lock: {contender.stderr}")
+        if not self.process or self.process.poll() is not None:
+            raise RuntimeError("the first daemon stopped during the second process's start")
+        if self.discover_owned_port() != self.port:
+            raise RuntimeError("the second daemon changed the first process's discovery receipt")
 
     def stop(self) -> None:
         if self.process and self.process.poll() is None:
@@ -3309,6 +3331,20 @@ def run_binary(tachi: Path, chosen: list[Scenario], keep: bool) -> Run:
                 else:
                     run.completed.append(item.name)
             print(f"[timing] scenario {item.name}: {time.monotonic() - mark:.2f}s", flush=True)
+        if os.name == "nt" and daemon.process is not None:
+            daemon.check_windows_singleton()
+            run.checks.append(Check("harness", "second daemon refused", "PASS", "same store; new port"))
+            with tempfile.TemporaryDirectory(prefix="tachi-independent-") as other_root:
+                other = Daemon(tachi, Path(other_root), 0)
+                try:
+                    other.start()
+                    run.checks.append(Check("harness", "independent store starts", "PASS", "separate home"))
+                finally:
+                    other.stop()
+            daemon.stop()
+            daemon.port = 0
+            daemon.start()
+            run.checks.append(Check("harness", "same store restarts", "PASS", "prior owned process exited"))
     except Exception as error:
         run.checks.append(Check("harness", "harness", "FAIL", f"{type(error).__name__}: {error}"))
     finally:
