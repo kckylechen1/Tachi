@@ -799,7 +799,10 @@ fn admit_modern_skill_request(context: &RequestContext<RoleServer>) -> Result<()
 }
 
 fn tachi_skill() -> Result<rmcp::model::Skill, rmcp::ErrorData> {
-    serde_json::from_value(crate::server_instructions::skill_manifest().clone()).map_err(|error| {
+    let manifest = crate::server_instructions::skill_manifest().map_err(|error| {
+        rmcp::ErrorData::internal_error(format!("bundled skill manifest: {error}"), None)
+    })?;
+    serde_json::from_value(manifest.clone()).map_err(|error| {
         rmcp::ErrorData::internal_error(format!("bundled skill manifest: {error}"), None)
     })
 }

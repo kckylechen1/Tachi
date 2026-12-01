@@ -53,7 +53,11 @@ REPO_ORIGIN = "https://github.com/kckylechen1/Tachi.git"
 REPO_SHORT_NAME = "Tachi"
 COMPACT_BRIEF_BUDGET_BYTES = 16 * 1024
 RETIRED_TOOLS = ("tachi_tune",)
-WINDOWS_SMOKE = frozenset({"headerless_connector_learns_what_is_missing", "save_get_and_miss"})
+WINDOWS_SMOKE = frozenset({
+    "headerless_connector_learns_what_is_missing",
+    "save_get_and_miss",
+    "skill_host_lists_gets_and_loads_the_tachi_skill",
+})
 
 
 # ── MCP over HTTP ─────────────────────────────────────────────────────────────
