@@ -1341,7 +1341,12 @@ fn held_regular_file_identity(
 ) -> Result<RegularFileIdentity, String> {
     file.metadata()
         .map(|metadata| file_object_identity(&metadata))
-        .map_err(|error| format!("inspect held created DB artifact {}: {error}", path.display()))
+        .map_err(|error| {
+            format!(
+                "inspect held created DB artifact {}: {error}",
+                path.display()
+            )
+        })
 }
 
 #[cfg(windows)]
@@ -1351,12 +1356,16 @@ fn held_regular_file_identity(
 ) -> Result<RegularFileIdentity, String> {
     use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO, FileIdInfo,
-        GetFileInformationByHandleEx,
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_DEVICE,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO,
     };
 
-    let inspect_error =
-        |error| format!("inspect held created DB artifact {}: {error}", path.display());
+    let inspect_error = |error| {
+        format!(
+            "inspect held created DB artifact {}: {error}",
+            path.display()
+        )
+    };
     let metadata = file.metadata().map_err(inspect_error)?;
     if !metadata.is_file()
         || metadata.file_attributes() & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT) != 0
@@ -1392,8 +1401,7 @@ fn held_regular_file_identity(
 fn open_windows_artifact(path: &std::path::Path, delete: bool) -> Result<std::fs::File, String> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE,
-        FILE_SHARE_READ,
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
     };
 
     let mut options = std::fs::OpenOptions::new();
@@ -1418,7 +1426,7 @@ fn remove_windows_artifact(
     use std::io::Read;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
     };
 
     let mut file = open_windows_artifact(path, true)?;
