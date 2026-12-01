@@ -117,6 +117,23 @@ files. The v28 rehearsal covered ten copies (global, sigil, quant, clanker,
 zeroclaw, yaya, antigravity, hapi, split_brain_repo, tachi-selfhost — #1560)
 before the live round narrowed to the real production set (§4).
 
+For a retained standalone archive (including a `.migration-bak`), stage its
+restore into a private rehearsal directory with the repository helper:
+
+```sh
+python3 scripts/rehearse_archive_restore.py "$BACKUP_DB" "$SCRATCH/restored.db"
+```
+
+The helper copies at most the archive length per attempt. A timed-out copy
+gets one retry after its worker has exited and been reaped (30 seconds per
+attempt by default, configurable with `--timeout SECONDS`). Concurrent
+invocations for the same archive fail while its worker holds the lock.
+A second timeout ends the rehearsal. For a probe started outside this helper,
+stop that worker and confirm its exit before starting the helper.
+Use the staged file for the product-aware integrity and admission checks;
+the helper verifies SQLite can read its schema. Supply a closed archive
+with no pending WAL or rollback journal.
+
 Per-copy acceptance, both required:
 
 1. **Row-count parity.** `memories` and `memory_edges` counts must match
