@@ -9,12 +9,14 @@ use std::{
     fs, io,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::UnixListener,
     sync::{Mutex, Semaphore},
     task::JoinSet,
     time::timeout,
@@ -60,6 +62,11 @@ struct Entry {
 }
 
 impl Entry {
+    fn active(&self) -> bool {
+        matches!(self.outcome.state, "leasing" | "running")
+            || self.outcome.delivery == Some("pending")
+    }
+
     fn duplicate(&self, id: &str, scope: &Scope, digest: &[u8; 32]) -> Result<Value, &'static str> {
         if self.scope != *scope {
             return Err("scope_denied");
@@ -172,6 +179,32 @@ pub(super) fn start(
     }))
 }
 
+// Cancellation can drop write_all between bytes. Only append a terminal receipt
+// if the previous NDJSON frame reached its LF on the transport.
+struct FrameWriter<W> {
+    inner: W,
+    boundary: bool,
+}
+impl<W: AsyncWrite + Unpin> AsyncWrite for FrameWriter<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, bytes))?;
+        if written > 0 {
+            self.boundary = bytes[written - 1] == b'\n';
+        }
+        Poll::Ready(Ok(written))
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 async fn frame<W: AsyncWrite + Unpin>(w: &mut W, value: &Value) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
@@ -200,8 +233,12 @@ impl Broker {
             && issued <= current)
             .then(|| issued + TTL)
     }
-    async fn connection(&self, s: UnixStream) {
-        let (r, mut w) = s.into_split();
+    async fn connection(&self, s: impl AsyncRead + AsyncWrite + Unpin) {
+        let (r, writer) = tokio::io::split(s);
+        let mut w = FrameWriter {
+            inner: writer,
+            boundary: true,
+        };
         let mut r = BufReader::new(r);
         let mut bytes = Vec::new();
         let read = timeout(
@@ -223,7 +260,9 @@ impl Broker {
             Err("invalid_frame")
         };
         let value = result.unwrap_or_else(|e| json!({"v":1,"error":e}));
-        let _ = frame(&mut w, &value).await;
+        if w.boundary && value.get("delivery").and_then(Value::as_str) != Some("interrupted") {
+            let _ = frame(&mut w, &value).await;
+        }
     }
     async fn handle<R: tokio::io::AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         &self,
@@ -234,10 +273,7 @@ impl Broker {
         match request {
             Request::Hello {} => {
                 let entries = self.entries.lock().await;
-                let active = entries
-                    .values()
-                    .filter(|e| matches!(e.outcome.state, "leasing" | "running"))
-                    .count();
+                let active = entries.values().filter(|e| e.active()).count();
                 Ok(json!({
                     "v":1, "epoch":self.epoch,"tick":self.started.elapsed().as_secs(),
                     "paused":self.paused(),"active":active,"alias":catalog::ALIAS,"wire":"responses",
@@ -284,10 +320,7 @@ impl Broker {
                     return Err("budget_exceeded");
                 }
                 let mut entries = self.entries.lock().await;
-                entries.retain(|_, e| {
-                    e.expires > self.started.elapsed().as_secs()
-                        || matches!(e.outcome.state, "leasing" | "running")
-                });
+                entries.retain(|_, e| e.expires > self.started.elapsed().as_secs() || e.active());
                 if let Some(existing) = entries.get(&id) {
                     return existing.duplicate(&id, &scope, &hash);
                 }
@@ -471,7 +504,7 @@ fn lookup<'a>(
             scope.allowed()
                 && e.scope == *scope
                 && e.binding == binding
-                && (e.expires > current || matches!(e.outcome.state, "running" | "leasing"))
+                && (e.expires > current || e.active())
         })
         .ok_or("binding_denied")
 }

@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UnixStream};
 
 struct TestCredentials(AtomicBool);
 impl Credentials for TestCredentials {
@@ -341,12 +341,15 @@ async fn cancelled_final_delivery_preserves_known_provider_settlement() {
     let f = Fixture::new().await;
     let call = f.call(false);
     let binding = f.admit(&call).await;
-    let request = serde_json::from_value(f.request("invoke", Some(&binding), Some(&call))).unwrap();
+    let request = f.request("invoke", Some(&binding), Some(&call));
     let broker = f.broker.clone();
-    let (mut w, mut receiver) = tokio::io::duplex(8);
-    let (mut reader, _open) = tokio::io::duplex(8);
-    let task =
-        tokio::spawn(async move { broker.handle(request, &mut reader, &mut w).await.unwrap() });
+    let (socket, mut receiver) = tokio::io::duplex(8);
+    let task = tokio::spawn(async move {
+        broker.connection(socket).await;
+    });
+    frame(&mut receiver, &json!({"v":1,"request":request}))
+        .await
+        .unwrap();
     let (mut upstream, _) = f.received().await;
     let body=json!({"status":"completed","model":"fixture-model","usage":{"input_tokens":7,"output_tokens":3},
         "output":[{"type":"message","content":[{"type":"output_text","text":"full output exceeds eight bytes"}]}]}).to_string();
@@ -362,18 +365,34 @@ async fn cancelled_final_delivery_preserves_known_provider_settlement() {
         .unwrap();
     let mut one = [0];
     receiver.read_exact(&mut one).await.unwrap();
+    assert_eq!(f.get(json!({"op":"hello"})).await["active"], 1);
+    // Hold this delivery across ID expiration and trigger the admission sweep.
+    f.broker
+        .entries
+        .lock()
+        .await
+        .get_mut(&f.id)
+        .unwrap()
+        .expires = 0;
+    let mut other = f.request("admit", None, Some(&call));
+    other["id"] = json!(format!("{}.0.{}", f.broker.epoch, Uuid::new_v4()));
+    assert_eq!(f.get(other).await["state"], "admitted");
     let pending = f.get(f.request("receipt", Some(&binding), None)).await;
     assert_eq!(pending["delivery"], "pending");
     assert_eq!(pending["usage"]["cost_micros"], 10);
     f.get(f.request("cancel", Some(&binding), None)).await;
-    let end = task.await.unwrap();
+    task.await.unwrap();
+    let mut partial = vec![one[0]];
+    receiver.read_to_end(&mut partial).await.unwrap();
+    assert!(!partial.contains(&b'\n'));
+    assert!(b"{\"output\":[".starts_with(&partial), "{partial:?}");
+    let entries = f.broker.entries.lock().await;
+    let end = entries[&f.id].receipt(&f.id);
+    drop(entries);
+    assert_eq!(f.get(json!({"op":"hello"})).await["active"], 0);
+
     assert_eq!(end["provider_state"], "completed");
     assert_eq!(end["delivery"], "interrupted");
     assert_eq!(end["served_model"], "fixture-model");
     assert_eq!(end["usage"], pending["usage"]);
-    assert_eq!(
-        f.get(f.request("invoke", Some(&binding), Some(&call)))
-            .await,
-        end
-    );
 }
