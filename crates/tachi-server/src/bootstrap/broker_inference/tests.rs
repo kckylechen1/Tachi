@@ -1,0 +1,337 @@
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::net::TcpListener;
+
+struct TestCredentials(AtomicBool);
+impl Credentials for TestCredentials {
+    fn resolve(&self) -> Result<InferenceProfile, String> {
+        Ok(catalog::fixture_profile())
+    }
+    fn lease(&self, _: &InferenceProfile, _: Uuid) -> Result<ZeroizingString, String> {
+        self.0
+            .load(Ordering::SeqCst)
+            .then(|| ZeroizingString::new("local-test-only".into()))
+            .ok_or_else(|| "denied".into())
+    }
+}
+
+struct Fixture {
+    broker: Arc<Broker>,
+    creds: Arc<TestCredentials>,
+    upstream: TcpListener,
+    scope: Value,
+    id: String,
+    _dir: tempfile::TempDir,
+}
+impl Fixture {
+    async fn new() -> Self {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let creds = Arc::new(TestCredentials(AtomicBool::new(true)));
+        let broker = Arc::new(Broker {
+            epoch: Uuid::new_v4(),
+            started: Instant::now(),
+            entries: Mutex::default(),
+            calls: Arc::new(Semaphore::new(INFLIGHT)),
+            credentials: creds.clone(),
+            client: upstream::client().unwrap(),
+            endpoint: format!("http://{}/v1/responses", upstream.local_addr().unwrap()),
+            pause: dir.path().join("paused"),
+            stop: CancellationToken::new(),
+        });
+        let id = format!("{}.{}.{}", broker.epoch, 0, Uuid::new_v4());
+        Self {
+            broker,
+            creds,
+            upstream,
+            scope: json!({"agent":"default","purpose":"chat","conversation":Uuid::new_v4(),"turn":Uuid::new_v4()}),
+            id,
+            _dir: dir,
+        }
+    }
+    fn call(&self, stream: bool) -> Value {
+        json!({"deadline_ms":8000,"budget_micros":100000,"max_output_tokens":200,"stream":stream,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"private_prompt_marker"}]}]})
+    }
+    fn request(&self, op: &str, binding: Option<&Value>, call: Option<&Value>) -> Value {
+        let mut v = json!({"op":op,"id":self.id,"scope":self.scope});
+        if op == "admit" {
+            v["alias"] = json!(catalog::ALIAS);
+        }
+        if let Some(binding) = binding {
+            v["binding"] = binding.clone();
+        }
+        if let Some(call) = call {
+            v["call"] = call.clone();
+        }
+        v
+    }
+    async fn open(&self, request: Value) -> BufReader<UnixStream> {
+        let (client, server) = UnixStream::pair().unwrap();
+        let broker = self.broker.clone();
+        tokio::spawn(async move {
+            broker.connection(server).await;
+        });
+        let mut socket = BufReader::new(client);
+        frame(socket.get_mut(), &json!({"v":1,"request":request}))
+            .await
+            .unwrap();
+        socket
+    }
+    async fn get(&self, r: Value) -> Value {
+        line(&mut self.open(r).await).await
+    }
+    async fn admit(&self, call: &Value) -> Value {
+        let r = self.get(self.request("admit", None, Some(call))).await;
+        assert_eq!(r["state"], "admitted", "{r}");
+        r["binding"].clone()
+    }
+    async fn received(&self) -> (tokio::net::TcpStream, Value) {
+        let (s, _) = timeout(Duration::from_secs(3), self.upstream.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rd = BufReader::new(s);
+        let mut headers = String::new();
+        loop {
+            let mut l = String::new();
+            rd.read_line(&mut l).await.unwrap();
+            if l == "\r\n" {
+                break;
+            }
+            headers.push_str(&l);
+        }
+        assert!(headers.starts_with("POST /v1/responses HTTP/1.1"));
+        assert!(headers
+            .to_ascii_lowercase()
+            .contains("authorization: bearer local-test-only"));
+        let n: usize = headers
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut body = vec![0; n];
+        rd.read_exact(&mut body).await.unwrap();
+        (rd.into_inner(), serde_json::from_slice(&body).unwrap())
+    }
+}
+async fn line(rd: &mut BufReader<UnixStream>) -> Value {
+    let mut text = String::new();
+    timeout(Duration::from_secs(4), rd.read_line(&mut text))
+        .await
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+#[tokio::test]
+async fn denied_and_revoked_routes_never_reach_the_fixture() {
+    let f = Fixture::new().await;
+    let call = f.call(false);
+    let mut wrong = f.request("admit", None, Some(&call));
+    wrong["alias"] = json!("arbitrary");
+    assert_eq!(f.get(wrong).await["error"], "route_denied");
+    let mut overspend = call.clone();
+    overspend["budget_micros"] = json!(5);
+    assert_eq!(
+        f.get(f.request("admit", None, Some(&overspend))).await["error"],
+        "budget_exceeded"
+    );
+    let mut injected = call.clone();
+    injected["url"] = json!("http://different.invalid");
+    assert_eq!(
+        f.get(f.request("admit", None, Some(&injected))).await["error"],
+        "invalid_request"
+    );
+    let binding = f.admit(&call).await;
+    let mut changed = call.clone();
+    changed["instructions"] = json!("different");
+    assert_eq!(
+        f.get(f.request("invoke", Some(&binding), Some(&changed)))
+            .await["error"],
+        "id_conflict"
+    );
+    for op in ["receipt", "cancel", "invoke"] {
+        let mut wrong = f.request(op, Some(&binding), (op == "invoke").then_some(&call));
+        wrong["scope"]["conversation"] = json!(Uuid::new_v4());
+        assert_eq!(f.get(wrong).await["error"], "binding_denied");
+    }
+    f.creds.0.store(false, Ordering::SeqCst);
+    let receipt = f
+        .get(f.request("invoke", Some(&binding), Some(&call)))
+        .await;
+    assert_eq!(receipt["state"], "credential_denied");
+    assert!(receipt["attempt"].is_null());
+    assert!(timeout(Duration::from_millis(50), f.upstream.accept())
+        .await
+        .is_err());
+}
+#[tokio::test]
+async fn pause_allows_receipts_and_scoped_cancel_closes_only_its_upstream() {
+    let f = Fixture::new().await;
+    let call = f.call(true);
+    let binding = f.admit(&call).await;
+    let mut second = f.request("admit", None, Some(&call));
+    let second_id = format!("{}.{}.{}", f.broker.epoch, 0, Uuid::new_v4());
+    second["id"] = json!(second_id);
+    let waiting = f.get(second).await["binding"].clone();
+    let mut invoking = f
+        .open(f.request("invoke", Some(&binding), Some(&call)))
+        .await;
+    let (mut upstream, body) = f.received().await;
+    assert_eq!(body["model"], "fixture-model");
+    assert_eq!(body["store"], false);
+    fs::write(&f.broker.pause, []).unwrap();
+    let mut denied = f.request("invoke", Some(&waiting), Some(&call));
+    denied["id"] = json!(second_id);
+    assert_eq!(f.get(denied).await["state"], "admission_paused");
+    let in_flight = f
+        .get(f.request("invoke", Some(&binding), Some(&call)))
+        .await;
+    assert_eq!(in_flight["state"], "running");
+    let _ = f.get(f.request("cancel", Some(&binding), None)).await;
+    let end = line(&mut invoking).await;
+    assert_eq!(end["state"], "cancelled");
+    assert!(end["usage"].is_null());
+    let mut buf = [0];
+    assert_eq!(
+        timeout(Duration::from_secs(2), upstream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(f.get(f.request("receipt", Some(&binding), None)).await, end);
+    assert_eq!(end["attempt"], in_flight["attempt"]);
+    assert!(!end.to_string().contains("private_prompt_marker"));
+    assert!(timeout(Duration::from_millis(50), f.upstream.accept())
+        .await
+        .is_err());
+}
+#[tokio::test]
+async fn responses_tools_usage_and_partial_stream_do_not_replay() {
+    for mode in ["stream", "json", "partial", "401", "429"] {
+        let f = Fixture::new().await;
+        let mut call = f.call(mode != "json");
+        call["tools"] = json!([{"type":"function","name":"weather","description":"","parameters":{"type":"object"},"strict":false}]);
+        let binding = f.admit(&call).await;
+        let mut client = f
+            .open(f.request("invoke", Some(&binding), Some(&call)))
+            .await;
+        let (mut upstream, body) = f.received().await;
+        assert_eq!(body["parallel_tool_calls"], true);
+        let response = json!({"model":"fixture-model","status":"completed","usage":{"input_tokens":7,"output_tokens":3},"output":[{"type":"function_call","name":"weather","call_id":"c1","arguments":"{}"}]});
+        let msg=match mode{
+            "json"=>format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",response.to_string().len(),response),
+            "stream"|"partial"=>{
+                let mut lines="data: {\"type\":\"response.created\",\"response\":{\"model\":\"fixture-model\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"天气\"}\r\n\r\n".to_string();
+                if mode=="stream"{lines.push_str(&format!("data: {}\n\n",json!({"type":"response.completed","response":response})));}
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{lines}",lines.len())
+            }
+            _=>format!("HTTP/1.1 {mode} Error\r\nContent-Length: 20\r\nRetry-After: 6\r\n\r\nprivate_error_marker"),
+        };
+        upstream.write_all(msg.as_bytes()).await.unwrap();
+        drop(upstream);
+        if matches!(mode, "stream" | "partial") {
+            assert_eq!(line(&mut client).await["delta"], "天气");
+        }
+        if matches!(mode, "stream" | "json") {
+            assert_eq!(line(&mut client).await["output"][0]["call_id"], "c1");
+        }
+        let end = line(&mut client).await;
+        if matches!(mode, "stream" | "json") {
+            assert_eq!(end["state"], "completed");
+            assert_eq!(end["usage"]["cost_micros"], 10);
+        } else {
+            assert_eq!(end["state"], "outcome_unknown");
+            assert!(end["usage"].is_null());
+        }
+        if mode == "429" {
+            assert_eq!(end["retry_after_secs"], 6);
+        }
+        assert!(!end.to_string().contains("private_"));
+        assert_eq!(
+            f.get(f.request("invoke", Some(&binding), Some(&call)))
+                .await,
+            end
+        );
+        assert!(timeout(Duration::from_millis(40), f.upstream.accept())
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn saturation_preserves_control_and_deadlines_release_the_provider_socket() {
+    let f = Fixture::new().await;
+    let call = f.call(false);
+    let mut running = Vec::new();
+    for _ in 0..INFLIGHT {
+        let mut admit = f.request("admit", None, Some(&call));
+        let id = format!("{}.0.{}", f.broker.epoch, Uuid::new_v4());
+        admit["id"] = json!(id);
+        let binding = f.get(admit).await["binding"].clone();
+        let mut invoke = f.request("invoke", Some(&binding), Some(&call));
+        invoke["id"] = json!(id);
+        let client = f.open(invoke).await;
+        let (upstream, _) = f.received().await;
+        running.push((client, upstream));
+    }
+    let mut short = call.clone();
+    short["deadline_ms"] = json!(350);
+    let binding = f.admit(&short).await;
+    let invoke = f.request("invoke", Some(&binding), Some(&short));
+    assert_eq!(f.get(invoke.clone()).await["error"], "saturated");
+    assert_eq!(f.get(json!({"op":"hello"})).await["active"], INFLIGHT);
+    let (client, mut dropped) = running.pop().unwrap();
+    drop(client);
+    let mut byte = [0];
+    assert_eq!(
+        timeout(Duration::from_secs(2), dropped.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let mut client = f.open(invoke).await;
+    let (mut upstream, _) = f.received().await;
+    let end = line(&mut client).await;
+    assert_eq!(end["detail"], "deadline");
+    assert!(end["attempt"].is_string());
+    assert_eq!(
+        timeout(Duration::from_secs(2), upstream.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(f.get(json!({"op":"hello"})).await["active"], INFLIGHT - 1);
+}
+
+#[tokio::test]
+async fn oversized_provider_event_preserves_an_unknown_receipt_and_never_retries() {
+    let f = Fixture::new().await;
+    let call = f.call(true);
+    let binding = f.admit(&call).await;
+    let mut client = f
+        .open(f.request("invoke", Some(&binding), Some(&call)))
+        .await;
+    let (mut upstream, _) = f.received().await;
+    upstream
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100000\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    upstream.write_all(&vec![b'x'; 65 * 1024]).await.unwrap();
+    let end = line(&mut client).await;
+    assert_eq!(end["detail"], "event_limit");
+    assert_eq!(
+        f.get(f.request("invoke", Some(&binding), Some(&call)))
+            .await,
+        end
+    );
+    assert!(timeout(Duration::from_millis(50), f.upstream.accept())
+        .await
+        .is_err());
+}

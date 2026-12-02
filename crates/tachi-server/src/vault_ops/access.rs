@@ -1037,7 +1037,10 @@ fn lease_authorized_api_key_with_hook(
         false,
         effective_agent_id,
         |_| Ok(requested_name.to_owned()),
-        after_select,
+        |_, _| {
+            after_select();
+            Ok(())
+        },
     )
 }
 
@@ -1047,9 +1050,10 @@ pub(crate) fn lease_inference_api_key(
     server: &impl VaultCtx,
     recipient: &str,
     resolve_target: impl FnOnce(&MemoryStore) -> Result<String, String>,
+    audit: impl FnOnce(&MemoryStore, &memcore::vault::VaultEntry) -> Result<(), String>,
 ) -> Result<crypto::ZeroizingString, String> {
     let agent = resolve_vault_acl_agent_id(server, Some(recipient))?;
-    let selected = lease_api_key_in_store(server, true, agent.as_deref(), resolve_target, || {})?;
+    let selected = lease_api_key_in_store(server, true, agent.as_deref(), resolve_target, audit)?;
     Ok(crypto::ZeroizingString::new(selected.value))
 }
 
@@ -1058,7 +1062,7 @@ fn lease_api_key_in_store(
     require_unlocked: bool,
     effective_agent_id: Option<&str>,
     resolve_target: impl FnOnce(&MemoryStore) -> Result<String, String>,
-    after_select: impl FnOnce(),
+    after_select: impl FnOnce(&MemoryStore, &memcore::vault::VaultEntry) -> Result<(), String>,
 ) -> Result<AuthorizedApiKeyLease, String> {
     let run = |key: &[u8; 32]| {
         server.with_global_store(|store| {
@@ -1222,7 +1226,7 @@ fn lease_api_key_in_store(
                     "No usable API key available for '{requested_name}'. Vault may be locked, missing, restricted, or all keys are disabled/auth-failed/rate-limited."
                 )
             })?;
-            after_select();
+            after_select(store, &entry)?;
             ensure_agent_allowed(&entry, effective_agent_id).map_err(|e| e.to_string())?;
 
             if let Some(rotation) = rotation {

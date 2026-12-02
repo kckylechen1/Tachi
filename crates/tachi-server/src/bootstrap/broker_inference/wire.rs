@@ -1,0 +1,194 @@
+//! Version 1 admits only text history and client-executed function tools.
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Envelope {
+    pub v: u8,
+    pub request: Request,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Request {
+    Hello {},
+    Admit {
+        id: String,
+        scope: Scope,
+        alias: String,
+        call: Call,
+    },
+    Invoke {
+        id: String,
+        scope: Scope,
+        binding: Uuid,
+        call: Call,
+    },
+    Receipt {
+        id: String,
+        scope: Scope,
+        binding: Uuid,
+    },
+    Cancel {
+        id: String,
+        scope: Scope,
+        binding: Uuid,
+    },
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Scope {
+    agent: String,
+    purpose: String,
+    conversation: Uuid,
+    turn: Uuid,
+}
+
+impl Scope {
+    pub fn allowed(&self) -> bool {
+        self.agent == "default" && self.purpose == "chat"
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Call {
+    pub budget_micros: u64,
+    pub deadline_ms: u64,
+    pub stream: bool,
+    pub max_output_tokens: u32,
+    pub input: Vec<Item>,
+    #[serde(default)]
+    instructions: String,
+    #[serde(default)]
+    tools: Vec<Tool>,
+    temperature: Option<f64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Item {
+    Message {
+        role: Role,
+        content: Vec<Part>,
+    },
+    FunctionCall {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+    FunctionCallOutput {
+        call_id: String,
+        output: String,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Part {
+    InputText { text: String },
+    OutputText { text: String },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Tool {
+    #[serde(rename = "type")]
+    kind: Function,
+    name: String,
+    description: String,
+    parameters: Value,
+    strict: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Function {
+    Function,
+}
+
+fn identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+impl Call {
+    pub fn body(&self, model: &str) -> Result<Value, &'static str> {
+        if !(1..=60_000).contains(&self.deadline_ms)
+            || !(1..=8192).contains(&self.max_output_tokens)
+            || self.input.is_empty()
+            || self.input.len() > 128
+            || self.tools.len() > 64
+            || self.temperature.is_some_and(|t| !(0.0..=2.0).contains(&t))
+        {
+            return Err("unsupported_request");
+        }
+        for item in &self.input {
+            let valid = match item {
+                Item::Message { role, content } => {
+                    !content.is_empty()
+                        && content.iter().all(|p| {
+                            matches!(
+                                (role, p),
+                                (Role::User, Part::InputText { .. })
+                                    | (Role::Assistant, Part::OutputText { .. })
+                            )
+                        })
+                }
+                Item::FunctionCall { call_id, name, .. } => identifier(call_id) && identifier(name),
+                Item::FunctionCallOutput { call_id, .. } => identifier(call_id),
+            };
+            if !valid {
+                return Err("unsupported_history");
+            }
+        }
+        if self
+            .tools
+            .iter()
+            .any(|t| !identifier(&t.name) || !t.parameters.is_object())
+            || serde_json::to_vec(&self.tools)
+                .map_err(|_| "invalid_schema")?
+                .len()
+                > 64 * 1024
+        {
+            return Err("unsupported_tools");
+        }
+        let mut body = json!({"model":model,"input":self.input,"max_output_tokens":self.max_output_tokens,"stream":self.stream,"store":false});
+        if !self.instructions.is_empty() {
+            body["instructions"] = json!(self.instructions);
+        }
+        if let Some(t) = self.temperature {
+            body["temperature"] = json!(t);
+        }
+        if !self.tools.is_empty() {
+            body["tools"] = json!(self.tools);
+            body["tool_choice"] = json!("auto");
+            body["parallel_tool_calls"] = json!(true);
+        }
+        Ok(body)
+    }
+}
+
+pub(super) fn charge(
+    input: u64,
+    output: u64,
+    prompt_rate: u64,
+    completion_rate: u64,
+) -> Option<u64> {
+    let total = u128::from(input) * u128::from(prompt_rate);
+    let total = total.checked_add(u128::from(output) * u128::from(completion_rate))?;
+    total.div_ceil(1_000_000).try_into().ok()
+}

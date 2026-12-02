@@ -30,6 +30,8 @@ type ResultBox<T> = Result<T, Box<dyn std::error::Error>>;
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct InferenceProfile {
     pub(super) model: String,
+    pub(super) context_tokens: u32,
+    pub(super) pricing_revision: String,
     pub(super) alias_revision: i64,
     pub(super) deployment_revision: i64,
     pub(super) prompt_micros_per_mtok: u64,
@@ -153,7 +155,6 @@ fn read_profile(conn: &Connection) -> ResultBox<(InferenceProfile, String)> {
         || deployment.provider_account_id != grant.account_id
         || !valid_model(&deployment.provider_model_id)
         || deployment.capabilities != pilot_capabilities()
-        || deployment.context_window.is_some()
         || deployment.max_output.is_some()
         || deployment.data_policy.is_some()
         || deployment.region.is_some()
@@ -195,6 +196,12 @@ fn read_profile(conn: &Connection) -> ResultBox<(InferenceProfile, String)> {
     Ok((
         InferenceProfile {
             model: deployment.provider_model_id,
+            context_tokens: deployment
+                .context_window
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or("Missing verified model context limit")?,
+            pricing_revision: snapshot.into(),
             alias_revision: alias.revision,
             deployment_revision: deployment.revision,
             prompt_micros_per_mtok: prices.prompt_micros_per_mtok,
@@ -220,17 +227,37 @@ pub(super) fn resolve(store: &MemoryStore) -> Result<InferenceProfile, String> {
 pub(super) fn lease(
     server: &crate::MemoryServer,
     expected: &InferenceProfile,
+    attempt: uuid::Uuid,
 ) -> Result<crate::vault_crypto::ZeroizingString, String> {
-    crate::vault_ops::lease_inference_api_key(server, CONSUMER, |store| {
-        store
-            .verify_opened_physical_db_identity(&server.global_db_path_buf())
-            .map_err(|e| e.to_string())?;
-        let (current, target) = read_profile(store.connection()).map_err(|e| e.to_string())?;
-        if &current != expected {
-            return Err("Inference authorization changed".into());
-        }
-        Ok(target)
-    })
+    crate::vault_ops::lease_inference_api_key(
+        server,
+        CONSUMER,
+        |store| {
+            store
+                .verify_opened_physical_db_identity(&server.global_db_path_buf())
+                .map_err(|e| e.to_string())?;
+            let (current, target) = read_profile(store.connection()).map_err(|e| e.to_string())?;
+            if &current != expected {
+                return Err("Inference authorization changed".into());
+            }
+            Ok(target)
+        },
+        |store, entry| {
+            use sha2::{Digest, Sha256};
+            // Randomized ciphertext identifies a Vault version without exposing a
+            // raw-secret fingerprint, Vault name, or key suffix.
+            let version = format!("{:x}", Sha256::digest(entry.encrypted_value.as_bytes()));
+            let event = memcore::vault::accounts::NewProviderAccountEvent::new(
+                &expected.grant.account_id,
+                expected.account_revision,
+                "inference_lease",
+            )
+            .with_evidence(serde_json::json!({"attempt":attempt,"version":version}).to_string());
+            memcore::db::append_provider_account_event(store.connection(), &event)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+    )
     .map_err(|_| "Inference credential is unavailable".into())
 }
 
@@ -240,6 +267,7 @@ pub(super) fn provision(
     store: &mut MemoryStore,
     account_id: &str,
     model: &str,
+    context_tokens: u32,
     prompt_micros_per_mtok: u64,
     completion_micros_per_mtok: u64,
 ) -> Result<(), String> {
@@ -249,8 +277,8 @@ pub(super) fn provision(
             completion_micros_per_mtok,
         };
         prices.validate()?;
-        if !valid_model(model) {
-            return Err("Invalid OpenAI model identifier".into());
+        if !valid_model(model) || context_tokens == 0 {
+            return Err("Invalid OpenAI model identifier or context limit".into());
         }
         let tx = store
             .connection_mut()
@@ -261,6 +289,7 @@ pub(super) fn provision(
         if aliases.iter().any(|a| a.alias_name == ALIAS) {
             let (current, _) = read_profile(&tx)?;
             if current.model == model
+                && current.context_tokens == context_tokens
                 && current.grant.account_id == account_id
                 && current.prompt_micros_per_mtok == prompt_micros_per_mtok
                 && current.completion_micros_per_mtok == completion_micros_per_mtok
@@ -292,6 +321,7 @@ pub(super) fn provision(
         )
         .with_endpoint_ref(ENDPOINT)
         .with_capabilities(pilot_capabilities());
+        deployment.context_window = Some(i64::from(context_tokens));
         deployment.pricing_snapshot_ref = Some(snapshot.snapshot_id().into());
         upsert_model_deployment(&tx, &deployment)?;
         let grant = Grant {
@@ -339,6 +369,8 @@ pub(super) fn provision(
 pub(super) fn fixture_profile() -> InferenceProfile {
     InferenceProfile {
         model: "fixture-model".into(),
+        context_tokens: 65536,
+        pricing_revision: "fixture-price".into(),
         alias_revision: 1,
         deployment_revision: 1,
         prompt_micros_per_mtok: 1_000_000,
@@ -375,7 +407,7 @@ mod tests {
             "OPENAI_API_KEY",
         )
         .unwrap();
-        provision(store, "account", "fixture-model", 1, 2)?;
+        provision(store, "account", "fixture-model", 65536, 1, 2)?;
         resolve(store)
     }
 
@@ -383,9 +415,9 @@ mod tests {
     fn enrollment_refuses_overwrites_and_stale_or_unpriced_routes() {
         let mut store = MemoryStore::open_in_memory().unwrap();
         let original = enroll(&mut store).unwrap();
-        provision(&mut store, "account", "fixture-model", 1, 2).unwrap();
-        assert!(provision(&mut store, "account", "other-model", 1, 2).is_err());
-        assert!(provision(&mut store, "account", "fixture-model", 1, 3).is_err());
+        provision(&mut store, "account", "fixture-model", 65536, 1, 2).unwrap();
+        assert!(provision(&mut store, "account", "other-model", 65536, 1, 2).is_err());
+        assert!(provision(&mut store, "account", "fixture-model", 65536, 1, 3).is_err());
         assert!(resolve(&store).is_ok_and(|current| current == original));
         let conn = store.connection();
         // Simulate authoritative catalog updates after the route was offered.
@@ -430,21 +462,24 @@ mod tests {
             })
             .unwrap();
         server.set_bound_agent_id_for_test(None);
-        assert!(lease(&server, &profile).is_err());
+        assert!(lease(&server, &profile, uuid::Uuid::new_v4()).is_err());
         {
             let mut state = server.vault_write();
             state.key = Some(crate::CachedVaultKey::copy_from(&key));
             state.unlock_time = Some(Instant::now());
         }
-        assert_eq!(&*lease(&server, &profile).unwrap(), "fixture-value");
+        assert_eq!(
+            &*lease(&server, &profile, uuid::Uuid::new_v4()).unwrap(),
+            "fixture-value"
+        );
         server.set_bound_agent_id_for_test(Some("other"));
-        assert!(lease(&server, &profile).is_err());
+        assert!(lease(&server, &profile, uuid::Uuid::new_v4()).is_err());
         server.set_bound_agent_id_for_test(Some(CONSUMER));
         entry.allowed_agents = Some(vec!["other".into()]);
         server
             .with_global_store(|s| s.vault_upsert_entry(&entry).map_err(|e| e.to_string()))
             .unwrap();
-        assert!(lease(&server, &profile).is_err());
+        assert!(lease(&server, &profile, uuid::Uuid::new_v4()).is_err());
         entry.allowed_agents = None;
         server
             .with_global_store(|s| {
@@ -455,15 +490,18 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(lease(&server, &profile).is_err());
+        assert!(lease(&server, &profile, uuid::Uuid::new_v4()).is_err());
         let refreshed = server.with_global_store_read(|s| resolve(s)).unwrap();
-        assert_eq!(&*lease(&server, &refreshed).unwrap(), "fixture-value");
+        assert_eq!(
+            &*lease(&server, &refreshed, uuid::Uuid::new_v4()).unwrap(),
+            "fixture-value"
+        );
         {
             let mut state = server.vault_write();
             state.auto_lock_after_secs = 1;
             state.unlock_time = Some(Instant::now() - Duration::from_secs(3));
         }
-        assert!(lease(&server, &refreshed).is_err());
+        assert!(lease(&server, &refreshed, uuid::Uuid::new_v4()).is_err());
         assert!(server.vault_write().key.is_none());
     }
 }

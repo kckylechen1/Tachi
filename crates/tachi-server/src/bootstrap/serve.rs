@@ -1407,6 +1407,20 @@ async fn start_server_transport(
             .unwrap_or_else(|| tachi_hub::default_tool_profile().as_str())
     );
 
+    #[cfg(unix)]
+    let inference = if cli.inference_broker {
+        Some(super::broker_inference::start(
+            &ctx.app_home,
+            server.clone(),
+            background_shutdown.clone(),
+        )?)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    if cli.inference_broker {
+        return Err("The inference socket requires Unix.".into());
+    }
     let serve_result = serve_http_daemon(
         server,
         ctx.app_home.clone(),
@@ -1418,6 +1432,10 @@ async fn start_server_transport(
     .await;
 
     background_shutdown.cancel();
+    #[cfg(unix)]
+    if let Some(task) = inference {
+        task.await?;
+    }
     if !bg_handles.is_empty() {
         eprintln!(
             "[shutdown] waiting for {} background task(s) to finish...",
