@@ -1032,11 +1032,41 @@ fn lease_authorized_api_key_with_hook(
     effective_agent_id: Option<&str>,
     after_select: impl FnOnce(),
 ) -> Result<AuthorizedApiKeyLease, String> {
-    with_vault_key(server, |key| {
+    lease_api_key_in_store(
+        server,
+        false,
+        effective_agent_id,
+        |_| Ok(requested_name.to_owned()),
+        after_select,
+    )
+}
+
+/// Resolve the account and check its revision under the same write lock as the lease.
+/// External callers cannot request a Vault name or cause a Keychain unlock.
+pub(crate) fn lease_inference_api_key(
+    server: &impl VaultCtx,
+    recipient: &str,
+    resolve_target: impl FnOnce(&MemoryStore) -> Result<String, String>,
+) -> Result<crypto::ZeroizingString, String> {
+    let agent = resolve_vault_acl_agent_id(server, Some(recipient))?;
+    let selected = lease_api_key_in_store(server, true, agent.as_deref(), resolve_target, || {})?;
+    Ok(crypto::ZeroizingString::new(selected.value))
+}
+
+fn lease_api_key_in_store(
+    server: &impl VaultCtx,
+    require_unlocked: bool,
+    effective_agent_id: Option<&str>,
+    resolve_target: impl FnOnce(&MemoryStore) -> Result<String, String>,
+    after_select: impl FnOnce(),
+) -> Result<AuthorizedApiKeyLease, String> {
+    let run = |key: &[u8; 32]| {
         server.with_global_store(|store| {
             let transaction = store
-                .begin_vault_transaction()
+                .begin_vault_transaction_shared()
                 .map_err(|e| format!("Failed to begin API-key lease transaction: {e}"))?;
+            let target = resolve_target(store)?;
+            let requested_name = target.as_str();
             let entries = transaction
                 .vault_list_entries()
                 .map_err(|e| format!("Failed to list Vault entries: {e}"))?;
@@ -1227,7 +1257,12 @@ fn lease_authorized_api_key_with_hook(
                 access_count,
             })
         })
-    })
+    };
+    if require_unlocked {
+        super::session::with_unlocked_vault_key(server, run)
+    } else {
+        with_vault_key(server, run)
+    }
 }
 
 pub(super) fn lease_authorized_api_key(

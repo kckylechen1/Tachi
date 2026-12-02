@@ -97,7 +97,7 @@ pub(super) fn with_vault_key<T>(
     server: &impl VaultCtx,
     f: impl FnOnce(&[u8; 32]) -> Result<T, String>,
 ) -> Result<T, String> {
-    with_vault_key_inner(server, ProviderRefreshOwner::AutoUnlock, f)
+    with_vault_key_inner(server, Some(ProviderRefreshOwner::AutoUnlock), f)
 }
 
 /// Borrow the Vault key while an outer provider materialization transaction
@@ -107,15 +107,23 @@ pub(super) fn with_vault_key_for_provider_refresh<T>(
     server: &impl VaultCtx,
     f: impl FnOnce(&[u8; 32]) -> Result<T, String>,
 ) -> Result<T, String> {
-    with_vault_key_inner(server, ProviderRefreshOwner::Caller, f)
+    with_vault_key_inner(server, Some(ProviderRefreshOwner::Caller), f)
+}
+
+/// External inference may borrow an already-unlocked key, but cannot unlock the Vault.
+pub(super) fn with_unlocked_vault_key<T>(
+    server: &impl VaultCtx,
+    f: impl FnOnce(&[u8; 32]) -> Result<T, String>,
+) -> Result<T, String> {
+    with_vault_key_inner(server, None, f)
 }
 
 fn with_vault_key_inner<T>(
     server: &impl VaultCtx,
-    refresh_owner: ProviderRefreshOwner,
+    refresh_owner: Option<ProviderRefreshOwner>,
     f: impl FnOnce(&[u8; 32]) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut attempted_auto_unlock = false;
+    let mut auto_unlock = refresh_owner;
 
     let key_bytes = loop {
         let key_result: Result<[u8; 32], String> =
@@ -135,8 +143,10 @@ fn with_vault_key_inner<T>(
 
         match key_result {
             Ok(key) => break Ok(key),
-            Err(reason) if !attempted_auto_unlock => {
-                attempted_auto_unlock = true;
+            Err(reason) => {
+                let Some(refresh_owner) = auto_unlock.take() else {
+                    break Err(reason);
+                };
                 match try_keychain_auto_unlock_after_locked_access(server, &reason, refresh_owner) {
                     Ok(true) => continue,
                     Ok(false) => break Err(reason),
@@ -146,9 +156,6 @@ fn with_vault_key_inner<T>(
                     // of masking it as "Vault is locked" (tachi#1080).
                     Err(auto_err) => break Err(auto_err),
                 }
-            }
-            Err(reason) => {
-                break Err(reason);
             }
         }
     };
