@@ -335,3 +335,45 @@ async fn oversized_provider_event_preserves_an_unknown_receipt_and_never_retries
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn cancelled_final_delivery_preserves_known_provider_settlement() {
+    let f = Fixture::new().await;
+    let call = f.call(false);
+    let binding = f.admit(&call).await;
+    let request = serde_json::from_value(f.request("invoke", Some(&binding), Some(&call))).unwrap();
+    let broker = f.broker.clone();
+    let (mut w, mut receiver) = tokio::io::duplex(8);
+    let (mut reader, _open) = tokio::io::duplex(8);
+    let task =
+        tokio::spawn(async move { broker.handle(request, &mut reader, &mut w).await.unwrap() });
+    let (mut upstream, _) = f.received().await;
+    let body=json!({"status":"completed","model":"fixture-model","usage":{"input_tokens":7,"output_tokens":3},
+        "output":[{"type":"message","content":[{"type":"output_text","text":"full output exceeds eight bytes"}]}]}).to_string();
+    upstream
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut one = [0];
+    receiver.read_exact(&mut one).await.unwrap();
+    let pending = f.get(f.request("receipt", Some(&binding), None)).await;
+    assert_eq!(pending["delivery"], "pending");
+    assert_eq!(pending["usage"]["cost_micros"], 10);
+    f.get(f.request("cancel", Some(&binding), None)).await;
+    let end = task.await.unwrap();
+    assert_eq!(end["provider_state"], "completed");
+    assert_eq!(end["delivery"], "interrupted");
+    assert_eq!(end["served_model"], "fixture-model");
+    assert_eq!(end["usage"], pending["usage"]);
+    assert_eq!(
+        f.get(f.request("invoke", Some(&binding), Some(&call)))
+            .await,
+        end
+    );
+}

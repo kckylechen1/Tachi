@@ -74,7 +74,7 @@ impl Entry {
             "alias_revision":self.profile.alias_revision,"deployment_revision":self.profile.deployment_revision,
             "pricing":{"revision":self.profile.pricing_revision,"context_tokens":self.profile.context_tokens,"prompt_micros_per_mtok":self.profile.prompt_micros_per_mtok,"completion_micros_per_mtok":self.profile.completion_micros_per_mtok},
             "attempt":self.attempt,"state":self.outcome.state,"detail":self.outcome.detail,"retry_after_secs":self.outcome.retry_after_secs,
-            "served_model":self.outcome.served_model,"usage":self.outcome.usage})
+            "served_model":self.outcome.served_model,"usage":self.outcome.usage,"provider_state":self.outcome.provider_state,"delivery":self.outcome.delivery})
     }
 }
 struct Broker {
@@ -428,7 +428,7 @@ impl Broker {
                     profile.prompt_micros_per_mtok,
                     profile.completion_micros_per_mtok,
                 );
-                let end = tokio::select! {biased;
+                let mut end = tokio::select! {biased;
                     ()=cancel.cancelled()=>Outcome::new("cancelled"),
                     _=r.read(&mut b)=>Outcome::unknown("consumer_lost"),
                     ()=tokio::time::sleep_until(deadline)=>Outcome::unknown("deadline"),
@@ -436,7 +436,22 @@ impl Broker {
                 };
                 let mut entries = self.entries.lock().await;
                 let entry = entries.get_mut(&id).ok_or("expired_id")?;
+                let output = end.output_frame.take();
+                end.delivery = output.as_ref().map(|_| "pending");
                 entry.outcome = end;
+                let Some(output) = output else {
+                    return Ok(entry.receipt(&id));
+                };
+                drop(entries);
+                let delivered = tokio::select! {biased;
+                    ()=cancel.cancelled()=>false,
+                    _=r.read(&mut b)=>false,
+                    ()=tokio::time::sleep_until(deadline)=>false,
+                    sent=frame(w,&output)=>sent.is_ok()
+                };
+                let mut entries = self.entries.lock().await;
+                let entry = entries.get_mut(&id).ok_or("expired_id")?;
+                entry.outcome.delivery = Some(if delivered { "written" } else { "interrupted" });
                 Ok(entry.receipt(&id))
             }
         }

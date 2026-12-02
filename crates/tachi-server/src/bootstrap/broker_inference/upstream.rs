@@ -25,6 +25,9 @@ pub(super) struct Outcome {
     pub served_model: Option<String>,
     pub usage: Option<Value>,
     pub retry_after_secs: Option<u64>,
+    pub provider_state: Option<&'static str>,
+    pub delivery: Option<&'static str>,
+    pub output_frame: Option<Value>,
 }
 
 impl Outcome {
@@ -35,6 +38,9 @@ impl Outcome {
             served_model: None,
             usage: None,
             retry_after_secs: None,
+            provider_state: None,
+            delivery: None,
+            output_frame: None,
         }
     }
     pub fn unknown(detail: &'static str) -> Self {
@@ -65,6 +71,7 @@ fn terminal(response: &Value, model: &str, rates: (u64, u64)) -> Outcome {
     let usage=usage["input_tokens"].as_u64().zip(usage["output_tokens"].as_u64())
         .map(|(input,output)|json!({"input_tokens":input,"output_tokens":output,"cost_micros":charge(input,output,rates.0,rates.1)}));
     Outcome {
+        provider_state: Some(state),
         served_model: Some(served.to_owned()),
         usage,
         ..Outcome::new(state)
@@ -73,18 +80,23 @@ fn terminal(response: &Value, model: &str, rates: (u64, u64)) -> Outcome {
 
 // Forward only output items consumed by the text/function client. Provider error
 // bodies, echoed instructions, metadata and headers never enter the local stream.
-async fn output<W: AsyncWrite + Unpin>(
-    w: &mut W,
-    r: &Value,
-    model: &str,
-    rates: (u64, u64),
-) -> Outcome {
-    let end = terminal(r, model, rates);
-    if !matches!(end.state, "completed" | "truncated" | "incomplete") {
-        return end;
+fn output(r: &Value, model: &str, rates: (u64, u64)) -> Outcome {
+    let mut end = terminal(r, model, rates);
+    if matches!(end.state, "completed" | "truncated" | "incomplete") {
+        match output_items(r) {
+            Ok(items) => end.output_frame = Some(json!({"output":items})),
+            Err(detail) => {
+                end.state = "protocol_error";
+                end.detail = Some(detail);
+            }
+        }
     }
+    end
+}
+
+fn output_items(r: &Value) -> Result<Vec<Value>, &'static str> {
     let Some(items) = r["output"].as_array() else {
-        return Outcome::unknown("invalid_output");
+        return Err("invalid_output");
     };
     let mut result = Vec::with_capacity(items.len());
     for item in items {
@@ -98,7 +110,7 @@ async fn output<W: AsyncWrite + Unpin>(
             }
             Some("message") => {
                 let Some(parts) = item["content"].as_array() else {
-                    return Outcome::unknown("invalid_message");
+                    return Err("invalid_message");
                 };
                 for p in parts {
                     match p["type"].as_str() {
@@ -108,18 +120,15 @@ async fn output<W: AsyncWrite + Unpin>(
                         Some("refusal") if p["refusal"].is_string() => {
                             result.push(json!({"type":"refusal","refusal":p["refusal"]}))
                         }
-                        _ => return Outcome::unknown("unsupported_output"),
+                        _ => return Err("unsupported_output"),
                     }
                 }
             }
             // An opaque reasoning item requires a different history contract.
-            _ => return Outcome::unknown("unsupported_output"),
+            _ => return Err("unsupported_output"),
         }
     }
-    if frame(w, &json!({"output":result})).await.is_err() {
-        return Outcome::unknown("consumer_lost");
-    }
-    end
+    Ok(result)
 }
 
 async fn event<W: AsyncWrite + Unpin>(
@@ -150,7 +159,7 @@ async fn event<W: AsyncWrite + Unpin>(
             if kind.strip_prefix("response.") != v["response"]["status"].as_str() {
                 return Some(Outcome::unknown("invalid_terminal"));
             }
-            Some(output(w, &v["response"], model, rates).await)
+            Some(output(&v["response"], model, rates))
         }
         "error" => Some(Outcome::unknown("provider_stream_error")),
         "response.output_text.delta"
@@ -246,12 +255,26 @@ pub(super) async fn run<W: AsyncWrite + Unpin>(
             }
             Ok(None) if !stream => {
                 return match serde_json::from_slice(&buf) {
-                    Ok(r) => output(w, &r, model, rates).await,
+                    Ok(r) => output(&r, model, rates),
                     Err(_) => Outcome::unknown("invalid_response"),
                 }
             }
             Ok(None) => return Outcome::unknown("missing_terminal"),
             Err(_) => return Outcome::unknown("transport"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unsupported_output_still_settles_the_known_attempt() {
+        let body = serde_json::json!({"status":"completed","model":"fixture","usage":{"input_tokens":9,"output_tokens":2},"output":[{"type":"reasoning"}]});
+        let end = super::output(&body, "fixture", (1_000_000, 1_000_000));
+        assert_eq!(end.state, "protocol_error");
+        assert_eq!(end.provider_state, Some("completed"));
+        assert_eq!(end.served_model.as_deref(), Some("fixture"));
+        assert_eq!(end.usage.unwrap()["cost_micros"], 11);
+        assert!(end.output_frame.is_none());
     }
 }

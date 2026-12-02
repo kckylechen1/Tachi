@@ -472,6 +472,41 @@ mod tests {
             &*lease(&server, &profile, uuid::Uuid::new_v4()).unwrap(),
             "fixture-value"
         );
+        // Force a lock after decryption/selection while the lease transaction is open.
+        let before = server
+            .with_global_store_read(|s| {
+                s.vault_get_entry("OPENAI_API_KEY")
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap()
+            .unwrap()
+            .access_count;
+        let refused = crate::vault_ops::lease_inference_api_key(
+            &server,
+            CONSUMER,
+            |_| Ok("OPENAI_API_KEY".into()),
+            |_, _| {
+                let mut state = server.vault_write();
+                state.unlock_time = None;
+                state.key = None;
+                Ok(())
+            },
+        );
+        assert!(refused.is_err());
+        let after = server
+            .with_global_store_read(|s| {
+                s.vault_get_entry("OPENAI_API_KEY")
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap()
+            .unwrap()
+            .access_count;
+        assert_eq!(before, after);
+        {
+            let mut state = server.vault_write();
+            state.key = Some(crate::CachedVaultKey::copy_from(&key));
+            state.unlock_time = Some(Instant::now());
+        }
         server.set_bound_agent_id_for_test(Some("other"));
         assert!(lease(&server, &profile, uuid::Uuid::new_v4()).is_err());
         server.set_bound_agent_id_for_test(Some(CONSUMER));
