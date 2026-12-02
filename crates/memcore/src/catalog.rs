@@ -104,6 +104,7 @@ pub enum ProtocolKind {
     /// the four chat lanes.
     OpenAiChatCompletions,
     /// Official OpenAI text Responses API. Only the external inference broker speaks it.
+    #[serde(rename = "openai_responses")]
     OpenAiResponses,
     /// `POST {base}/v1/embeddings` with a Voyage body.
     VoyageEmbeddings,
