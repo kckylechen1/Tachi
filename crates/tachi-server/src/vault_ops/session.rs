@@ -110,6 +110,29 @@ pub(super) fn with_vault_key_for_provider_refresh<T>(
     with_vault_key_inner(server, ProviderRefreshOwner::Caller, f)
 }
 
+/// Inference can only reuse the daemon's current unlock session. The transaction
+/// checks the same session again before it commits the selected API credential.
+pub(super) fn inference_key_snapshot(
+    server: &impl VaultCtx,
+) -> Result<(crate::CachedVaultKey, Instant), String> {
+    let mut vault = server.vault_write();
+    let generation = current_unlock(&mut vault)?;
+    let key = vault.key.as_ref().ok_or("Vault locked")?;
+    Ok((crate::CachedVaultKey::copy_from(key.bytes()), generation))
+}
+
+pub(super) fn current_unlock(
+    vault: &mut memory_server_runtime::VaultState,
+) -> Result<Instant, String> {
+    if vault.auto_lock_expired() {
+        clear_cached_vault_state_locked(vault);
+    }
+    vault
+        .unlock_time
+        .filter(|_| vault.key.is_some())
+        .ok_or_else(|| "Vault locked".into())
+}
+
 fn with_vault_key_inner<T>(
     server: &impl VaultCtx,
     refresh_owner: ProviderRefreshOwner,

@@ -561,6 +561,77 @@ class Context:
 # Source of the original set: the 2026-11-08 dogfood round (#2242).
 
 
+@scenario("inference", shared_daemon=False)
+def reiclaw_inference_socket(ctx: Context) -> None:
+    """Exercise owner CLI enrollment, actual listener, Vault refusal and daemon restart."""
+    class InferenceDaemon(Daemon):
+        def daemon_args(self, port: int) -> list[str]:
+            return [*super().daemon_args(port), "--inference-broker"]
+
+    # Darwin's sockaddr_un path is limited to 103 bytes.
+    with tempfile.TemporaryDirectory(prefix="tachi-inf-", dir="/tmp") as root:
+        daemon = InferenceDaemon(ctx.daemon.tachi, Path(root), free_port())
+        db = daemon.home / "fixture.db"
+        daemon.env["MEMORY_DB_PATH"] = str(db)
+        sock = daemon.app_home / "inference" / "v1.sock"
+        def command(*args: str, data: str | None = None) -> None:
+            proc = subprocess.run([str(daemon.tachi), "--no-project-db", *args],
+                                  env=daemon.env, cwd=daemon.home, input=data, text=True,
+                                  capture_output=True, timeout=30)
+            ctx.require(" ".join(args[:3]), proc.returncode == 0, proc.stderr)
+        def exchange(op: str, **fields) -> dict:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(5)
+                client.connect(str(sock))
+                client.sendall((json.dumps({"v": 1, "request": {"op": op, **fields}}) + "\n").encode())
+                return json.loads(client.makefile("rb").readline())
+        password = daemon.home / "fixture-password"
+        with password.open("x") as f:
+            password.chmod(0o600)
+            f.write("fixture-passphrase\n")
+        plan = daemon.home / "fixture-plan.json"
+        pw = ["--password-file", str(password)]
+        command("vault", "init", *pw, "--confirm-password-file", str(password))
+        command("vault", "set", "OPENAI_API_KEY", *pw, "--value-stdin", data="fixture-only\n")
+        command("vault", "reconcile", "plan", *pw, "--out", str(plan))
+        command("vault", "reconcile", "apply", "--plan", str(plan))
+        with sqlite3.connect(db) as conn:
+            account, = conn.execute("SELECT account_id FROM provider_accounts WHERE provider_kind='openai'").fetchone()
+        command("broker", "enroll-responses", "--account-id", account, "--model", "fixture-model",
+                "--context-tokens", "65536", "--prompt-micros-per-mtok", "100", "--completion-micros-per-mtok", "200")
+        marker = f"private-inference-{ctx.tag}"
+        try:
+            daemon.start()
+            ctx.require("private inference socket", sock.stat().st_mode & 0o777 == 0o600, sock.stat().st_mode)
+            command("vault", "lock")
+            hello = exchange("hello")
+            correlation = {"conversation": str(uuid.uuid4()), "turn": str(uuid.uuid4()), "agent": "default", "purpose": "chat"}
+            request = {"scope": correlation, "id": f"{hello['epoch']}.{hello['tick']}.{uuid.uuid4()}"}
+            call = {"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": marker}]}],
+                    "max_output_tokens": 16, "budget_micros": 1000, "deadline_ms": 2000, "stream": False}
+            admitted = exchange("admit", **request, alias="openai.default", call=call)
+            ctx.require("admitted enrolled profile", admitted.get("state") == "admitted", admitted)
+            bound = {**request, "binding": admitted["binding"]}
+            denied = exchange("invoke", **bound, call=call)
+            ctx.require("locked daemon refused before attempt", denied.get("state") == "credential_denied"
+                        and denied["attempt"] is None, denied)
+            ctx.check("owner can recover same terminal receipt", denied == exchange("receipt", **bound), denied["state"])
+            (sock.parent / "paused").touch()
+            status = exchange("hello")
+            ctx.check("owner drain has no outstanding send", status["paused"] and status["active"] == 0, status)
+            daemon.stop()
+            ctx.require("owned socket removed at shutdown", not sock.exists(), str(sock))
+            daemon.start()
+            ctx.check("stale binding refused after restart", exchange("receipt", **bound).get("error") == "binding_denied", "prior epoch")
+            ctx.check("stale invocation cannot be readmitted", exchange("admit", **request, alias="openai.default", call=call).get("error") == "expired_id", "prior epoch")
+        finally:
+            daemon.stop()
+        files = [db, daemon.log, *db.parent.glob(db.name + "-*"), *daemon.app_home.rglob("*.log")]
+        ctx.check("private prompt absent from stored DB, WAL and daemon logs",
+                  all(marker.encode() not in path.read_bytes() for path in files if path.is_file()), "private fixture")
+    ctx.done()
+
+
 @scenario("retired-hub-proxy")
 def retired_hub_mcp_proxy_and_virtual_capabilities_are_rejected(ctx: Context) -> None:
     retired = ("vc_register", "vc_bind", "vc_list", "vc_resolve",

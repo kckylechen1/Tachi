@@ -3,12 +3,24 @@ use std::path::PathBuf;
 
 /// `tachi broker …` — model-broker alias governance (tachi#1681 D2).
 ///
-/// Three verbs and no fourth. There is deliberately **no** `bind`/`unbind`
-/// convenience verb: an alias is the name live traffic routes by, and a
-/// one-shot mutation would land a routing change with no artifact anybody
-/// reviewed. Everything that writes goes through plan → read → apply.
+/// Existing alias bindings change through plan and apply.
 #[derive(Subcommand, Debug, Clone)]
 pub enum BrokerAction {
+    /// Enroll the initial official OpenAI Responses profile using an existing Vault account.
+    #[cfg(unix)]
+    EnrollResponses {
+        #[arg(long)]
+        account_id: String,
+        #[arg(long)]
+        model: String,
+        /// Published maximum context tokens for this exact model, used as the spend ceiling.
+        #[arg(long)]
+        context_tokens: u32,
+        #[arg(long)]
+        prompt_micros_per_mtok: u64,
+        #[arg(long)]
+        completion_micros_per_mtok: u64,
+    },
     /// Show the recorded alias set and its policy revision. Read-only.
     Aliases {
         /// Emit JSON instead of the human table.
