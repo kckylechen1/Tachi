@@ -337,7 +337,16 @@ async fn oversized_provider_event_preserves_an_unknown_receipt_and_never_retries
 }
 
 #[tokio::test]
-async fn cancelled_final_delivery_preserves_known_provider_settlement() {
+async fn interrupted_delivery_preserves_known_settlement_on_a_new_connection() {
+    interrupted_delivery(false).await;
+}
+
+#[tokio::test]
+async fn drain_and_receipt_remain_available_during_an_expiring_delivery() {
+    interrupted_delivery(true).await;
+}
+
+async fn interrupted_delivery(expire: bool) {
     let f = Fixture::new().await;
     let call = f.call(false);
     let binding = f.admit(&call).await;
@@ -366,17 +375,19 @@ async fn cancelled_final_delivery_preserves_known_provider_settlement() {
     let mut one = [0];
     receiver.read_exact(&mut one).await.unwrap();
     assert_eq!(f.get(json!({"op":"hello"})).await["active"], 1);
-    // Hold this delivery across ID expiration and trigger the admission sweep.
-    f.broker
-        .entries
-        .lock()
-        .await
-        .get_mut(&f.id)
-        .unwrap()
-        .expires = 0;
-    let mut other = f.request("admit", None, Some(&call));
-    other["id"] = json!(format!("{}.0.{}", f.broker.epoch, Uuid::new_v4()));
-    assert_eq!(f.get(other).await["state"], "admitted");
+    if expire {
+        // Hold this delivery across ID expiration and trigger the admission sweep.
+        f.broker
+            .entries
+            .lock()
+            .await
+            .get_mut(&f.id)
+            .unwrap()
+            .expires = 0;
+        let mut other = f.request("admit", None, Some(&call));
+        other["id"] = json!(format!("{}.0.{}", f.broker.epoch, Uuid::new_v4()));
+        assert_eq!(f.get(other).await["state"], "admitted");
+    }
     let pending = f.get(f.request("receipt", Some(&binding), None)).await;
     assert_eq!(pending["delivery"], "pending");
     assert_eq!(pending["usage"]["cost_micros"], 10);
@@ -386,11 +397,19 @@ async fn cancelled_final_delivery_preserves_known_provider_settlement() {
     receiver.read_to_end(&mut partial).await.unwrap();
     assert!(!partial.contains(&b'\n'));
     assert!(b"{\"output\":[".starts_with(&partial), "{partial:?}");
-    let entries = f.broker.entries.lock().await;
-    let end = entries[&f.id].receipt(&f.id);
-    drop(entries);
     assert_eq!(f.get(json!({"op":"hello"})).await["active"], 0);
-
+    let end = f.get(f.request("receipt", Some(&binding), None)).await;
+    if expire {
+        assert_eq!(end["error"], "binding_denied");
+        return;
+    }
+    let duplicate = f
+        .get(f.request("invoke", Some(&binding), Some(&call)))
+        .await;
+    assert_eq!(duplicate, end);
+    assert!(timeout(Duration::from_millis(50), f.upstream.accept())
+        .await
+        .is_err());
     assert_eq!(end["provider_state"], "completed");
     assert_eq!(end["delivery"], "interrupted");
     assert_eq!(end["served_model"], "fixture-model");

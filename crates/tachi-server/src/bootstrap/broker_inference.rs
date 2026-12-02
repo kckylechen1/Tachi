@@ -260,7 +260,7 @@ impl Broker {
             Err("invalid_frame")
         };
         let value = result.unwrap_or_else(|e| json!({"v":1,"error":e}));
-        if w.boundary && value.get("delivery").and_then(Value::as_str) != Some("interrupted") {
+        if w.boundary {
             let _ = frame(&mut w, &value).await;
         }
     }
