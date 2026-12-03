@@ -50,7 +50,7 @@ impl Fixture {
         }
     }
     fn call(&self, stream: bool) -> Value {
-        json!({"deadline_ms":8000,"budget_micros":100000,"max_output_tokens":200,"stream":stream,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"private_prompt_marker"}]}]})
+        json!({"deadline_ms":8000,"max_output_tokens":200,"stream":stream,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"private_prompt_marker"}]}]})
     }
     fn request(&self, op: &str, binding: Option<&Value>, call: Option<&Value>) -> Value {
         let mut v = json!({"op":op,"id":self.id,"scope":self.scope});
@@ -125,18 +125,35 @@ async fn line(rd: &mut BufReader<UnixStream>) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 #[tokio::test]
+async fn retired_call_budget_refuses_before_admission_or_invoke() {
+    let f = Fixture::new().await;
+    let call = f.call(false);
+    let mut legacy = call.clone();
+    legacy["budget_micros"] = json!(100_000_000);
+    let refused = f.get(f.request("admit", None, Some(&legacy))).await;
+    assert_eq!(refused["error"], "call_budget_retired");
+    assert!(f.broker.entries.lock().await.is_empty());
+
+    let binding = f.admit(&call).await;
+    let refused = f
+        .get(f.request("invoke", Some(&binding), Some(&legacy)))
+        .await;
+    assert_eq!(refused["error"], "call_budget_retired");
+    let receipt = f.get(f.request("receipt", Some(&binding), None)).await;
+    assert_eq!(receipt["state"], "admitted");
+    assert!(receipt["attempt"].is_null());
+    assert!(timeout(Duration::from_millis(50), f.upstream.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn denied_and_revoked_routes_never_reach_the_fixture() {
     let f = Fixture::new().await;
     let call = f.call(false);
     let mut wrong = f.request("admit", None, Some(&call));
     wrong["alias"] = json!("arbitrary");
     assert_eq!(f.get(wrong).await["error"], "route_denied");
-    let mut overspend = call.clone();
-    overspend["budget_micros"] = json!(5);
-    assert_eq!(
-        f.get(f.request("admit", None, Some(&overspend))).await["error"],
-        "budget_exceeded"
-    );
     let mut injected = call.clone();
     injected["url"] = json!("http://different.invalid");
     assert_eq!(
