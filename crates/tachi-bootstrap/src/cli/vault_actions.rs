@@ -454,7 +454,7 @@ pub enum VaultAction {
         #[arg(long, hide = true)]
         insecure_password_file: bool,
     },
-    /// Lock the vault (clear cached key).
+    /// Pause new Vault credential deliveries until an explicit unlock, including after restart.
     Lock,
     /// Show vault status (initialized, locked/unlocked, entry count).
     Status,

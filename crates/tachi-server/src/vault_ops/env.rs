@@ -306,7 +306,6 @@ pub(crate) struct VaultEnvironment {
 }
 
 impl VaultEnvironment {
-    #[cfg(test)]
     pub(crate) fn as_slice(&self) -> &[(String, String)] {
         &self.values
     }
@@ -349,16 +348,31 @@ pub(crate) fn resolve_explicit_environment(
     key: &[u8; 32],
     bindings: impl IntoIterator<Item = (String, String)>,
 ) -> Result<VaultEnvironment, String> {
+    let transaction = store.begin_vault_transaction().map_err(|e| e.to_string())?;
+    let environment = resolve_environment_in_transaction(&transaction, key, bindings, None)?;
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok(environment)
+}
+
+pub(crate) fn resolve_environment_in_transaction(
+    transaction: &memcore::store::vault::VaultTransaction<'_>,
+    key: &[u8; 32],
+    bindings: impl IntoIterator<Item = (String, String)>,
+    expected_generation: Option<u64>,
+) -> Result<VaultEnvironment, String> {
+    let state = transaction
+        .vault_access_state()
+        .map_err(|e| e.to_string())?;
+    match expected_generation {
+        Some(generation) => state.ensure_same_active(generation),
+        None => state.ensure_active(),
+    }
+    .map_err(|e| e.to_string())?;
     let bindings: std::collections::BTreeMap<_, _> = bindings.into_iter().collect();
     let mut resolved_secrets: std::collections::BTreeMap<
         String,
         crate::vault_crypto::ZeroizingString,
     > = std::collections::BTreeMap::new();
-    let transaction = store.begin_vault_transaction().map_err(|e| e.to_string())?;
-    let state = transaction
-        .vault_access_state()
-        .map_err(|e| e.to_string())?;
-    state.ensure_active().map_err(|e| e.to_string())?;
     let mut environment = VaultEnvironment {
         values: Vec::new(),
         access_generation: state.generation,
@@ -371,7 +385,7 @@ pub(crate) fn resolve_explicit_environment(
             (**cached).to_string()
         } else {
             let fetched =
-                super::access::read_usable_direct_in_transaction(&transaction, key, &secret)?;
+                super::access::read_usable_direct_in_transaction(transaction, key, &secret)?;
             if fetched.trim().is_empty() {
                 return Err(format!("Vault secret {secret} is empty"));
             }
@@ -393,7 +407,6 @@ pub(crate) fn resolve_explicit_environment(
         };
         environment.values.push((name, value));
     }
-    transaction.commit().map_err(|e| e.to_string())?;
     Ok(environment)
 }
 

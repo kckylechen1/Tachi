@@ -47,7 +47,9 @@ leases; a caller cannot unlock it by requesting a model.
 
 `tachi vault lock` pauses new credential deliveries from this Vault, including
 from other processes and after a restart. Use `tachi vault unlock` with an
-owner password source to resume. The pause belongs to the local Vault database.
+owner password source to resume. The pause belongs to the local Vault database. Upgrade the daemon and other
+credential consumers together. Older versions only cached session state, so
+run `tachi vault lock` once after upgrading to establish a persistent pause.
 A service that already received a key, or a provider request already in flight,
 may continue using that credential. Revoke it at its issuer to invalidate
 copies already delivered. Existing project env bindings and API connections

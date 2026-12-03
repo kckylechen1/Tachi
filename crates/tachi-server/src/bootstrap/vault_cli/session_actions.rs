@@ -9,6 +9,35 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use std::path::{Path, PathBuf};
 use tachi_bootstrap::cli::VaultAction;
 
+async fn require_durable_lock_support(
+    info: &crate::cli_client::DaemonInfo,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let body = call_daemon_vault(info, &VaultAdminRequest::Status {}).await?;
+    let status: serde_json::Value = serde_json::from_str(&body)?;
+    if status["supports_durable_manual_lock"].as_bool() != Some(true) {
+        return Err("The running daemon does not support durable Vault lock. Restart it with the current Tachi version.".into());
+    }
+    Ok(())
+}
+
+fn verify_lock_receipt(
+    body: &str,
+    manually_locked: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let receipt: serde_json::Value = serde_json::from_str(body)?;
+    let action = if manually_locked {
+        "locked"
+    } else {
+        "unlocked"
+    };
+    if receipt[action].as_bool() != Some(true)
+        || receipt["manually_locked"].as_bool() != Some(manually_locked)
+    {
+        return Err("The daemon did not confirm the durable Vault transition. Check Vault status before retrying.".into());
+    }
+    Ok(())
+}
+
 pub(super) async fn run_session_action(
     global_db_path: &PathBuf,
     app_home: &Path,
@@ -87,7 +116,9 @@ pub(super) async fn run_session_action(
         }
         VaultAction::Lock => {
             if let Some(info) = detect_matching_daemon(app_home, global_db_path).await {
+                require_durable_lock_support(&info).await?;
                 let out = call_daemon_vault(&info, &VaultAdminRequest::Lock {}).await?;
+                verify_lock_receipt(&out, true)?;
                 println!("{out}");
                 return Ok(());
             }
@@ -103,6 +134,10 @@ pub(super) async fn run_session_action(
             password_file,
             insecure_password_file,
         } => {
+            let daemon = detect_matching_daemon(app_home, global_db_path).await;
+            if let Some(info) = &daemon {
+                require_durable_lock_support(info).await?;
+            }
             let mut password = read_vault_password(
                 stdin_password,
                 keychain,
@@ -110,8 +145,9 @@ pub(super) async fn run_session_action(
                 insecure_password_file,
             )?;
 
-            if let Some(info) = detect_matching_daemon(app_home, global_db_path).await {
+            if let Some(info) = daemon {
                 let out = call_daemon_vault_unlock(app_home, &info, password).await?;
+                verify_lock_receipt(&out, false)?;
                 println!("{out}");
                 return Ok(());
             }

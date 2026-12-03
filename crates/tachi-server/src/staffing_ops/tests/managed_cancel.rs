@@ -108,6 +108,57 @@ async fn issue_1825_managed_custom_cancel_race_matrix() {
         .with_named_project_store(cleanup_project, |_| Ok(()))
         .expect("initialize named project store");
 
+    // A real managed run has already assembled its env and written its overlay.
+    // Pause the Vault before allowing the background runner to inherit either.
+    {
+        let run_root = dispatch_runs_root();
+        let (_barrier, materialized, resume) =
+            crate::dispatch_ops::install_managed_credential_materialization_barrier(&run_root);
+        let mut request = kernel_request(cleanup_project);
+        request.profile = Some("kernel_opencode_credentials".to_string());
+        request.worker = Some("custom".to_string());
+        request.flow_id = Some("flow_vault_paused_before_worker_spawn".to_string());
+        let dispatch_server = server.clone();
+        let start = tokio::spawn(async move { kernel_start(&dispatch_server, request).await });
+        let dir = tokio::task::spawn_blocking(move || materialized.recv().unwrap())
+            .await
+            .unwrap();
+        let overlay = dir.join("credentials/opencode.json");
+        assert!(overlay.is_file());
+        let keep = dir.join("owner-note");
+        std::fs::write(&keep, "keep this run artifact").unwrap();
+        crate::vault_ops::handle_vault_lock(&server).await.unwrap();
+        resume.send(()).unwrap();
+        let raw = start.await.unwrap().expect("background dispatch accepted");
+        let mut cleanup = StaffCleanupGuard::arm(&raw);
+        let id = dir.file_name().unwrap().to_str().unwrap();
+        let (status, result) = wait_for_staff_terminal(&dir).await;
+        wait_for_staff_cleanup(id).await;
+        assert_eq!(terminal_staff_state(&status), "TASK_STATE_FAILED");
+        assert!(result.contains("Vault manually locked"), "{result}");
+        assert!(
+            !root_pid.exists(),
+            "a refused child must never enter the worker"
+        );
+        assert!(!overlay.exists());
+        assert_eq!(
+            std::fs::read_to_string(&keep).unwrap(),
+            "keep this run artifact"
+        );
+        assert!(!server.managed_run_controls.contains(id));
+        cleanup.disarm();
+        crate::vault_ops::handle_vault_unlock(
+            &server,
+            crate::vault_ops::VaultUnlockParams {
+                password: "issue-1825-opencode-fixture".into(),
+                password_fifo_path: None,
+                use_keychain: false,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
     // Classification persistence fails only after the real OpenCode
     // credential overlay exists. The keyed event gives this test the exact
     // run directory without a timing probe, then injects one write failure

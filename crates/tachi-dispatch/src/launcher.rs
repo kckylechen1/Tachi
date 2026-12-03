@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 mod codex_mcp;
 
-pub use codex_mcp::apply_codex_mcp_config;
+pub use codex_mcp::{apply_codex_mcp_config, apply_codex_mcp_config_with_spawn};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DispatchLaunchParams {

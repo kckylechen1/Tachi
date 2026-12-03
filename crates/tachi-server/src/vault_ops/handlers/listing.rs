@@ -685,6 +685,7 @@ pub(crate) async fn handle_vault_status(server: &impl VaultCtx) -> Result<String
         "locked": locked,
         "entry_count": entry_count,
         "manually_locked": access.manually_locked,
+        "supports_durable_manual_lock": true,
         "auto_lock_after_secs": auto_lock_secs,
         "session": {
             "locked": locked,

@@ -141,7 +141,8 @@ pub(crate) async fn handle_vault_unlock(
         drop(turn);
 
         serde_json::to_string(&json!({
-            "unlocked": true
+            "unlocked": true,
+            "manually_locked": resumed.manually_locked
         }))
         .map_err(|e| format!("serialize: {e}"))
     }
@@ -166,7 +167,8 @@ pub(crate) async fn handle_vault_lock(server: &impl VaultCtx) -> Result<String, 
     let _turn = UNLOCK_ADMISSION.lock().await;
     let result = clear_cached_vault_state(server).and_then(|()| {
         serde_json::to_string(&json!({
-            "locked": true
+            "locked": true,
+            "manually_locked": true
         }))
         .map_err(|e| format!("serialize: {e}"))
     });

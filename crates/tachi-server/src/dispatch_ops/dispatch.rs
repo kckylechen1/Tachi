@@ -526,6 +526,7 @@ fn validate_subprocess_launch_spec_timeout(
 /// Everything the post-guard spawn/response-building code (steps 8-9) needs,
 /// carried out of the guarded `async` block in one bundle.
 struct ReadyDispatch {
+    credential_handoff: Option<super::credential_handoff::CredentialHandoff>,
     execution: DispatchExecution,
     managed_custom_eligible: bool,
     execution_backend_name: Option<&'static str>,
@@ -1104,7 +1105,13 @@ async fn launch_canonical_dispatch(
         }
 
         // 6. Inject legacy vault env + materialize credentials
-        inject_legacy_vault_env(
+        let generation = server.with_global_store_read_identity_checked(|store| {
+            store
+                .vault_access_state()
+                .map(|state| state.generation)
+                .map_err(|e| e.to_string())
+        });
+        let legacy_credentials = inject_legacy_vault_env(
             server,
             execution_grant.allowed_cwd.as_deref(),
             &mut execution,
@@ -1137,17 +1144,28 @@ async fn launch_canonical_dispatch(
             &mut execution,
         )?;
 
+        let credential_handoff = if legacy_credentials || !credentials.reports_json.is_empty() {
+            Some(super::credential_handoff::CredentialHandoff {
+                server: server.clone(),
+                generation: generation?,
+            })
+        } else {
+            None
+        };
+
         enforce_exec_env_cargo_target(server, &execution_grant, &mut execution)?;
 
         // Inventory must observe the admitted cwd and all per-run env writers.
         // Keep this synchronous so acquired credentials gain no cancellation gap.
         if let Err(error) = crate::executor_offload::block_off_core(|| {
-            finalize_dispatch_backend(
-                &mut execution,
-                pending_codex_mcp.as_deref(),
-                &carrier_execution_grant,
-                managed_worktree_authority.as_ref(),
-            )
+            super::credential_handoff::HANDOFF.sync_scope(credential_handoff.clone(), || {
+                finalize_dispatch_backend(
+                    &mut execution,
+                    pending_codex_mcp.as_deref(),
+                    &carrier_execution_grant,
+                    managed_worktree_authority.as_ref(),
+                )
+            })
         }) {
             let error = crate::executor_offload::block_off_core(|| {
                 backend_failure::record_execution_backend_finalize_failure(
@@ -1174,32 +1192,35 @@ async fn launch_canonical_dispatch(
         }
 
         // 7. Harness preflight (opencode_serve only)
-        run_harness_preflight(HarnessPreflightInputs {
-            server,
-            harness_transport: &harness_transport,
-            harness_server_url: &harness_server_url,
-            credential_env: &credentials.env,
-            dispatch_id: &dispatch_id,
-            assignment: &resolved_assignment,
-            task: &request.task,
-            trajectory_path: &trajectory_path,
-            workspace_dir: &workspace_dir,
-            v2,
-            plan_generated_at: plan_generated_at.as_deref(),
-            plan_duration_ms,
-            host_adapter: &resolved_assignment.host_adapter,
-            execution_backend_name,
-            execution_backend_metadata: &execution_backend_metadata,
-            acpx_enabled,
-            native_acp_enabled,
-            timeout_secs_for_status,
-            project: request.project.as_deref(),
+        super::credential_handoff::HANDOFF.sync_scope(credential_handoff.clone(), || {
+            run_harness_preflight(HarnessPreflightInputs {
+                server,
+                harness_transport: &harness_transport,
+                harness_server_url: &harness_server_url,
+                credential_env: &credentials.env,
+                dispatch_id: &dispatch_id,
+                assignment: &resolved_assignment,
+                task: &request.task,
+                trajectory_path: &trajectory_path,
+                workspace_dir: &workspace_dir,
+                v2,
+                plan_generated_at: plan_generated_at.as_deref(),
+                plan_duration_ms,
+                host_adapter: &resolved_assignment.host_adapter,
+                execution_backend_name,
+                execution_backend_metadata: &execution_backend_metadata,
+                acpx_enabled,
+                native_acp_enabled,
+                timeout_secs_for_status,
+                project: request.project.as_deref(),
+            })
         })?;
 
         let flow_dispatch_slot =
             reserve_dispatch_slot(request.flow_id.as_deref(), &request.task, &dispatch_id)?;
 
         Ok(Box::new(ReadyDispatch {
+            credential_handoff,
             execution,
             managed_custom_eligible,
             execution_backend_name,
@@ -1216,6 +1237,7 @@ async fn launch_canonical_dispatch(
     .await;
 
     let ReadyDispatch {
+        credential_handoff,
         execution,
         managed_custom_eligible,
         execution_backend_name,
@@ -1550,6 +1572,7 @@ async fn launch_canonical_dispatch(
     // 8. Spawn background task with Watchdog
     let workspace_dir_for_response = workspace_dir.clone();
     spawn_background_dispatch(BackgroundDispatchContext {
+        credential_handoff,
         server: server.clone(),
         dispatch_id: dispatch_id.clone(),
         agent: resolved_assignment.selected_worker.clone(),

@@ -113,13 +113,14 @@ fn lock_catalog(path: &Path, exclusive: bool) -> Result<File, String> {
 pub(crate) fn with_catalog_revision<T>(
     global_db: &Path,
     revision: u64,
-    deliver: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>,
+    deliver: impl FnOnce(&ConnectionCatalog) -> Result<T, Box<dyn std::error::Error>>,
 ) -> Result<T, Box<dyn std::error::Error>> {
     let _lock = lock_catalog(&catalog_path(global_db), false)?;
-    if load_catalog(global_db)?.revision != revision {
+    let catalog = load_catalog(global_db)?;
+    if catalog.revision != revision {
         return Err("Connection catalog changed; prepare the connection again".into());
     }
-    deliver()
+    deliver(&catalog)
 }
 
 fn update_catalog(

@@ -12,9 +12,9 @@ pub(super) fn inject_legacy_vault_env(
     trajectory_path: &Path,
     dispatch_id: &str,
     assignment: &tachi_params::ResolvedStaffAssignment,
-) {
+) -> bool {
     if matches!(execution, DispatchExecution::NativeAcp(spec) if spec.managed) {
-        return;
+        return false;
     }
     let legacy_vault_env = unlocked_vault_child_env_map(server, cwd);
     let legacy_vault_env_count = legacy_vault_env.len();
@@ -42,6 +42,7 @@ pub(super) fn inject_legacy_vault_env(
             }),
         );
     }
+    legacy_vault_env_count > 0
 }
 
 pub(super) struct CredentialApplyInputs<'a> {

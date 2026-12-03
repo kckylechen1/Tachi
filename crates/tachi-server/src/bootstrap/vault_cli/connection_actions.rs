@@ -100,7 +100,8 @@ fn execute_connection_action<T>(
                     }
                     let config = read_vault_config_for_key(global_db_path)?;
                     let mut store = open_cli_store(global_db_path)?;
-                    store.vault_access_state()?.ensure_active()?;
+                    let state = store.vault_access_state()?;
+                    state.ensure_active()?;
                     let keychain = keychain
                         || (service
                             && cfg!(target_os = "macos")
@@ -113,36 +114,26 @@ fn execute_connection_action<T>(
                         password_file.as_deref(),
                         insecure_password_file,
                     )?;
-                    let exports = resolve_api_environment(&mut store, key.bytes(), env)?;
-                    drop(key);
-                    if let ConnectionTarget::LocalService {
-                        program,
-                        cwd: service_cwd,
-                        args,
-                        ..
-                    } = &connection.target
-                    {
-                        // Keep the catalog grant current through spawn. A disable, replace or
-                        // removal that wins the catalog lock invalidates this prepared launch.
-                        let child = crate::vault_ops::connections::with_catalog_revision(
+                    if service {
+                        let child = spawn_registered_service(
                             global_db_path,
+                            &name,
+                            &context,
                             catalog.revision,
-                            || {
-                                exports.deliver(&store, |env| {
-                                    Ok(std::process::Command::new(program)
-                                        .args(args)
-                                        .current_dir(service_cwd)
-                                        .env_clear()
-                                        .envs(env.iter().map(|(name, value)| (name, value)))
-                                        .stdin(std::process::Stdio::null())
-                                        .spawn()?)
-                                })
-                            },
+                            &store,
+                            key.bytes(),
+                            state.generation,
                         )?;
-                        drop(exports);
+                        drop(key);
                         drop(store);
                         crate::bootstrap::env_cmd::wait_for_project_command(child)
                     } else {
+                        let exports = crate::vault_ops::resolve_explicit_environment(
+                            &mut store,
+                            key.bytes(),
+                            parse_api_bindings(env)?,
+                        )?;
+                        drop(key);
                         let child = exports.deliver(&store, |env| spawn(&cwd, &command, env))?;
                         drop(exports);
                         drop(store);
@@ -180,20 +171,73 @@ fn print_json(value: &impl serde::Serialize) -> CliResult {
     Ok(())
 }
 
-fn resolve_api_environment(
-    store: &mut memcore::MemoryStore,
-    key: &[u8; 32],
+fn parse_api_bindings(
     bindings: &BTreeMap<String, String>,
-) -> Result<crate::vault_ops::VaultEnvironment, Box<dyn std::error::Error>> {
-    let bindings = bindings
+) -> Result<Vec<(String, String)>, &'static str> {
+    bindings
         .iter()
         .map(|(env_name, reference)| {
             crate::provider_config::parse_vault_alias(reference)
                 .map(|secret| (env_name.clone(), secret.to_string()))
                 .ok_or("API bindings must contain only vault:NAME references")
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    crate::vault_ops::resolve_explicit_environment(store, key, bindings).map_err(Into::into)
+        .collect()
+}
+
+fn spawn_registered_service(
+    db: &Path,
+    name: &str,
+    context: &crate::vault_ops::connections::ConnectionContext,
+    revision: u64,
+    store: &memcore::MemoryStore,
+    key: &[u8; 32],
+    generation: u64,
+) -> Result<std::process::Child, Box<dyn std::error::Error>> {
+    crate::vault_ops::connections::with_catalog_revision(db, revision, |catalog| {
+        let connection = select_connection(catalog, name, context)?;
+        connection.check_execution(context)?;
+        let ConnectionTarget::LocalService {
+            program,
+            cwd,
+            args,
+            env,
+        } = &connection.target
+        else {
+            return Err("Connection is not a registered local service".into());
+        };
+
+        // Both fences extend through spawn: a competing edit either wins before
+        // selection or waits until the registered program receives its credentials.
+        let transaction = store.begin_vault_transaction_shared()?;
+        let environment = crate::vault_ops::resolve_environment_in_transaction(
+            &transaction,
+            key,
+            parse_api_bindings(env)?,
+            Some(generation),
+        )?;
+        let mut child = std::process::Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(
+                environment
+                    .as_slice()
+                    .iter()
+                    .map(|(name, value)| (name, value)),
+            )
+            .stdin(std::process::Stdio::null())
+            .spawn()?;
+        if let Err(error) = transaction.commit() {
+            // Do not detach a service when its lease bookkeeping failed.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "Service started but its Vault lease could not be committed: {error}"
+            )
+            .into());
+        }
+        Ok(child)
+    })
 }
 
 #[cfg(test)]

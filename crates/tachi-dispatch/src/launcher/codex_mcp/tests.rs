@@ -585,6 +585,7 @@ case "$1" in running) wait ;; success) exit 0 ;; failure) exit 7 ;; esac"#,
             &mut command,
             Duration::from_secs(1),
             Duration::from_millis(250),
+            Command::spawn,
         );
         drop(inherited);
 
@@ -647,7 +648,8 @@ case "$1" in running) wait ;; success) exit 0 ;; failure) exit 7 ;; esac"#,
             inspect_inventory_command(
                 &mut success,
                 Duration::from_secs(1),
-                Duration::from_millis(100)
+                Duration::from_millis(100),
+                Command::spawn,
             )
             .unwrap(),
             BTreeSet::from(["existing".into()])
@@ -658,6 +660,7 @@ case "$1" in running) wait ;; success) exit 0 ;; failure) exit 7 ;; esac"#,
             &mut failure,
             Duration::from_secs(1),
             Duration::from_millis(100),
+            Command::spawn,
         )
         .unwrap_err();
         assert!(error.contains("inspection failed"), "{error}");

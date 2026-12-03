@@ -531,3 +531,73 @@ fn local_service_uses_fixed_command_isolated_environment_and_respects_manual_loc
     assert!(run_connection_action(&fixture.db, make_action(None, vec![])).is_err());
     assert!(!result.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn local_service_rechecks_entry_acl_and_current_value_at_final_handoff() {
+    let fixture = VaultFixture::new();
+    fixture.put_secret("MODEL_KEY", None);
+    let mut service = api_connection("MODEL_API_KEY", "MODEL_KEY");
+    service.target = ConnectionTarget::LocalService {
+        program: "/bin/sh".into(),
+        cwd: fixture.dir.path().to_string_lossy().into_owned(),
+        args: vec![
+            "-c".into(),
+            r#"test "$MODEL_API_KEY" = rotated-fixture && printf ok > handoff"#.into(),
+        ],
+        env: BTreeMap::from([("MODEL_API_KEY".into(), "vault:MODEL_KEY".into())]),
+    };
+    let prepared = put_connection(&fixture.db, service, false).unwrap();
+    let context = context_for_cli(fixture.dir.path());
+    let store = open_cli_store(&fixture.db).unwrap();
+    let session = store.vault_access_state().unwrap();
+    let fixture_key = fixture.key.bytes();
+    let launch = || {
+        spawn_registered_service(
+            &fixture.db,
+            "service",
+            &context,
+            prepared.revision,
+            &store,
+            fixture_key,
+            session.generation,
+        )
+    };
+    // Initial catalog checks and key verification succeeded. A different
+    // database connection updates just the entry; the session stays valid.
+    select_connection(&prepared, "service", &context)
+        .unwrap()
+        .check_execution(&context)
+        .unwrap();
+    fixture.put_secret("MODEL_KEY", Some(vec!["bound-worker".into()]));
+    let error = launch().expect_err("credential revoked before delivery");
+    assert!(
+        error.to_string().contains("agent_id is required"),
+        "{error}"
+    );
+    assert!(!fixture.dir.path().join("handoff").exists());
+    assert_eq!(
+        store
+            .vault_get_entry("MODEL_KEY")
+            .unwrap()
+            .unwrap()
+            .access_count,
+        0
+    );
+
+    fixture.put_secret_value("MODEL_KEY", "rotated-fixture", None);
+    assert_eq!(store.vault_access_state().unwrap(), session);
+    assert!(launch().unwrap().wait().unwrap().success());
+    assert_eq!(
+        std::fs::read_to_string(fixture.dir.path().join("handoff")).unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        store
+            .vault_get_entry("MODEL_KEY")
+            .unwrap()
+            .unwrap()
+            .access_count,
+        1
+    );
+}
