@@ -59,7 +59,7 @@ async fn dispatch_credential_profile_requires_unlocked_vault_before_spawn() {
         .await
         .expect_err("locked vault should fail dispatch before spawn");
     assert!(err.contains("requires unlocked Vault secret"), "err: {err}");
-    assert!(err.contains("Vault is locked"), "err: {err}");
+    assert!(err.contains("Vault manually locked"), "err: {err}");
     let runs_dir = temp_home.path().join("runs");
     let run_dir = std::fs::read_dir(&runs_dir)
         .expect("runs dir exists")

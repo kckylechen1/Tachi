@@ -416,7 +416,7 @@ pub(super) async fn run_managed_custom_subprocess_outcome(
         // The guard owns termination and synchronous reaping, including unwind.
         cmd.kill_on_drop(false);
         configure_process_group(&mut cmd);
-        let mut child = match cmd.spawn() {
+        let mut child = match crate::dispatch_ops::credential_handoff::admit(|| cmd.spawn()) {
             Ok(child) => child,
             Err(error) => {
                 return ManagedSubprocessOutcome::plain(Err(format!(
@@ -1634,7 +1634,7 @@ async fn run_agent_subprocess_inner(
     cmd.kill_on_drop(true);
     configure_process_group(cmd);
 
-    let mut child = match cmd.spawn() {
+    let mut child = match crate::dispatch_ops::credential_handoff::admit(|| cmd.spawn()) {
         Ok(child) => child,
         Err(error) => {
             return DispatchRunOutcome::failure(

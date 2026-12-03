@@ -148,7 +148,12 @@ pub(super) fn finalize_codex_mcp_command(
         inventory.current_dir(cwd);
     }
 
-    tachi_dispatch::apply_codex_mcp_config(worker.as_std_mut(), &mut inventory, config)
+    tachi_dispatch::apply_codex_mcp_config_with_spawn(
+        worker.as_std_mut(),
+        &mut inventory,
+        config,
+        |command| super::credential_handoff::admit(|| command.spawn()),
+    )
 }
 
 pub(super) fn build_grok_command(

@@ -418,12 +418,22 @@ async fn vault_owner_channel_rejects_missing_capability_and_request_overrides() 
             "invalid requests cannot change shared state"
         );
     }
-    crate::bootstrap::vault_cli::daemon::call_daemon_vault(
-        &daemon,
-        &crate::bootstrap::vault_cli::daemon::VaultAdminRequest::Lock {},
-    )
-    .await
-    .expect("owner lock");
+    let receipt: serde_json::Value = client
+        .post(&url)
+        .header(
+            crate::session_identity::HEADER_INTERNAL_PROXY_TOKEN,
+            daemon.internal_proxy_token.as_deref().unwrap(),
+        )
+        .json(&serde_json::json!({"action":"lock"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .expect("legacy owner lock")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(receipt["manually_locked"], true);
     assert!(
         server.vault_read().key.is_none(),
         "owner endpoint uses the existing daemon state"
@@ -611,4 +621,76 @@ async fn vault_cli_health_ack_requires_initialization_and_current_durable_write(
     }
     let recovered: serde_json::Value = serde_json::from_str(&responses[2].2).unwrap();
     assert_eq!(recovered["recorded"], true);
+}
+
+#[tokio::test]
+async fn vault_cli_requires_durable_daemon_before_lock_or_password_and_checks_receipt() {
+    use std::sync::{Arc, Mutex};
+    use tachi_bootstrap::cli::VaultAction;
+
+    for supports in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let global = home.join("global.sqlite");
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&calls);
+        let router = axum::Router::new().route(
+            "/internal/vault",
+            axum::routing::post(move |axum::Json(req): axum::Json<serde_json::Value>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let action = req["action"].as_str().unwrap();
+                    seen.lock().unwrap().push(action.to_owned());
+                    let body = match action {
+                        "status" if supports => {
+                            serde_json::json!({"supports_durable_manual_lock": true})
+                        }
+                        "status" => serde_json::json!({"locked": false}),
+                        // A 200 legacy response cannot confirm a durable transition.
+                        _ => serde_json::json!({"locked":true}),
+                    };
+                    axum::Json(body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let pid = crate::daemon_lock::scoped_daemon_pid_path(home, &global);
+        crate::utils::write_json_file_owner_only(&pid, &serde_json::json!({
+            "pid": std::process::id(), "port": port, "url": format!("http://127.0.0.1:{port}/mcp"),
+            "global_db": global, "internal_proxy_token":"fixture-owner",
+        })).unwrap();
+
+        let error =
+            crate::bootstrap::vault_cli::run_vault_command(&global, home, VaultAction::Lock)
+                .await
+                .unwrap_err()
+                .to_string();
+        if supports {
+            assert!(
+                error.contains("did not confirm the durable Vault transition"),
+                "{error}"
+            );
+            assert_eq!(*calls.lock().unwrap(), ["status", "durable_lock"]);
+        } else {
+            assert!(error.contains("Restart it"), "{error}");
+            let error = crate::bootstrap::vault_cli::run_vault_command(
+                &global,
+                home,
+                VaultAction::Unlock {
+                    stdin_password: false,
+                    keychain: false,
+                    password_file: Some(home.join("does-not-exist")),
+                    insecure_password_file: false,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("Restart it"), "{error}");
+            assert_eq!(*calls.lock().unwrap(), ["status", "status"]);
+        }
+        peer.abort();
+    }
 }

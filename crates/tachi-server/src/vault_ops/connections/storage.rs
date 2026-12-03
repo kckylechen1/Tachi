@@ -88,15 +88,7 @@ pub(crate) fn load_catalog(global_db: &Path) -> Result<ConnectionCatalog, String
     Ok(catalog)
 }
 
-fn update_catalog(
-    global_db: &Path,
-    update: impl FnOnce(&mut ConnectionCatalog) -> Result<(), String>,
-) -> Result<ConnectionCatalog, String> {
-    let path = catalog_path(global_db);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|_| "Cannot create connection catalog directory".to_string())?;
-    }
+fn lock_catalog(path: &Path, exclusive: bool) -> Result<File, String> {
     let mut lock_name = path.as_os_str().to_os_string();
     lock_name.push(".lock");
     let lock_path = PathBuf::from(lock_name);
@@ -108,8 +100,39 @@ fn update_catalog(
         .open(lock_path)
         .map_err(|_| "Cannot open connection catalog lock".to_string())?;
     check_file(&lock)?;
-    lock.lock()
-        .map_err(|_| "Cannot lock connection catalog".to_string())?;
+    if exclusive {
+        lock.lock()
+    } else {
+        lock.lock_shared()
+    }
+    .map_err(|_| "Cannot lock connection catalog".to_string())?;
+    Ok(lock)
+}
+
+/// Hold the registration steady until a service has inherited its credentials.
+pub(crate) fn with_catalog_revision<T>(
+    global_db: &Path,
+    revision: u64,
+    deliver: impl FnOnce(&ConnectionCatalog) -> Result<T, Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let _lock = lock_catalog(&catalog_path(global_db), false)?;
+    let catalog = load_catalog(global_db)?;
+    if catalog.revision != revision {
+        return Err("Connection catalog changed; prepare the connection again".into());
+    }
+    deliver(&catalog)
+}
+
+fn update_catalog(
+    global_db: &Path,
+    update: impl FnOnce(&mut ConnectionCatalog) -> Result<(), String>,
+) -> Result<ConnectionCatalog, String> {
+    let path = catalog_path(global_db);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|_| "Cannot create connection catalog directory".to_string())?;
+    }
+    let _lock = lock_catalog(&path, true)?;
     let mut catalog = load_catalog(global_db)?;
     update(&mut catalog)?;
     catalog.revision = catalog

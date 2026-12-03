@@ -62,6 +62,8 @@ pub(super) fn run_credential_action(
             )?;
             let mut body = if apply {
                 report.ensure_ready()?;
+                let access = store.vault_access_state()?;
+                access.ensure_active()?;
                 let mut secret_values = decrypt_profile_secret_values(
                     global_db_path,
                     &profile_def,
@@ -70,18 +72,20 @@ pub(super) fn run_credential_action(
                     password_file.as_deref(),
                     insecure_password_file,
                 )?;
-                let result = tachi_credential_profile::apply_credential_materialization(
-                    &profile,
-                    &profile_def,
-                    &consumer,
-                    &store,
-                    &secret_values,
-                    &tachi_credential_profile::CredentialApplyOptions {
-                        allow_existing,
-                        run_dir,
-                        run_generation: None,
-                    },
-                );
+                let result =
+                    tachi_credential_profile::apply_credential_materialization_at_generation(
+                        &profile,
+                        &profile_def,
+                        &consumer,
+                        &store,
+                        &secret_values,
+                        &tachi_credential_profile::CredentialApplyOptions {
+                            allow_existing,
+                            run_dir,
+                            run_generation: None,
+                        },
+                        access.generation,
+                    );
                 for value in secret_values.values_mut() {
                     crate::vault_crypto::zero_string(value);
                 }

@@ -29,7 +29,6 @@ pub(crate) use access::load_unlocked_api_key_secret_pools;
 #[cfg(any(test, feature = "vault-test-api"))]
 pub(crate) use access::load_unlocked_api_key_secret_pools_with_drops;
 pub(crate) use access::load_validated_unlocked_api_key_secret_pools_with_drops;
-pub(crate) use access::read_usable_vault_secret_from_store_direct;
 #[cfg(any(test, feature = "vault-test-api"))]
 pub use access::ProviderSecretScan;
 pub(crate) use access::{
@@ -44,8 +43,8 @@ pub const VAULT_MATERIALIZATION_INVALID_UTF8: &str =
 pub(crate) use access::read_unlocked_vault_secret;
 pub(crate) use env::{
     load_project_env_bindings, load_project_vault_env, load_unlocked_env_secrets_for_child_env,
-    parse_project_vault_env_bindings_detailed, resolve_explicit_environment, ProjectEnvIgnoredLine,
-    VaultEnvironment,
+    parse_project_vault_env_bindings_detailed, resolve_environment_in_transaction,
+    resolve_explicit_environment, ProjectEnvIgnoredLine, VaultEnvironment,
 };
 pub(crate) use handlers::{
     build_vault_list_payload, handle_vault_lease_api_key, handle_vault_list, handle_vault_lock,

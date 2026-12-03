@@ -3,6 +3,14 @@ use crate::vault_ops::connections::{current_node, Connection};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use std::cell::Cell;
 
+fn run_connection_action_with_runner(
+    db: &PathBuf,
+    action: ConnectionAction,
+    run: impl FnOnce(&Path, &[String], &[(String, String)]) -> CliResult,
+) -> CliResult {
+    execute_connection_action(db, action, run, |()| Ok(()))
+}
+
 fn api_connection(env_name: &str, secret_name: &str) -> Connection {
     Connection {
         name: "service".to_string(),
@@ -466,4 +474,130 @@ fn connection_ssh_builds_quoted_argv_without_unlocking_or_inspecting_host_config
     .expect("SSH must not require a Vault database or password");
     assert!(called.get());
     assert!(!db.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_service_uses_fixed_command_isolated_environment_and_respects_manual_lock() {
+    let fixture = VaultFixture::new();
+    fixture.put_secret("EXA_KEY", None);
+    let mut service = api_connection("API_KEY", "EXA_KEY");
+    service.target = ConnectionTarget::LocalService {
+        program: "/bin/sh".into(),
+        cwd: fixture.dir.path().to_string_lossy().into_owned(),
+        args: vec![
+            "-c".into(),
+            r#"test "$SERVICE_API_KEY" = synthetic-api-value && test -z "${TACHI_TEST_SERVICE_PARENT+x}" && test "$1" = 'literal argument' && ! read -r injected && printf ok > service-result"#.into(),
+            "service".into(),
+            "literal argument".into(),
+        ],
+        env: BTreeMap::from([("SERVICE_API_KEY".into(), "vault:EXA_KEY".into())]),
+    };
+    put_connection(&fixture.db, service, false).unwrap();
+    let _ambient =
+        crate::test_support::EnvRestore::set("TACHI_TEST_SERVICE_PARENT", "ambient-value");
+    let make_action = |override_cwd, command| ConnectionAction::Run {
+        name: "service".into(),
+        expect_revision: None,
+        cwd: override_cwd,
+        stdin_password: false,
+        keychain: false,
+        password_file: Some(fixture.password_file.clone()),
+        insecure_password_file: false,
+        command,
+    };
+    let result = fixture.dir.path().join("service-result");
+    for request in [
+        make_action(None, vec!["/bin/sh".into()]),
+        make_action(Some(fixture.dir.path().to_owned()), vec![]),
+    ] {
+        let err = run_connection_action(&fixture.db, request).unwrap_err();
+        assert!(err.to_string().contains("fixed at registration"));
+        assert!(!result.exists());
+    }
+    let store = open_cli_store(&fixture.db).unwrap();
+    assert_eq!(
+        store
+            .vault_get_entry("EXA_KEY")
+            .unwrap()
+            .unwrap()
+            .access_count,
+        0
+    );
+    run_connection_action(&fixture.db, make_action(None, vec![])).unwrap();
+    assert_eq!(std::fs::read_to_string(&result).unwrap(), "ok");
+    std::fs::remove_file(&result).unwrap();
+    store.vault_pause_access().unwrap();
+    assert!(run_connection_action(&fixture.db, make_action(None, vec![])).is_err());
+    assert!(!result.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_service_rechecks_entry_acl_and_current_value_at_final_handoff() {
+    let fixture = VaultFixture::new();
+    fixture.put_secret("MODEL_KEY", None);
+    let mut service = api_connection("MODEL_API_KEY", "MODEL_KEY");
+    service.target = ConnectionTarget::LocalService {
+        program: "/bin/sh".into(),
+        cwd: fixture.dir.path().to_string_lossy().into_owned(),
+        args: vec![
+            "-c".into(),
+            r#"test "$MODEL_API_KEY" = rotated-fixture && printf ok > handoff"#.into(),
+        ],
+        env: BTreeMap::from([("MODEL_API_KEY".into(), "vault:MODEL_KEY".into())]),
+    };
+    let prepared = put_connection(&fixture.db, service, false).unwrap();
+    let context = context_for_cli(fixture.dir.path());
+    let store = open_cli_store(&fixture.db).unwrap();
+    let session = store.vault_access_state().unwrap();
+    let fixture_key = fixture.key.bytes();
+    let launch = || {
+        spawn_registered_service(
+            &fixture.db,
+            "service",
+            &context,
+            prepared.revision,
+            &store,
+            fixture_key,
+            session.generation,
+        )
+    };
+    // Initial catalog checks and key verification succeeded. A different
+    // database connection updates just the entry; the session stays valid.
+    select_connection(&prepared, "service", &context)
+        .unwrap()
+        .check_execution(&context)
+        .unwrap();
+    fixture.put_secret("MODEL_KEY", Some(vec!["bound-worker".into()]));
+    let error = launch().expect_err("credential revoked before delivery");
+    assert!(
+        error.to_string().contains("agent_id is required"),
+        "{error}"
+    );
+    assert!(!fixture.dir.path().join("handoff").exists());
+    assert_eq!(
+        store
+            .vault_get_entry("MODEL_KEY")
+            .unwrap()
+            .unwrap()
+            .access_count,
+        0
+    );
+
+    fixture.put_secret_value("MODEL_KEY", "rotated-fixture", None);
+    assert_eq!(store.vault_access_state().unwrap(), session);
+    assert!(launch().unwrap().wait().unwrap().success());
+    assert_eq!(
+        std::fs::read_to_string(fixture.dir.path().join("handoff")).unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        store
+            .vault_get_entry("MODEL_KEY")
+            .unwrap()
+            .unwrap()
+            .access_count,
+        1
+    );
 }

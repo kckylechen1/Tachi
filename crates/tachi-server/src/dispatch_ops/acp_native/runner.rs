@@ -769,7 +769,7 @@ async fn run_native_acp_command_inner(
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
         }
     }
-    let mut child = match cmd.spawn() {
+    let mut child = match crate::dispatch_ops::credential_handoff::admit(|| cmd.spawn()) {
         Ok(child) => child,
         Err(error) => {
             return DispatchRunOutcome::failure(

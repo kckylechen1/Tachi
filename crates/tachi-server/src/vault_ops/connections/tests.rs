@@ -496,3 +496,64 @@ fn exact_pool_member_reports_invalid_parent_rotation_without_decryption() {
     assert_eq!(valid["connection"]["credential_status"], "configured");
     assert!(valid.get("launch").is_some());
 }
+
+#[test]
+fn local_service_prepare_honors_secret_acl_and_omits_host_arguments() {
+    let server = crate::tests::make_server();
+    let mut service = ssh("calendar");
+    service.target = ConnectionTarget::LocalService {
+        program: "/opt/calendar/server".into(),
+        cwd: "/srv/calendar".into(),
+        args: vec!["internal-argument".into()],
+        env: BTreeMap::from([("CALENDAR_TOKEN".into(), "vault:CALENDAR_TOKEN".into())]),
+    };
+    put_connection(&server.global_db_path_buf(), service, false).unwrap();
+    seed_metadata(&server, "CALENDAR_TOKEN", Some(vec!["worker-a".into()]));
+    let prepare = || query(serde_json::json!({"action":"prepare", "name":"calendar"}));
+    assert!(handle_connections(&*server, prepare(), context(Some("worker-b"))).is_err());
+    let bound = handle_connections(&*server, prepare(), context(Some("worker-a"))).unwrap();
+    let bound: serde_json::Value = serde_json::from_str(&bound).unwrap();
+    assert_eq!(
+        bound["connection"]["blockers"],
+        serde_json::json!(["requires_bound_consumer"])
+    );
+    assert!(bound.get("launch").is_none());
+    seed_metadata(&server, "CALENDAR_TOKEN", None);
+    let prepared = handle_connections(&*server, prepare(), context(None)).unwrap();
+    assert!(!prepared.contains("internal-argument"));
+    let prepared: serde_json::Value = serde_json::from_str(&prepared).unwrap();
+    assert_eq!(
+        prepared["launch"]["command_source"],
+        "registered_local_service"
+    );
+    assert!(prepared["launch"]["command_separator"].is_null());
+}
+
+#[test]
+fn local_service_rejects_caller_search_paths_and_loader_environment() {
+    let target = serde_json::json!({
+        "kind": "local_service",
+        "cwd": "/srv/hyperion",
+        "program": "/opt/hyperion/bin/server",
+        "args": ["serve"],
+        "env": {"TUSHARE_TOKEN": "vault:TUSHARE_TOKEN"}
+    });
+    for (field, value) in [
+        ("program", serde_json::json!("server")),
+        ("cwd", serde_json::json!(".")),
+        (
+            "env",
+            serde_json::json!({"DYLD_INSERT_LIBRARIES": "vault:TUSHARE_TOKEN"}),
+        ),
+        (
+            "env",
+            serde_json::json!({"PYTHONPATH": "vault:TUSHARE_TOKEN"}),
+        ),
+    ] {
+        let mut target = target.clone();
+        target[field] = value;
+        let record =
+            serde_json::json!({"name": "hyperion", "purpose": "Run service", "target": target});
+        assert!(parse_connection(record.to_string().as_bytes()).is_err());
+    }
+}

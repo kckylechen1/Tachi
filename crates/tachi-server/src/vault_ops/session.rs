@@ -44,6 +44,7 @@ pub(super) fn clear_vault_key_only(server: &impl VaultCtx) {
 /// everything purged.
 pub(super) fn clear_cached_vault_state(server: &impl VaultCtx) -> Result<(), String> {
     server.llm().clear_provider_secrets_with_custody(|| {
+        server.with_global_store(|store| store.vault_pause_access().map_err(|e| e.to_string()))?;
         clear_vault_key_only(server);
         Ok(())
     })
@@ -114,8 +115,12 @@ pub(super) fn with_vault_key_for_provider_refresh<T>(
 /// checks the same session again before it commits the selected API credential.
 pub(super) fn inference_key_snapshot(
     server: &impl VaultCtx,
+    access_generation: u64,
 ) -> Result<(crate::CachedVaultKey, Instant), String> {
     let mut vault = server.vault_write();
+    if vault.access_generation != access_generation {
+        return Err("Vault session changed".into());
+    }
     let generation = current_unlock(&mut vault)?;
     let key = vault.key.as_ref().ok_or("Vault locked")?;
     Ok((crate::CachedVaultKey::copy_from(key.bytes()), generation))
@@ -141,9 +146,16 @@ fn with_vault_key_inner<T>(
     let mut attempted_auto_unlock = false;
 
     let key_bytes = loop {
+        let access = server.with_global_store_read(|store| {
+            store.vault_access_state().map_err(|err| err.to_string())
+        })?;
+        access.ensure_active().map_err(|err| err.to_string())?;
         let key_result: Result<[u8; 32], String> =
             {
                 let mut v = server.vault_write();
+                if v.access_generation != access.generation {
+                    clear_cached_vault_state_locked(&mut v);
+                }
                 match v.unlock_time {
                     None => Err("Vault is locked. Run `tachi vault unlock` first.".to_string()),
                     Some(_) if v.auto_lock_expired() => {

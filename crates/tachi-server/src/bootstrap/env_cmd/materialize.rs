@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::super::{open_cli_store, vault_cli, VaultCommandExit};
+use super::super::{open_cli_store, open_cli_store_read_only, vault_cli, VaultCommandExit};
 use super::types::UnlockedVaultStore;
 
 pub(super) fn unlock_cli_vault(
@@ -10,7 +10,12 @@ pub(super) fn unlock_cli_vault(
     password_file: Option<&Path>,
     insecure_password_file: bool,
 ) -> Result<UnlockedVaultStore, Box<dyn std::error::Error>> {
-    let config = vault_cli::read_vault_config_for_key(global_db_path)?;
+    let store = open_cli_store_read_only(global_db_path)?;
+    store.vault_access_state()?.ensure_active()?;
+    let config = store
+        .vault_get_config()?
+        .ok_or("Vault not initialized. Run `tachi vault init` first.")?;
+    drop(store);
     let key = vault_cli::read_verified_vault_key(
         &config,
         stdin_password,
@@ -45,11 +50,11 @@ pub(super) fn resolve_project_env_values(
     .map_err(Into::into)
 }
 
-pub(crate) fn run_with_project_env(
+pub(crate) fn spawn_project_command(
     cwd: &Path,
     command: &[String],
     exports: &[(String, String)],
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<std::process::Child, Box<dyn std::error::Error>> {
     let Some((program, args)) = command.split_first() else {
         return Err("No command provided".into());
     };
@@ -58,10 +63,25 @@ pub(crate) fn run_with_project_env(
     for (name, value) in exports {
         child.env(name, value);
     }
-    let status = child.status()?;
+    Ok(child.spawn()?)
+}
+
+pub(crate) fn wait_for_project_command(
+    mut child: std::process::Child,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let status = child.wait()?;
     if status.success() {
         Ok(())
     } else {
         Err(Box::new(VaultCommandExit::from_status(status)))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn run_with_project_env(
+    cwd: &Path,
+    command: &[String],
+    exports: &[(String, String)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    wait_for_project_command(spawn_project_command(cwd, command, exports)?)
 }

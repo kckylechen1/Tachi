@@ -1,3 +1,4 @@
+use crate::provider_config::ApiKeyScanScope;
 use crate::vault_crypto as crypto;
 use crate::vault_ops::ctx::*;
 use memcore::vault::{
@@ -278,7 +279,33 @@ fn read_usable_vault_secret_from_store_with_hook(
     let transaction = store
         .begin_vault_transaction()
         .map_err(|e| format!("Failed to begin usable Vault read transaction: {e}"))?;
-    let selected = select_vault_entry_from_transaction(&transaction, params)?;
+    let mut value = read_usable_vault_secret_in_transaction(
+        &transaction,
+        key,
+        params,
+        effective_agent_id,
+        runtime_llm,
+        after_select,
+    )?;
+    transaction
+        .commit()
+        .map_err(|e| format!("Failed to commit usable Vault read transaction: {e}"))?;
+    Ok(std::mem::take(value.as_mut_string()))
+}
+
+fn read_usable_vault_secret_in_transaction(
+    transaction: &memcore::store::vault::VaultTransaction<'_>,
+    key: &[u8; 32],
+    params: &VaultReadRequest<'_>,
+    effective_agent_id: Option<&str>,
+    runtime_llm: Option<&tachi_llm::LlmClient>,
+    after_select: impl FnOnce(),
+) -> Result<crypto::ZeroizingString, String> {
+    transaction
+        .vault_access_state()
+        .and_then(|state| state.ensure_active())
+        .map_err(|e| e.to_string())?;
+    let selected = select_vault_entry_from_transaction(transaction, params)?;
     after_select();
     ensure_agent_allowed(&selected.entry, effective_agent_id).map_err(|e| e.to_string())?;
     super::validate_existing_lane_slot_secret_type(
@@ -291,7 +318,7 @@ fn read_usable_vault_secret_from_store_with_hook(
         format!("Vault secret '{}' is not valid UTF-8", selected.entry.name),
     )?);
 
-    let (touch_name, mut value) = if super::is_lane_slot_secret_name(&selected.entry.name) {
+    let (touch_name, value) = if super::is_lane_slot_secret_name(&selected.entry.name) {
         let target = tachi_llm::parse_vault_alias(&value).ok_or_else(|| {
             format!(
                 "Lane slot '{}' is not bound to a usable account",
@@ -362,14 +389,11 @@ fn read_usable_vault_secret_from_store_with_hook(
     };
 
     record_successful_vault_access_in_transaction(
-        &transaction,
+        transaction,
         &touch_name,
         selected.pending_rotation.as_ref(),
     )?;
-    transaction
-        .commit()
-        .map_err(|e| format!("Failed to commit usable Vault read transaction: {e}"))?;
-    Ok(std::mem::take(value.as_mut_string()))
+    Ok(value)
 }
 
 fn read_usable_vault_secret_from_store(
@@ -389,14 +413,16 @@ fn read_usable_vault_secret_from_store(
     )
 }
 
-pub(crate) fn read_usable_vault_secret_from_store_direct(
-    store: &mut MemoryStore,
+pub(super) fn read_usable_direct_in_transaction(
+    transaction: &memcore::store::vault::VaultTransaction<'_>,
     key: &[u8; 32],
     name: &str,
-    auto_rotate: bool,
-) -> Result<String, String> {
-    let params = VaultReadRequest { name, auto_rotate };
-    read_usable_vault_secret_from_store(store, key, &params, None, None)
+) -> Result<crypto::ZeroizingString, String> {
+    let params = VaultReadRequest {
+        name,
+        auto_rotate: true,
+    };
+    read_usable_vault_secret_in_transaction(transaction, key, &params, None, None, || {})
 }
 
 #[cfg(test)]
@@ -470,6 +496,10 @@ fn load_unlocked_vault_secrets_with_key(
         let transaction = store
             .begin_vault_transaction()
             .map_err(|e| format!("Failed to begin Vault materialization transaction: {e}"))?;
+        transaction
+            .vault_access_state()
+            .and_then(|state| state.ensure_active())
+            .map_err(|err| err.to_string())?;
         let entries = transaction
             .vault_list_entries()
             .map_err(|e| format!("Failed to list vault secrets: {e}"))?;
@@ -505,7 +535,8 @@ fn load_unlocked_vault_secrets_with_key(
 pub(crate) fn load_unlocked_api_key_secret_pools(
     server: &impl VaultCtx,
 ) -> Result<HashMap<String, Vec<tachi_llm::ProviderSecret>>, String> {
-    load_unlocked_api_key_secret_pools_filtered(server, None, true, || {}).map(|scan| scan.pools)
+    load_unlocked_api_key_secret_pools_filtered(server, &ApiKeyScanScope::All, true, || {})
+        .map(|scan| scan.pools)
 }
 
 pub(crate) fn canonical_api_key_health_logical_name(
@@ -547,13 +578,18 @@ pub struct ProviderSecretScan {
 pub(crate) fn load_unlocked_api_key_secret_pools_with_drops(
     server: &impl VaultCtx,
 ) -> Result<ProviderSecretScan, String> {
-    load_unlocked_api_key_secret_pools_filtered(server, None, false, || {})
+    load_unlocked_api_key_secret_pools_filtered(server, &ApiKeyScanScope::All, false, || {})
 }
 
 pub(crate) fn load_validated_unlocked_api_key_secret_pools_with_drops(
     server: &impl VaultCtx,
 ) -> Result<ProviderSecretScan, String> {
-    load_unlocked_api_key_secret_pools_filtered(server, None, true, || {})
+    load_unlocked_api_key_secret_pools_filtered(
+        server,
+        &ApiKeyScanScope::model_runtime(),
+        true,
+        || {},
+    )
 }
 
 fn record_listed_drop(
@@ -579,7 +615,7 @@ fn record_rotation_member_drop(
 
 fn load_unlocked_api_key_secret_pools_filtered(
     server: &impl VaultCtx,
-    only_logical_name: Option<&str>,
+    scope: &ApiKeyScanScope,
     validate_rotations: bool,
     after_snapshot: impl FnOnce(),
 ) -> Result<ProviderSecretScan, String> {
@@ -588,6 +624,10 @@ fn load_unlocked_api_key_secret_pools_filtered(
             let transaction = store
                 .begin_vault_transaction()
                 .map_err(|e| format!("Failed to begin Vault provider transaction: {e}"))?;
+            transaction
+                .vault_access_state()
+                .and_then(|state| state.ensure_active())
+                .map_err(|err| err.to_string())?;
             let entries = transaction
                 .vault_list_entries()
                 .map_err(|e| format!("Failed to list vault provider secrets: {e}"))?;
@@ -605,20 +645,12 @@ fn load_unlocked_api_key_secret_pools_filtered(
             after_snapshot();
 
             let now = jiff::Timestamp::now();
-            let requested_rotation_prefix = only_logical_name.and_then(|logical_name| {
-                crate::provider_config::parse_rotation_member_name(logical_name)
-                    .map(|(prefix, _)| prefix)
-            });
             for rotation in &rotations {
                 if !validate_rotations {
                     break;
                 }
-                if super::is_lane_slot_secret_name(&rotation.prefix) {
-                    continue;
-                }
-                if only_logical_name.is_none()
-                    || only_logical_name == Some(rotation.prefix.as_str())
-                    || requested_rotation_prefix == Some(rotation.prefix.as_str())
+                if !super::is_lane_slot_secret_name(&rotation.prefix)
+                    && scope.includes_rotation(&rotation.prefix)
                 {
                     memcore::validate_api_key_rotation(&entries, rotation).map_err(|error| {
                         format!("{error}; refusing to materialize API-key rotation")
@@ -630,25 +662,23 @@ fn load_unlocked_api_key_secret_pools_filtered(
             let mut pools: HashMap<String, Vec<tachi_llm::ProviderSecret>> = HashMap::new();
             let mut dropped: HashMap<String, AliasSkipClass> = HashMap::new();
             let mut lane_config_values = crate::provider_config::LaneConfigValues::default();
-            if only_logical_name.is_none() {
-                for entry in &entries {
-                    if !is_lane_config_name(&entry.name)
-                        || entry
-                            .allowed_agents
-                            .as_ref()
-                            .is_some_and(|agents| !agents.is_empty())
-                    {
-                        continue;
-                    }
-                    let decrypted =
-                        crate::vault_crypto::decrypt(key, &entry.encrypted_value, &entry.nonce)?;
-                    let value = crate::vault_crypto::decode_utf8_zeroizing(
-                        decrypted,
-                        super::VAULT_MATERIALIZATION_INVALID_UTF8,
-                    )?;
-                    if !value.trim().is_empty() {
-                        lane_config_values.push((entry.name.clone(), value));
-                    }
+            for entry in &entries {
+                if !is_lane_config_name(&entry.name)
+                    || entry
+                        .allowed_agents
+                        .as_ref()
+                        .is_some_and(|agents| !agents.is_empty())
+                {
+                    continue;
+                }
+                let decrypted =
+                    crate::vault_crypto::decrypt(key, &entry.encrypted_value, &entry.nonce)?;
+                let value = crate::vault_crypto::decode_utf8_zeroizing(
+                    decrypted,
+                    super::VAULT_MATERIALIZATION_INVALID_UTF8,
+                )?;
+                if !value.trim().is_empty() {
+                    lane_config_values.push((entry.name.clone(), value));
                 }
             }
             let mut rotation_members: HashSet<String> = HashSet::new();
@@ -659,23 +689,8 @@ fn load_unlocked_api_key_secret_pools_filtered(
                 unusable_skip_class(health, now)
             };
 
-            // Record configured membership before applying the optional pool
-            // filter. A concrete-member lease must not fall through to raw-name
-            // health identity merely because its prefix pass was filtered out.
-            for rotation in &rotations {
-                if super::is_lane_slot_secret_name(&rotation.prefix) {
-                    continue;
-                }
-                for (_, entry) in collect_rotation_entries(entries.clone(), &rotation.prefix) {
-                    rotation_members.insert(entry.name);
-                }
-            }
-
             for rotation in rotations {
                 if super::is_lane_slot_secret_name(&rotation.prefix) {
-                    continue;
-                }
-                if only_logical_name.is_some_and(|logical_name| logical_name != rotation.prefix) {
                     continue;
                 }
                 let mut matching = collect_rotation_entries(entries.clone(), &rotation.prefix);
@@ -708,9 +723,7 @@ fn load_unlocked_api_key_secret_pools_filtered(
                 let mut pool = Vec::new();
                 let mut prefix_drop = None;
                 for (member_index, entry) in matching {
-                    // Membership is structural, not conditional on admission.
-                    // A configured member rejected below must never fall through
-                    // to the standalone raw-name pass and bypass prefix health.
+                    // Include rejected members so they cannot fall through to the standalone pass.
                     rotation_members.insert(entry.name.clone());
                     if memcore::is_lane_config_secret_name(&entry.name) {
                         record_rotation_member_drop(
@@ -758,6 +771,16 @@ fn load_unlocked_api_key_secret_pools_filtered(
                         );
                         continue;
                     }
+                    if !scope.includes(&entry.name) {
+                        record_rotation_member_drop(
+                            &mut dropped,
+                            &mut prefix_drop,
+                            member_index,
+                            &entry.name,
+                            AliasSkipClass::ListedNotModelProvider,
+                        );
+                        continue;
+                    }
                     let decrypted = crypto::decrypt(key, &entry.encrypted_value, &entry.nonce)?;
                     let mut value = crypto::ZeroizingString::new(crypto::decode_utf8_zeroizing(
                         decrypted,
@@ -798,9 +821,6 @@ fn load_unlocked_api_key_secret_pools_filtered(
             }
 
             for entry in &entries {
-                if only_logical_name.is_some_and(|logical_name| logical_name != entry.name) {
-                    continue;
-                }
                 if crate::provider_config::parse_rotation_member_name(&entry.name)
                     .is_some_and(|(prefix, _)| super::is_lane_slot_secret_name(prefix))
                 {
@@ -842,6 +862,14 @@ fn load_unlocked_api_key_secret_pools_filtered(
                 }
                 if let Some(class) = unusable_class(&entry.name, &entry.name) {
                     record_listed_drop(&mut dropped, &entry.name, class);
+                    continue;
+                }
+                if !scope.includes(&entry.name) {
+                    record_listed_drop(
+                        &mut dropped,
+                        &entry.name,
+                        AliasSkipClass::ListedNotModelProvider,
+                    );
                     continue;
                 }
                 let decrypted = crypto::decrypt(key, &entry.encrypted_value, &entry.nonce)?;
@@ -993,7 +1021,7 @@ pub(super) fn load_unlocked_api_key_secret_pools_with_acl_hook_for_tests(
     server: &impl VaultCtx,
     after_snapshot: impl FnOnce(),
 ) -> Result<HashMap<String, Vec<tachi_llm::ProviderSecret>>, String> {
-    load_unlocked_api_key_secret_pools_filtered(server, None, true, after_snapshot)
+    load_unlocked_api_key_secret_pools_filtered(server, &ApiKeyScanScope::All, true, after_snapshot)
         .map(|scan| scan.pools)
 }
 
@@ -1065,11 +1093,19 @@ fn lease_api_key_in_store(
     resolve_target: impl FnOnce(&MemoryStore) -> Result<String, String>,
     after_select: impl FnOnce(&MemoryStore, &memcore::vault::VaultEntry) -> Result<(), String>,
 ) -> Result<AuthorizedApiKeyLease, String> {
+    let access = server.with_global_store_read(|store| {
+        store.vault_access_state().map_err(|err| err.to_string())
+    })?;
+    access.ensure_active().map_err(|err| err.to_string())?;
     let run = |key: &[u8; 32], generation: Option<std::time::Instant>| {
         server.with_global_store(|store| {
             let transaction = store
                 .begin_vault_transaction_shared()
                 .map_err(|e| format!("Failed to begin API-key lease transaction: {e}"))?;
+            transaction
+                .vault_access_state()
+                .and_then(|state| state.ensure_same_active(access.generation))
+                .map_err(|err| err.to_string())?;
             if let Some(expected)=generation {
                 if super::session::current_unlock(&mut server.vault_write())?!=expected {
                     return Err("Vault session changed".into());
@@ -1276,7 +1312,7 @@ fn lease_api_key_in_store(
         })
     };
     if require_unlocked {
-        let (key, generation) = super::session::inference_key_snapshot(server)?;
+        let (key, generation) = super::session::inference_key_snapshot(server, access.generation)?;
         run(key.bytes(), Some(generation))
     } else {
         with_vault_key(server, |key| run(key, None))

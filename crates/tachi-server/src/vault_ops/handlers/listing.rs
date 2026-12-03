@@ -642,9 +642,15 @@ pub(crate) async fn handle_vault_list(
 pub(crate) async fn handle_vault_status(server: &impl VaultCtx) -> Result<String, String> {
     let initialized = is_vault_initialized(server)?;
     maybe_auto_lock_vault(server);
+    let access = server.with_global_store_read(|store| {
+        store.vault_access_state().map_err(|err| err.to_string())
+    })?;
     let (locked, auto_lock_secs) = {
         let v = server.vault_read();
-        (v.key.is_none(), v.auto_lock_after_secs)
+        (
+            access.manually_locked || v.access_generation != access.generation || v.key.is_none(),
+            v.auto_lock_after_secs,
+        )
     };
     let entry_count = if initialized {
         server
@@ -661,6 +667,8 @@ pub(crate) async fn handle_vault_status(server: &impl VaultCtx) -> Result<String
     };
     let resolver_state = if !initialized {
         "not_initialized"
+    } else if access.manually_locked {
+        "manually_locked"
     } else if !locked {
         "unlocked"
     } else if keychain_available {
@@ -676,6 +684,8 @@ pub(crate) async fn handle_vault_status(server: &impl VaultCtx) -> Result<String
         "initialized": initialized,
         "locked": locked,
         "entry_count": entry_count,
+        "manually_locked": access.manually_locked,
+        "supports_durable_manual_lock": true,
         "auto_lock_after_secs": auto_lock_secs,
         "session": {
             "locked": locked,
@@ -686,7 +696,7 @@ pub(crate) async fn handle_vault_status(server: &impl VaultCtx) -> Result<String
             "backend": if cfg!(target_os = "macos") { "macos_keychain" } else { "unavailable" },
             "service": "tachi-vault",
             "account": "default",
-            "auto_unlock_available": keychain_available,
+            "auto_unlock_available": keychain_available && !access.manually_locked,
             "last_error": keychain_error,
         },
         "provider_cache": {

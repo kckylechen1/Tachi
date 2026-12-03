@@ -42,7 +42,7 @@ ACP harness 协议管道及独立 portable-server 保留各自的传输契约。
 ## 2. Vault：凭证与连接
 
 - 初始化使用 `tachi vault init`；主密码经 Argon2id 派生密钥，不以明文存库。
-- 解锁/上锁使用 `tachi vault unlock` / `tachi vault lock`；会话状态保存在本机 daemon。
+- 手动执行 `tachi vault lock` 会暂停发放新凭据。暂停状态保存在本机 Vault 数据库，重启后仍有效。显式执行 `tachi vault unlock` 可恢复取用。
 - 写入使用 `tachi vault set NAME`；Vault 继续用 AES-256-GCM 加密并保留 ACL、访问记录、池轮换和健康状态。
 - Agent 通过 `vault_connections` 的 `list` / `describe` / `prepare` 获取有权限的 API/SSH 连接元数据和启动参数，不获取明文 Key。
 - API 运行用 `tachi vault connection run NAME -- <cmd>`；SSH 连接引用系统 OpenSSH 别名，不导入私钥或改写 SSH 配置。

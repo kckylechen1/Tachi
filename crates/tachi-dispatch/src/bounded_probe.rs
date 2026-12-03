@@ -42,6 +42,13 @@ impl GroupProcess {
     /// leader has to remain an unreaped zombie after it ends, or its group's
     /// ID could be given away under a signal still meant for it.
     pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
+        Self::spawn_with(command, Command::spawn)
+    }
+
+    pub(crate) fn spawn_with(
+        command: &mut Command,
+        spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    ) -> io::Result<Self> {
         use std::os::unix::process::CommandExt;
         let mut disposition: libc::sigaction = unsafe { std::mem::zeroed() };
         // SAFETY: asks for this process's current SIGCHLD disposition and
@@ -56,7 +63,7 @@ impl GroupProcess {
                 "children of this process are reaped on their own, so a probe group cannot be reclaimed safely",
             ));
         }
-        let child = command.process_group(0).spawn()?;
+        let child = spawn(command.process_group(0))?;
         Ok(Self {
             child,
             owns_root: true,

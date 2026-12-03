@@ -476,8 +476,20 @@ fn render_runtime_observability(
     });
 
     let vault = {
+        let access = server
+            .with_global_store_read(|store| {
+                store.vault_access_state().map_err(|err| err.to_string())
+            })
+            .ok();
         let state = server.vault_read();
-        let unlocked_for_seconds = state.unlock_time.map(|instant| instant.elapsed().as_secs());
+        let unlocked = access.is_some_and(|access| {
+            !access.manually_locked && access.generation == state.access_generation
+        }) && state.key.is_some()
+            && !state.auto_lock_expired();
+        let unlocked_for_seconds = state
+            .unlock_time
+            .filter(|_| unlocked)
+            .map(|instant| instant.elapsed().as_secs());
         let lockout_remaining_seconds = state.failed_attempts.1.map(|until| {
             until
                 .saturating_duration_since(std::time::Instant::now())
@@ -491,7 +503,8 @@ fn render_runtime_observability(
             // `elapsed <= auto_lock_after_secs` comparison reported
             // `unlocked: false` one second after unlock for a 0-configured
             // daemon while the key was still live.
-            "unlocked": state.key.is_some() && !state.auto_lock_expired(),
+            "unlocked": unlocked,
+            "manually_locked": access.map(|access| access.manually_locked),
             "unlocked_for_seconds": unlocked_for_seconds,
             "auto_lock_after_seconds": state.auto_lock_after_secs,
             "failed_attempts": state.failed_attempts.0,

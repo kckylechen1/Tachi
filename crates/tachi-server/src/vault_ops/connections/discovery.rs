@@ -25,7 +25,7 @@ pub(crate) struct ConnectionQuery {
     pub action: ConnectionAction,
     /// Required for describe and prepare.
     pub name: Option<String>,
-    /// List filter: api or ssh.
+    /// List filter: api, local_service, or ssh.
     pub kind: Option<ConnectionKind>,
     /// List filter: a substring of the connection name or purpose.
     pub query: Option<String>,
@@ -55,7 +55,9 @@ fn credential_metadata(
     entries: &[VaultEntry],
     rotations: &[VaultKeyRotation],
 ) -> Option<CredentialMetadata> {
-    let ConnectionTarget::Api { env, .. } = &connection.target else {
+    let (ConnectionTarget::Api { env, .. } | ConnectionTarget::LocalService { env, .. }) =
+        &connection.target
+    else {
         return Some(CredentialMetadata {
             status: CredentialStatus::NotApplicable,
             requires_bound_consumer: false,
@@ -129,13 +131,17 @@ fn describe(
     if !connection.allowed_agents.is_empty() || metadata.requires_bound_consumer {
         blockers.push("requires_bound_consumer");
     }
+    let target = match &connection.target {
+        ConnectionTarget::LocalService { env, .. } => json!({"kind": "local_service", "env": env}),
+        target => json!(target),
+    };
     json!({
         "name": connection.name,
         "purpose": connection.purpose,
         "kind": connection.kind(),
         "enabled": connection.enabled,
         "executor": connection.executor,
-        "target": connection.target,
+        "target": target,
         "credential_status": metadata.status,
         "blockers": blockers,
         "connection_check": "not_performed",
@@ -184,7 +190,7 @@ pub(crate) fn handle_connections(
     // SSH-only discovery does not require a configured or unlocked Vault.
     let (entries, rotations) = if visible
         .iter()
-        .any(|connection| connection.kind() == ConnectionKind::Api)
+        .any(|connection| connection.kind() != ConnectionKind::Ssh)
     {
         server.with_global_store_read(|store| {
             Ok((
@@ -228,9 +234,13 @@ pub(crate) fn handle_connections(
                 "argv_prefix": ["tachi", "--global-db", db.to_string_lossy().as_ref(), "vault", "connection", "run", params.name.as_deref().unwrap_or_default(), "--expect-revision", &catalog.revision.to_string()],
                 "command_separator": "--",
                 "authorization": "existing_host_execution",
-                "credential_resolution": if record["kind"] == "api" { "at_run_with_cli_unlock_source" } else { "system_ssh_configuration" },
+                "credential_resolution": if record["kind"] == "ssh" { "system_ssh_configuration" } else { "at_run_with_cli_unlock_source" },
                 "project_scope": "checked_against_run_cwd"
             });
+            if record["kind"] == "local_service" {
+                response["launch"]["command_separator"] = Value::Null;
+                response["launch"]["command_source"] = json!("registered_local_service");
+            }
         }
         response["connection"] = record;
     }

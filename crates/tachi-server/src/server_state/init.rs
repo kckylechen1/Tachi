@@ -399,6 +399,7 @@ impl MemoryServer {
                 foundry_stats,
             },
             vault: Arc::new(StdRwLock::new(VaultState {
+                access_generation: 0,
                 key: None,
                 unlock_time: None,
                 failed_attempts: (0, None),

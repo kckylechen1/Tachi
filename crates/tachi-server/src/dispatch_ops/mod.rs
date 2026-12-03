@@ -6,6 +6,7 @@ pub(crate) use acp_native::approval::NativeAcpApprovals;
 pub(crate) use acp_native::{run_remote_native_review, RemoteNativeReviewOutcome};
 mod acpx;
 mod board;
+mod credential_handoff;
 mod dispatch;
 #[cfg(all(test, unix))]
 pub(crate) use dispatch::launch_staff_kernel_fixture;

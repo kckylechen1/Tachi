@@ -75,6 +75,63 @@ fn push_skipped_alias(report: &mut MaterializeReport, key: String, class: AliasS
     report.skipped_alias_classes.push((key, class));
 }
 
+/// Local durable authority for a published set of provider credentials. A client
+/// may outlive the daemon that granted access, or load a fallback Vault.
+#[derive(Debug, Clone)]
+pub struct ProviderVaultEpoch {
+    path: std::path::PathBuf,
+    generation: Option<u64>,
+}
+
+impl ProviderVaultEpoch {
+    pub fn active_at(
+        path: &std::path::Path,
+        consumer: Option<&LlmClient>,
+    ) -> Result<Option<Self>, String> {
+        let state = match path.try_exists() {
+            Ok(false) => return Ok(None),
+            Ok(true) => Self::read(path),
+            Err(error) => Err(format!("Vault DB: {error}")),
+        };
+        let epoch = Self {
+            path: path.to_owned(),
+            generation: state.as_ref().ok().map(|state| state.generation),
+        };
+        if let Some(consumer) = consumer {
+            let denied = !state.as_ref().is_ok_and(|state| !state.manually_locked);
+            consumer.bind_provider_source_before_refresh(&epoch, denied);
+        }
+        state?.ensure_active().map_err(|error| error.to_string())?;
+        Ok(Some(epoch))
+    }
+
+    fn read(path: &std::path::Path) -> Result<memcore::vault::VaultAccessState, String> {
+        let connection =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|error| format!("Vault DB: {error}"))?;
+        memcore::db::vault_access_state(&connection).map_err(|error| format!("Vault DB: {error}"))
+    }
+
+    pub fn check_connection(&self, connection: &rusqlite::Connection) -> Result<(), String> {
+        let state =
+            memcore::db::vault_access_state(connection).map_err(|error| error.to_string())?;
+        self.check_state(state)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        self.check_state(Self::read(&self.path)?)
+    }
+
+    fn check_state(&self, state: memcore::vault::VaultAccessState) -> Result<(), String> {
+        let generation = self
+            .generation
+            .ok_or("Vault access has not been verified; retry provider refresh")?;
+        state
+            .ensure_same_active(generation)
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// Validated, unpublished provider materialization state.
 ///
 /// The resolved pools stay private so callers cannot publish part of the
@@ -84,6 +141,7 @@ fn push_skipped_alias(report: &mut MaterializeReport, key: String, class: AliasS
 /// the companion commit succeed.
 pub struct ProviderMaterializationSnapshot {
     resolved_pools: HashMap<String, Vec<ProviderSecret>>,
+    vault_epoch: Option<ProviderVaultEpoch>,
     retained_logical_names: HashSet<String>,
     source_generation: Option<u64>,
     listed_drops: HashMap<String, AliasSkipClass>,
@@ -91,6 +149,10 @@ pub struct ProviderMaterializationSnapshot {
 }
 
 impl ProviderMaterializationSnapshot {
+    pub fn bind_vault_epoch(&mut self, epoch: Option<ProviderVaultEpoch>) {
+        self.vault_epoch = epoch;
+    }
+
     pub fn report(&self) -> &MaterializeReport {
         &self.report
     }
@@ -133,6 +195,7 @@ impl ProviderMaterializationSnapshot {
         let Self {
             resolved_pools,
             retained_logical_names,
+            vault_epoch,
             source_generation,
             listed_drops,
             report: _,
@@ -141,7 +204,7 @@ impl ProviderMaterializationSnapshot {
             resolved_pools,
             &retained_logical_names,
             health_baseline,
-            (source_generation, listed_drops),
+            (source_generation, vault_epoch, listed_drops),
             lane_config_overlay,
             commit_companion_projection,
         )?;
@@ -582,6 +645,7 @@ where
     report.loaded = resolved_pools.len();
     Ok(ProviderMaterializationSnapshot {
         resolved_pools,
+        vault_epoch: None,
         retained_logical_names,
         source_generation,
         listed_drops: listed_drops.clone(),

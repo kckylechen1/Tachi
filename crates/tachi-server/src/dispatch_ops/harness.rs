@@ -106,8 +106,7 @@ fn read_http_response(
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{auth_header}Accept: application/json,text/plain,*/*\r\n\r\n"
     );
-    stream
-        .write_all(request.as_bytes())
+    super::credential_handoff::admit(|| stream.write_all(request.as_bytes()))
         .map_err(|e| format!("write HTTP probe {path}: {e}"))?;
 
     let mut raw = Vec::new();
@@ -342,4 +341,46 @@ pub(crate) fn harness_server_attach_ready(url: &str) -> bool {
         .get("attach_ready")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paused_dispatch_preflight_sends_no_http_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let server = crate::MemoryServer::new(root.path().join("global.db"), None).unwrap();
+        let generation = server
+            .with_global_store(|store| {
+                let previous = store
+                    .vault_access_state()
+                    .map_err(|error| error.to_string())?;
+                store
+                    .vault_pause_access()
+                    .map_err(|error| error.to_string())?;
+                Ok(previous.generation)
+            })
+            .unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let env = HashMap::from([(
+            "OPENCODE_SERVER_PASSWORD".to_string(),
+            "fixture".to_string(),
+        )]);
+        let guard = super::super::credential_handoff::CredentialHandoff { server, generation };
+        let error = super::super::credential_handoff::HANDOFF.sync_scope(Some(guard), || {
+            read_http_response(client, address.port(), "/doc", Some(&env))
+                .err()
+                .expect("probe refused")
+        });
+        assert!(error.contains("Vault manually locked"), "{error}");
+        assert_eq!(
+            peer.read(&mut [0; 1]).unwrap(),
+            0,
+            "no HTTP bytes handed to the server"
+        );
+    }
 }

@@ -236,6 +236,7 @@ fn lease_api_key_from_store_with_hook(
     let transaction = store
         .begin_vault_transaction_shared()
         .map_err(|e| format!("begin lease transaction: {e}"))?;
+    transaction.vault_access_state()?.ensure_active()?;
     let entries = transaction
         .vault_list_entries()
         .map_err(|e| format!("vault_list_entries: {e}"))?;
