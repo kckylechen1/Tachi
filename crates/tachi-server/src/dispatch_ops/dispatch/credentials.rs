@@ -187,6 +187,12 @@ pub(super) fn materialize_dispatch_credentials(
         .collect::<Vec<_>>();
     crate::skill_policy::dedupe_preserve_order(&mut profile_names);
 
+    let access_generation = server.with_global_store(|store| {
+        store
+            .vault_access_state()
+            .map(|access| access.generation)
+            .map_err(|e| e.to_string())
+    })?;
     let mut reports = Vec::new();
     let mut env = HashMap::new();
     let apply = (|| -> Result<(), String> {
@@ -225,7 +231,7 @@ pub(super) fn materialize_dispatch_credentials(
             }
 
             let result = server.with_global_store(|store| {
-                apply_credential_materialization(
+                tachi_credential_profile::apply_credential_materialization_at_generation(
                     &profile_name,
                     &profile,
                     &consumer,
@@ -236,6 +242,7 @@ pub(super) fn materialize_dispatch_credentials(
                         run_dir: Some(run_dir.to_path_buf()),
                         run_generation: Some(dispatch_id.to_owned()),
                     },
+                    access_generation,
                 )
             })?;
             env.extend(result.env);

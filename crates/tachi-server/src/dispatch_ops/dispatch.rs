@@ -24,10 +24,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tachi_credential_profile::{
-    apply_credential_materialization, cleanup_ephemeral_credential_materializations_for_run,
-    credential_materialize_report_json, default_credentials_dir, find_credential_profile,
-    plan_credential_materialization_with_run_dir, profile_secret_names, CredentialApplyOptions,
-    CredentialMaterializeReport,
+    cleanup_ephemeral_credential_materializations_for_run, credential_materialize_report_json,
+    default_credentials_dir, find_credential_profile, plan_credential_materialization_with_run_dir,
+    profile_secret_names, CredentialApplyOptions, CredentialMaterializeReport,
 };
 use tachi_params::StaffAssignmentRequest;
 

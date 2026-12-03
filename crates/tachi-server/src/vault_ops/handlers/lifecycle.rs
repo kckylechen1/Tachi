@@ -7,10 +7,9 @@ pub(crate) async fn handle_vault_unlock(
     let result = async {
         ensure_vault_unlock_allowed(server)?;
 
-        let config = server
-            .with_global_store_read(|store| store.vault_get_config().map_err(|e| e.to_string()))
-            .map_err(|e| format!("Failed to load vault config: {e}"))?
-            .ok_or_else(|| "Vault not initialized. Run `tachi vault init` first.".to_string())?;
+        let (config, access) = server.with_global_store_read(|store| {
+            store.vault_unlock_context().map_err(|e| e.to_string())
+        })?;
 
         let fifo_path = params
             .password_fifo_path
@@ -104,12 +103,12 @@ pub(crate) async fn handle_vault_unlock(
         // the key, so the unlocked state is committed before the next attempt
         // is admitted and no failure recorded after it is wiped out by it.
         let accounting = server.clone();
-        let (key, turn) = match tokio::task::spawn_blocking(move || {
+        let (key, config, turn) = match tokio::task::spawn_blocking(move || {
             let mut password = password;
             let derived = crypto::derive_verified_key_from_stored_config(&config, &password);
             crypto::zero_string(&mut password);
             match derived {
-                Ok(key) => Ok((key, turn)),
+                Ok(key) => Ok((key, config, turn)),
                 Err(err @ crypto::StoredVaultKeyDerivationError::WrongPassword) => {
                     // The recorder always refuses; its message names a new lockout.
                     Err(match record_vault_unlock_failure(&accounting) {
@@ -127,8 +126,14 @@ pub(crate) async fn handle_vault_unlock(
             Err(err) => return Err(format!("vault unlock derivation task failed: {err}")),
         };
 
+        let resumed = server.with_global_store(|store| {
+            store
+                .vault_resume_after_verification(&config, access.generation)
+                .map_err(|e| e.to_string())
+        })?;
         {
             let mut v = server.vault_write();
+            v.access_generation = resumed.generation;
             v.key = Some(CachedVaultKey::copy_from(key.bytes()));
             v.unlock_time = Some(Instant::now());
             v.failed_attempts = (0, None);
@@ -158,6 +163,7 @@ pub(crate) async fn handle_vault_unlock(
 }
 
 pub(crate) async fn handle_vault_lock(server: &impl VaultCtx) -> Result<String, String> {
+    let _turn = UNLOCK_ADMISSION.lock().await;
     let result = clear_cached_vault_state(server).and_then(|()| {
         serde_json::to_string(&json!({
             "locked": true

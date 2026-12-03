@@ -16,6 +16,8 @@ pub(crate) enum VaultReadState {
     Locked,
     /// Vault auto-locked after its idle window elapsed. Recoverable.
     AutoLocked,
+    /// The owner paused background access until an explicit unlock.
+    ManuallyLocked,
     /// Vault has never been initialized. Recoverable via init.
     NotInitialized,
     /// The specific secret does not exist in the vault.
@@ -52,6 +54,8 @@ pub(crate) fn classify_vault_read_error(err: &str) -> VaultReadState {
         || lower.contains("not permitted")
     {
         VaultReadState::NotAuthorized
+    } else if lower.contains("vault manually locked") {
+        VaultReadState::ManuallyLocked
     } else if lower.contains("vault auto-locked") {
         VaultReadState::AutoLocked
     } else if lower.contains("vault is locked") {
@@ -164,6 +168,11 @@ mod tests {
     #[test]
     fn fallback_policy_fails_closed_for_not_authorized() {
         assert!(!is_env_fallback_eligible(VaultReadState::NotAuthorized));
+        let paused = classify_vault_read_error(
+            "Invalid argument: Vault manually locked. Run `tachi vault unlock` first.",
+        );
+        assert_eq!(paused, VaultReadState::ManuallyLocked);
+        assert!(!is_env_fallback_eligible(paused));
         assert!(!is_env_fallback_eligible(VaultReadState::Unknown));
         assert!(is_env_fallback_eligible(VaultReadState::Locked));
         assert!(is_env_fallback_eligible(VaultReadState::AutoLocked));

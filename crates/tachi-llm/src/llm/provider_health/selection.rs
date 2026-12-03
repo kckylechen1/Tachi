@@ -18,6 +18,7 @@ impl super::super::LlmClient {
         now: Instant,
         now_utc: Timestamp,
     ) -> Option<SelectedProviderSecret> {
+        state.check_vault_access().ok()?;
         state.prune_expired_cooldowns(now);
 
         let vault_value = keys.iter().find_map(|key| {
@@ -128,6 +129,7 @@ impl super::super::LlmClient {
             .provider_state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.check_vault_access().ok()?;
         let pool_value = state
             .secrets
             .get(logical_name)
@@ -165,6 +167,7 @@ impl super::super::LlmClient {
         now: Instant,
         now_utc: Timestamp,
     ) -> Option<SelectedProviderSecret> {
+        state.check_vault_access().ok()?;
         let vault_value = keys.iter().find_map(|key| {
             let entries = state.secrets.get(*key)?;
             if entries.is_empty() {
@@ -265,6 +268,9 @@ impl super::super::LlmClient {
             .provider_state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.check_vault_access().is_err() {
+            return false;
+        }
         state.prune_expired_cooldowns(now);
 
         let vault_usable = keys.iter().any(|key| {
@@ -332,6 +338,9 @@ impl super::super::LlmClient {
             .provider_state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(error) = state.check_vault_access() {
+            return error;
+        }
         state.prune_expired_cooldowns(now);
 
         let mut configured = 0usize;

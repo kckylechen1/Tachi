@@ -11,6 +11,7 @@ boundary and working examples.
 | Need | Supported surface |
 | --- | --- |
 | Reuse an API key across tools | Named API connection with `ENV_NAME=vault:NAME` bindings |
+| Start an enrolled local service | A named `local_service` connection with fixed program, arguments, directory and Vault bindings |
 | Inject a project's declared credentials | `.tachi/vault.env` plus `tachi env run` |
 | Explicit shell/direnv integration | `tachi env export` for project-bound references only |
 | Find the right SSH destination | Named SSH connection referring to an existing OpenSSH alias |
@@ -35,6 +36,22 @@ none of the daemon's credentials: a variable whose name ends in `_API_KEY`,
 `_TOKEN`, `_SECRET`, `_PASSWORD` or `_CREDENTIALS` is withheld unless it sits
 under the `CARGO_` or `RUSTUP_` toolchain namespace. `PATH`, proxy settings and
 `SSH_AUTH_SOCK` stay inherited.
+
+## Background access and owner lock
+
+An automatic timeout drops the session master key. A registered service can
+start again using its configured noninteractive unlock source. The LLM runtime
+can recover through its existing Keychain and provider configuration. The
+inference broker still requires a currently unlocked daemon session for new
+leases; a caller cannot unlock it by requesting a model.
+
+`tachi vault lock` pauses new credential deliveries from this Vault, including
+from other processes and after a restart. Use `tachi vault unlock` with an
+owner password source to resume. The pause belongs to the local Vault database.
+A service that already received a key, or a provider request already in flight,
+may continue using that credential. Revoke it at its issuer to invalidate
+copies already delivered. Existing project env bindings and API connections
+keep their command-based execution contract.
 
 ## Retired scope
 

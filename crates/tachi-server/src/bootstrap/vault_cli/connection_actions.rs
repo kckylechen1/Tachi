@@ -19,17 +19,19 @@ pub(super) fn run_connection_action(
     global_db_path: &PathBuf,
     action: ConnectionAction,
 ) -> CliResult {
-    run_connection_action_with_runner(
+    execute_connection_action(
         global_db_path,
         action,
-        crate::bootstrap::env_cmd::run_with_project_env,
+        crate::bootstrap::env_cmd::spawn_project_command,
+        crate::bootstrap::env_cmd::wait_for_project_command,
     )
 }
 
-fn run_connection_action_with_runner(
+fn execute_connection_action<T>(
     global_db_path: &PathBuf,
     action: ConnectionAction,
-    run: impl FnOnce(&Path, &[String], &[(String, String)]) -> CliResult,
+    spawn: impl FnOnce(&Path, &[String], &[(String, String)]) -> Result<T, Box<dyn std::error::Error>>,
+    finish: impl FnOnce(T) -> CliResult,
 ) -> CliResult {
     match action {
         ConnectionAction::List => print_json(&load_catalog(global_db_path)?),
@@ -78,18 +80,32 @@ fn run_connection_action_with_runner(
             if expect_revision.is_some_and(|revision| revision != catalog.revision) {
                 return Err("Connection catalog changed; prepare the connection again".into());
             }
+            let custom_cwd = cwd.is_some();
             let cwd = resolve_cwd(cwd)?;
             let context = context_for_cli(&cwd);
             let connection = select_connection(&catalog, &name, &context)?;
             connection.check_execution(&context)?;
-            if command.first().is_none_or(|program| program.is_empty())
-                || command.iter().any(|arg| arg.contains('\0'))
-            {
-                return Err("Command must contain a program and no NUL bytes".into());
-            }
             match &connection.target {
-                ConnectionTarget::Api { env, .. } => {
+                ConnectionTarget::Api { env, .. } | ConnectionTarget::LocalService { env, .. } => {
+                    let service =
+                        matches!(&connection.target, ConnectionTarget::LocalService { .. });
+                    if service && (custom_cwd || !command.is_empty()) {
+                        return Err("Local service commands and working directories are fixed at registration".into());
+                    }
+                    if !service
+                        && (command.first().is_none_or(String::is_empty)
+                            || command.iter().any(|arg| arg.contains('\0')))
+                    {
+                        return Err("Command must contain a program and no NUL bytes".into());
+                    }
                     let config = read_vault_config_for_key(global_db_path)?;
+                    let mut store = open_cli_store(global_db_path)?;
+                    store.vault_access_state()?.ensure_active()?;
+                    let keychain = keychain
+                        || (service
+                            && cfg!(target_os = "macos")
+                            && !stdin_password
+                            && password_file.is_none());
                     let key = read_verified_vault_key(
                         &config,
                         stdin_password,
@@ -97,9 +113,41 @@ fn run_connection_action_with_runner(
                         password_file.as_deref(),
                         insecure_password_file,
                     )?;
-                    let mut store = open_cli_store(global_db_path)?;
                     let exports = resolve_api_environment(&mut store, key.bytes(), env)?;
-                    run(&cwd, &command, exports.as_slice())
+                    drop(key);
+                    if let ConnectionTarget::LocalService {
+                        program,
+                        cwd: service_cwd,
+                        args,
+                        ..
+                    } = &connection.target
+                    {
+                        // Keep the catalog grant current through spawn. A disable, replace or
+                        // removal that wins the catalog lock invalidates this prepared launch.
+                        let child = crate::vault_ops::connections::with_catalog_revision(
+                            global_db_path,
+                            catalog.revision,
+                            || {
+                                exports.deliver(&store, |env| {
+                                    Ok(std::process::Command::new(program)
+                                        .args(args)
+                                        .current_dir(service_cwd)
+                                        .env_clear()
+                                        .envs(env.iter().map(|(name, value)| (name, value)))
+                                        .stdin(std::process::Stdio::null())
+                                        .spawn()?)
+                                })
+                            },
+                        )?;
+                        drop(exports);
+                        drop(store);
+                        crate::bootstrap::env_cmd::wait_for_project_command(child)
+                    } else {
+                        let child = exports.deliver(&store, |env| spawn(&cwd, &command, env))?;
+                        drop(exports);
+                        drop(store);
+                        finish(child)
+                    }
                 }
                 ConnectionTarget::Ssh { alias, remote_cwd } => {
                     let remote_command = ssh_remote_command(&command, remote_cwd.as_deref())?;
@@ -112,7 +160,7 @@ fn run_connection_action_with_runner(
                         alias.clone(),
                         remote_command,
                     ];
-                    run(&cwd, &command, &[])
+                    finish(spawn(&cwd, &command, &[])?)
                 }
             }
         }

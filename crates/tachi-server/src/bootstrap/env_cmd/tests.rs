@@ -526,6 +526,43 @@ fn env_set_and_seal_deduplicate_repeated_keys_and_reject_outside_tachi_symlink()
     assert!(creds_after.contains("MY_API_KEY=vault:NEW_SECRET\n"));
 }
 
+#[test]
+fn prepared_environment_cannot_launch_after_cross_process_lock_and_unlock() {
+    let (_temp, db, _password, _project, key) = vault_fixture();
+    let mut store = crate::bootstrap::open_cli_store(&db).unwrap();
+    let owner = crate::bootstrap::open_cli_store(&db).unwrap();
+    let config = owner.vault_get_config().unwrap().unwrap();
+    put_secret(&store, key.bytes(), "SERVICE_TOKEN", "fixture-token");
+    let bindings = || [("TOKEN".to_owned(), "SERVICE_TOKEN".to_owned())];
+
+    let before_lock =
+        crate::vault_ops::resolve_explicit_environment(&mut store, key.bytes(), bindings())
+            .unwrap();
+    let pause = owner.vault_pause_access().unwrap();
+    let denied =
+        crate::vault_ops::resolve_explicit_environment(&mut store, key.bytes(), bindings())
+            .unwrap_err();
+    assert!(denied.contains("manually locked"), "{denied}");
+    owner
+        .vault_resume_after_verification(&config, pause.generation)
+        .unwrap();
+
+    let error = before_lock
+        .deliver(&store, |_| -> Result<(), Box<dyn std::error::Error>> {
+            panic!("credentials from before the pause reached a new child");
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("generation changed"), "{error}");
+    let fresh = crate::vault_ops::resolve_explicit_environment(&mut store, key.bytes(), bindings())
+        .unwrap();
+    fresh
+        .deliver(&store, |env| {
+            assert_eq!(env, &[("TOKEN".to_owned(), "fixture-token".to_owned())]);
+            Ok(())
+        })
+        .unwrap();
+}
+
 fn vault_fixture() -> (
     tempfile::TempDir,
     std::path::PathBuf,

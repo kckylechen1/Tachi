@@ -641,7 +641,7 @@ fn reset_fixture_vault_access_count(server: &MemoryServer, name: &str) {
 // Linux-viable fallback (#1466 option 2), which is a separate slice.
 #[cfg(target_os = "macos")]
 #[test]
-fn locked_provider_refresh_auto_unlocks_once_without_recursive_materialization() {
+fn expired_provider_refresh_auto_unlocks_once_without_recursive_materialization() {
     let _lock = crate::utils::global_test_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -669,7 +669,7 @@ fn locked_provider_refresh_auto_unlocks_once_without_recursive_materialization()
             )
             .await
             .expect("vault set");
-            handle_vault_lock(&*server).await.expect("vault lock");
+            expire_provider_vault(&server);
         });
     reset_fixture_vault_access_count(&server, "OPENAI_API_KEY");
 
@@ -707,8 +707,22 @@ fn locked_provider_refresh_auto_unlocks_once_without_recursive_materialization()
     );
 }
 
+#[cfg(target_os = "macos")]
+fn expire_provider_vault(server: &MemoryServer) {
+    {
+        let mut state = server.vault_write();
+        state.auto_lock_after_secs = 1;
+        state.unlock_time = Some(Instant::now() - Duration::from_secs(2));
+    }
+    assert!(super::session::maybe_auto_lock_vault(server));
+    // A restarting provider has an empty local cache even though the owner
+    // did not manually pause the Vault.
+    server.llm.clear_provider_secrets().expect("cold provider");
+    server.vault_write().auto_lock_after_secs = 1800;
+}
+
 // macOS-only: requires the Keychain auto-unlock path (tachi#1466 — see the
-// block comment above `locked_provider_refresh_auto_unlocks_once_...`).
+// block comment above `expired_provider_refresh_auto_unlocks_once_...`).
 #[cfg(target_os = "macos")]
 #[test]
 fn failed_keychain_auto_unlock_keeps_vault_locked_and_refresh_fails_loudly() {
@@ -738,7 +752,7 @@ fn failed_keychain_auto_unlock_keeps_vault_locked_and_refresh_fails_loudly() {
             )
             .await
             .expect("vault set");
-            handle_vault_lock(&server).await.expect("vault lock");
+            expire_provider_vault(&server);
         });
     reset_fixture_vault_access_count(&server, "OPENAI_API_KEY");
 
@@ -760,7 +774,7 @@ fn failed_keychain_auto_unlock_keeps_vault_locked_and_refresh_fails_loudly() {
 }
 
 // macOS-only: requires the Keychain auto-unlock path (tachi#1466 — see the
-// block comment above `locked_provider_refresh_auto_unlocks_once_...`).
+// block comment above `expired_provider_refresh_auto_unlocks_once_...`).
 #[cfg(target_os = "macos")]
 #[test]
 fn bootstrap_auto_unlock_owns_one_provider_refresh() {
@@ -791,7 +805,7 @@ fn bootstrap_auto_unlock_owns_one_provider_refresh() {
             )
             .await
             .expect("vault set");
-            handle_vault_lock(&server).await.expect("vault lock");
+            expire_provider_vault(&server);
         });
     reset_fixture_vault_access_count(&server, "OPENAI_API_KEY");
 

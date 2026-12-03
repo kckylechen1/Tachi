@@ -1,9 +1,11 @@
 // vault_db.rs — database operations for vault
 
 use super::common::now_utc_iso;
+use super::state::VAULT_ACCESS_NAMESPACE;
 use crate::error::MemoryError;
+use crate::vault::VaultAccessState;
 use crate::vault::{VaultConfig, VaultEntry, VaultKeyHealth, VaultKeyRotation};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 #[cfg(feature = "test-support")]
 struct VaultKeyHealthWriteHook {
@@ -73,6 +75,61 @@ fn parse_allowed_agents(raw: Option<String>) -> Result<Option<Vec<String>>, Memo
         .map(|value| serde_json::from_str(&value))
         .transpose()
         .map(|value| value.filter(|agents: &Vec<String>| !agents.is_empty()))?)
+}
+
+/// Read local admission inside the same database snapshot as the credential.
+pub fn vault_access_state(conn: &Connection) -> Result<VaultAccessState, MemoryError> {
+    let row = conn
+        .query_row(
+            "SELECT value_json, version FROM hard_state WHERE namespace = ?1 AND key = 'session'",
+            [VAULT_ACCESS_NAMESPACE],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let Some((value, generation)) = row else {
+        return Ok(VaultAccessState::default());
+    };
+    let manually_locked = match value.as_str() {
+        "true" if generation > 0 => true,
+        "false" if generation > 0 => false,
+        _ => {
+            return Err(MemoryError::InvalidArg(
+                "Malformed local Vault access state".into(),
+            ))
+        }
+    };
+    Ok(VaultAccessState {
+        manually_locked,
+        generation: u64::try_from(generation)
+            .map_err(|_| MemoryError::InvalidArg("Negative Vault access generation".into()))?,
+    })
+}
+
+/// The caller owns the immediate transaction and scoped hard-state write permission.
+pub(crate) fn write_vault_access_state(
+    conn: &Connection,
+    state: VaultAccessState,
+) -> Result<(), MemoryError> {
+    let generation = i64::try_from(state.generation)
+        .map_err(|_| MemoryError::InvalidArg("Vault access generation exhausted".into()))?;
+    let now = now_utc_iso();
+    conn.execute(
+        "INSERT INTO hard_state(namespace,key,value_json,version,created_at,updated_at)
+         VALUES (?1,'session',?2,?3,?4,?4)
+         ON CONFLICT(namespace,key) DO UPDATE SET value_json=excluded.value_json,
+            version=excluded.version, updated_at=excluded.updated_at",
+        params![
+            VAULT_ACCESS_NAMESPACE,
+            if state.manually_locked {
+                "true"
+            } else {
+                "false"
+            },
+            generation,
+            now
+        ],
+    )?;
+    Ok(())
 }
 
 pub fn vault_get_config(conn: &Connection) -> Result<Option<VaultConfig>, MemoryError> {

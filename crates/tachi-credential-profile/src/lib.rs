@@ -22,7 +22,7 @@ mod tests;
 
 pub const CREDENTIAL_MATERIALIZATION_NAMESPACE: &str = "credential_materialization";
 
-pub use apply::apply_credential_materialization;
+pub use apply::{apply_credential_materialization, apply_credential_materialization_at_generation};
 pub use cleanup::{
     cleanup_ephemeral_credential_materializations,
     cleanup_ephemeral_credential_materializations_for_run,

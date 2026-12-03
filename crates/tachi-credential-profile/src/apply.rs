@@ -14,6 +14,32 @@ pub fn apply_credential_materialization(
     secret_values: &HashMap<String, String>,
     options: &CredentialApplyOptions,
 ) -> Result<CredentialApplyResult, String> {
+    let state = store.vault_access_state().map_err(|err| err.to_string())?;
+    apply_credential_materialization_at_generation(
+        profile_name,
+        profile,
+        consumer,
+        store,
+        secret_values,
+        options,
+        state.generation,
+    )
+}
+
+/// Apply only while the authority used to obtain the credential values is current.
+pub fn apply_credential_materialization_at_generation(
+    profile_name: &str,
+    profile: &CredentialProfile,
+    consumer: &str,
+    store: &MemoryStore,
+    secret_values: &HashMap<String, String>,
+    options: &CredentialApplyOptions,
+    generation: u64,
+) -> Result<CredentialApplyResult, String> {
+    store
+        .vault_access_state()
+        .and_then(|state| state.ensure_same_active(generation))
+        .map_err(|err| err.to_string())?;
     if let Some(run_dir) = options.run_dir.as_deref() {
         refuse_parent_dir(run_dir, "credential run_dir")?;
     }
@@ -71,6 +97,7 @@ pub fn apply_credential_materialization(
             &run_root.expect("a ready overlay has a run_dir").canonical,
             &mut report,
             &overlays,
+            generation,
         )?;
         #[cfg(not(unix))]
         {
@@ -108,6 +135,7 @@ fn publish_overlays(
     root: &Path,
     report: &mut super::types::CredentialMaterializeReport,
     overlays: &[(usize, String)],
+    generation: u64,
 ) -> Result<(), String> {
     use super::managed::{
         prepare_managed_materialization, record_managed_materialization,
@@ -142,6 +170,7 @@ fn publish_overlays(
     }
 
     let prepared = store.with_state_transaction(|state| {
+        store.vault_access_state()?.ensure_same_active(generation)?;
         let stage = || -> Result<Vec<_>, String> {
             let writer = RunWriter::open(root)?;
             let mut prepared = Vec::new();
@@ -216,6 +245,7 @@ fn publish_overlays(
     let mut file_errors = Vec::new();
     let result = store.with_state_transaction(|state| {
         let publish = (|| {
+            store.vault_access_state()?.ensure_same_active(generation)?;
             for (overlay, (_, content)) in prepared.iter_mut().zip(overlays) {
                 for key in overlay.intents.iter().chain(overlay.backup.iter()) {
                     if !matches!(state.get_state(NS, key)?, Some((_, 1))) {

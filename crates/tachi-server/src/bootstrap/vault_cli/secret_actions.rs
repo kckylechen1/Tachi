@@ -371,6 +371,7 @@ pub(crate) async fn run_secret_action_with_reader(
             memcore::reject_api_key_type_for_lane_config(&name, memcore::SECRET_TYPE_API_KEY)?;
             if global_db_path.exists() {
                 let store = open_cli_store_read_only(global_db_path)?;
+                store.vault_access_state()?.ensure_active()?;
                 super::validate_api_key_lease_target(&store, &name)?;
             }
             if let Some(info) = detect_matching_daemon(app_home, global_db_path).await {
@@ -471,6 +472,8 @@ pub(crate) async fn run_secret_action_with_reader(
             insecure_password_file,
         } => {
             let mut store = open_cli_store(global_db_path)?;
+            let state = store.vault_access_state()?;
+            state.ensure_active()?;
             let config = store
                 .vault_get_config()
                 .map_err(|e| format!("vault_get_config: {e}"))?
@@ -487,6 +490,9 @@ pub(crate) async fn run_secret_action_with_reader(
             let transaction = store
                 .begin_vault_transaction()
                 .map_err(|e| format!("begin Vault get transaction: {e}"))?;
+            transaction
+                .vault_access_state()?
+                .ensure_same_active(state.generation)?;
             let entry = transaction
                 .vault_get_entry(&name)
                 .map_err(|e| format!("vault_get_entry: {e}"))?

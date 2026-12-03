@@ -109,7 +109,7 @@ pub enum ConnectionAction {
         #[arg(long, value_name = "PATH")]
         cwd: Option<PathBuf>,
     },
-    /// Run a command using a registered API environment or SSH alias.
+    /// Run a registered local service, or a command using an API environment or SSH alias.
     /// API values override the named child environment variables; SSH uses local OpenSSH.
     Run {
         /// Registered connection name.
@@ -132,8 +132,8 @@ pub enum ConnectionAction {
         /// Allow password files readable by group/other (insecure).
         #[arg(long, requires = "password_file")]
         insecure_password_file: bool,
-        /// Command and arguments to execute. A separating `--` is required.
-        #[arg(required = true, last = true)]
+        /// API and SSH targets require a command after `--`. Local services use registered arguments.
+        #[arg(last = true)]
         command: Vec<String>,
     },
 }

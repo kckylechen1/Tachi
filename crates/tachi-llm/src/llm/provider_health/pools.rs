@@ -55,18 +55,35 @@ impl super::super::LlmClient {
         true
     }
 
+    /// During startup there is no prior publication. Bind even an empty client
+    /// before returning a pause error, so same-name environment credentials
+    /// cannot replace a denied Vault read on the first request.
+    pub(crate) fn guard_empty_or_paused_provider_cache(
+        &self,
+        epoch: &crate::ProviderVaultEpoch,
+        manually_locked: bool,
+    ) {
+        let mut state = self
+            .provider_state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if manually_locked || state.secrets.is_empty() {
+            state.vault_epoch = Some(epoch.clone());
+        }
+    }
+
     /// Clone one logical provider pool under a read lock. Missing-alias recovery
     /// calls this only for the affected key, avoiding a second full secret map.
     pub(crate) fn provider_secret_pool_snapshot(
         &self,
         logical_name: &str,
     ) -> Option<Vec<ProviderSecret>> {
-        self.provider_state
+        let state = self
+            .provider_state
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .secrets
-            .get(logical_name)
-            .cloned()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.check_vault_access().ok()?;
+        state.secrets.get(logical_name).cloned()
     }
 
     /// Validate every provider pool before any state lock is acquired. The
@@ -118,7 +135,7 @@ impl super::super::LlmClient {
             replacement,
             retained_logical_names,
             self.provider_health_memory_snapshot(),
-            (None, HashMap::new()),
+            (None, None, HashMap::new()),
             lane_config_overlay,
             commit_companion_projection,
         )
@@ -129,7 +146,11 @@ impl super::super::LlmClient {
         replacement: HashMap<String, Vec<ProviderSecret>>,
         retained_logical_names: &HashSet<String>,
         health_baseline: HashMap<String, HashMap<String, VaultKeyHealth>>,
-        source: (Option<u64>, HashMap<String, crate::AliasSkipClass>),
+        source: (
+            Option<u64>,
+            Option<crate::ProviderVaultEpoch>,
+            HashMap<String, crate::AliasSkipClass>,
+        ),
         lane_config_overlay: Option<LaneConfigOverlay>,
         commit_companion_projection: P,
     ) -> Result<usize, String>
@@ -151,14 +172,18 @@ impl super::super::LlmClient {
         replacement: HashMap<String, Vec<ProviderSecret>>,
         retained_logical_names: &HashSet<String>,
         health_baseline: HashMap<String, HashMap<String, VaultKeyHealth>>,
-        source: (Option<u64>, HashMap<String, crate::AliasSkipClass>),
+        source: (
+            Option<u64>,
+            Option<crate::ProviderVaultEpoch>,
+            HashMap<String, crate::AliasSkipClass>,
+        ),
         lane_config_overlay: Option<LaneConfigOverlay>,
         publication: (Option<Box<dyn FnOnce() + Send>>, P),
     ) -> Result<usize, String>
     where
         P: FnOnce() -> Result<(), String>,
     {
-        let (source_generation, listed_drops) = source;
+        let (source_generation, vault_epoch, listed_drops) = source;
         let (before_companion_commit, commit_companion_projection) = publication;
         let loaded = replacement.len();
         let replacement_logical_names = replacement.keys().cloned().collect::<HashSet<_>>();
@@ -194,6 +219,7 @@ impl super::super::LlmClient {
         let previous = std::mem::take(&mut *state);
         let mut next = ProviderState {
             secrets: replacement,
+            vault_epoch,
             source_generation,
             listed_drops,
             lane_config_overlay: lane_config_overlay
@@ -256,7 +282,7 @@ impl super::super::LlmClient {
             replacement,
             retained_logical_names,
             self.provider_health_memory_snapshot(),
-            (None, HashMap::new()),
+            (None, None, HashMap::new()),
             lane_config_overlay,
             (
                 Some(Box::new(before_companion_commit)),

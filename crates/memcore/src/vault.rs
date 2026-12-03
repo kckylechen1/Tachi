@@ -167,8 +167,39 @@ impl std::str::FromStr for VaultCipher {
     }
 }
 
+/// Local owner pause for future credential use. Generation zero predates any manual lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VaultAccessState {
+    pub manually_locked: bool,
+    pub generation: u64,
+}
+
+impl VaultAccessState {
+    pub fn ensure_active(self) -> Result<(), crate::error::MemoryError> {
+        if self.manually_locked {
+            return Err(crate::error::MemoryError::InvalidArg(
+                "Vault manually locked. Run `tachi vault unlock` first.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn ensure_same_active(
+        self,
+        expected_generation: u64,
+    ) -> Result<(), crate::error::MemoryError> {
+        self.ensure_active()?;
+        if self.generation != expected_generation {
+            return Err(crate::error::MemoryError::InvalidArg(
+                "Vault access generation changed".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Vault configuration stored in vault_config table (exactly one row).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VaultConfig {
     pub salt: String,          // base64-encoded 32 bytes
     pub verifier: String,      // base64-encoded encrypted verifier

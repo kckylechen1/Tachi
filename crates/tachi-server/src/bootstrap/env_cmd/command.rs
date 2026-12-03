@@ -4,7 +4,9 @@ use tachi_bootstrap::cli::EnvAction;
 use super::super::open_cli_store_read_only;
 use super::bindings::{build_project_env_plan, print_project_env_plan};
 use super::edit::{run_env_seal, run_env_set, EnvSealArgs, EnvSetArgs};
-use super::materialize::{resolve_project_env_values, run_with_project_env, unlock_cli_vault};
+use super::materialize::{
+    resolve_project_env_values, spawn_project_command, unlock_cli_vault, wait_for_project_command,
+};
 use super::shell::print_shell_exports;
 
 pub(in crate::bootstrap) async fn run_env_command(
@@ -31,16 +33,18 @@ pub(in crate::bootstrap) async fn run_env_command(
                 insecure_password_file,
             )?;
             let exports = resolve_project_env_values(&mut unlocked, &cwd)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(exports.as_slice())?);
-            } else {
-                print_shell_exports(exports.as_slice());
-                eprintln!(
-                    "# tachi env export: {} project secret(s) emitted",
-                    exports.as_slice().len()
-                );
-            }
-            Ok(())
+            exports.deliver(&unlocked.store, |values| {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(values)?);
+                } else {
+                    print_shell_exports(values);
+                    eprintln!(
+                        "# tachi env export: {} project secret(s) emitted",
+                        values.len()
+                    );
+                }
+                Ok(())
+            })
         }
         EnvAction::Run { cwd, command } => {
             let cwd = resolve_cwd(cwd.as_deref())?;
@@ -52,7 +56,12 @@ pub(in crate::bootstrap) async fn run_env_command(
                 insecure_password_file,
             )?;
             let exports = resolve_project_env_values(&mut unlocked, &cwd)?;
-            run_with_project_env(&cwd, &command, exports.as_slice())
+            let child = exports.deliver(&unlocked.store, |values| {
+                spawn_project_command(&cwd, &command, values)
+            })?;
+            drop(exports);
+            drop(unlocked);
+            wait_for_project_command(child)
         }
         EnvAction::Set {
             key,

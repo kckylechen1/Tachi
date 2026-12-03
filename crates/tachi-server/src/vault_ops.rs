@@ -29,7 +29,6 @@ pub(crate) use access::load_unlocked_api_key_secret_pools;
 #[cfg(any(test, feature = "vault-test-api"))]
 pub(crate) use access::load_unlocked_api_key_secret_pools_with_drops;
 pub(crate) use access::load_validated_unlocked_api_key_secret_pools_with_drops;
-pub(crate) use access::read_usable_vault_secret_from_store_direct;
 #[cfg(any(test, feature = "vault-test-api"))]
 pub use access::ProviderSecretScan;
 pub(crate) use access::{

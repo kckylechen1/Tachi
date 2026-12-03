@@ -4,7 +4,7 @@
 
 Vault supplies stable credential references for agents and tools. A connection
 adds the context needed to use those references: a name, purpose, API environment
-bindings or an existing SSH host alias, and optional project/consumer/executor
+bindings, a registered local service, or an existing SSH host alias, and optional project/consumer/executor
 constraints. Updating a Vault secret keeps the connection reference unchanged.
 
 Connections support local CLI launches. MCP discovers and prepares a recipe;
@@ -62,6 +62,48 @@ target pointers cannot be checked by read-only discovery. Reference the actual
 account or pool instead. Existing lane-slot env/dispatch workflows retain their
 current behavior.
 
+## Run a local service with a standing grant
+
+Register the installed executable, working directory, fixed arguments and the
+credential references the service consumes. Use paths controlled by the owner
+or system administrator. Store secrets in Vault and keep the arguments public.
+
+```json
+{
+  "name": "hyperion-calendar",
+  "purpose": "Start the local calendar service",
+  "target": {
+    "kind": "local_service",
+    "program": "/opt/hyperion/bin/calendar-server",
+    "cwd": "/srv/hyperion",
+    "args": ["serve"],
+    "env": {"TUSHARE_TOKEN": "vault:TUSHARE_TOKEN"}
+  }
+}
+```
+
+Substitute your installed service paths, then run:
+
+```sh
+tachi vault connection put --file hyperion-calendar.json
+tachi vault connection run hyperion-calendar
+```
+
+On macOS the service defaults to the configured Keychain. A supervisor can
+also pass a protected `--password-file`. The CLI starts the executable directly
+in its registered directory, with an empty parent environment and closed input.
+It injects the declared credential variables, waits for the child and returns
+its exit status. Supply service configuration through fixed arguments or files
+in the registered directory. The caller cannot override the program, arguments,
+environment, or working directory. Project/host restrictions and Vault entry
+ACLs apply to every launch.
+
+A service can start after the daemon's automatic session lock. An explicit
+`tachi vault lock` stops new launches even when a valid password source is
+available. Resume with `tachi vault unlock`. To disable only one service,
+replace its registration with `enabled: false`. An already running service
+keeps the credentials it received until it exits.
+
 ## Register an SSH connection
 
 Configure and trust the host through the system OpenSSH configuration first.
@@ -102,7 +144,7 @@ Ordinary Lead and Worker profiles expose the read-only `vault_connections` tool:
 
 `prepare` returns an argv prefix including the selected global DB and catalog
 revision. Append the CLI unlock option for API connections, any local `--cwd`,
-then `--` and the command. Execute through the existing host shell. MCP responses
+then `--` and the command. For local services use the prepared prefix alone; the catalog supplies the complete launch. Execute through the existing host shell. MCP responses
 contain `execution: "not_started"`, `credentials_resolved: false`, and
 `connection_check: "not_performed"`; registered metadata is not proof that an
 API key works or an SSH host is reachable. Actual resolution occurs during run.

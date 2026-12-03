@@ -300,11 +300,28 @@ fn parse_project_vault_env_bindings(contents: &str) -> Vec<(String, String)> {
 }
 
 /// Resolved child environment; values are cleared on every return path.
-pub(crate) struct VaultEnvironment(Vec<(String, String)>);
+pub(crate) struct VaultEnvironment {
+    values: Vec<(String, String)>,
+    access_generation: u64,
+}
 
 impl VaultEnvironment {
+    #[cfg(test)]
     pub(crate) fn as_slice(&self) -> &[(String, String)] {
-        &self.0
+        &self.values
+    }
+    /// Serialize the handoff with explicit lock/unlock in any process.
+    /// A child must be spawned inside this callback and waited for outside it.
+    pub(crate) fn deliver<T>(
+        &self,
+        store: &memcore::MemoryStore,
+        publish: impl FnOnce(&[(String, String)]) -> Result<T, Box<dyn std::error::Error>>,
+    ) -> Result<T, Box<dyn std::error::Error>> {
+        let fence = store.begin_vault_transaction_shared()?;
+        fence
+            .vault_access_state()?
+            .ensure_same_active(self.access_generation)?;
+        publish(&self.values)
     }
 }
 
@@ -313,7 +330,7 @@ impl std::fmt::Debug for VaultEnvironment {
         f.debug_struct("VaultEnvironment")
             .field(
                 "names",
-                &self.0.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                &self.values.iter().map(|(name, _)| name).collect::<Vec<_>>(),
             )
             .finish()
     }
@@ -321,7 +338,7 @@ impl std::fmt::Debug for VaultEnvironment {
 
 impl Drop for VaultEnvironment {
     fn drop(&mut self) {
-        for (_, value) in &mut self.0 {
+        for (_, value) in &mut self.values {
             crate::vault_crypto::zero_string(value);
         }
     }
@@ -337,7 +354,15 @@ pub(crate) fn resolve_explicit_environment(
         String,
         crate::vault_crypto::ZeroizingString,
     > = std::collections::BTreeMap::new();
-    let mut environment = VaultEnvironment(Vec::new());
+    let transaction = store.begin_vault_transaction().map_err(|e| e.to_string())?;
+    let state = transaction
+        .vault_access_state()
+        .map_err(|e| e.to_string())?;
+    state.ensure_active().map_err(|e| e.to_string())?;
+    let mut environment = VaultEnvironment {
+        values: Vec::new(),
+        access_generation: state.generation,
+    };
     for (name, secret) in bindings {
         if !crate::utils::is_shell_env_name(&name) {
             return Err("Environment binding has an invalid variable name".to_string());
@@ -346,8 +371,7 @@ pub(crate) fn resolve_explicit_environment(
             (**cached).to_string()
         } else {
             let fetched =
-                super::read_usable_vault_secret_from_store_direct(store, key, &secret, true)?;
-            let fetched = crate::vault_crypto::ZeroizingString::new(fetched);
+                super::access::read_usable_direct_in_transaction(&transaction, key, &secret)?;
             if fetched.trim().is_empty() {
                 return Err(format!("Vault secret {secret} is empty"));
             }
@@ -367,8 +391,9 @@ pub(crate) fn resolve_explicit_environment(
             resolved_secrets.insert(secret, fetched);
             out
         };
-        environment.0.push((name, value));
+        environment.values.push((name, value));
     }
+    transaction.commit().map_err(|e| e.to_string())?;
     Ok(environment)
 }
 

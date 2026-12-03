@@ -1,3 +1,4 @@
+use super::ApiKeyScanScope;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -31,7 +32,12 @@ pub(crate) struct KeychainApiKeyScan {
 pub(crate) fn load_keychain_vault_api_key_values(
     vault_db_path: &Path,
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
-    Ok(load_keychain_vault_api_key_scan(vault_db_path)?.values)
+    Ok(load_keychain_vault_api_key_scan_with_reader(
+        vault_db_path,
+        &ApiKeyScanScope::All,
+        crate::vault_crypto::read_password_from_macos_keychain,
+    )?
+    .values)
 }
 
 fn record_keychain_listed_drop(
@@ -59,14 +65,18 @@ pub(crate) fn load_keychain_vault_api_key_scan(
 ) -> Result<KeychainApiKeyScan, Box<dyn std::error::Error>> {
     load_keychain_vault_api_key_scan_with_reader(
         vault_db_path,
+        &ApiKeyScanScope::model_runtime(),
         crate::vault_crypto::read_password_from_macos_keychain,
     )
 }
 
 pub(crate) fn load_keychain_vault_api_key_scan_with_reader(
     vault_db_path: &Path,
+    scope: &ApiKeyScanScope,
     read_password: impl FnOnce() -> Result<String, String>,
 ) -> Result<KeychainApiKeyScan, Box<dyn std::error::Error>> {
+    // An explicit pause applies even if the machine's Keychain is available.
+    tachi_llm::ProviderVaultEpoch::active_at(vault_db_path, None)?;
     let mut password = match read_password() {
         Ok(password) => password,
         Err(err)
@@ -79,7 +89,7 @@ pub(crate) fn load_keychain_vault_api_key_scan_with_reader(
         Err(err) => return Err(Box::new(std::io::Error::other(err))),
     };
 
-    let result = load_keychain_vault_api_key_scan_with_password(vault_db_path, &password);
+    let result = load_keychain_vault_api_key_scan_with_password(vault_db_path, &password, scope);
     crate::vault_crypto::zero_string(&mut password);
     result
 }
@@ -87,6 +97,7 @@ pub(crate) fn load_keychain_vault_api_key_scan_with_reader(
 fn load_keychain_vault_api_key_scan_with_password(
     vault_db_path: &Path,
     password: &str,
+    scope: &ApiKeyScanScope,
 ) -> Result<KeychainApiKeyScan, Box<dyn std::error::Error>> {
     if !vault_db_path.exists() {
         return Ok(empty_keychain_scan());
@@ -102,6 +113,7 @@ fn load_keychain_vault_api_key_scan_with_password(
     })?;
     let store = memcore::MemoryStore::open_read_only(vault_db_str)?;
     let transaction = store.begin_vault_read_transaction_shared()?;
+    transaction.vault_access_state()?.ensure_active()?;
     let Some(config) = transaction.vault_get_config()? else {
         return Ok(empty_keychain_scan());
     };
@@ -122,7 +134,9 @@ fn load_keychain_vault_api_key_scan_with_password(
         &key_health_rows,
     );
     for rotation in &rotations {
-        if crate::vault_ops::is_lane_slot_secret_name(&rotation.prefix) {
+        if crate::vault_ops::is_lane_slot_secret_name(&rotation.prefix)
+            || !scope.includes_rotation(&rotation.prefix)
+        {
             continue;
         }
         memcore::validate_api_key_rotation(&entries, rotation).map_err(|error| {
@@ -143,6 +157,7 @@ fn load_keychain_vault_api_key_scan_with_password(
         &rotation_prefixes,
         &key_health_rows,
         jiff::Timestamp::now(),
+        scope,
     )?;
     scan.rotation_prefixes = rotation_prefixes;
     scan.acl_revision = Some(acl_revision);
@@ -156,6 +171,7 @@ fn scan_keychain_api_key_entries(
     rotation_prefixes: &HashSet<String>,
     key_health_rows: &[VaultKeyHealth],
     now: jiff::Timestamp,
+    scope: &ApiKeyScanScope,
 ) -> Result<KeychainApiKeyScan, Box<dyn std::error::Error>> {
     let mut values = Vec::new();
     let mut slot_accounts = HashMap::new();
@@ -220,6 +236,14 @@ fn scan_keychain_api_key_entries(
             keychain_unusable_skip_class(&entry.name, rotation_prefixes, key_health_rows, now)
         {
             record_keychain_listed_drop(&mut dropped, &entry.name, class);
+            continue;
+        }
+        if !scope.includes(&entry.name) {
+            record_keychain_listed_drop(
+                &mut dropped,
+                &entry.name,
+                AliasSkipClass::ListedNotModelProvider,
+            );
             continue;
         }
         let decrypted =
@@ -474,6 +498,7 @@ mod tests {
             &HashSet::new(),
             &[auth_failed, disabled, exhausted, cooling, expired],
             now,
+            &ApiKeyScanScope::All,
         )
         .expect("scan");
 
@@ -519,6 +544,7 @@ mod tests {
             &HashSet::new(),
             &[],
             jiff::Timestamp::now(),
+            &ApiKeyScanScope::All,
         )
         .expect("scan");
 
@@ -549,6 +575,7 @@ mod tests {
             &HashSet::from([prefix.to_string()]),
             &[member_one, member_two],
             now,
+            &ApiKeyScanScope::All,
         )
         .expect("scan");
 
@@ -623,7 +650,11 @@ mod tests {
         raw.execute_batch("DROP TABLE vault_key_health;")
             .expect("remove health table");
 
-        let err = match load_keychain_vault_api_key_scan_with_password(&db, password) {
+        let err = match load_keychain_vault_api_key_scan_with_password(
+            &db,
+            password,
+            &ApiKeyScanScope::All,
+        ) {
             Ok(_) => panic!("health-store failure must not become a locked miss"),
             Err(err) => err,
         };
@@ -661,7 +692,11 @@ mod tests {
             .expect("seed rotation");
         drop(store);
 
-        let error = match load_keychain_vault_api_key_scan_with_password(&db, password) {
+        let error = match load_keychain_vault_api_key_scan_with_password(
+            &db,
+            password,
+            &ApiKeyScanScope::All,
+        ) {
             Ok(_) => panic!("Keychain materialization must not publish a surviving mixed-pool key"),
             Err(error) => error.to_string(),
         };
@@ -676,8 +711,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("missing.db");
 
-        let scan = load_keychain_vault_api_key_scan_with_password(&db, "unused-password")
-            .expect("missing DB must allow the caller's fallback path");
+        let scan = load_keychain_vault_api_key_scan_with_password(
+            &db,
+            "unused-password",
+            &ApiKeyScanScope::All,
+        )
+        .expect("missing DB must allow the caller's fallback path");
 
         assert!(scan.values.is_empty());
         assert!(scan.dropped.is_empty());
@@ -701,6 +740,7 @@ mod tests {
             &HashSet::new(),
             &[],
             jiff::Timestamp::now(),
+            &ApiKeyScanScope::All,
         )
         .expect("scan");
         assert!(scan
@@ -743,6 +783,7 @@ mod tests {
             &HashSet::new(),
             &[],
             jiff::Timestamp::now(),
+            &ApiKeyScanScope::All,
         )
         .expect("scan");
         assert!(scan.values.is_empty());
