@@ -433,10 +433,13 @@ struct RestoreReceipt {
     written_files: Vec<String>,
 }
 
+const MAX_BUNDLE_PATH_BYTES: usize = 1024;
+const MAX_BUNDLE_PATH_DEPTH: usize = MAX_WALK_DEPTH + 6;
+
 #[derive(Default)]
 struct CaseCollisionTracker {
     files: BTreeMap<String, String>,
-    dirs: BTreeMap<String, String>,
+    dirs: BTreeSet<String>,
 }
 
 impl CaseCollisionTracker {
@@ -447,33 +450,27 @@ impl CaseCollisionTracker {
                 "case-colliding bundle paths '{prev}' and '{rel_path}' cannot portably coexist across filesystems"
             ));
         }
-        if let Some(child) = self.dirs.get(&folded) {
+        if self.dirs.contains(&folded) {
             return Err(format!(
-                "case-colliding bundle file '{rel_path}' and ancestor directory of '{child}' cannot portably coexist across filesystems"
+                "case-colliding bundle file '{rel_path}' and existing ancestor directory cannot portably coexist across filesystems"
             ));
         }
-        let mut ancestor = String::new();
-        let segments: Vec<&str> = rel_path.split('/').collect();
-        let mut ancestor_folded: Vec<String> = Vec::with_capacity(segments.len().saturating_sub(1));
-        for seg in &segments[..segments.len().saturating_sub(1)] {
-            if !ancestor.is_empty() {
-                ancestor.push('/');
+        for (idx, ch) in folded.char_indices() {
+            if ch == '/' {
+                let dir_prefix = &folded[..idx];
+                if let Some(prev_file) = self.files.get(dir_prefix) {
+                    return Err(format!(
+                        "case-colliding ancestor directory of '{rel_path}' and file '{prev_file}' cannot portably coexist across filesystems"
+                    ));
+                }
             }
-            ancestor.push_str(seg);
-            let dir_folded = ancestor.to_lowercase();
-            if let Some(prev_file) = self.files.get(&dir_folded) {
-                return Err(format!(
-                    "case-colliding ancestor directory of '{rel_path}' and file '{prev_file}' cannot portably coexist across filesystems"
-                ));
+        }
+        for (idx, ch) in folded.char_indices() {
+            if ch == '/' {
+                self.dirs.insert(folded[..idx].to_string());
             }
-            ancestor_folded.push(dir_folded);
         }
         self.files.insert(folded, rel_path.to_string());
-        for dir_folded in ancestor_folded {
-            self.dirs
-                .entry(dir_folded)
-                .or_insert_with(|| rel_path.to_string());
-        }
         Ok(())
     }
 }
@@ -803,6 +800,21 @@ pub(super) fn run_restore(options: &RestoreOptions) -> Result<HarnessRestoreRepo
             "refusing to overwrite {} conflicting target(s) without --adopt: {conflict_list}{suffix}. Re-run with --dry-run to inspect or --adopt to back up originals before replacing.",
             summary.conflicts
         ));
+    }
+
+    #[cfg(not(unix))]
+    {
+        let symlink_conflicts: Vec<&str> = planned
+            .iter()
+            .filter(|item| matches!(item.condition, RestoreCondition::ConflictSymlink { .. }))
+            .map(|item| item.rel_path.as_str())
+            .collect();
+        if !symlink_conflicts.is_empty() {
+            return Err(format!(
+                "adopting symlink target(s) on this platform is refused before writing because atomic symlink backup-and-replace is unsupported: {}. Remove or move the symlink(s) manually before restoring.",
+                symlink_conflicts.join(", ")
+            ));
+        }
     }
 
     let backup_dir_rel: Option<PathBuf> = if summary.conflicts > 0 {
@@ -1831,6 +1843,12 @@ fn read_anchored_source_file(
             if !final_path.starts_with(home) {
                 return Err(ReadAnchoredError::Other(format!(
                     "opened file '{}' escaped home boundary",
+                    full.display()
+                )));
+            }
+            if let Some(reason) = resolved_target_exclusion_reason(home, &final_path) {
+                return Err(ReadAnchoredError::Other(format!(
+                    "opened file '{}' resolved to excluded target ({reason})",
                     full.display()
                 )));
             }
@@ -3039,6 +3057,7 @@ fn load_and_validate_bundle(path: &Path) -> Result<HarnessConfigBundle, String> 
 
 fn validate_relative_bundle_path(rel: &str) -> Result<(), String> {
     if rel.is_empty()
+        || rel.len() > MAX_BUNDLE_PATH_BYTES
         || rel.starts_with('/')
         || rel.ends_with('/')
         || rel.contains('\\')
@@ -3055,6 +3074,11 @@ fn validate_relative_bundle_path(rel: &str) -> Result<(), String> {
                     return Err(format!("empty segment in bundle path '{rel}'"));
                 }
                 count += 1;
+                if count > MAX_BUNDLE_PATH_DEPTH {
+                    return Err(format!(
+                        "bundle path exceeds maximum depth ({MAX_BUNDLE_PATH_DEPTH} segments): '{rel}'"
+                    ));
+                }
             }
             _ => return Err(format!("non-normalized bundle path '{rel}'")),
         }
@@ -5451,5 +5475,17 @@ mod tests {
                     && s.reason == "credential_file_excluded"
             }));
         }
+
+        // R3 #3: Deep path (> MAX_BUNDLE_PATH_DEPTH) rejected before CaseCollisionTracker allocation.
+        let deep_path = format!(
+            ".cursor/rules/{}/leaf.mdc",
+            (0..MAX_BUNDLE_PATH_DEPTH)
+                .map(|i| format!("d{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let err = validate_relative_bundle_path(&deep_path)
+            .expect_err("overly deep path must be rejected");
+        assert!(err.contains("maximum depth"));
     }
 }
