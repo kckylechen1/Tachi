@@ -280,7 +280,6 @@ struct BundleHeaderProbe {
     schema_version: String,
     bundle_id: String,
     created_at: String,
-    source_host: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -434,6 +433,51 @@ struct RestoreReceipt {
     written_files: Vec<String>,
 }
 
+#[derive(Default)]
+struct CaseCollisionTracker {
+    files: BTreeMap<String, String>,
+    dirs: BTreeMap<String, String>,
+}
+
+impl CaseCollisionTracker {
+    fn check_and_insert(&mut self, rel_path: &str) -> Result<(), String> {
+        let folded = rel_path.to_lowercase();
+        if let Some(prev) = self.files.get(&folded) {
+            return Err(format!(
+                "case-colliding bundle paths '{prev}' and '{rel_path}' cannot portably coexist across filesystems"
+            ));
+        }
+        if let Some(child) = self.dirs.get(&folded) {
+            return Err(format!(
+                "case-colliding bundle file '{rel_path}' and ancestor directory of '{child}' cannot portably coexist across filesystems"
+            ));
+        }
+        let mut ancestor = String::new();
+        let segments: Vec<&str> = rel_path.split('/').collect();
+        let mut ancestor_folded: Vec<String> = Vec::with_capacity(segments.len().saturating_sub(1));
+        for seg in &segments[..segments.len().saturating_sub(1)] {
+            if !ancestor.is_empty() {
+                ancestor.push('/');
+            }
+            ancestor.push_str(seg);
+            let dir_folded = ancestor.to_lowercase();
+            if let Some(prev_file) = self.files.get(&dir_folded) {
+                return Err(format!(
+                    "case-colliding ancestor directory of '{rel_path}' and file '{prev_file}' cannot portably coexist across filesystems"
+                ));
+            }
+            ancestor_folded.push(dir_folded);
+        }
+        self.files.insert(folded, rel_path.to_string());
+        for dir_folded in ancestor_folded {
+            self.dirs
+                .entry(dir_folded)
+                .or_insert_with(|| rel_path.to_string());
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn run_pack(options: &PackOptions) -> Result<HarnessPackReport, String> {
     let home = resolve_and_validate_home(options.home.clone())?;
     #[cfg(unix)]
@@ -444,7 +488,7 @@ pub(super) fn run_pack(options: &PackOptions) -> Result<HarnessPackReport, Strin
 
     let mut entries: Vec<BundleEntry> = Vec::new();
     let mut seen_rel_paths: BTreeSet<String> = BTreeSet::new();
-    let mut seen_folded_paths: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_folded_paths = CaseCollisionTracker::default();
     let mut skipped: Vec<SkippedItem> = Vec::new();
     let mut total_bytes: u64 = 0;
 
@@ -1128,7 +1172,7 @@ fn collect_single_file(
     rel_path: &str,
     skip_secret_files: bool,
     seen_rel_paths: &mut BTreeSet<String>,
-    seen_folded_paths: &mut BTreeMap<String, String>,
+    seen_folded_paths: &mut CaseCollisionTracker,
     entries: &mut Vec<BundleEntry>,
     skipped: &mut Vec<SkippedItem>,
     total_bytes: &mut u64,
@@ -1236,7 +1280,7 @@ fn collect_directory(
     depth: usize,
     active_dirs: &mut BTreeSet<PathBuf>,
     seen_rel_paths: &mut BTreeSet<String>,
-    seen_folded_paths: &mut BTreeMap<String, String>,
+    seen_folded_paths: &mut CaseCollisionTracker,
     entries: &mut Vec<BundleEntry>,
     skipped: &mut Vec<SkippedItem>,
     total_bytes: &mut u64,
@@ -1516,7 +1560,7 @@ fn ingest_canonical_file_under_home(
     origin_symlink: Option<String>,
     skip_secret_files: bool,
     seen_rel_paths: &mut BTreeSet<String>,
-    seen_folded_paths: &mut BTreeMap<String, String>,
+    seen_folded_paths: &mut CaseCollisionTracker,
     entries: &mut Vec<BundleEntry>,
     skipped: &mut Vec<SkippedItem>,
     total_bytes: &mut u64,
@@ -1524,11 +1568,13 @@ fn ingest_canonical_file_under_home(
     if seen_rel_paths.contains(rel_path) {
         return Ok(());
     }
-    let folded = rel_path.to_lowercase();
-    if let Some(existing) = seen_folded_paths.get(&folded) {
-        return Err(format!(
-            "case-colliding bundle paths '{existing}' and '{rel_path}' cannot portably coexist across filesystems"
-        ));
+    if let Some(reason) = resolved_target_exclusion_reason(home, canonical_path) {
+        skipped.push(SkippedItem {
+            host: host.to_string(),
+            rel_path: rel_path.to_string(),
+            reason: reason.to_string(),
+        });
+        return Ok(());
     }
 
     let canonical_rel = canonical_path
@@ -1636,9 +1682,9 @@ fn ingest_canonical_file_under_home(
         }
     };
 
+    seen_folded_paths.check_and_insert(rel_path)?;
     *total_bytes += size_bytes;
     seen_rel_paths.insert(rel_path.to_string());
-    seen_folded_paths.insert(folded, rel_path.to_string());
     entries.push(BundleEntry {
         host: host.to_string(),
         rel_path: rel_path.to_string(),
@@ -1719,22 +1765,108 @@ fn read_anchored_source_file(
     #[cfg(not(unix))]
     {
         validate_relative_bundle_path(canonical_rel).map_err(ReadAnchoredError::Other)?;
+        check_existing_target_parents_no_symlink(home, Path::new(canonical_rel))
+            .map_err(ReadAnchoredError::Other)?;
         let full = home.join(canonical_rel);
-        let sym = fs::symlink_metadata(&full)
-            .map_err(|e| ReadAnchoredError::Other(format!("stat '{}': {e}", full.display())))?;
-        if sym.file_type().is_symlink() {
-            return Err(ReadAnchoredError::Other(format!(
-                "concurrent symlink detected at '{}'",
-                full.display()
-            )));
-        }
-        if !sym.file_type().is_file() {
-            return Err(ReadAnchoredError::NotRegularFile);
-        }
-        if sym.len() > max_bytes {
+        #[cfg(windows)]
+        let file = {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+            use std::os::windows::fs::OpenOptionsExt;
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFinalPathNameByHandleW, FILE_FLAG_OPEN_REPARSE_POINT, VOLUME_NAME_DOS,
+            };
+
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&full)
+                .map_err(|e| ReadAnchoredError::Other(format!("open '{}': {e}", full.display())))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| ReadAnchoredError::Other(format!("stat '{}': {e}", full.display())))?;
+            if meta.file_type().is_symlink() {
+                return Err(ReadAnchoredError::Other(format!(
+                    "concurrent symlink detected at '{}'",
+                    full.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(ReadAnchoredError::NotRegularFile);
+            }
+            // Verify the opened handle itself still resides inside canonical `home`.
+            // SAFETY: live opened file handle; zero-size query requests buffer length.
+            let required = unsafe {
+                GetFinalPathNameByHandleW(
+                    file.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    0,
+                    VOLUME_NAME_DOS,
+                )
+            };
+            if required == 0 || required > 32_768 {
+                return Err(ReadAnchoredError::Other(format!(
+                    "cannot verify canonical path of opened handle '{}'",
+                    full.display()
+                )));
+            }
+            let mut buf = vec![0u16; required as usize];
+            // SAFETY: writable buffer of capacity `required`.
+            let len = unsafe {
+                GetFinalPathNameByHandleW(
+                    file.as_raw_handle(),
+                    buf.as_mut_ptr(),
+                    required,
+                    VOLUME_NAME_DOS,
+                )
+            };
+            if len == 0 || len >= required {
+                return Err(ReadAnchoredError::Other(format!(
+                    "opened handle path changed during inspection '{}'",
+                    full.display()
+                )));
+            }
+            let final_path = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
+            if !final_path.starts_with(home) {
+                return Err(ReadAnchoredError::Other(format!(
+                    "opened file '{}' escaped home boundary",
+                    full.display()
+                )));
+            }
+            if meta.len() > max_bytes {
+                return Err(ReadAnchoredError::ExceedsLimit);
+            }
+            file
+        };
+        #[cfg(not(windows))]
+        let file = {
+            let sym = fs::symlink_metadata(&full)
+                .map_err(|e| ReadAnchoredError::Other(format!("stat '{}': {e}", full.display())))?;
+            if sym.file_type().is_symlink() {
+                return Err(ReadAnchoredError::Other(format!(
+                    "concurrent symlink detected at '{}'",
+                    full.display()
+                )));
+            }
+            if !sym.file_type().is_file() {
+                return Err(ReadAnchoredError::NotRegularFile);
+            }
+            if sym.len() > max_bytes {
+                return Err(ReadAnchoredError::ExceedsLimit);
+            }
+            fs::OpenOptions::new()
+                .read(true)
+                .open(&full)
+                .map_err(|e| ReadAnchoredError::Other(format!("open '{}': {e}", full.display())))?
+        };
+        let mut bytes = Vec::new();
+        file.take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| ReadAnchoredError::Other(format!("read '{}': {e}", full.display())))?;
+        if bytes.len() as u64 > max_bytes {
             return Err(ReadAnchoredError::ExceedsLimit);
         }
-        let bytes = read_file_capped(&full, max_bytes).map_err(ReadAnchoredError::Other)?;
         Ok((bytes, None))
     }
 }
@@ -1945,12 +2077,15 @@ fn screen_bundle_secrets(rel_path: &str, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Screens non-UTF-8 payloads (SQLite magic, UTF-16 BOM text configs, and raw
-/// ASCII token/PEM signatures embedded in binary files) so secrets cannot
-/// bypass screening via the Base64 branch.
+/// Screens binary/Base64 payloads (SQLite magic, UTF-8 text smuggled via
+/// Base64, UTF-16 BOM text configs, and raw ASCII token/PEM signatures) so
+/// bundle encoding labels can never weaken secret screening.
 fn screen_binary_payload_secrets(rel_path: &str, bytes: &[u8]) -> Result<(), String> {
     if bytes.starts_with(SQLITE_MAGIC) {
         return Err(format!("SQLite database payload rejected in '{rel_path}'"));
+    }
+    if let Ok(utf8_text) = std::str::from_utf8(bytes) {
+        return screen_bundle_secrets(rel_path, utf8_text);
     }
     if let Some(decoded) = decode_utf16_bom(bytes) {
         screen_bundle_secrets(rel_path, &decoded)?;
@@ -2056,6 +2191,22 @@ fn is_sensitive_key_name(key: &str) -> bool {
         .any(|suf| normalized.ends_with(suf))
 }
 
+fn is_env_var_reference(s: &str) -> bool {
+    let body = if let Some(inner) = s.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
+        inner
+    } else if let Some(inner) = s.strip_prefix('$') {
+        inner
+    } else {
+        return false;
+    };
+    let mut chars = body.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn looks_like_placeholder_value(val: &str) -> bool {
     let trimmed = val.trim();
     if trimmed.is_empty() {
@@ -2074,7 +2225,7 @@ fn looks_like_placeholder_value(val: &str) -> bool {
         return true;
     }
     let inner_lower = inner.to_ascii_lowercase();
-    inner.starts_with('$')
+    is_env_var_reference(inner)
         || inner.starts_with("vault:")
         || inner.starts_with("env:")
         || inner.starts_with("op://")
@@ -2313,10 +2464,186 @@ fn resolve_pack_destination(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn rename_noreplace_at(
+    parent: &fs::File,
+    from: &std::ffi::CString,
+    to: &std::ffi::CString,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: live parent directory fd and sibling NUL-terminated filenames.
+    let rc = unsafe {
+        libc::renameatx_np(
+            parent.as_raw_fd(),
+            from.as_ptr(),
+            parent.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn rename_noreplace_at(
+    parent: &fs::File,
+    from: &std::ffi::CString,
+    to: &std::ffi::CString,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: live parent directory fd and sibling NUL-terminated filenames.
+    let rc = unsafe {
+        libc::renameat2(
+            parent.as_raw_fd(),
+            from.as_ptr(),
+            parent.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn rename_noreplace_at(
+    _parent: &fs::File,
+    _from: &std::ffi::CString,
+    _to: &std::ffi::CString,
+) -> std::io::Result<()> {
+    Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
+}
+
+#[cfg(target_os = "macos")]
+fn is_noreplace_unsupported(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP) | Some(libc::EINVAL)
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn is_noreplace_unsupported(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOTSUP) | Some(libc::ENOSYS) | Some(libc::EINVAL)
+    )
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn is_noreplace_unsupported(_err: &std::io::Error) -> bool {
+    true
+}
+
+/// Publishes a synced sibling temp file exclusively onto `dest` without
+/// overwriting any existing entry and without requiring hard-link support on
+/// exFAT/FAT volumes.
+#[cfg(unix)]
+fn publish_sibling_exclusive_at(
+    parent: &fs::File,
+    c_tmp: &std::ffi::CString,
+    c_dest: &std::ffi::CString,
+    display_label: &str,
+) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+
+    match rename_noreplace_at(parent, c_tmp, c_dest) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "refusing to overwrite existing path '{display_label}'"
+        )),
+        Err(err) if is_noreplace_unsupported(&err) => {
+            // Fallback for Unix filesystems without RENAME_EXCL/RENAME_NOREPLACE.
+            // SAFETY: live parent fd and sibling NUL-terminated names; linkat fails on collision.
+            if unsafe {
+                libc::linkat(
+                    parent.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    parent.as_raw_fd(),
+                    c_dest.as_ptr(),
+                    0,
+                )
+            } < 0
+            {
+                let link_err = std::io::Error::last_os_error();
+                if link_err.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Err(format!(
+                        "refusing to overwrite existing path '{display_label}'"
+                    ));
+                }
+                return Err(format!("exclusive publish '{display_label}': {link_err}"));
+            }
+            // SAFETY: remove temp link after atomic publish.
+            unsafe {
+                libc::unlinkat(parent.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            Ok(())
+        }
+        Err(err) => Err(format!("exclusive publish '{display_label}': {err}")),
+    }
+}
+
+#[cfg(windows)]
+fn publish_sibling_exclusive_non_unix(
+    tmp_path: &Path,
+    dest: &Path,
+    display_label: &str,
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+
+    let to_wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let w_tmp = to_wide(tmp_path);
+    let w_dest = to_wide(dest);
+    // Omitting MOVEFILE_REPLACE_EXISTING fails with ALREADY_EXISTS if dest exists
+    // and works atomically on both NTFS and exFAT/FAT32 volumes without hard links.
+    // SAFETY: NUL-terminated UTF-16 paths in the same directory.
+    let ok = unsafe { MoveFileExW(w_tmp.as_ptr(), w_dest.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(format!(
+                "refusing to overwrite existing path '{display_label}'"
+            ));
+        }
+        return Err(format!("exclusive publish '{display_label}': {err}"));
+    }
+    Ok(())
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn publish_sibling_exclusive_non_unix(
+    tmp_path: &Path,
+    dest: &Path,
+    display_label: &str,
+) -> Result<(), String> {
+    fs::hard_link(tmp_path, dest).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("refusing to overwrite existing path '{display_label}'")
+        } else {
+            format!("exclusive publish '{display_label}': {e}")
+        }
+    })?;
+    let _ = fs::remove_file(tmp_path);
+    Ok(())
+}
+
 /// Publishes an immutable bundle atomically and exclusively: refuses to
 /// overwrite any existing file, symlink, or directory, writes to a synced
-/// sibling temp file (`0600`), links it into place without replacing, and
-/// fsyncs the parent directory.
+/// sibling temp file (`0600`), publishes exclusively via no-replace rename
+/// (compatible with exFAT/APFS/ext4/NTFS), and fsyncs the parent directory.
 fn publish_immutable_bundle_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
 
@@ -2330,63 +2657,90 @@ fn publish_immutable_bundle_file(dest: &Path, bytes: &[u8]) -> Result<(), String
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| format!("invalid bundle output path '{}'", dest.display()))?;
+    let leaf = dest
+        .file_name()
+        .ok_or_else(|| format!("invalid bundle filename '{}'", dest.display()))?;
     fs::create_dir_all(parent)
         .map_err(|e| format!("create bundle directory '{}': {e}", parent.display()))?;
 
-    let tmp_path = dest.with_file_name(format!(
-        ".tachi-bundle-pub.tmp.{}",
-        uuid::Uuid::new_v4().as_simple()
-    ));
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
 
-    let res = (|| -> Result<(), String> {
-        #[cfg(unix)]
-        let mut file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .mode(0o600)
-                .open(&tmp_path)
-                .map_err(|e| format!("open temp '{}': {e}", tmp_path.display()))?
+        let parent_dir = fs::OpenOptions::new()
+            .read(true)
+            .open(parent)
+            .map_err(|e| format!("open bundle directory '{}': {e}", parent.display()))?;
+        let c_dest = c_component(leaf)?;
+        let tmp_name = format!(".tachi-bundle-pub.tmp.{}", uuid::Uuid::new_v4().as_simple());
+        let c_tmp = c_component(std::ffi::OsStr::new(&tmp_name))?;
+        // SAFETY: live parent directory fd, NUL-terminated sibling temp name, O_CREAT|O_EXCL|O_NOFOLLOW.
+        let tmp_fd = unsafe {
+            libc::openat(
+                parent_dir.as_raw_fd(),
+                c_tmp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
         };
-        #[cfg(not(unix))]
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| format!("open temp '{}': {e}", tmp_path.display()))?;
+        if tmp_fd < 0 {
+            return Err(format!(
+                "open temp '{tmp_name}': {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let res = (|| -> Result<(), String> {
+            // SAFETY: fresh owned fd from openat.
+            let mut file = unsafe { fs::File::from_raw_fd(tmp_fd) };
+            file.write_all(bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|e| format!("write temp '{tmp_name}': {e}"))?;
+            drop(file);
 
-        file.write_all(bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| format!("write temp '{}': {e}", tmp_path.display()))?;
-        drop(file);
-
-        fs::hard_link(&tmp_path, dest).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                format!(
-                    "refusing to overwrite existing path '{}'; harness bundles are immutable",
-                    dest.display()
-                )
-            } else {
-                format!("publish bundle '{}': {e}", dest.display())
-            }
-        })?;
-        let _ = fs::remove_file(&tmp_path);
-
-        #[cfg(unix)]
-        {
-            if let Ok(dir_file) = fs::File::open(parent) {
-                let _ = dir_file.sync_all();
+            publish_sibling_exclusive_at(
+                &parent_dir,
+                &c_tmp,
+                &c_dest,
+                &format!("{} (harness bundles are immutable)", dest.display()),
+            )?;
+            let _ = parent_dir.sync_all();
+            Ok(())
+        })();
+        if res.is_err() {
+            unsafe {
+                libc::unlinkat(parent_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
             }
         }
-        Ok(())
-    })();
-
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        res
     }
-    res
+    #[cfg(not(unix))]
+    {
+        let _ = leaf;
+        let tmp_path = dest.with_file_name(format!(
+            ".tachi-bundle-pub.tmp.{}",
+            uuid::Uuid::new_v4().as_simple()
+        ));
+        let res = (|| -> Result<(), String> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("open temp '{}': {e}", tmp_path.display()))?;
+            file.write_all(bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|e| format!("write temp '{}': {e}", tmp_path.display()))?;
+            drop(file);
+            publish_sibling_exclusive_non_unix(
+                &tmp_path,
+                dest,
+                &format!("{} (harness bundles are immutable)", dest.display()),
+            )
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        res
+    }
 }
 
 fn resolve_restore_source(
@@ -2500,9 +2854,10 @@ fn probe_bundle_header(path: &Path) -> Option<(i128, BundleHeaderProbe)> {
     Some((ts.as_nanosecond(), header))
 }
 
-/// Prunes older bundles belonging strictly to `source_host` (verified via each
-/// bundle's parsed `source_host` header rather than filename prefix matching)
-/// and never prunes the bundle just written by this pack run.
+/// Prunes older integrity-verified bundles belonging strictly to `source_host`
+/// (verified via full `load_and_validate_bundle` checksum validation so a
+/// tampered `source_host` header can never cause deletion of another host's
+/// snapshot) and never prunes the bundle just written by this pack run.
 fn prune_old_bundles(
     dir: &Path,
     source_host: &str,
@@ -2525,14 +2880,17 @@ fn prune_old_bundles(
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
             continue;
         }
-        let Some((ts_nanos, header)) = probe_bundle_header(&path) else {
+        let Ok(validated) = load_and_validate_bundle(&path) else {
             continue;
         };
-        if header.source_host != source_host {
+        if validated.source_host != source_host {
             continue;
         }
-        let is_current = header.bundle_id == just_written_id || path == just_written_path;
-        matching.push((ts_nanos, is_current, name, path));
+        let Ok(ts) = validated.created_at.parse::<jiff::Timestamp>() else {
+            continue;
+        };
+        let is_current = validated.bundle_id == just_written_id || path == just_written_path;
+        matching.push((ts.as_nanosecond(), is_current, name, path));
     }
 
     // Sort oldest first; tie-break so the just-written bundle is always kept last.
@@ -2585,7 +2943,7 @@ fn load_and_validate_bundle(path: &Path) -> Result<HarnessConfigBundle, String> 
     }
 
     let mut seen_paths = BTreeSet::new();
-    let mut seen_folded: BTreeMap<String, String> = BTreeMap::new();
+    let mut case_tracker = CaseCollisionTracker::default();
     let mut total_bytes: u64 = 0;
 
     for entry in &bundle.entries {
@@ -2600,13 +2958,7 @@ fn load_and_validate_bundle(path: &Path) -> Result<HarnessConfigBundle, String> 
         if !seen_paths.insert(entry.rel_path.clone()) {
             return Err(format!("duplicate bundle entry '{}'", entry.rel_path));
         }
-        let folded = entry.rel_path.to_lowercase();
-        if let Some(prev) = seen_folded.insert(folded, entry.rel_path.clone()) {
-            return Err(format!(
-                "case-colliding bundle entries '{prev}' and '{}' cannot safely restore across filesystems",
-                entry.rel_path
-            ));
-        }
+        case_tracker.check_and_insert(&entry.rel_path)?;
         if !is_sha256_hex(&entry.sha256) {
             return Err(format!("invalid entry sha256 for '{}'", entry.rel_path));
         }
@@ -3243,64 +3595,16 @@ fn adopt_replace_with_atomic_backup(
                     }
                 }
             }
-            Err(err) if is_exchange_unsupported(&err) => {
-                // Fallback for filesystems without atomic RENAME_SWAP/RENAME_EXCHANGE.
-                let outcome = pre_backup_before_rename(
-                    home,
-                    home_fd,
-                    &parent,
-                    &c_leaf,
-                    &item.rel_path,
-                    backup_dir_rel,
-                    symlink_backups,
-                );
-                let outcome = match outcome {
-                    Ok(o) => o,
-                    Err(e) => {
-                        // SAFETY: clean up unswapped temp file.
-                        unsafe {
-                            libc::unlinkat(parent.as_raw_fd(), c_tmp.as_ptr(), 0);
-                        }
-                        return Err(e);
-                    }
-                };
-                if let Some(expected) = item.preflight_fingerprint {
-                    let current = fstat_fingerprint_at(&parent, &c_leaf)?;
-                    if current != Some(expected) {
-                        unsafe {
-                            libc::unlinkat(parent.as_raw_fd(), c_tmp.as_ptr(), 0);
-                        }
-                        return Err(format!(
-                            "target '{}' changed concurrently before atomic rename; aborting without overwrite",
-                            item.rel_path
-                        ));
-                    }
-                }
-                // SAFETY: live parent fd and sibling NUL-terminated names.
-                if unsafe {
-                    libc::renameat(
-                        parent.as_raw_fd(),
-                        c_tmp.as_ptr(),
-                        parent.as_raw_fd(),
-                        c_leaf.as_ptr(),
-                    )
-                } < 0
-                {
-                    let rename_err = std::io::Error::last_os_error();
-                    unsafe {
-                        libc::unlinkat(parent.as_raw_fd(), c_tmp.as_ptr(), 0);
-                    }
-                    return Err(format!("renameat '{}': {rename_err}", item.rel_path));
-                }
-                let _ = parent.sync_all();
-                Ok(outcome)
-            }
             Err(err) => {
-                // SAFETY: swap did not happen; clean up staged temp file.
+                // SAFETY: swap did not happen; clean up staged temp file and fail closed so
+                // concurrent edits can never be overwritten without an atomic backup capture.
                 unsafe {
                     libc::unlinkat(parent.as_raw_fd(), c_tmp.as_ptr(), 0);
                 }
-                Err(format!("atomic exchange '{}': {err}", item.rel_path))
+                Err(format!(
+                    "atomic exchange (RENAME_SWAP/RENAME_EXCHANGE) failed for '{}': {err}. If this filesystem does not support atomic exchange, move the conflicting file aside manually before restoring.",
+                    item.rel_path
+                ))
             }
         }
     }
@@ -3364,27 +3668,6 @@ fn persist_swapped_backup(
     })
 }
 
-#[cfg(unix)]
-fn pre_backup_before_rename(
-    home: &Path,
-    home_fd: &fs::File,
-    parent: &fs::File,
-    c_leaf: &std::ffi::CString,
-    rel_path: &str,
-    backup_dir_rel: &Path,
-    symlink_backups: &mut Vec<SymlinkBackupRecord>,
-) -> Result<AdoptOutcome, String> {
-    persist_swapped_backup(
-        home,
-        home_fd,
-        parent,
-        c_leaf,
-        rel_path,
-        backup_dir_rel,
-        symlink_backups,
-    )
-}
-
 #[cfg(target_os = "macos")]
 fn rename_exchange_at(
     parent: &fs::File,
@@ -3442,20 +3725,12 @@ fn rename_exchange_at(
     Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
 }
 
-#[cfg(unix)]
-fn is_exchange_unsupported(err: &std::io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::ENOTSUP) | Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
-    )
-}
-
 #[cfg(not(unix))]
 fn adopt_replace_non_unix(
     home: &Path,
     item: &PlannedRestoreEntry,
     backup_dir_rel: &Path,
-    symlink_backups: &mut Vec<SymlinkBackupRecord>,
+    _symlink_backups: &mut Vec<SymlinkBackupRecord>,
 ) -> Result<AdoptOutcome, String> {
     use std::io::Write;
 
@@ -3472,32 +3747,10 @@ fn adopt_replace_non_unix(
     }
 
     if current_meta.file_type().is_symlink() {
-        let raw_target = fs::read_link(&target_full)
-            .map_err(|e| format!("read symlink '{}': {e}", target_full.display()))?;
-        let link_target = raw_target.display().to_string();
-        let link_target_b64 =
-            base64::engine::general_purpose::STANDARD.encode(link_target.as_bytes());
-        symlink_backups.push(SymlinkBackupRecord {
-            rel_path: item.rel_path.clone(),
-            target: link_target.clone(),
-            target_b64: link_target_b64,
-        });
-        let manifest_rel = backup_dir_rel.join("symlinks.json");
-        let manifest_bytes = serde_json::to_vec_pretty(symlink_backups)
-            .map_err(|e| format!("serialize symlink backup manifest: {e}"))?;
-        write_rel_file_replace_anchored(home, &manifest_rel, &manifest_bytes, 0o600, true, None)?;
-        write_rel_file_replace_anchored(
-            home,
-            Path::new(&item.rel_path),
-            &item.rendered_bytes,
-            item.desired_mode,
-            false,
-            item.preflight_fingerprint,
-        )?;
-        return Ok(AdoptOutcome {
-            backup_path: home.join(manifest_rel).display().to_string(),
-            replaced_symlink_target: Some(link_target),
-        });
+        return Err(format!(
+            "adopting symlink target '{}' on this platform is refused because atomic symlink backup-and-replace is unsupported; remove or move the symlink manually before restoring",
+            item.rel_path
+        ));
     }
 
     let backup_rel = backup_dir_rel.join("files").join(&item.rel_path);
@@ -3641,27 +3894,12 @@ fn write_rel_file_exclusive_anchored(
                 .map_err(|e| format!("fsync temp '{tmp_name}': {e}"))?;
             drop(tmp_file);
 
-            // SAFETY: live parent fd and sibling NUL-terminated names; fails on collision.
-            if unsafe {
-                libc::linkat(
-                    parent.as_raw_fd(),
-                    c_tmp.as_ptr(),
-                    parent.as_raw_fd(),
-                    c_leaf.as_ptr(),
-                    0,
-                )
-            } < 0
-            {
-                return Err(format!(
-                    "exclusive linkat '{}': {}",
-                    rel_path.display(),
-                    std::io::Error::last_os_error()
-                ));
-            }
-            // SAFETY: remove temp link after atomic publish.
-            unsafe {
-                libc::unlinkat(parent.as_raw_fd(), c_tmp.as_ptr(), 0);
-            }
+            publish_sibling_exclusive_at(
+                &parent,
+                &c_tmp,
+                &c_leaf,
+                &rel_path.display().to_string(),
+            )?;
             parent
                 .sync_all()
                 .map_err(|e| format!("fsync parent dir: {e}"))
@@ -3699,11 +3937,7 @@ fn write_rel_file_exclusive_anchored(
                 .and_then(|_| tmp_file.sync_all())
                 .map_err(|e| format!("write temp '{}': {e}", tmp_path.display()))?;
             drop(tmp_file);
-            // Atomic exclusive publish: never exposes a partial file and fails if target exists.
-            fs::hard_link(&tmp_path, &full)
-                .map_err(|e| format!("exclusive publish '{}': {e}", full.display()))?;
-            let _ = fs::remove_file(&tmp_path);
-            Ok(())
+            publish_sibling_exclusive_non_unix(&tmp_path, &full, &full.display().to_string())
         })();
         if res.is_err() {
             let _ = fs::remove_file(&tmp_path);
@@ -5041,5 +5275,181 @@ mod tests {
         assert!(!dst_home
             .join(".gemini/config/plugins/drop-me/plugin.json")
             .exists());
+    }
+
+    #[test]
+    fn r2_hardening_dollar_password_base64_utf8_dir_symlink_tampered_prune_and_dir_case_collision()
+    {
+        // R2 #1: literal password starting with '$' (`$123456`) must be rejected, while
+        // genuine env var references (`$DB_PASS`, `${DB_PASS}`) pass.
+        assert!(!looks_like_placeholder_value("$123456"));
+        assert!(!looks_like_placeholder_value("$p@ss!"));
+        assert!(looks_like_placeholder_value("$DB_PASS"));
+        assert!(looks_like_placeholder_value("${DB_PASS}"));
+        assert!(looks_like_placeholder_value("Bearer ${API_TOKEN}"));
+
+        // R2 #2: Base64-encoded valid UTF-8 JSON with literal password rejected on restore.
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let src_home = src.path().canonicalize().unwrap();
+        let dst_home = dst.path().canonicalize().unwrap();
+        write_file(&src_home, ".claude/CLAUDE.md", b"# Safe\n");
+        let bundle_file = src_home.join("base.harness-bundle.json");
+        run_pack(&PackOptions {
+            hosts: vec!["claude".into()],
+            to: None,
+            output: Some(bundle_file.clone()),
+            keep: 5,
+            skip_secret_files: false,
+            excludes: vec![],
+            home: Some(src_home.clone()),
+        })
+        .unwrap();
+        let orig: HarnessConfigBundle =
+            serde_json::from_str(&fs::read_to_string(&bundle_file).unwrap()).unwrap();
+
+        let utf8_json_secret = br#"{"password":"$123456"}"#;
+        let mut b64_utf8 = orig.clone();
+        b64_utf8.entries[0] = BundleEntry {
+            host: "claude".to_string(),
+            rel_path: ".claude/skills/s1/cfg.json".to_string(),
+            encoding: EntryEncoding::Base64,
+            content: base64::engine::general_purpose::STANDARD.encode(utf8_json_secret),
+            sha256: sha256_hex(utf8_json_secret),
+            size_bytes: utf8_json_secret.len() as u64,
+            executable: false,
+            unix_mode: Some(0o644),
+            templated_home: false,
+            origin_symlink: None,
+        };
+        b64_utf8.bundle_sha256 = compute_bundle_sha256(
+            &b64_utf8.bundle_id,
+            &b64_utf8.created_at,
+            &b64_utf8.source_host,
+            &b64_utf8.credential_policy,
+            &b64_utf8.hosts,
+            &b64_utf8.entries,
+        );
+        let b64_file = src_home.join("b64-utf8.harness-bundle.json");
+        fs::write(&b64_file, serde_json::to_vec_pretty(&b64_utf8).unwrap()).unwrap();
+        let err = run_restore(&RestoreOptions {
+            from: Some(b64_file.display().to_string()),
+            hosts: vec![],
+            excludes: vec![],
+            home: Some(dst_home.clone()),
+            dry_run: true,
+            adopt: false,
+        })
+        .expect_err("Base64 UTF-8 JSON carrying password must be rejected");
+        assert!(err.contains("rejected"));
+
+        // R2 #7: File vs ancestor directory case collision (`.cursor/rules/Team` vs
+        // `.cursor/rules/team/readme.mdc`) rejected in both orders before touching disk.
+        let mut dir_collide = orig.clone();
+        dir_collide.hosts = vec!["cursor".to_string()];
+        let f_entry = BundleEntry {
+            host: "cursor".to_string(),
+            rel_path: ".cursor/rules/Team".to_string(),
+            encoding: EntryEncoding::Utf8,
+            content: "# file\n".to_string(),
+            sha256: sha256_hex(b"# file\n"),
+            size_bytes: 7,
+            executable: false,
+            unix_mode: Some(0o644),
+            templated_home: false,
+            origin_symlink: None,
+        };
+        let d_entry = BundleEntry {
+            rel_path: ".cursor/rules/team/readme.mdc".to_string(),
+            ..f_entry.clone()
+        };
+        dir_collide.entries = vec![f_entry, d_entry];
+        dir_collide.bundle_sha256 = compute_bundle_sha256(
+            &dir_collide.bundle_id,
+            &dir_collide.created_at,
+            &dir_collide.source_host,
+            &dir_collide.credential_policy,
+            &dir_collide.hosts,
+            &dir_collide.entries,
+        );
+        let collide_file = src_home.join("dir-collide.harness-bundle.json");
+        fs::write(
+            &collide_file,
+            serde_json::to_vec_pretty(&dir_collide).unwrap(),
+        )
+        .unwrap();
+        let err = run_restore(&RestoreOptions {
+            from: Some(collide_file.display().to_string()),
+            hosts: vec![],
+            excludes: vec![],
+            home: Some(dst_home.clone()),
+            dry_run: false,
+            adopt: false,
+        })
+        .expect_err("file vs ancestor directory case collision must be rejected");
+        assert!(err.contains("case-colliding"));
+        assert!(!dst_home.join(".cursor").exists());
+
+        // R2 #4: Tampered bundle whose source_host was forged to current host (invalid digest)
+        // must NEVER be pruned by `pack --keep 1`.
+        let sync_dir = src_home.join("sync-tamper");
+        fs::create_dir_all(&sync_dir).unwrap();
+        let mut forged = orig;
+        forged.bundle_id = "forged-other-host".to_string();
+        forged.created_at = "2020-01-01T00:00:00Z".to_string();
+        forged.source_host = current_sanitized_hostname();
+        // Deliberately leave bundle_sha256 invalid!
+        let forged_path = sync_dir.join(format!(
+            "{}-20200101T000000Z-deadbe{BUNDLE_SUFFIX}",
+            current_sanitized_hostname()
+        ));
+        fs::write(&forged_path, serde_json::to_vec_pretty(&forged).unwrap()).unwrap();
+        run_pack(&PackOptions {
+            hosts: vec!["claude".into()],
+            to: Some(sync_dir.display().to_string()),
+            output: None,
+            keep: 1,
+            skip_secret_files: false,
+            excludes: vec![],
+            home: Some(src_home.clone()),
+        })
+        .unwrap();
+        assert!(
+            forged_path.exists(),
+            "pruning must never delete a file whose bundle_sha256 failed verification"
+        );
+
+        // R2 #3: Directory symlink inside allowlisted skills pointing to `.zcode/v2` must still
+        // exclude regular child file `provider_config.json` via canonical-target exclusion.
+        #[cfg(unix)]
+        {
+            write_file(
+                &src_home,
+                ".zcode/v2/provider_config.json",
+                b"{\"provider\":\"demo\"}\n",
+            );
+            fs::create_dir_all(src_home.join(".claude/skills")).unwrap();
+            std::os::unix::fs::symlink(
+                src_home.join(".zcode/v2"),
+                src_home.join(".claude/skills/zcode-v2-link"),
+            )
+            .unwrap();
+            let dirlink_out = src_home.join("dirlink-cred.harness-bundle.json");
+            let packed = run_pack(&PackOptions {
+                hosts: vec!["claude".into()],
+                to: None,
+                output: Some(dirlink_out),
+                keep: 5,
+                skip_secret_files: false,
+                excludes: vec![],
+                home: Some(src_home),
+            })
+            .expect("directory symlink to .zcode/v2 must exclude provider_config.json");
+            assert_eq!(packed.entry_count, 1);
+            assert!(packed.skipped.iter().any(|s| {
+                s.rel_path == ".claude/skills/zcode-v2-link/provider_config.json"
+                    && s.reason == "credential_file_excluded"
+            }));
+        }
     }
 }
