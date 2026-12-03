@@ -58,16 +58,16 @@ impl super::super::LlmClient {
     /// During startup there is no prior publication. Bind even an empty client
     /// before returning a pause error, so same-name environment credentials
     /// cannot replace a denied Vault read on the first request.
-    pub(crate) fn guard_empty_or_paused_provider_cache(
+    pub(crate) fn bind_provider_source_before_refresh(
         &self,
         epoch: &crate::ProviderVaultEpoch,
-        manually_locked: bool,
+        denied: bool,
     ) {
         let mut state = self
             .provider_state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if manually_locked || state.secrets.is_empty() {
+        if denied || state.secrets.is_empty() {
             state.vault_epoch = Some(epoch.clone());
         }
     }

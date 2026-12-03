@@ -80,7 +80,7 @@ fn push_skipped_alias(report: &mut MaterializeReport, key: String, class: AliasS
 #[derive(Debug, Clone)]
 pub struct ProviderVaultEpoch {
     path: std::path::PathBuf,
-    generation: u64,
+    generation: Option<u64>,
 }
 
 impl ProviderVaultEpoch {
@@ -88,21 +88,20 @@ impl ProviderVaultEpoch {
         path: &std::path::Path,
         consumer: Option<&LlmClient>,
     ) -> Result<Option<Self>, String> {
-        if !path
-            .try_exists()
-            .map_err(|error| format!("Vault DB: {error}"))?
-        {
-            return Ok(None);
-        }
-        let state = Self::read(path)?;
+        let state = match path.try_exists() {
+            Ok(false) => return Ok(None),
+            Ok(true) => Self::read(path),
+            Err(error) => Err(format!("Vault DB: {error}")),
+        };
         let epoch = Self {
             path: path.to_owned(),
-            generation: state.generation,
+            generation: state.as_ref().ok().map(|state| state.generation),
         };
         if let Some(consumer) = consumer {
-            consumer.guard_empty_or_paused_provider_cache(&epoch, state.manually_locked);
+            let denied = !state.as_ref().is_ok_and(|state| !state.manually_locked);
+            consumer.bind_provider_source_before_refresh(&epoch, denied);
         }
-        state.ensure_active().map_err(|error| error.to_string())?;
+        state?.ensure_active().map_err(|error| error.to_string())?;
         Ok(Some(epoch))
     }
 
@@ -114,14 +113,21 @@ impl ProviderVaultEpoch {
     }
 
     pub fn check_connection(&self, connection: &rusqlite::Connection) -> Result<(), String> {
-        memcore::db::vault_access_state(connection)
-            .and_then(|state| state.ensure_same_active(self.generation))
-            .map_err(|error| error.to_string())
+        let state =
+            memcore::db::vault_access_state(connection).map_err(|error| error.to_string())?;
+        self.check_state(state)
     }
 
     pub(crate) fn check(&self) -> Result<(), String> {
-        Self::read(&self.path)?
-            .ensure_same_active(self.generation)
+        self.check_state(Self::read(&self.path)?)
+    }
+
+    fn check_state(&self, state: memcore::vault::VaultAccessState) -> Result<(), String> {
+        let generation = self
+            .generation
+            .ok_or("Vault access has not been verified; retry provider refresh")?;
+        state
+            .ensure_same_active(generation)
             .map_err(|error| error.to_string())
     }
 }
