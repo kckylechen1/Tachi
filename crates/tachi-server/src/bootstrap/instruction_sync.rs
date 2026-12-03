@@ -116,7 +116,7 @@ impl TargetCondition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
+pub(super) struct FileFingerprint {
     dev: u64,
     ino: u64,
     mtime: i64,
@@ -880,7 +880,7 @@ fn prepare_plan(options: &SyncOptions) -> Result<PreparedPlan, String> {
     })
 }
 
-fn resolve_and_validate_home(home_arg: Option<PathBuf>) -> Result<PathBuf, String> {
+pub(super) fn resolve_and_validate_home(home_arg: Option<PathBuf>) -> Result<PathBuf, String> {
     let raw = match home_arg {
         Some(path) => path,
         None => crate::utils::resolve_home_arg(None)?,
@@ -1140,7 +1140,7 @@ fn validate_shared_source_content(source_rel: &str, content: &str) -> Result<(),
     screen_secrets(source_rel, content)
 }
 
-fn screen_secrets(label: &str, content: &str) -> Result<(), String> {
+pub(super) fn screen_secrets(label: &str, content: &str) -> Result<(), String> {
     const LITERAL_PREFIXES: &[&str] = &[
         "sk-ant-",
         "sk-proj-",
@@ -1192,11 +1192,11 @@ fn normalize_lf(content: &str) -> String {
     content.replace("\r\n", "\n")
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn is_sha256_hex(value: &str) -> bool {
+pub(super) fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -1283,7 +1283,10 @@ pub(super) fn read_regular_file_bytes_nofollow(path: &Path) -> Result<Vec<u8>, S
     Ok(bytes)
 }
 
-fn check_existing_target_parents_no_symlink(home: &Path, rel_target: &Path) -> Result<(), String> {
+pub(super) fn check_existing_target_parents_no_symlink(
+    home: &Path,
+    rel_target: &Path,
+) -> Result<(), String> {
     let Some(parent) = rel_target.parent() else {
         return Ok(());
     };
@@ -1321,7 +1324,11 @@ fn check_existing_target_parents_no_symlink(home: &Path, rel_target: &Path) -> R
 }
 
 #[cfg(not(unix))]
-fn ensure_safe_dir_under_home(home: &Path, rel_dir: &Path, owner_only: bool) -> Result<(), String> {
+pub(super) fn ensure_safe_dir_under_home(
+    home: &Path,
+    rel_dir: &Path,
+    owner_only: bool,
+) -> Result<(), String> {
     let mut current = home.to_path_buf();
     for component in rel_dir.components() {
         let Component::Normal(seg) = component else {
@@ -1482,7 +1489,10 @@ fn fingerprint_from_metadata(meta: &fs::Metadata) -> FileFingerprint {
 }
 
 #[cfg(unix)]
-fn open_existing_sub_dir_at(root: &fs::File, rel_dir: &Path) -> Result<Option<fs::File>, String> {
+pub(super) fn open_existing_sub_dir_at(
+    root: &fs::File,
+    rel_dir: &Path,
+) -> Result<Option<fs::File>, String> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let mut current = root
         .try_clone()
@@ -1520,7 +1530,7 @@ fn open_existing_sub_dir_at(root: &fs::File, rel_dir: &Path) -> Result<Option<fs
 }
 
 #[cfg(unix)]
-fn fstat_at_nofollow(
+pub(super) fn fstat_at_nofollow(
     parent: &fs::File,
     c_leaf: &std::ffi::CString,
 ) -> Result<Option<(libc::stat, FileFingerprint)>, String> {
@@ -1555,7 +1565,10 @@ fn fstat_at_nofollow(
 }
 
 #[cfg(unix)]
-fn readlink_at_bytes(parent: &fs::File, c_leaf: &std::ffi::CString) -> Result<Vec<u8>, String> {
+pub(super) fn readlink_at_bytes(
+    parent: &fs::File,
+    c_leaf: &std::ffi::CString,
+) -> Result<Vec<u8>, String> {
     use std::os::fd::AsRawFd;
     let mut buf = vec![0u8; 4096];
     // SAFETY: valid parent fd, NUL-terminated name, writable buffer of buf.len() bytes.
@@ -1579,13 +1592,13 @@ fn readlink_at_bytes(parent: &fs::File, c_leaf: &std::ffi::CString) -> Result<Ve
 }
 
 #[cfg(unix)]
-fn c_component(seg: &std::ffi::OsStr) -> Result<std::ffi::CString, String> {
+pub(super) fn c_component(seg: &std::ffi::OsStr) -> Result<std::ffi::CString, String> {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::CString::new(seg.as_bytes()).map_err(|_| "NUL byte in path component".to_string())
 }
 
 #[cfg(unix)]
-fn open_dir_nofollow(path: &Path) -> Result<fs::File, String> {
+pub(super) fn open_dir_nofollow(path: &Path) -> Result<fs::File, String> {
     use std::os::unix::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .read(true)
@@ -1595,7 +1608,7 @@ fn open_dir_nofollow(path: &Path) -> Result<fs::File, String> {
 }
 
 #[cfg(unix)]
-fn open_sub_dir_at(
+pub(super) fn open_sub_dir_at(
     root: &fs::File,
     rel_dir: &Path,
     create: bool,
@@ -1664,7 +1677,7 @@ fn open_sub_dir_at(
 }
 
 #[cfg(unix)]
-fn create_unique_dir_under_fd(
+pub(super) fn create_unique_dir_under_fd(
     root: &fs::File,
     parent_rel: &Path,
     leaf: &str,
@@ -1735,7 +1748,7 @@ fn read_file_under_dir_fd(root: &fs::File, rel: &str) -> Result<Vec<u8>, String>
 }
 
 #[cfg(unix)]
-fn fstat_fingerprint_at(
+pub(super) fn fstat_fingerprint_at(
     parent: &fs::File,
     c_leaf: &std::ffi::CString,
 ) -> Result<Option<FileFingerprint>, String> {

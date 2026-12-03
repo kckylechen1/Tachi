@@ -1786,3 +1786,76 @@ fn harness_plan_and_sync_parse_bounded_flags() {
         "`tachi harness sync --fix` must be rejected by clap"
     );
 }
+
+#[test]
+fn harness_pack_and_restore_parse_icloud_and_guard_flags() {
+    let pack = Cli::try_parse_from([
+        "tachi",
+        "harness",
+        "pack",
+        "--to",
+        "icloud",
+        "--host",
+        "antigravity,codex,claude,zcode",
+        "--exclude",
+        ".gemini/config/plugins/worker-fleet",
+        "--keep",
+        "3",
+        "--skip-secret-files",
+        "--json",
+    ])
+    .expect("`tachi harness pack --to icloud` should parse");
+    assert!(matches!(
+        pack.command,
+        Some(Commands::Harness {
+            action: HarnessAction::Pack {
+                to: Some(ref target),
+                output: None,
+                keep: 3,
+                skip_secret_files: true,
+                json: true,
+                ..
+            }
+        }) if target == "icloud"
+    ));
+
+    assert!(
+        Cli::try_parse_from([
+            "tachi",
+            "harness",
+            "pack",
+            "--to",
+            "icloud",
+            "--output",
+            "/tmp/out.json",
+        ])
+        .is_err(),
+        "`--to` and `--output` must conflict"
+    );
+
+    let restore = Cli::try_parse_from([
+        "tachi",
+        "harness",
+        "restore",
+        "--from",
+        "icloud",
+        "--host",
+        "antigravity,zcode",
+        "--dry-run",
+        "--adopt",
+        "--json",
+    ])
+    .expect("`tachi harness restore --from icloud` should parse");
+    assert!(matches!(
+        restore.command,
+        Some(Commands::Harness {
+            action: HarnessAction::Restore {
+                from: Some(ref source),
+                dry_run: true,
+                adopt: true,
+                json: true,
+                ..
+            }
+        }) if source == "icloud"
+    ));
+}

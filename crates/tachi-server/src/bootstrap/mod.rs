@@ -16,6 +16,7 @@ mod clean_cli;
 mod cli_tool;
 mod env_cmd;
 mod eval_cli;
+mod harness_bundle;
 mod harness_cli;
 mod injection_surface_cli;
 mod instruction_drift_sentinel;

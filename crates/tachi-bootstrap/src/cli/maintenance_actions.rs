@@ -864,6 +864,57 @@ pub enum HarnessAction {
         #[arg(long)]
         json: bool,
     },
+    /// Pack non-secret multi-harness config (Antigravity, Codex, Claude, ZCode, shared rules) into an immutable portable bundle
+    Pack {
+        /// Limit capture to one or more hosts (`antigravity`, `codex`, `claude`, `zcode`, `agents`, `cursor`). Repeat or comma-separate values.
+        #[arg(long = "host", value_delimiter = ',')]
+        hosts: Vec<String>,
+        /// Destination transport (`icloud`) or directory for versioned bundles (defaults to `<home>/.tachi/sync/harness`)
+        #[arg(long, value_name = "TARGET", conflicts_with = "output")]
+        to: Option<String>,
+        /// Write directly to an explicit bundle file path
+        #[arg(long, value_name = "PATH", conflicts_with = "to")]
+        output: Option<PathBuf>,
+        /// Retain the latest N bundles per source host when writing to a directory (0 disables pruning)
+        #[arg(long, default_value_t = 5)]
+        keep: usize,
+        /// Skip allowlisted files that trigger secret screening instead of aborting
+        #[arg(long)]
+        skip_secret_files: bool,
+        /// Relative path prefixes under home to exclude from the bundle. Repeat or comma-separate values.
+        #[arg(long = "exclude", value_delimiter = ',')]
+        excludes: Vec<String>,
+        /// Override source home directory
+        #[arg(long, value_name = "PATH")]
+        home: Option<PathBuf>,
+        /// Emit machine-readable JSON instead of the human summary
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preflight and atomically restore a portable multi-harness config bundle onto this machine
+    Restore {
+        /// Source bundle file, directory (selects newest), or `icloud` (defaults to `<home>/.tachi/sync/harness`)
+        #[arg(long, value_name = "SOURCE")]
+        from: Option<String>,
+        /// Limit restore to one or more hosts (`antigravity`, `codex`, `claude`, `zcode`, `agents`, `cursor`). Repeat or comma-separate values.
+        #[arg(long = "host", value_delimiter = ',')]
+        hosts: Vec<String>,
+        /// Relative path prefixes under home to skip during restore. Repeat or comma-separate values.
+        #[arg(long = "exclude", value_delimiter = ',')]
+        excludes: Vec<String>,
+        /// Override target home directory
+        #[arg(long, value_name = "PATH")]
+        home: Option<PathBuf>,
+        /// Read-only preflight plan and readiness check without modifying disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Back up and replace conflicting existing files or symlinks
+        #[arg(long)]
+        adopt: bool,
+        /// Emit machine-readable JSON instead of the human summary
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Cross-harness injection-surface doctor (#1307): report-only inventory of

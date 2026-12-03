@@ -3,6 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use tachi_bootstrap::cli::HarnessAction;
 
+use super::harness_bundle::{
+    print_pack_report, print_restore_report, run_pack, run_restore, PackOptions, RestoreOptions,
+};
 use super::instruction_drift_sentinel::{build_instruction_drift_report, InstructionDriftReport};
 use super::instruction_manifest::{scan_instruction_manifest, InstructionManifestStatus};
 use super::instruction_sync::{
@@ -142,6 +145,56 @@ pub(super) async fn run_harness_command(
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print_sync_report(&report);
+            }
+            Ok(())
+        }
+        HarnessAction::Pack {
+            hosts,
+            to,
+            output,
+            keep,
+            skip_secret_files,
+            excludes,
+            home,
+            json,
+        } => {
+            let report = run_pack(&PackOptions {
+                hosts,
+                to,
+                output,
+                keep,
+                skip_secret_files,
+                excludes,
+                home,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_pack_report(&report);
+            }
+            Ok(())
+        }
+        HarnessAction::Restore {
+            from,
+            hosts,
+            excludes,
+            home,
+            dry_run,
+            adopt,
+            json,
+        } => {
+            let report = run_restore(&RestoreOptions {
+                from,
+                hosts,
+                excludes,
+                home,
+                dry_run,
+                adopt,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_restore_report(&report);
             }
             Ok(())
         }
