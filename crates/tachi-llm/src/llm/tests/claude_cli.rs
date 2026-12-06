@@ -18,7 +18,6 @@ impl StandIn {
 /// Puts a stand-in `claude` first on `PATH`, calls it with `user` under
 /// `limit`, and returns what the lane got back.
 #[cfg(unix)]
-#[allow(clippy::await_holding_lock)]
 async fn call_stand_in(
     body: &str,
     user: &str,
@@ -32,7 +31,7 @@ async fn call_stand_in(
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
         .expect("make the stand-in executable");
 
-    let _guard = crate::test_support::global_test_lock().lock();
+    let _guard = crate::test_support::global_test_lock().lock_async().await;
     let mut path = dir.path().as_os_str().to_os_string();
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap_or_default());
