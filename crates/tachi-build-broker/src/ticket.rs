@@ -323,17 +323,23 @@ pub(crate) fn load_ticket(
     }
 }
 
-/// Every ticket on this machine, oldest first — the queue order (all repos).
-pub(crate) fn list_tickets(store: &MemoryStore) -> Result<Vec<BuildTicket>, String> {
-    let mut tickets = store
+/// Decode the machine queue in storage order, then sort only matching tickets FIFO.
+pub(crate) fn list_tickets(
+    store: &MemoryStore,
+    repo: Option<&str>,
+) -> Result<Vec<BuildTicket>, String> {
+    let mut tickets = Vec::new();
+    for row in store
         .list_state(TICKET_NS)
         .map_err(|e| format!("list tickets: {e}"))?
-        .into_iter()
-        .map(|row| {
-            serde_json::from_str::<BuildTicket>(&row.value_json)
-                .map_err(|e| format!("decode ticket {}: {e}", row.key))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    {
+        // Malformed payloads remain queue errors even when their repo is not requested.
+        let ticket: BuildTicket = serde_json::from_str(&row.value_json)
+            .map_err(|e| format!("decode ticket {}: {e}", row.key))?;
+        if super::repo::same_repo(&ticket.source.repo_root, repo) {
+            tickets.push(ticket);
+        }
+    }
     // FIFO by submission time. `created_at` is an RFC3339 stamp, so this is a
     // parsed-instant comparison, not a string sort — a lexicographic compare of
     // mixed-offset timestamps ("+08:00" vs "Z") orders them wrong.
@@ -505,10 +511,7 @@ pub fn terminal_tickets(
     repo: Option<&str>,
 ) -> Result<Vec<(BuildTicket, TicketStatus)>, String> {
     let mut out = Vec::new();
-    for ticket in list_tickets(store)? {
-        if !super::repo::same_repo(&ticket.source.repo_root, repo) {
-            continue;
-        }
+    for ticket in list_tickets(store, repo)? {
         if let Some(status) = load_status(store, &ticket.ticket_id)? {
             if status.state.is_terminal() {
                 out.push((ticket, status));
