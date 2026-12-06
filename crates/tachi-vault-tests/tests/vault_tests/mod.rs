@@ -26,12 +26,6 @@ pub mod tests {
 pub mod utils {
     use std::sync::Mutex;
 
-    /// Legacy sync lock for unmigrated vault tests.
-    ///
-    /// New `#[tokio::test]` sites that mutate process-wide env/`PATH` should
-    /// use `tachi_llm::test_support::global_test_lock().lock_async().await`
-    /// instead (no `await_holding_lock` allow). See
-    /// `env_injection/child_policy.rs` for the proving migration.
     pub fn global_test_lock() -> &'static Mutex<()> {
         static LOCK: Mutex<()> = Mutex::new(());
         &LOCK

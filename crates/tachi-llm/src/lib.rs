@@ -7,8 +7,8 @@ mod provider_materialization;
 pub mod provider_names;
 mod runtime_files;
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support;
+#[cfg(test)]
+mod test_support;
 
 pub use llm::catalog_import::{
     env_chat_lane_deployments, env_deployment_id, env_embedding_deployment, import_env_chat_lanes,

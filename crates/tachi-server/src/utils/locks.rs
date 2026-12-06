@@ -39,11 +39,6 @@ pub(crate) fn write_or_recover<'a, T>(
     }
 }
 
-/// Legacy sync lock for unmigrated server tests.
-///
-/// New `#[tokio::test]` sites that mutate process-wide env/`PATH` should use
-/// `tachi_llm::test_support::global_test_lock().lock_async().await` instead
-/// (requires `tachi-llm` `test-support`, no `await_holding_lock` allow).
 #[cfg(test)]
 pub(crate) fn global_test_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
