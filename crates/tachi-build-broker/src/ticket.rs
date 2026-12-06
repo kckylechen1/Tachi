@@ -328,18 +328,24 @@ pub(crate) fn list_tickets(
     store: &MemoryStore,
     repo: Option<&str>,
 ) -> Result<Vec<BuildTicket>, String> {
-    let mut tickets = Vec::new();
-    for row in store
+    let decoded = store
         .list_state(TICKET_NS)
         .map_err(|e| format!("list tickets: {e}"))?
-    {
-        // Malformed payloads remain queue errors even when their repo is not requested.
-        let ticket: BuildTicket = serde_json::from_str(&row.value_json)
-            .map_err(|e| format!("decode ticket {}: {e}", row.key))?;
-        if super::repo::same_repo(&ticket.source.repo_root, repo) {
-            tickets.push(ticket);
-        }
-    }
+        .into_iter()
+        .map(|row| {
+            serde_json::from_str::<BuildTicket>(&row.value_json)
+                .map_err(|e| format!("decode ticket {}: {e}", row.key))
+        });
+    let mut tickets: Vec<BuildTicket> = match repo {
+        None => decoded.collect::<Result<_, _>>()?,
+        Some(repo) => decoded
+            // A malformed payload still fails the listing, even for a scoped view.
+            .filter(|result| match result {
+                Ok(ticket) => super::repo::same_repo(&ticket.source.repo_root, Some(repo)),
+                Err(_) => true,
+            })
+            .collect::<Result<_, _>>()?,
+    };
     // FIFO by submission time. `created_at` is an RFC3339 stamp, so this is a
     // parsed-instant comparison, not a string sort — a lexicographic compare of
     // mixed-offset timestamps ("+08:00" vs "Z") orders them wrong.
