@@ -64,7 +64,7 @@ pub async fn run_daily_batch_distill_with_options(
 
     // 2. Every other named-project DB in the manifest.
     let home_dir = server.tachi_home_dir();
-    for name in crate::path_utils::list_named_projects_in_home(&home_dir) {
+    for name in crate::path_utils::list_named_projects_for_background_in_home(&home_dir) {
         if name.eq_ignore_ascii_case("wiki") {
             continue; // wiki has its own curation path
         }

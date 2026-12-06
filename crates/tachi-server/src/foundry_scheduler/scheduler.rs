@@ -159,6 +159,14 @@ fn manifest_worker_targets(
     let mut by_path: BTreeMap<PathBuf, (String, Route)> = BTreeMap::new();
     for entry in &manifest.dbs {
         let path = PathBuf::from(&entry.path);
+        if let Some(reason) = crate::manifest::manifest_background_skip_reason(&path) {
+            tracing::debug!(
+                path = %entry.path,
+                reason,
+                "foundry scheduler skipped manifest DB"
+            );
+            continue;
+        }
         // Only schedule against actual SQLite files. Manifest may carry
         // stale paths; skip silently rather than spawning doomed workers.
         match crate::path_utils::manifest_db_leaf_exists(entry) {

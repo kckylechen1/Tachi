@@ -61,26 +61,31 @@ pub(crate) fn load_manifest_targets(
     manifest_path: &std::path::Path,
 ) -> Result<Vec<ManifestDbTarget>, String> {
     let manifest = crate::manifest::Manifest::load_or_empty(manifest_path);
-    let mut targets = manifest
-        .dbs
-        .into_iter()
-        .map(|entry| {
-            crate::path_utils::manifest_db_leaf_exists(&entry)?;
-            let path = PathBuf::from(&entry.path);
-            let name = manifest_db_name(&entry, &path);
-            let label = manifest_db_label(&entry, &path);
-            Ok(ManifestDbTarget {
-                name,
-                label,
-                path,
-                role: format!("{:?}", entry.role).to_ascii_lowercase(),
-                owner: entry.owner,
-                schema_kind: entry.schema_kind,
-                allow_write: entry.allow_write,
-                last_classification: entry.last_classification,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let mut targets = Vec::new();
+    for entry in manifest.dbs {
+        let path = PathBuf::from(&entry.path);
+        if let Some(reason) = crate::manifest::manifest_background_skip_reason(&path) {
+            tracing::debug!(
+                path = %entry.path,
+                reason,
+                "daily pipeline skipped manifest DB"
+            );
+            continue;
+        }
+        crate::path_utils::manifest_db_leaf_exists(&entry)?;
+        let name = manifest_db_name(&entry, &path);
+        let label = manifest_db_label(&entry, &path);
+        targets.push(ManifestDbTarget {
+            name,
+            label,
+            path,
+            role: format!("{:?}", entry.role).to_ascii_lowercase(),
+            owner: entry.owner,
+            schema_kind: entry.schema_kind,
+            allow_write: entry.allow_write,
+            last_classification: entry.last_classification,
+        });
+    }
 
     if targets.is_empty() {
         targets.push(ManifestDbTarget {

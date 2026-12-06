@@ -107,6 +107,10 @@ pub fn should_skip_path(p: &Path) -> Option<&'static str> {
     {
         return Some("temporary tachi workspace");
     }
+    // Poke smoke runs create isolated sandbox DBs under ~/.tachi/runs/poke_*/sandbox/.
+    if path_lower.contains("/.tachi/runs/poke_") && path_lower.contains("/sandbox/") {
+        return Some("poke sandbox path");
+    }
     // generic *.test.db / *.fixture.db
     if file_name.ends_with(".test.db") {
         return Some("*.test.db");
@@ -119,6 +123,75 @@ pub fn should_skip_path(p: &Path) -> Option<&'static str> {
         && (path_str.contains("vitejs") || path_str.contains("zread"))
     {
         return Some("vite zread feature-daemon-global.db fixture");
+    }
+    None
+}
+
+/// Lexical check for macOS TCC-protected directories that a launchd background
+/// daemon must never stat or open unsolicited (`~/Desktop`, `~/Documents`,
+/// `~/Downloads`, `/Volumes`). Runs purely on path components with zero I/O.
+pub(crate) fn is_macos_protected_background_path_for_home(
+    p: &Path,
+    user_home: Option<&Path>,
+) -> bool {
+    let norm = |path: &Path| -> Vec<String> {
+        path.to_string_lossy()
+            .replace('\\', "/")
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(|part| part.to_ascii_lowercase())
+            .collect()
+    };
+
+    let parts = norm(p);
+    if matches!(parts.first().map(String::as_str), Some("volumes"))
+        || (matches!(parts.first().map(String::as_str), Some("private"))
+            && matches!(parts.get(1).map(String::as_str), Some("volumes")))
+    {
+        return true;
+    }
+
+    if let Some(home) = user_home {
+        let home_parts = norm(home);
+        if !home_parts.is_empty()
+            && parts.len() > home_parts.len()
+            && parts[..home_parts.len()] == home_parts[..]
+        {
+            if matches!(
+                parts[home_parts.len()].as_str(),
+                "desktop" | "documents" | "downloads"
+            ) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Runtime wrapper for [`is_macos_protected_background_path_for_home`].
+/// Active only on macOS where launchd background touches of TCC folders can
+/// prompt or fail with `EPERM`.
+pub fn is_macos_protected_background_path(p: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        is_macos_protected_background_path_for_home(p, dirs::home_dir().as_deref())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = p;
+        false
+    }
+}
+
+/// Single lexical gate shared by daemon background loops before touching any
+/// manifest-listed or Plan-C-linked DB path on disk.
+pub fn manifest_background_skip_reason(p: &Path) -> Option<&'static str> {
+    if let Some(reason) = should_skip_path(p) {
+        return Some(reason);
+    }
+    if is_macos_protected_background_path(p) {
+        return Some("macOS protected background path");
     }
     None
 }

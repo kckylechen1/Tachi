@@ -53,8 +53,7 @@ pub(super) async fn serve_http_daemon(
     // routable scopes (own global/project + named projects), counts
     // orphans for unroutable manifest entries (dark DBs).
     let manifest_path = app_home.join("manifest.json");
-    let manifest_background =
-        daemon_uses_manifest_background(&app_home, &global_db_path, project_db_path.as_deref());
+    let manifest_background = daemon_uses_manifest_background(&app_home, &global_db_path);
     let scheduler = if manifest_background {
         crate::foundry_scheduler::FoundryScheduler::start(
             manifest_path.clone(),
@@ -687,16 +686,11 @@ async fn require_loopback_host(
     next.run(request).await
 }
 
-pub(super) fn daemon_uses_manifest_background(
-    app_home: &Path,
-    global_db_path: &Path,
-    project_db_path: Option<&Path>,
-) -> bool {
-    project_db_path.is_some()
-        && paths_match(
-            global_db_path,
-            &app_home.join("global").join(memcore::MEMORY_DB_FILENAME),
-        )
+pub(super) fn daemon_uses_manifest_background(app_home: &Path, global_db_path: &Path) -> bool {
+    paths_match(
+        global_db_path,
+        &app_home.join("global").join(memcore::MEMORY_DB_FILENAME),
+    )
 }
 
 /// Shared `/health` JSON for the streamable-HTTP daemon (#732).
@@ -1580,31 +1574,17 @@ mod tests {
             .join("agents")
             .join("main")
             .join(memcore::MEMORY_DB_FILENAME);
+        let custom_global = tmp.path().join("custom").join(memcore::MEMORY_DB_FILENAME);
         std::fs::create_dir_all(default_global.parent().unwrap()).expect("default parent");
         std::fs::create_dir_all(agent_global.parent().unwrap()).expect("agent parent");
+        std::fs::create_dir_all(custom_global.parent().unwrap()).expect("custom parent");
         std::fs::write(&default_global, b"").expect("default db");
         std::fs::write(&agent_global, b"").expect("agent db");
+        std::fs::write(&custom_global, b"").expect("custom db");
 
-        let project_db = app_home
-            .join("projects")
-            .join("repo")
-            .join(memcore::MEMORY_DB_FILENAME);
-
-        assert!(daemon_uses_manifest_background(
-            &app_home,
-            &default_global,
-            Some(&project_db)
-        ));
-        assert!(!daemon_uses_manifest_background(
-            &app_home,
-            &default_global,
-            None
-        ));
-        assert!(!daemon_uses_manifest_background(
-            &app_home,
-            &agent_global,
-            Some(&project_db)
-        ));
+        assert!(daemon_uses_manifest_background(&app_home, &default_global));
+        assert!(!daemon_uses_manifest_background(&app_home, &agent_global));
+        assert!(!daemon_uses_manifest_background(&app_home, &custom_global));
     }
 
     // ---- #936 fail-loud serve contract ---------------------------------

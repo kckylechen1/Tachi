@@ -115,6 +115,18 @@ pub(crate) fn list_named_projects() -> Vec<String> {
 }
 
 pub(crate) fn list_named_projects_in_home(tachi_home: &Path) -> Vec<String> {
+    list_named_projects_filtered(tachi_home, false)
+}
+
+/// Same as [`list_named_projects_in_home`], but checks Plan-C symlink targets
+/// lexically against [`crate::manifest::manifest_background_skip_reason`]
+/// before calling `exists()`, so background daemon maintenance never stats
+/// macOS TCC-protected directories or temporary fixtures.
+pub(crate) fn list_named_projects_for_background_in_home(tachi_home: &Path) -> Vec<String> {
+    list_named_projects_filtered(tachi_home, true)
+}
+
+fn list_named_projects_filtered(tachi_home: &Path, background_safe: bool) -> Vec<String> {
     let projects_dir = tachi_home.join("projects");
     let Ok(entries) = std::fs::read_dir(&projects_dir) else {
         return Vec::new();
@@ -132,7 +144,33 @@ pub(crate) fn list_named_projects_in_home(tachi_home: &Path) -> Vec<String> {
             memcore::LEGACY_MEMORY_DB_FILENAME,
         ]
         .iter()
-        .any(|name| entry.path().join(name).exists());
+        .any(|name| {
+            let candidate = entry.path().join(name);
+            if background_safe {
+                let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+                    return false;
+                };
+                if meta.file_type().is_symlink() {
+                    let Ok(raw_target) = std::fs::read_link(&candidate) else {
+                        return false;
+                    };
+                    let target = if raw_target.is_absolute() {
+                        raw_target
+                    } else {
+                        candidate
+                            .parent()
+                            .map(|parent| parent.join(&raw_target))
+                            .unwrap_or(raw_target)
+                    };
+                    if crate::manifest::manifest_background_skip_reason(&target).is_some() {
+                        return false;
+                    }
+                } else if crate::manifest::manifest_background_skip_reason(&candidate).is_some() {
+                    return false;
+                }
+            }
+            candidate.exists()
+        });
         if has_db {
             if let Some(name) = entry.file_name().to_str() {
                 names.push(name.to_string());

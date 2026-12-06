@@ -89,6 +89,16 @@ fn collect_sweep_paths_inner(
                 if !entry.allow_write || entry.schema_kind != "tachi" {
                     continue;
                 }
+                let entry_path = PathBuf::from(&entry.path);
+                if let Some(reason) = crate::manifest::manifest_background_skip_reason(&entry_path)
+                {
+                    tracing::debug!(
+                        path = %entry.path,
+                        reason,
+                        "vector sweep skipped manifest DB"
+                    );
+                    continue;
+                }
                 match crate::path_utils::manifest_db_leaf_exists(&entry) {
                     Ok(true) => {}
                     Ok(false) => continue,
@@ -101,7 +111,7 @@ fn collect_sweep_paths_inner(
                         continue;
                     }
                 }
-                push(PathBuf::from(entry.path));
+                push(entry_path);
             }
         }
     }
@@ -971,6 +981,77 @@ mod tests {
                 .expect("read B state")
                 .is_none(),
             "hot-switched project B must not receive A's sweep state"
+        );
+    }
+
+    #[test]
+    fn collect_sweep_paths_skips_poke_sandbox_and_protected_manifest_entries() {
+        let tmp = crate::test_support::non_skipped_fixture_tempdir("sweep-skip-");
+        let manifest_path = tmp.path().join("manifest.json");
+        let global_db = tmp.path().join("global").join("tachi-memory.db");
+        let live_db = tmp
+            .path()
+            .join("repo-live")
+            .join(".tachi")
+            .join("tachi-memory.db");
+        let poke_db = tmp
+            .path()
+            .join(".tachi")
+            .join("runs")
+            .join("poke_abcd1234")
+            .join("sandbox")
+            .join(".tachi")
+            .join("tachi-memory.db");
+        std::fs::create_dir_all(global_db.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(live_db.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(poke_db.parent().unwrap()).unwrap();
+        std::fs::write(&global_db, b"").unwrap();
+        std::fs::write(&live_db, b"").unwrap();
+        std::fs::write(&poke_db, b"").unwrap();
+
+        let mk_entry = |path: &Path, scope: &str| crate::manifest::DbEntry {
+            path: path.to_string_lossy().into_owned(),
+            role: crate::manifest::DbRole::Project,
+            owner: "test".into(),
+            schema_kind: "tachi".into(),
+            vec_enabled: true,
+            allow_write: true,
+            last_doctor_at: "2026-01-01T00:00:00Z".into(),
+            last_classification: "ok".into(),
+            scope_hint: scope.into(),
+            notes: String::new(),
+            aliases: Vec::new(),
+        };
+
+        let mut manifest = crate::manifest::Manifest::empty();
+        manifest.dbs.push(mk_entry(&live_db, "project:live"));
+        manifest.dbs.push(mk_entry(&poke_db, "project:poke"));
+        #[cfg(target_os = "macos")]
+        if let Some(home) = dirs::home_dir() {
+            let desktop_db = home
+                .join("Desktop")
+                .join("tcc-never-stat")
+                .join(".tachi")
+                .join("tachi-memory.db");
+            manifest.dbs.push(mk_entry(&desktop_db, "project:desktop"));
+        }
+        manifest.save(&manifest_path).unwrap();
+
+        let paths = collect_sweep_paths_inner(&manifest_path, &global_db, None, true);
+        assert!(
+            paths.iter().any(|p| paths_match(p, &live_db)),
+            "live repo DB must be included in manifest sweep targets: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| paths_match(p, &poke_db)),
+            "poke sandbox DB must be skipped from manifest sweep targets: {paths:?}"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.to_string_lossy().contains("tcc-never-stat")),
+            "macOS Desktop manifest entry must be skipped lexically: {paths:?}"
         );
     }
 }

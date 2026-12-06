@@ -70,7 +70,7 @@ pub(crate) use home::{
     tachi_home, OperatorConfigHome, OperatorConfigSource, TachiHomeResolution, TachiHomeSource,
 };
 pub(crate) use named::{
-    list_named_projects, list_named_projects_in_home, named_project_for_db_path,
+    list_named_projects, list_named_projects_for_background_in_home, named_project_for_db_path,
     named_project_for_db_path_in_home, named_project_from_path_in_home,
 };
 #[cfg(test)]

@@ -89,9 +89,14 @@ impl StoredVectorSweepState {
                     .map_err(|e| format!("invalid vector sweep schedule: {e}"))?;
                 Some(memcore::time_compat::rfc3339_compat(next))
             }
-            None if update.preserve_schedule => {
-                previous.and_then(|state| state.next_run_after.clone())
-            }
+            None if update.preserve_schedule => previous
+                .and_then(|state| state.next_run_after.as_deref())
+                .filter(|next| {
+                    next.parse::<jiff::Timestamp>()
+                        .map(|ts| ts > now)
+                        .unwrap_or(false)
+                })
+                .map(str::to_string),
             None => None,
         };
         let preserve_outcome = update.preserve_outcome && previous.is_some();
@@ -890,6 +895,56 @@ mod tests {
         assert!(
             state.current_backfill_needed,
             "status read model must reflect current threshold, not stale last attempt"
+        );
+    }
+
+    #[test]
+    fn preserve_schedule_clears_expired_next_run_after_and_keeps_future_schedule() {
+        let now: jiff::Timestamp = "2026-12-06T12:00:00Z".parse().unwrap();
+        let past_prev = super::StoredVectorSweepState {
+            enabled: true,
+            disabled_reason: None,
+            skip_recall_cache: true,
+            last_run_at: "2026-07-28T00:00:00Z".to_string(),
+            embedded_count: 0,
+            failed_count: 0,
+            last_error: None,
+            last_provider_error: None,
+            next_run_after: Some("2026-07-28T00:30:00Z".to_string()),
+            interval_secs: Some(1800),
+            updated_at: "2026-07-28T00:00:00Z".to_string(),
+        };
+        let update = super::VectorSweepStateUpdate {
+            enabled: true,
+            disabled_reason: None,
+            skip_recall_cache: true,
+            embedded_count: 10,
+            failed_count: 0,
+            last_error: None,
+            last_provider_error: None,
+            interval_secs: None,
+            preserve_schedule: true,
+            preserve_outcome: false,
+        };
+
+        let cleared =
+            super::StoredVectorSweepState::from_update(update.clone(), Some(&past_prev), now)
+                .expect("from_update with expired next_run_after");
+        assert_eq!(
+            cleared.next_run_after, None,
+            "expired next_run_after must be cleared when a manual backfill runs without a schedule interval"
+        );
+
+        let future_prev = super::StoredVectorSweepState {
+            next_run_after: Some("2026-12-06T12:30:00Z".to_string()),
+            ..cleared
+        };
+        let preserved = super::StoredVectorSweepState::from_update(update, Some(&future_prev), now)
+            .expect("from_update with future next_run_after");
+        assert_eq!(
+            preserved.next_run_after.as_deref(),
+            Some("2026-12-06T12:30:00Z"),
+            "future daemon schedule must still be preserved when manual backfill runs"
         );
     }
 }

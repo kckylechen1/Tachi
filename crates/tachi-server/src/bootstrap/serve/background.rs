@@ -206,7 +206,9 @@ fn run_wal_checkpoint(ckpt_server: &MemoryServer, maintain_named_projects: bool)
         });
     }
     if maintain_named_projects {
-        for name in crate::path_utils::list_named_projects_in_home(&ckpt_server.tachi_home_dir()) {
+        for name in crate::path_utils::list_named_projects_for_background_in_home(
+            &ckpt_server.tachi_home_dir(),
+        ) {
             if let Err(e) = ckpt_server.with_named_project_store(&name, |store| {
                 store
                     .checkpoint_wal_truncate_if_idle()
@@ -241,6 +243,7 @@ pub(super) fn spawn_background_gc(
     gc_enabled: bool,
     gc_initial_delay_secs: u64,
     gc_interval_secs: u64,
+    maintain_named_projects: bool,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     if !gc_enabled {
@@ -265,7 +268,7 @@ pub(super) fn spawn_background_gc(
                 _ = interval.tick() => {
                     let gc_server = gc_server.clone();
                     if let Err(error) = tokio::task::spawn_blocking(move || {
-                        run_background_gc(&gc_server);
+                        run_background_gc(&gc_server, maintain_named_projects);
                     }).await {
                         eprintln!("[gc] maintenance task failed: {error}");
                     }
@@ -275,7 +278,46 @@ pub(super) fn spawn_background_gc(
     })
 }
 
-fn run_background_gc(gc_server: &MemoryServer) {
+fn gc_project_store(store: &mut MemoryStore, label: &str) -> Result<serde_json::Value, String> {
+    let mut gc = store
+        .gc_tables(&memcore::GcConfig::default())
+        .map_err(|e| format!("{e}"))?;
+    let kanban_deleted = gc_expired_kanban_cards(store, DEFAULT_KANBAN_GC_MAX_AGE_DAYS)?;
+    let foundry_deleted = memcore::gc_foundry_jobs(store.connection(), 30).unwrap_or(0);
+    let admissions_deleted = memcore::gc_identity_admissions(
+        store.connection(),
+        store.store_profile(),
+        jiff::Timestamp::now(),
+        30,
+    )
+    .unwrap_or(0);
+    if let Some(object) = gc.as_object_mut() {
+        object.insert("kanban_cards_pruned".into(), json!(kanban_deleted));
+        object.insert("foundry_jobs_pruned".into(), json!(foundry_deleted));
+        object.insert(
+            "identity_admissions_pruned".into(),
+            json!(admissions_deleted),
+        );
+    }
+    let stale_days: u32 = std::env::var("MEMORY_GC_STALE_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(90);
+    match store.archive_stale_memories(stale_days) {
+        Ok(archived) => {
+            if archived > 0 {
+                eprintln!("[gc] Archived {} stale memories ({label})", archived);
+            }
+            if let Some(object) = gc.as_object_mut() {
+                object.insert("memories_archived".into(), json!(archived));
+            }
+        }
+        Err(e) => eprintln!("[gc] archive_stale_memories error ({label}): {}", e),
+    }
+    Ok(gc)
+}
+
+fn run_background_gc(gc_server: &MemoryServer, maintain_named_projects: bool) {
     eprintln!("[gc] Running scheduled garbage collection...");
     match gc_server.with_global_store(|store: &mut MemoryStore| {
         let mut gc = store
@@ -336,47 +378,39 @@ fn run_background_gc(gc_server: &MemoryServer) {
         Ok(_) => {}
         Err(e) => eprintln!("[gc] Staff worktree release error: {e}"),
     }
+    let bound_project_canon = gc_server
+        .project_db_path_buf()
+        .and_then(|path| std::fs::canonicalize(path).ok());
     if gc_server.has_project_db() {
-        match gc_server.with_project_store(|store: &mut MemoryStore| {
-            let mut gc = store
-                .gc_tables(&memcore::GcConfig::default())
-                .map_err(|e| format!("{e}"))?;
-            let kanban_deleted = gc_expired_kanban_cards(store, DEFAULT_KANBAN_GC_MAX_AGE_DAYS)?;
-            let foundry_deleted = memcore::gc_foundry_jobs(store.connection(), 30).unwrap_or(0);
-            let admissions_deleted = memcore::gc_identity_admissions(
-                store.connection(),
-                store.store_profile(),
-                jiff::Timestamp::now(),
-                30,
-            )
-            .unwrap_or(0);
-            if let Some(object) = gc.as_object_mut() {
-                object.insert("kanban_cards_pruned".into(), json!(kanban_deleted));
-                object.insert("foundry_jobs_pruned".into(), json!(foundry_deleted));
-                object.insert(
-                    "identity_admissions_pruned".into(),
-                    json!(admissions_deleted),
-                );
-            }
-            let stale_days: u32 = std::env::var("MEMORY_GC_STALE_DAYS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(90);
-            match store.archive_stale_memories(stale_days) {
-                Ok(archived) => {
-                    if archived > 0 {
-                        eprintln!("[gc] Archived {} stale memories (project)", archived);
-                    }
-                    if let Some(object) = gc.as_object_mut() {
-                        object.insert("memories_archived".into(), json!(archived));
-                    }
-                }
-                Err(e) => eprintln!("[gc] archive_stale_memories error: {}", e),
-            }
-            Ok(gc)
-        }) {
+        match gc_server
+            .with_project_store(|store: &mut MemoryStore| gc_project_store(store, "project"))
+        {
             Ok(result) => eprintln!("[gc] Project DB: {}", result),
             Err(e) => eprintln!("[gc] Project DB error: {}", e),
+        }
+    }
+    if maintain_named_projects {
+        let tachi_home = gc_server.tachi_home_dir();
+        for name in crate::path_utils::list_named_projects_for_background_in_home(&tachi_home) {
+            if let Some(bound_canon) = bound_project_canon.as_ref() {
+                if let Ok(Some(alias_path)) =
+                    crate::path_utils::plan_c_existing_named_alias_db_in_home(&tachi_home, &name)
+                {
+                    if std::fs::canonicalize(alias_path)
+                        .map(|canon| &canon == bound_canon)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                }
+            }
+            let label = format!("named-project '{name}'");
+            match gc_server.with_named_project_store(&name, |store: &mut MemoryStore| {
+                gc_project_store(store, &label)
+            }) {
+                Ok(result) => eprintln!("[gc] Named project '{name}': {}", result),
+                Err(e) => eprintln!("[gc] Named project '{name}' error: {}", e),
+            }
         }
     }
 }
@@ -961,7 +995,7 @@ mod tests {
     async fn background_gc_exits_on_shutdown_cancel_during_initial_delay() {
         let (_tmp, server) = make_server();
         let shutdown = CancellationToken::new();
-        let handle = spawn_background_gc(&server, true, 3600, 3600, shutdown.clone());
+        let handle = spawn_background_gc(&server, true, 3600, 3600, false, shutdown.clone());
         shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
@@ -993,7 +1027,7 @@ mod tests {
             progressed
         });
         let shutdown = CancellationToken::new();
-        let gc = spawn_background_gc(&server, true, 0, 3600, shutdown.clone());
+        let gc = spawn_background_gc(&server, true, 0, 3600, false, shutdown.clone());
         tokio::time::sleep(Duration::from_millis(20)).await;
         let _ = polled_tx.send(());
         shutdown.cancel();
@@ -1009,11 +1043,103 @@ mod tests {
     async fn background_gc_returns_noop_handle_when_disabled() {
         let (_tmp, server) = make_server();
         let shutdown = CancellationToken::new();
-        let handle = spawn_background_gc(&server, false, 0, 1, shutdown);
+        let handle = spawn_background_gc(&server, false, 0, 1, false, shutdown);
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .expect("disabled gc handle should complete immediately")
             .expect("task panicked");
+    }
+
+    #[test]
+    fn background_gc_prunes_named_project_foundry_jobs_only_when_enabled() {
+        let tmp = crate::test_support::non_skipped_fixture_tempdir("bg-gc-named-");
+        let home = tmp.path().join(".tachi");
+        let global_db = home.join("global").join(memcore::MEMORY_DB_FILENAME);
+        let named_dir = home.join("projects").join("sigil-copy");
+        std::fs::create_dir_all(global_db.parent().unwrap()).expect("global parent");
+        std::fs::create_dir_all(&named_dir).expect("named dir");
+        let named_db = named_dir.join(memcore::MEMORY_DB_FILENAME);
+
+        let named_store =
+            MemoryStore::open(named_db.to_str().unwrap()).expect("open named project store");
+        named_store
+            .connection()
+            .execute(
+                "INSERT INTO foundry_jobs \
+                 (id, kind, lane, status, memory_ids, metadata, created_at, updated_at) \
+                 VALUES ('old-done', 'thesis_compaction', 'default', 'completed', '[]', '{}', \
+                         '2025-01-01T00:00:00Z', '2025-01-01T00:01:00Z')",
+                [],
+            )
+            .expect("seed old terminal foundry job");
+        drop(named_store);
+
+        let server = MemoryServer::new_with_home_for_test(global_db, None, home.clone())
+            .expect("daemon server without project db");
+
+        let count_jobs = || -> i64 {
+            let store = MemoryStore::open(named_db.to_str().unwrap()).expect("reopen named store");
+            store
+                .connection()
+                .query_row("SELECT COUNT(*) FROM foundry_jobs", [], |r| r.get(0))
+                .expect("count foundry_jobs")
+        };
+
+        run_background_gc(&server, false);
+        assert_eq!(
+            count_jobs(),
+            1,
+            "named-project GC must not run when maintain_named_projects=false"
+        );
+
+        run_background_gc(&server, true);
+        assert_eq!(
+            count_jobs(),
+            0,
+            "named-project GC must prune expired foundry_jobs when maintain_named_projects=true"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_named_project_listing_skips_symlinks_to_skipped_targets() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = crate::test_support::non_skipped_fixture_tempdir("bg-named-skip-");
+        let home = tmp.path().join(".tachi");
+        let live_repo_db = tmp
+            .path()
+            .join("repo-live")
+            .join(".tachi")
+            .join(memcore::MEMORY_DB_FILENAME);
+        let poke_sandbox_db = tmp
+            .path()
+            .join(".tachi")
+            .join("runs")
+            .join("poke_deadbeef")
+            .join("sandbox")
+            .join(".tachi")
+            .join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(live_repo_db.parent().unwrap()).expect("live parent");
+        std::fs::create_dir_all(poke_sandbox_db.parent().unwrap()).expect("poke parent");
+        std::fs::write(&live_repo_db, b"").expect("live db");
+        std::fs::write(&poke_sandbox_db, b"").expect("poke db");
+
+        let live_alias = home
+            .join("projects")
+            .join("live-proj")
+            .join(memcore::MEMORY_DB_FILENAME);
+        let poke_alias = home
+            .join("projects")
+            .join("poke-proj")
+            .join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(live_alias.parent().unwrap()).expect("live alias dir");
+        std::fs::create_dir_all(poke_alias.parent().unwrap()).expect("poke alias dir");
+        symlink(&live_repo_db, &live_alias).expect("symlink live");
+        symlink(&poke_sandbox_db, &poke_alias).expect("symlink poke");
+
+        let listed = crate::path_utils::list_named_projects_for_background_in_home(&home);
+        assert_eq!(listed, vec!["live-proj".to_string()]);
     }
 
     /// Hermetic server whose Tachi home is `home`, so the #1605 distill gate's

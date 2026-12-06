@@ -163,8 +163,30 @@ fn projection_targets(
     if include_manifest {
         if let Ok(manifest) = Manifest::load(manifest_path) {
             for entry in manifest.dbs {
-                if entry.allow_write && entry.schema_kind == "tachi" {
-                    push_path(PathBuf::from(entry.path));
+                if !entry.allow_write || entry.schema_kind != "tachi" {
+                    continue;
+                }
+                let path = PathBuf::from(&entry.path);
+                if let Some(reason) = crate::manifest::manifest_background_skip_reason(&path) {
+                    tracing::debug!(
+                        target: "tachi::continuity_projector",
+                        path = %entry.path,
+                        reason,
+                        "continuity projection skipped manifest DB"
+                    );
+                    continue;
+                }
+                match crate::path_utils::manifest_db_leaf_exists(&entry) {
+                    Ok(true) => push_path(path),
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "tachi::continuity_projector",
+                            path = %entry.path,
+                            error = %error,
+                            "continuity projection refused manifest DB"
+                        );
+                    }
                 }
             }
         }

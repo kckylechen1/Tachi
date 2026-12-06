@@ -94,6 +94,10 @@ fn should_skip_path_matches_fixture_patterns() {
         "/private/tmp/tachi-recall-smoke.abc123/project/memory.db"
     ))
     .is_some());
+    assert!(should_skip_path(Path::new(
+        "/Users/me/.tachi/runs/poke_12345678/sandbox/.tachi/tachi-memory.db"
+    ))
+    .is_some());
     // Real-looking Tachi DB must NOT be skipped.
     assert!(should_skip_path(Path::new("/Users/me/.tachi/global/memory.db")).is_none());
     assert!(should_skip_path(Path::new("/repo/.tachi/memory.db")).is_none());
@@ -102,6 +106,51 @@ fn should_skip_path_matches_fixture_patterns() {
         "/Users/me/.openclaw/extensions/tachi/data/agents/weixin-backup/memory.db"
     ))
     .is_none());
+}
+
+#[test]
+fn macos_protected_background_paths_match_only_tcc_and_volumes_roots() {
+    let home = Path::new("/Users/alice");
+
+    // TCC-protected user folders and mounted volumes match lexically (case-insensitive).
+    assert!(is_macos_protected_background_path_for_home(
+        Path::new("/Users/alice/Desktop/repo/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
+    assert!(is_macos_protected_background_path_for_home(
+        Path::new("/users/alice/documents/notes/.tachi/memory.db"),
+        Some(home)
+    ));
+    assert!(is_macos_protected_background_path_for_home(
+        Path::new("/Users/alice/Downloads/archive/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
+    assert!(is_macos_protected_background_path_for_home(
+        Path::new("/Volumes/External/repo/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
+    assert!(is_macos_protected_background_path_for_home(
+        Path::new("/private/Volumes/External/repo/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
+
+    // Ordinary workspace roots and sibling names must NOT be matched.
+    assert!(!is_macos_protected_background_path_for_home(
+        Path::new("/Users/alice/Projects/Sigil/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
+    assert!(!is_macos_protected_background_path_for_home(
+        Path::new("/Users/alice/DesktopBackup/repo/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
+    assert!(!is_macos_protected_background_path_for_home(
+        Path::new("/Users/alice/.tachi/global/tachi-memory.db"),
+        Some(home)
+    ));
+    assert!(!is_macos_protected_background_path_for_home(
+        Path::new("/Users/alice/Projects/my-volumes/repo/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
 }
 
 #[test]

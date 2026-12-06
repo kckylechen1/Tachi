@@ -1334,12 +1334,8 @@ fn build_server_state(
     if embedded_mcp_facade() {
         eprintln!("[embedded-mcp] owner background tasks disabled; forwarding to scoped daemon");
     } else {
-        let maintain_named_projects = !cli.daemon
-            || daemon::daemon_uses_manifest_background(
-                &ctx.app_home,
-                global_db_path,
-                hygiene.project_db_path.as_deref(),
-            );
+        let maintain_named_projects =
+            !cli.daemon || daemon::daemon_uses_manifest_background(&ctx.app_home, global_db_path);
         bg_handles.push(spawn_wal_checkpoint(
             &server,
             maintain_named_projects,
@@ -1350,6 +1346,7 @@ fn build_server_state(
             hygiene.gc_enabled,
             hygiene.gc_initial_delay_secs,
             hygiene.gc_interval_secs,
+            maintain_named_projects,
             background_shutdown.clone(),
         ));
         run_startup_integrity_checks(&server, hygiene.project_db_path.is_some())?;
