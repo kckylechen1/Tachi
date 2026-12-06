@@ -183,12 +183,19 @@ impl super::super::LlmClient {
     }
 
     async fn call_claude_cli(system: &str, user: &str) -> Result<String, String> {
-        Self::call_claude_cli_within(system, user, CLAUDE_CLI_TIMEOUT).await
+        Self::call_claude_cli_within(
+            std::ffi::OsStr::new("claude"),
+            system,
+            user,
+            CLAUDE_CLI_TIMEOUT,
+        )
+        .await
     }
 
     /// `limit` bounds the whole call. A CLI that stops reading its stdin
     /// must not hold the reasoning lane.
     pub(in crate::llm) async fn call_claude_cli_within(
+        executable: &std::ffi::OsStr,
         system: &str,
         user: &str,
         limit: Duration,
@@ -198,7 +205,7 @@ impl super::super::LlmClient {
         use tokio::process::Command;
 
         let prompt = format!("<system>\n{system}\n</system>\n\n{user}");
-        let mut command = Command::new("claude");
+        let mut command = Command::new(executable);
         command
             .arg("-p")
             .arg("--output-format")
