@@ -20,8 +20,8 @@ pub use text::{
     symbolic_score, symbolic_score_entry, tokenize, PrecisionMatcher,
 };
 pub(crate) use text::{
-    generic_precision_multiplier_impl_with_config, symbolic_score_stored_entry, CjkLexicalEvidence,
-    IdentifierEvidence, SymbolicQuery,
+    for_each_token, generic_precision_multiplier_impl_with_config, symbolic_score_stored_entry,
+    CjkLexicalEvidence, IdentifierEvidence, SymbolicQuery,
 };
 
 fn tier_half_life_with_config(tier: &str, recall_config: &RecallConfig) -> f64 {
