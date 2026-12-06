@@ -1,6 +1,4 @@
 {
-  "version": 1,
-  "description": "Pinned crate-level clippy allow lists. Adding a lint requires an intentional baseline update plus a reason in the PR.",
   "crates": {
     "crates/tachi-server/src/lib.rs": [
       "clippy::cloned_ref_to_slice_refs",
@@ -27,5 +25,6 @@
     "crates/tachi-vault-tests/tests/vault_tests/env_injection/lane_config_overlay.rs": [
       "clippy::await_holding_lock"
     ]
-  }
+  },
+  "version": 1
 }

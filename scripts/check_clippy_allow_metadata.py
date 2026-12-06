@@ -1,22 +1,10 @@
 #!/usr/bin/env python3
-"""Ratchet: new clippy allows need reason/expiry/owner; crate-level list cannot grow quietly.
+"""Reject untracked Clippy mutes without metadata.
 
-Why
----
-The workspace has ~500 `#[allow(clippy::…)]` sites and only ~23 carry a trailing
-reason. `tachi-server` also muted ~25 lints at crate level, which hid real
-debt (including `too_many_arguments`). This script:
-
-1. Inventories every item-level `#[allow(clippy::…)]`.
-2. Rejects *new* sites that lack
-   `// reason=...; expires=YYYY-MM-DD; owner=<login>`.
-3. Pins the `tachi-server` crate-level allow list so new crate-wide mutes
-   cannot land without updating the baseline deliberately.
-
-Usage
------
-  python3 scripts/check_clippy_allow_metadata.py
-  python3 scripts/check_clippy_allow_metadata.py --write-baseline
+Direct item-level allows require a trailing
+`// reason=...; expires=YYYY-MM-DD; owner=<login>` unless grandfathered.
+Crate-level allows can shrink; adding one requires an explicit baseline update.
+Use --write-baseline only for an intentional debt-baseline change.
 """
 
 from __future__ import annotations
@@ -25,105 +13,69 @@ import argparse
 import json
 import re
 import sys
+from collections import Counter, defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ITEM_BASELINE = ROOT / "scripts" / "clippy_allow_item_baseline.json"
 CRATE_BASELINE = ROOT / "scripts" / "clippy_allow_crate_baseline.json"
 
-ITEM_ALLOW_RE = re.compile(
-    r"#\[allow\((?P<body>[^\]]*)\)\](?P<comment>[^\n]*)",
+ALLOW_RE = re.compile(
+    r"^[ \t]*#(?P<inner>!)?\[\s*allow\s*\((?P<body>[^\]]*)\)\s*\]",
     re.MULTILINE,
 )
-CRATE_ALLOW_RE = re.compile(r"#!\[allow\((?P<body>.*?)\)\]", re.DOTALL)
-CLIPPY_LINT_RE = re.compile(r"clippy::[a-z0-9_]+")
+CLIPPY_LINT_RE = re.compile(r"\bclippy::[a-z0-9_]+\b")
 META_RE = re.compile(
-    r"reason=(?P<reason>[^;]+);\s*expires=(?P<expires>\d{4}-\d{2}-\d{2});\s*owner=(?P<owner>[\w-]+)"
+    r"reason=[^;]+;\s*expires=\d{4}-\d{2}-\d{2};\s*owner=[\w-]+"
 )
-FN_AFTER_RE = re.compile(
-    r"\n(?:[ \t]*#\[[^\]]+\]\n)*[ \t]*(?:async\s+)?fn\s+(?P<fn>\w+)",
-)
-SKIP_DIRS = {".git", "target", "node_modules", "dist", "build", "out", "coverage"}
-SERVER_LIB = Path("crates/tachi-server/src/lib.rs")
+# Ignore trivia adjacent to the allow; line numbers are for diagnostics only.
+ITEM_PREFIX_RE = re.compile(r"(?:\s+|//[^\n]*|#\[[^\]]*\])*")
+FN_RE = re.compile(r"\bfn\s+(?:r#)?[A-Za-z_]\w*")
+SKIP_DIRS = {".git", ".worktrees", "target", "node_modules", "dist", "build", "out", "coverage"}
 
 
-def iter_rust_files(root: Path):
+def scan(root: Path) -> tuple[dict[str, list[int]], dict[str, set[str]]]:
+    unannotated: dict[str, list[int]] = defaultdict(list)
+    crates: dict[str, set[str]] = defaultdict(set)
     for path in root.rglob("*.rs"):
-        if any(part in SKIP_DIRS for part in path.parts):
+        relative = path.relative_to(root)
+        if any(part in SKIP_DIRS for part in relative.parts):
             continue
-        yield path
-
-
-def clippy_lints(body: str) -> list[str]:
-    return CLIPPY_LINT_RE.findall(body)
-
-
-def scan_item_allows(root: Path) -> dict[str, dict]:
-    sites: dict[str, dict] = {}
-    for path in iter_rust_files(root):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        rel = path.relative_to(root).as_posix()
-        for match in ITEM_ALLOW_RE.finditer(text):
-            lints = clippy_lints(match.group("body"))
+        text = path.read_text(encoding="utf-8")
+        rel = relative.as_posix()
+        for match in ALLOW_RE.finditer(text):
+            # The lint list precedes Rust's optional reason = "...", which
+            # can mention other lints without actually disabling them.
+            body = re.split(r"\breason\s*=", match["body"], maxsplit=1)[0]
+            lints = set(CLIPPY_LINT_RE.findall(body))
             if not lints:
                 continue
-            comment = (match.group("comment") or "").strip()
-            if comment.startswith("//"):
-                comment = comment[2:].strip()
-            after = text[match.end() : match.end() + 240]
-            fn_match = FN_AFTER_RE.match(after)
-            fn_name = fn_match.group("fn") if fn_match else "_"
-            # One key per lint at a site so adding a lint to an existing
-            # attribute still trips the ratchet.
-            line = text[: match.start()].count("\n") + 1
+            if match["inner"]:
+                crates[rel].update(lints)
+                continue
+
+            end_of_line = text.find("\n", match.end())
+            if end_of_line < 0:
+                end_of_line = len(text)
+            tail = text[match.end() : end_of_line].strip()
+            if tail.startswith("//") and META_RE.fullmatch(tail[2:].strip()):
+                continue
+
+            # Use the first source line of the annotated item, not its file
+            # offset. Counts distinguish duplicate declarations (e.g. when
+            # different impls define the same method).
+            start = ITEM_PREFIX_RE.match(text, match.end()).end()
+            declaration = text[start:].partition("\n")[0].partition("//")[0]
+            function = FN_RE.search(declaration)
+            site = " ".join((function[0] if function else declaration).split())
+            line = text.count("\n", 0, match.start()) + 1
             for lint in lints:
-                key = f"{rel}:{line}:{fn_name}:{lint}"
-                sites[key] = {
-                    "file": rel,
-                    "line": line,
-                    "fn": fn_name,
-                    "lint": lint,
-                    "comment": comment,
-                    "has_metadata": bool(META_RE.search(comment)),
-                }
-    return sites
+                unannotated[f"{rel}::{lint}::{site}"].append(line)
+    return unannotated, crates
 
 
-def scan_crate_allows(root: Path) -> dict[str, list[str]]:
-    crates: dict[str, list[str]] = {}
-    for path in iter_rust_files(root):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        rel = path.relative_to(root).as_posix()
-        for match in CRATE_ALLOW_RE.finditer(text):
-            lints = sorted(set(clippy_lints(match.group("body"))))
-            if not lints:
-                continue
-            crates[rel] = lints
-    return crates
-
-
-def write_item_baseline(path: Path, sites: dict[str, dict]) -> None:
-    payload = {
-        "version": 1,
-        "description": (
-            "Grandfathered item-level #[allow(clippy::…)] sites. "
-            "New sites need // reason=...; expires=YYYY-MM-DD; owner=<login>."
-        ),
-        "sites": sorted(sites),
-    }
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-
-
-def write_crate_baseline(path: Path, crates: dict[str, list[str]]) -> None:
-    payload = {
-        "version": 1,
-        "description": (
-            "Pinned crate-level clippy allow lists. Adding a lint requires an "
-            "intentional baseline update plus a reason in the PR."
-        ),
-        "crates": {key: crates[key] for key in sorted(crates)},
-    }
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+def write_baseline(path: Path, payload: dict) -> None:
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -134,73 +86,51 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--crate-baseline", type=Path, default=CRATE_BASELINE)
     args = parser.parse_args(argv)
 
-    item_sites = scan_item_allows(args.root)
-    crate_allows = scan_crate_allows(args.root)
-
+    items, crates = scan(args.root)
+    counts = Counter({key: len(lines) for key, lines in items.items()})
     if args.write_baseline:
-        write_item_baseline(args.item_baseline, item_sites)
-        write_crate_baseline(args.crate_baseline, crate_allows)
-        print(
-            f"wrote {len(item_sites)} item sites and "
-            f"{len(crate_allows)} crate allow lists"
+        write_baseline(
+            args.item_baseline,
+            {"version": 2, "sites": counts},
+        )
+        write_baseline(
+            args.crate_baseline,
+            {"version": 1, "crates": {rel: sorted(lints) for rel, lints in crates.items()}},
         )
         return 0
 
-    errors: list[str] = []
+    item_baseline = json.loads(args.item_baseline.read_text(encoding="utf-8"))
+    crate_baseline = json.loads(args.crate_baseline.read_text(encoding="utf-8"))
+    if item_baseline["version"] != 2 or crate_baseline["version"] != 1:
+        parser.error("unsupported Clippy allow baseline version")
 
-    if not args.item_baseline.is_file() or not args.crate_baseline.is_file():
-        print("missing baseline file(s)", file=sys.stderr)
-        return 2
-
-    item_baseline = set(json.loads(args.item_baseline.read_text())["sites"])
-    crate_baseline = json.loads(args.crate_baseline.read_text())["crates"]
-
-    for key, info in sorted(item_sites.items()):
-        if key in item_baseline:
-            continue
-        if info["has_metadata"]:
-            continue
-        errors.append(
-            f"NEW clippy allow without metadata: {key}. "
-            f"Add `// reason=...; expires=YYYY-MM-DD; owner=<login>` "
-            f"or fix the lint; then update {args.item_baseline.name}."
-        )
-
-    for rel, lints in sorted(crate_allows.items()):
-        expected = crate_baseline.get(rel)
-        if expected is None:
+    expected_items = Counter(item_baseline["sites"])
+    expected_crates = crate_baseline["crates"]
+    errors = []
+    for key, excess in sorted((counts - expected_items).items()):
+        rel, rest = key.split("::", 1)
+        for line in items[key][-excess:]:
             errors.append(
-                f"NEW crate-level clippy allow list at {rel}: {lints}. "
-                f"Prefer item-level allows with metadata; if a crate-level "
-                f"mute is unavoidable, update {args.crate_baseline.name} "
-                f"deliberately in the same PR."
+                f"NEW clippy allow without metadata: {rel}:{line} ({rest}). "
+                "Add `// reason=...; expires=YYYY-MM-DD; owner=<login>` or fix the lint."
             )
-            continue
-        added = sorted(set(lints) - set(expected))
+    for rel, lints in sorted(crates.items()):
+        added = sorted(lints - set(expected_crates.get(rel, [])))
         if added:
             errors.append(
                 f"crate-level allow list grew in {rel}: added {added}. "
-                f"Shrink debt instead, or update {args.crate_baseline.name} "
-                f"with an explicit PR rationale."
+                "Prefer an item-level allow with metadata or explicitly review the baseline change."
             )
-
-    # Ensure the known tachi-server list is still present (baseline drift guard).
-    if SERVER_LIB.as_posix() not in crate_allows and SERVER_LIB.as_posix() in crate_baseline:
-        errors.append(
-            f"missing expected crate-level allow block at {SERVER_LIB.as_posix()}"
-        )
 
     if errors:
         print("clippy allow metadata ratchet FAILED:", file=sys.stderr)
-        for err in errors:
-            print(f"  - {err}", file=sys.stderr)
+        for error in errors:
+            print(f"  - {error}", file=sys.stderr)
         return 1
 
-    removed = len(item_baseline - set(item_sites))
     print(
-        f"clippy allow metadata ratchet OK: {len(item_sites)} item sites, "
-        f"{len(crate_allows)} crate lists "
-        f"({removed} item sites removed since baseline)"
+        f"clippy allow metadata ratchet OK: {counts.total()} grandfathered item allows, "
+        f"{len(crates)} crate lists"
     )
     return 0
 
