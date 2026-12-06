@@ -59,6 +59,12 @@ strip = true
 [profile.dev]
 debug = "line-tables-only"
 
+# Drop debuginfo for third-party dependencies in dev/test builds (keeps own
+# crate panic backtraces via line-tables-only while cutting target/debug/deps
+# bloat across worktrees and sccache).
+[profile.dev.package."*"]
+debug = false
+
 # clap derive needs stack-slot reuse to construct the CLI within the test
 # thread's stack. Keep until cli_command_tree_builds_within_a_bounded_stack
 # passes without this override.
