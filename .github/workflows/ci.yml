@@ -402,7 +402,9 @@ jobs:
       - name: Test nextest census contracts
         id: nextest_contracts
         if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' }}
-        run: python3 -m unittest scripts.test_candidate_identity scripts.test_nextest_census scripts.test_nextest_known_reds scripts.test_nextest_slow_diff
+        run: |
+          python3 -m unittest scripts.test_candidate_identity scripts.test_nextest_census scripts.test_nextest_known_reds scripts.test_nextest_slow_diff scripts.test_clippy_allow_metadata
+          python3 scripts/check_clippy_allow_metadata.py
 
       - name: Test release and migration script contracts
         id: release_script_contracts
