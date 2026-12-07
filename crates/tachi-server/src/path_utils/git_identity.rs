@@ -104,6 +104,71 @@ fn git_common_dir(root: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Resolve all git metadata through the background guard, including worktree
+/// pointers whose targets can live outside the checkout.
+fn background_common_dir(
+    paths: &super::BackgroundPaths,
+    root: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let dot_git = root.join(".git");
+    match paths.dir(&dot_git) {
+        Ok(dir) => return Ok(Some(dir)),
+        Err(super::BackgroundPathError::Missing(_)) => return Ok(None),
+        Err(super::BackgroundPathError::FileType(_)) => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let pointer = paths.file(&dot_git).map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(pointer).map_err(|e| e.to_string())?;
+    let gitdir = text
+        .trim()
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("invalid gitdir pointer")?;
+    let gitdir = paths.dir(&root.join(gitdir)).map_err(|e| e.to_string())?;
+    let common = match paths.file(&gitdir.join("commondir")) {
+        Ok(file) => std::fs::read_to_string(file).map_err(|e| e.to_string())?,
+        Err(super::BackgroundPathError::Missing(_)) => return Ok(Some(gitdir)),
+        Err(e) => return Err(e.to_string()),
+    };
+    if common.trim().is_empty() {
+        return Err("empty git commondir".into());
+    }
+    paths
+        .dir(&gitdir.join(common.trim()))
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn background_git_root(
+    paths: &super::BackgroundPaths,
+    db: &Path,
+) -> Result<Option<PathBuf>, String> {
+    for root in db.ancestors().skip(1) {
+        if let Some(common) = background_common_dir(paths, root)? {
+            let primary = common
+                .parent()
+                .filter(|_| common.file_name().is_some_and(|s| s == ".git"));
+            return Ok(Some(primary.unwrap_or(root).to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn background_library_identity(
+    paths: &super::BackgroundPaths,
+    root: &Path,
+) -> Result<Option<GitLibraryIdentity>, String> {
+    let Some(common) = background_common_dir(paths, root)? else {
+        return Ok(None);
+    };
+    let config = paths
+        .file(&common.join("config"))
+        .map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(config).map_err(|e| e.to_string())?;
+    Ok(origin_url(&text).and_then(|url| normalize_remote_url(&url)))
+}
+
 fn origin_url(config: &str) -> Option<String> {
     let mut in_origin = false;
     for line in config.lines() {

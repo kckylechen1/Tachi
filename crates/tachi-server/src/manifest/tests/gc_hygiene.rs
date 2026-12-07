@@ -105,6 +105,118 @@ fn should_skip_path_matches_fixture_patterns() {
 }
 
 #[test]
+fn poke_like_live_registration_survives_manifest_gc() {
+    let tmp = crate::test_support::non_skipped_fixture_tempdir("manifest-poke-gc-");
+    let manifest_path = tmp.path().join("manifest.json");
+    let mut manifest = Manifest::empty();
+    let dbs = [
+        tmp.path()
+            .join(".tachi/runs/poke_reports/repo/sandbox/analysis.db"),
+        tmp.path().join("control.db"),
+    ];
+    for db in &dbs {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute_batch("CREATE TABLE memories (id TEXT, text TEXT, path TEXT, timestamp TEXT)")
+            .unwrap();
+        manifest.dbs.push(DbEntry {
+            path: db.to_str().unwrap().to_owned(),
+            role: DbRole::Project,
+            owner: "tachi".into(),
+            schema_kind: "tachi".into(),
+            vec_enabled: true,
+            allow_write: true,
+            last_doctor_at: manifest.generated_at.clone(),
+            last_classification: "healthy".into(),
+            scope_hint: "project".into(),
+            notes: String::new(),
+            aliases: Vec::new(),
+        });
+    }
+    manifest.save(&manifest_path).unwrap();
+    let report = gc_manifest(&manifest_path).unwrap();
+    assert!(!report.aborted);
+    assert_eq!(report.removed_fixture, 0);
+    let saved = Manifest::load(&manifest_path).unwrap();
+    assert_eq!(saved.dbs.len(), 2);
+    for db in dbs {
+        let canonical = db.canonicalize().unwrap();
+        assert!(saved
+            .dbs
+            .iter()
+            .any(|entry| Path::new(&entry.path) == canonical));
+    }
+}
+
+#[test]
+fn custom_app_home_excludes_poke_sandbox_from_background() {
+    let tmp = tempdir().unwrap();
+    let app_home = tmp.path().join("custom-home");
+    let poke_db = app_home.join("runs/poke_20261207T091523Z_12345678/sandbox/store.db");
+    let live_db = app_home.join("projects/live/tachi-memory.db");
+    for db in [&poke_db, &live_db] {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(db, b"").unwrap();
+    }
+    let paths = crate::path_utils::BackgroundPaths::new(&app_home).unwrap();
+    assert!(matches!(
+        paths.db(&poke_db),
+        Err(crate::path_utils::BackgroundPathError::Poke(_))
+    ));
+    assert_eq!(
+        paths.db(&live_db).unwrap().path,
+        live_db.canonicalize().unwrap()
+    );
+    assert!(should_skip_path(&poke_db).is_none());
+}
+
+#[test]
+fn macos_protected_background_paths_match_only_tcc_and_volumes_roots() {
+    let home = Path::new("/Users/alice");
+
+    // TCC-protected user folders and mounted volumes match lexically (case-insensitive).
+    assert!(crate::path_utils::protected_background_path(
+        Path::new("/Users/alice/Desktop/repo/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
+    assert!(crate::path_utils::protected_background_path(
+        Path::new("/users/alice/documents/notes/.tachi/memory.db"),
+        Some(home)
+    ));
+    assert!(crate::path_utils::protected_background_path(
+        Path::new("/Users/alice/Downloads/archive/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
+    assert!(crate::path_utils::protected_background_path(
+        Path::new("/Volumes/External/repo/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
+    assert!(crate::path_utils::protected_background_path(
+        Path::new("/private/Volumes/External/repo/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
+
+    // Ordinary workspace roots and sibling names must NOT be matched.
+    assert!(!crate::path_utils::protected_background_path(
+        Path::new("/Users/alice/Projects/Sigil/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
+    assert!(!crate::path_utils::protected_background_path(
+        Path::new("/Users/alice/DesktopBackup/repo/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
+    assert!(!crate::path_utils::protected_background_path(
+        Path::new("/Users/alice/.tachi/global/tachi-memory.db"),
+        Some(home)
+    ));
+    assert!(!crate::path_utils::protected_background_path(
+        Path::new("/Users/alice/Projects/my-volumes/repo/.tachi/tachi-memory.db"),
+        Some(home)
+    ));
+}
+
+#[test]
 fn repo_local_db_fixture_helper_avoids_linux_tmp_skip_semantics() {
     let _guard = crate::utils::global_test_lock()
         .lock()

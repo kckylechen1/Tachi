@@ -232,9 +232,7 @@ pub(super) fn capture_search_options(
 
 pub(super) fn search_similar_capture_entries(
     server: &MemoryServer,
-    target_db: DbScope,
-    named_project: Option<&str>,
-    db_path: Option<&std::path::PathBuf>,
+    item: &super::FoundryMaintenanceItem,
     path_prefix: &str,
     query_vec: &[f32],
     top_k: usize,
@@ -243,7 +241,7 @@ pub(super) fn search_similar_capture_entries(
         return Ok(Vec::new());
     }
 
-    let search_action = |store: &mut MemoryStore| {
+    super::maintenance::with_foundry_store_read(server, item, |store| {
         let results = store
             .search(
                 "",
@@ -256,15 +254,7 @@ pub(super) fn search_similar_capture_entries(
             )
             .map_err(|e| format!("Failed to search similar capture entry: {e}"))?;
         Ok(results)
-    };
-
-    if let Some(project_name) = named_project {
-        server.with_named_project_store_read(project_name, search_action)
-    } else if let Some(db_path) = db_path {
-        server.with_path_store_read(db_path, search_action)
-    } else {
-        server.with_store_for_scope_read(target_db, search_action)
-    }
+    })
 }
 
 struct PreparedCaptureReferenceWrite {
@@ -333,6 +323,7 @@ pub(super) fn persist_capture_entry(
     target_db: DbScope,
     named_project: Option<&str>,
     db_path: Option<&std::path::PathBuf>,
+    background: Option<&crate::server_methods::BackgroundBinding>,
     entry: &MemoryEntry,
 ) -> Result<(), String> {
     fn persist(store: &mut MemoryStore, entry: &MemoryEntry, context: &str) -> Result<(), String> {
@@ -348,6 +339,17 @@ pub(super) fn persist_capture_entry(
         Ok(())
     }
 
+    if let Some(binding) = background {
+        return binding.with_store(server, false, |store| {
+            let mut entry = entry.clone();
+            entry.metadata = crate::provenance::restamp_provenance_for_destination(
+                entry.metadata,
+                &binding.db.path,
+                target_db,
+            );
+            persist(store, &entry, "Failed to save captured memory")
+        });
+    }
     if let Some(project_name) = named_project {
         let dest_path = server.resolve_server_named_project_db_path(project_name)?;
         let mut entry = entry.clone();
@@ -401,6 +403,7 @@ pub(super) fn queue_capture_enrichment(
     target_db: DbScope,
     named_project: Option<String>,
     db_path: Option<PathBuf>,
+    background: Option<&crate::server_methods::BackgroundBinding>,
     entry: &MemoryEntry,
     needs_summary: bool,
     agent_id: Option<&str>,
@@ -410,22 +413,19 @@ pub(super) fn queue_capture_enrichment(
     const SUMMARY_QUEUE_FAILURE_MESSAGE: &str =
         "summary enrichment could not be queued; retry when the enrichment worker is available";
     let expected_revision = entry.revision;
-    if let Err(err) =
-        server
-            .enrichment_lock()
-            .enrich_tx
-            .try_send(crate::enrichment::build_enrichment_item(
-                entry,
-                true,
-                needs_summary,
-                target_db,
-                named_project.clone(),
-                db_path.clone(),
-                agent_id.map(ToString::to_string),
-                path_prefix.map(ToString::to_string),
-                entry.revision,
-            ))
-    {
+    let mut item = crate::enrichment::build_enrichment_item(
+        entry,
+        true,
+        needs_summary,
+        target_db,
+        named_project.clone(),
+        db_path.clone(),
+        agent_id.map(ToString::to_string),
+        path_prefix.map(ToString::to_string),
+        entry.revision,
+    );
+    item.background = background.cloned();
+    if let Err(err) = server.enrichment_lock().enrich_tx.try_send(item) {
         tracing::warn!(
             error = %err,
             entry_id = %entry.id,
@@ -446,7 +446,9 @@ pub(super) fn queue_capture_enrichment(
                     )
                     .map_err(|error| format!("record capture summary queue failure: {error}"))
             };
-            let result = if let Some(project_name) = named_project.as_deref() {
+            let result = if let Some(binding) = background {
+                binding.with_store(server, false, record)
+            } else if let Some(project_name) = named_project.as_deref() {
                 server.with_named_project_store(project_name, record)
             } else if let Some(path) = db_path.as_ref() {
                 server.with_path_store(path, record)
@@ -491,7 +493,7 @@ mod tests {
     fn capture_queue_success_and_stale_failure_preserve_persisted_entry() {
         let (server, _home) = crate::tests::make_server_with_temp_home();
         let entry = crate::tests::make_entry("capture-queue-revision");
-        persist_capture_entry(&server, DbScope::Global, None, None, &entry).unwrap();
+        persist_capture_entry(&server, DbScope::Global, None, None, None, &entry).unwrap();
         let load = || {
             server
                 .with_global_store_read(|store| {
@@ -508,6 +510,7 @@ mod tests {
             DbScope::Global,
             None,
             None,
+            None,
             &before,
             true,
             None,
@@ -520,12 +523,13 @@ mod tests {
         server.close_enrichment_channel_for_test();
         let mut replacement = before.clone();
         replacement.text.push_str(" newer revision");
-        persist_capture_entry(&server, DbScope::Global, None, None, &replacement).unwrap();
+        persist_capture_entry(&server, DbScope::Global, None, None, None, &replacement).unwrap();
         let newer = load();
         assert!(newer.revision > before.revision);
         queue_capture_enrichment(
             &server,
             DbScope::Global,
+            None,
             None,
             None,
             &before,
@@ -540,6 +544,7 @@ mod tests {
         queue_capture_enrichment(
             &server,
             DbScope::Global,
+            None,
             None,
             None,
             &newer,
@@ -579,7 +584,7 @@ mod tests {
             store.upsert(&entry).unwrap();
             let target = store.get(&entry.id).unwrap().unwrap();
             drop(store);
-            persist_capture_entry(&server, DbScope::Global, None, None, &entry).unwrap();
+            persist_capture_entry(&server, DbScope::Global, None, None, None, &entry).unwrap();
             let decoy_before = server
                 .with_global_store_read(|s| s.get(&entry.id).map_err(|e| e.to_string()))
                 .unwrap();
@@ -588,6 +593,7 @@ mod tests {
                 DbScope::Global,
                 named.then(|| project.to_string()),
                 Some(path.clone()),
+                None,
                 &target,
                 true,
                 None,
@@ -614,7 +620,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let server = MemoryServer::new(temp.path().join("global.db"), None).expect("server");
         let entry = crate::tests::make_entry("capture-summary-queue-failure");
-        persist_capture_entry(&server, DbScope::Global, None, None, &entry).expect("persist");
+        persist_capture_entry(&server, DbScope::Global, None, None, None, &entry).expect("persist");
         let stored = server
             .with_global_store_read(|store| store.get(&entry.id).map_err(|error| error.to_string()))
             .expect("load")
@@ -640,6 +646,7 @@ mod tests {
         queue_capture_enrichment(
             &server,
             DbScope::Global,
+            None,
             None,
             None,
             &stored,

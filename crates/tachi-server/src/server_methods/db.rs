@@ -1,3 +1,5 @@
+use crate::manifest::DbEntry;
+use crate::path_utils::{BackgroundPaths, CheckedDb};
 use crate::server_state::{DbScope, MemoryServer};
 use memcore::MemoryStore;
 use std::path::{Path, PathBuf};
@@ -14,6 +16,97 @@ pub(crate) struct NamedProjectStoreBinding {
 struct ManifestProjectMatch {
     db_path: PathBuf,
     alias_of: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct BackgroundLookup<'a> {
+    paths: &'a BackgroundPaths,
+    entries: &'a [DbEntry],
+}
+
+impl BackgroundLookup<'_> {
+    fn db(self, path: &Path) -> Result<CheckedDb, String> {
+        self.paths.inventory_db(path).map_err(|e| e.to_string())
+    }
+
+    // The DB parent is already physical. Inspect home aliases through the
+    // same guard rather than canonicalizing any unchecked sibling.
+    fn local_root(self, db: &Path) -> Result<Option<PathBuf>, String> {
+        let Some(dir) = db.parent() else {
+            return Ok(None);
+        };
+        if !dir
+            .file_name()
+            .is_some_and(|s| s == ".tachi" || s == ".sigil")
+            || dir == self.paths.app_home()
+        {
+            return Ok(None);
+        }
+        if let Some(home) = dirs::home_dir() {
+            for leaf in [".tachi", ".sigil"] {
+                if self.paths.dir(&home.join(leaf)).ok().as_deref() == Some(dir) {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(dir.parent().map(Path::to_owned))
+    }
+
+    fn name_from_root(self, name: &str, root: &Path) -> Result<bool, String> {
+        if crate::path_utils::plan_c_path_generation_names(root)
+            .iter()
+            .any(|s| s == name)
+        {
+            return Ok(true);
+        }
+        // A Git library name encodes host, owner and repository in lowercase.
+        if name.bytes().any(|c| c.is_ascii_uppercase()) || name.matches('_').count() < 2 {
+            return Ok(false);
+        }
+        Ok(
+            crate::path_utils::git_identity::background_library_identity(self.paths, root)?
+                .is_some_and(|id| id.dir_name() == name),
+        )
+    }
+
+    fn repository_root(
+        self,
+        name: &str,
+        addressed: &Path,
+        db: &CheckedDb,
+        manifest: bool,
+    ) -> Result<Option<PathBuf>, String> {
+        if let Some(root) = self.local_root(&db.path)? {
+            return Ok(Some(root));
+        }
+        let is_named =
+            crate::path_utils::named_project_from_path_in_home(addressed, self.paths.app_home())
+                .is_some();
+        if is_named && !manifest {
+            // Resolve the parent before lstat so even a moved directory alias
+            // cannot send this probe onto an unchecked parent.
+            let dir = self
+                .paths
+                .dir(addressed.parent().ok_or("missing alias parent")?)
+                .map_err(|e| e.to_string())?;
+            let leaf = dir.join(addressed.file_name().ok_or("missing alias filename")?);
+            if !std::fs::symlink_metadata(leaf)
+                .map_err(|e| e.to_string())?
+                .is_symlink()
+            {
+                return Ok(None);
+            }
+        }
+        let Some(root) =
+            crate::path_utils::git_identity::background_git_root(self.paths, &db.path)?
+        else {
+            return Ok(None);
+        };
+        if !manifest && is_named && !self.name_from_root(name, &root)? {
+            return Ok(None);
+        }
+        Ok(Some(root))
+    }
 }
 
 fn named_project_repository_root(
@@ -78,6 +171,57 @@ impl MemoryServer {
     /// Called by `tachi_init_project_db` to make the created DB immediately usable.
     pub(crate) fn activate_project_db(&self, db_path: PathBuf) -> Result<bool, String> {
         self.db.activate_project_db(db_path)
+    }
+
+    /// Runtime pools retain their opening spelling. A bound project can match
+    /// by its cached physical key even after its original parent link moved.
+    pub(crate) fn recheck_background_store(
+        &self,
+        db: &crate::path_utils::CheckedDb,
+        global_pool: bool,
+    ) -> Result<(), String> {
+        let guard = crate::path_utils::BackgroundPaths::new(&self.tachi_home_dir())
+            .map_err(|error| error.to_string())?;
+        guard.recheck(db).map_err(|error| error.to_string())?;
+
+        let pool_path = if global_pool {
+            self.global_db_path_buf()
+        } else {
+            let binding = self
+                .db
+                .project_db
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|state| (state.canonical_key.clone(), state.db_path.clone()));
+            let Some((bound_key, bound_path)) = binding else {
+                return Ok(());
+            };
+            if *bound_path == db.path {
+                return Ok(());
+            }
+            // Use the same key as DbRuntime. Canonicalization is only on the
+            // already rechecked physical DB, never the old bound spelling.
+            if bound_key != db.path
+                && bound_key
+                    != std::fs::canonicalize(&db.path).map_err(|e| {
+                        format!("resolve runtime key for {}: {e}", db.path.display())
+                    })?
+            {
+                return Ok(());
+            }
+            (*bound_path).clone()
+        };
+        if pool_path != db.path {
+            let current = guard.configured_db(&pool_path).map_err(|e| e.to_string())?;
+            if current.identity != db.identity {
+                return Err(format!(
+                    "background pool DB identity changed: {}",
+                    pool_path.display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn with_path_store<T>(
@@ -245,40 +389,67 @@ impl MemoryServer {
         project_name: &str,
         tachi_home: &Path,
     ) -> Result<Option<PathBuf>, String> {
-        let safe_name = Self::validate_named_project(project_name)?;
+        Ok(Self::lookup_named_project(project_name, tachi_home, None)?.map(|found| found.db_path))
+    }
 
-        // Prefer the manifest-recorded repo-local DB for this project name. This
-        // makes repo-local addressing primary and removes the hard dependency on
-        // the Plan C symlink (which does not exist on non-Unix hosts).
-        // One precedence for every caller (#2238): an exact manifest name,
-        // then an exact `projects/<name>` library, and only then a recorded
-        // repository alias. Alias targets are not even inspected before the
-        // first two have missed, so a broken alias cannot block them.
-        let exact = Self::manifest_repo_local_db_for_project(&safe_name, tachi_home, false)?;
-        if let Some(repo_local) = exact
-            .map(|found| found.db_path)
-            .filter(|path| path.exists())
+    fn lookup_named_project(
+        project_name: &str,
+        tachi_home: &Path,
+        background: Option<BackgroundLookup<'_>>,
+    ) -> Result<Option<ManifestProjectMatch>, String> {
+        let name = Self::validate_named_project(project_name)?;
+        // Exact manifest identity, exact Plan-C address, recorded repository alias.
+        let lookup = |aliases| Self::manifest_project_match(&name, tachi_home, aliases, background);
+        let exact = lookup(false)?;
+        let paths = background.map(|bg| bg.paths);
+        let (found, manifest_owned) = if let Some(found) = exact {
+            (found, true)
+        } else if let Some(db_path) =
+            crate::path_utils::existing_named_alias(tachi_home, &name, paths)?
         {
-            Self::reconcile_named_project_candidate(project_name, &repo_local, true, tachi_home)?;
-            return Ok(Some(repo_local));
-        }
-
-        let alias =
-            crate::path_utils::plan_c_existing_named_alias_db_in_home(tachi_home, &safe_name)?;
-        if let Some(alias) = alias {
-            Self::reconcile_named_project_candidate(project_name, &alias, false, tachi_home)?;
-            return Ok(Some(alias));
-        }
-
-        let aliased = Self::manifest_repo_local_db_for_project(&safe_name, tachi_home, true)?;
-        if let Some(repo_local) = aliased
-            .map(|found| found.db_path)
-            .filter(|path| path.exists())
-        {
-            Self::reconcile_named_project_candidate(project_name, &repo_local, true, tachi_home)?;
-            return Ok(Some(repo_local));
-        }
-        Ok(None)
+            // A recorded alias that is itself an exact directory keeps the
+            // canonical claim only if both routes reach this physical DB.
+            let alias_of = if let Some(bg) = background {
+                let db = bg.db(&db_path)?;
+                let same_store_aliases: Vec<_> = bg
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(&name))
+                            && bg
+                                .paths
+                                .inventory_identity(Path::new(&entry.path))
+                                .is_ok_and(|(_, identity)| identity == db.identity)
+                    })
+                    .cloned()
+                    .collect();
+                Self::manifest_project_match(
+                    &name,
+                    tachi_home,
+                    true,
+                    Some(BackgroundLookup {
+                        entries: &same_store_aliases,
+                        ..bg
+                    }),
+                )?
+                .and_then(|m| m.alias_of)
+            } else {
+                None
+            };
+            (ManifestProjectMatch { db_path, alias_of }, false)
+        } else if let Some(found) = lookup(true)? {
+            (found, true)
+        } else {
+            return Ok(None);
+        };
+        Self::reconcile_named_project_candidate(
+            &name,
+            &found.db_path,
+            manifest_owned,
+            tachi_home,
+            background,
+        )?;
+        Ok(Some(found))
     }
 
     fn reconcile_named_project_candidate(
@@ -286,7 +457,33 @@ impl MemoryServer {
         db_path: &Path,
         manifest_owned: bool,
         tachi_home: &Path,
+        background: Option<BackgroundLookup<'_>>,
     ) -> Result<(), String> {
+        if let Some(bg) = background {
+            let db = bg.db(db_path)?;
+            if manifest_owned {
+                // Inspect both direct siblings even when the exact manifest name
+                // owns the address. Historical aliases of its root must agree below.
+                crate::path_utils::existing_named_alias(tachi_home, project_name, Some(bg.paths))?;
+            }
+            if let Some(root) = bg.repository_root(project_name, db_path, &db, manifest_owned)? {
+                let current = crate::path_utils::plan_c_dir_name_from_root(&root)
+                    .ok_or("no stable project root")?;
+                if let Some(alias) = crate::path_utils::existing_compatible_alias_for_root(
+                    &root,
+                    &current,
+                    tachi_home,
+                    Some(bg.paths),
+                )? {
+                    if bg.db(&alias)?.identity != db.identity {
+                        return Err(format!(
+                            "Project '{project_name}' resolves to divergent historical aliases"
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
         let canonical_db = std::fs::canonicalize(db_path).map_err(|err| {
             format!(
                 "Project '{project_name}' database cannot be canonicalized at {}: {err}",
@@ -544,39 +741,104 @@ impl MemoryServer {
         tachi_home: &Path,
         include_aliases: bool,
     ) -> Result<Option<ManifestProjectMatch>, String> {
+        Self::manifest_project_match(safe_name, tachi_home, include_aliases, None)
+    }
+
+    fn manifest_project_match(
+        safe_name: &str,
+        tachi_home: &Path,
+        include_aliases: bool,
+        background: Option<BackgroundLookup<'_>>,
+    ) -> Result<Option<ManifestProjectMatch>, String> {
         // The runtime manifest lives at `<tachi_home>/manifest.json` (see
         // `bootstrap/serve.rs`, which uses `app_home == tachi_home()`).
         let manifest_path = tachi_home.join("manifest.json");
-        let manifest = match crate::manifest::Manifest::load(&manifest_path) {
-            Ok(manifest) => manifest,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(format!(
-                    "Project manifest cannot be read at {}: {err}",
-                    manifest_path.display()
-                ));
-            }
+        let loaded;
+        let entries = if let Some(bg) = background {
+            bg.entries
+        } else {
+            loaded = match crate::manifest::Manifest::load(&manifest_path) {
+                Ok(manifest) => manifest,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => {
+                    return Err(format!(
+                        "Project manifest cannot be read at {}: {err}",
+                        manifest_path.display()
+                    ));
+                }
+            };
+            &loaded.dbs
         };
         let entry_identity = |entry: &crate::manifest::DbEntry| {
+            if let Some(bg) = background {
+                let db = bg.paths.manifest_db(entry).map_err(|e| {
+                    format!("Project '{safe_name}' manifest entry {}: {e}", entry.path)
+                })?;
+                return Ok((std::ffi::OsString::from(db.identity), db.path));
+            }
             crate::path_utils::manifest_db_leaf_exists(entry)?;
-            std::fs::canonicalize(&entry.path).map_err(|err| {
-                format!(
+            std::fs::canonicalize(&entry.path)
+                .map(|p| (p.clone().into_os_string(), p))
+                .map_err(|err| {
+                    format!(
                     "Project '{safe_name}' manifest entry is missing or unreadable at {}: {err}",
                     entry.path
                 )
-            })
+                })
         };
         let mut matches = Vec::new();
         let mut alias_matches = Vec::new();
-        for entry in &manifest.dbs {
-            let db_path = std::path::Path::new(&entry.path);
-            let project_root = crate::path_utils::plan_c_project_root_from_local_db(db_path);
+        for entry in entries {
+            let db_path = Path::new(&entry.path);
             let scope_match = entry.scope_hint.strip_prefix("project:") == Some(safe_name);
-            let derived_match = project_root.as_deref().is_some_and(|project_root| {
-                crate::path_utils::plan_c_root_derived_names(project_root)
+            let alias_match = include_aliases
+                && entry
+                    .aliases
                     .iter()
-                    .any(|name| name == safe_name)
-            });
+                    .any(|alias| alias.eq_ignore_ascii_case(safe_name));
+            let project_root = if let Some(bg) = background {
+                // Only repo-local spellings have implicit names. A directly
+                // matched scope/alias remains authoritative on path failure.
+                if db_path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|s| s == ".tachi" || s == ".sigil")
+                {
+                    match bg.paths.dir(db_path.parent().unwrap()) {
+                        Ok(dir) => bg.local_root(&dir.join("db"))?,
+                        Err(e)
+                            if scope_match
+                                || alias_match
+                                || db_path.parent().and_then(Path::parent).is_some_and(
+                                    |root| {
+                                        crate::path_utils::recorded_root_names(root)
+                                            .any(|n| n == safe_name)
+                                    },
+                                ) =>
+                        {
+                            return Err(e.to_string())
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                crate::path_utils::plan_c_project_root_from_local_db(db_path)
+            };
+            let derived_match = if scope_match {
+                false
+            } else if let Some(root) = &project_root {
+                if let Some(bg) = background {
+                    bg.name_from_root(safe_name, root)?
+                } else {
+                    crate::path_utils::plan_c_root_derived_names(root)
+                        .iter()
+                        .any(|name| name == safe_name)
+                }
+            } else {
+                false
+            };
             if derived_match || scope_match {
                 matches.push(entry_identity(entry)?);
             } else if include_aliases
@@ -592,14 +854,18 @@ impl MemoryServer {
                     .and_then(crate::path_utils::plan_c_dir_name_from_root)
                 {
                     alias_matches.push((entry, canonical_name));
+                } else if background.is_some() {
+                    return Err(format!(
+                        "Project alias '{safe_name}' has no verifiable canonical name"
+                    ));
                 }
             }
         }
         matches.sort();
-        matches.dedup();
+        matches.dedup_by(|a, b| a.0 == b.0);
         match matches.as_slice() {
             [] => {}
-            [db_path] => {
+            [(_, db_path)] => {
                 return Ok(Some(ManifestProjectMatch {
                     db_path: db_path.clone(),
                     alias_of: None,
@@ -619,10 +885,10 @@ impl MemoryServer {
             .map(|(entry, canonical_name)| Ok((entry_identity(entry)?, canonical_name)))
             .collect::<Result<Vec<_>, String>>()?;
         alias_matches.sort();
-        alias_matches.dedup_by(|a, b| a.0 == b.0);
+        alias_matches.dedup_by(|a, b| a.0 .0 == b.0 .0);
         match alias_matches.as_slice() {
             [] => Ok(None),
-            [(db_path, canonical_name)] => Ok(Some(ManifestProjectMatch {
+            [((_, db_path), canonical_name)] => Ok(Some(ManifestProjectMatch {
                 db_path: db_path.clone(),
                 alias_of: Some(canonical_name.clone()),
             })),
@@ -630,7 +896,7 @@ impl MemoryServer {
                 "Project alias '{safe_name}' is ambiguous across repo-local databases: {}",
                 alias_matches
                     .iter()
-                    .map(|(db_path, name)| format!("{name} ({})", db_path.display()))
+                    .map(|((_, db_path), name)| format!("{name} ({})", db_path.display()))
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
@@ -711,7 +977,7 @@ impl MemoryServer {
         let db_path = Self::resolve_named_project_db_open_path_in_home(project_name, home)?;
         self.db
             .verify_cached_path_store_physical_identity(&db_path)?;
-        Self::resolve_named_project_store_binding_at_path(project_name, home, db_path)
+        Self::resolve_named_project_store_binding_at_path(project_name, home, db_path, None)
     }
 
     pub(crate) fn resolve_named_project_store_binding_in_home(
@@ -719,15 +985,43 @@ impl MemoryServer {
         tachi_home: &Path,
     ) -> Result<NamedProjectStoreBinding, String> {
         let db_path = Self::resolve_named_project_db_open_path_in_home(project_name, tachi_home)?;
-        Self::resolve_named_project_store_binding_at_path(project_name, tachi_home, db_path)
+        Self::resolve_named_project_store_binding_at_path(project_name, tachi_home, db_path, None)
+    }
+
+    pub(crate) fn resolve_background_named_project(
+        name: &str,
+        paths: &BackgroundPaths,
+        entries: &[DbEntry],
+    ) -> Result<Option<(CheckedDb, String)>, String> {
+        let lookup = BackgroundLookup { paths, entries };
+        let home = paths.app_home();
+        let Some(found) = Self::lookup_named_project(name, home, Some(lookup))? else {
+            return Ok(None);
+        };
+        let db = lookup.db(&found.db_path)?;
+        let label = found.alias_of.as_deref().unwrap_or(name);
+        let binding = Self::resolve_named_project_store_binding_at_path(
+            label,
+            home,
+            db.path.clone(),
+            Some((lookup, &found.db_path)),
+        )?;
+        Ok(Some((db, binding.store_label)))
     }
 
     fn resolve_named_project_store_binding_at_path(
         project_name: &str,
         tachi_home: &Path,
         db_path: PathBuf,
+        background: Option<(BackgroundLookup<'_>, &Path)>,
     ) -> Result<NamedProjectStoreBinding, String> {
-        let project_name = &Self::canonical_named_project_in_home(project_name, tachi_home)?;
+        let canonical_name;
+        let project_name = if background.is_some() {
+            project_name
+        } else {
+            canonical_name = Self::canonical_named_project_in_home(project_name, tachi_home)?;
+            &canonical_name
+        };
         // Inspect only: no schema initialization, migration, stamp rewrite or
         // runtime attachment. Old schemas still reach the ordinary write-open
         // migration gate; this probe grants no migration authority.
@@ -745,36 +1039,56 @@ impl MemoryServer {
                     &db_path,
                 )
             {
-                let canonical_db = std::fs::canonicalize(&db_path)
-                    .map_err(|error| format!("canonicalize project identity: {error}"))?;
-                let addressed_path =
-                    Self::resolve_named_project_db_path_in_home(project_name, tachi_home)?;
-                if std::fs::canonicalize(&addressed_path).map_err(|error| error.to_string())?
-                    != canonical_db
-                {
-                    return Err("project identity changed during role resolution".to_string());
-                }
-                let root = named_project_repository_root(
-                    project_name,
-                    &addressed_path,
-                    &canonical_db,
-                    tachi_home,
-                );
                 let stored_project = stored.strip_prefix("project:").unwrap_or(&stored);
-                let compatible = if let Some(root) = root {
-                    let names = crate::path_utils::plan_c_root_derived_names(&root);
-                    let known = |name: &str| {
-                        !matches!(name, "global" | "wiki" | "unknown")
-                            && names.iter().any(|candidate| candidate == name)
-                    };
-                    known(project_name)
-                        && known(stored_project)
-                        && Self::resolve_named_project_db_identity_in_home(
-                            stored_project,
-                            tachi_home,
-                        )? == canonical_db
+                let compatible = if let Some((bg, addressed)) = background {
+                    let db = bg.db(&db_path)?;
+                    if let Some(root) = bg.repository_root(project_name, addressed, &db, false)? {
+                        !matches!(project_name, "global" | "wiki" | "unknown")
+                            && !matches!(stored_project, "global" | "wiki" | "unknown")
+                            && bg.name_from_root(project_name, &root)?
+                            && bg.name_from_root(stored_project, &root)?
+                            && match Self::lookup_named_project(
+                                stored_project,
+                                tachi_home,
+                                Some(bg),
+                            )? {
+                                Some(stamped) => bg.db(&stamped.db_path)?.identity == db.identity,
+                                None => false,
+                            }
+                    } else {
+                        false
+                    }
                 } else {
-                    false
+                    let canonical_db = std::fs::canonicalize(&db_path)
+                        .map_err(|error| format!("canonicalize project identity: {error}"))?;
+                    let addressed_path =
+                        Self::resolve_named_project_db_path_in_home(project_name, tachi_home)?;
+                    if std::fs::canonicalize(&addressed_path).map_err(|error| error.to_string())?
+                        != canonical_db
+                    {
+                        return Err("project identity changed during role resolution".to_string());
+                    }
+                    let root = named_project_repository_root(
+                        project_name,
+                        &addressed_path,
+                        &canonical_db,
+                        tachi_home,
+                    );
+                    if let Some(root) = root {
+                        let names = crate::path_utils::plan_c_root_derived_names(&root);
+                        let known = |name: &str| {
+                            !matches!(name, "global" | "wiki" | "unknown")
+                                && names.iter().any(|candidate| candidate == name)
+                        };
+                        known(project_name)
+                            && known(stored_project)
+                            && Self::resolve_named_project_db_identity_in_home(
+                                stored_project,
+                                tachi_home,
+                            )? == canonical_db
+                    } else {
+                        false
+                    }
                 };
                 if !compatible {
                     return Err(conflict.to_string());
@@ -958,6 +1272,49 @@ mod resolve_named_project_tests {
                 MemoryServer::resolve_named_project_db_path("hyperion").expect("resolve");
             assert_eq!(resolved, named_db);
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_resolution_preserves_exact_precedence_and_refuses_unverified_git_name() {
+        let tmp = crate::test_support::non_skipped_fixture_tempdir("background-identity-");
+        let home = tmp.path().join("app");
+        let checkout = tmp.path().join("checkout");
+        let library = checkout.join(".tachi/tachi-memory.db");
+        let name = "forge_team_library";
+        let standalone = home
+            .join("projects")
+            .join(name)
+            .join(memcore::MEMORY_DB_FILENAME);
+        for db in [&library, &standalone] {
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            drop(MemoryStore::open(db.to_str().unwrap()).unwrap());
+        }
+        let metadata = checkout.join(".git");
+        let gitdir = tmp.path().join("worktree-meta");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(&metadata, format!("gitdir: {}", gitdir.display())).unwrap();
+        std::fs::write(gitdir.join("commondir"), "../Documents").unwrap();
+        let guard = BackgroundPaths::with_home(&home, tmp.path().to_owned(), true).unwrap();
+        let mut entry: DbEntry = serde_json::from_value(serde_json::json!({
+            "path": library, "role": "project", "owner": "test", "schema_kind": "tachi",
+            "vec_enabled": false, "allow_write": true, "last_doctor_at": "",
+            "last_classification": "", "scope_hint": "project:other"
+        }))
+        .unwrap();
+        // Resolving this Git-derived name needs the protected commondir.
+        let refused =
+            MemoryServer::resolve_background_named_project(name, &guard, &[entry.clone()])
+                .expect_err("an unverifiable higher-precedence name cannot fall through");
+        assert!(refused.contains("protected background path"), "{refused}");
+
+        // An explicit scope supplies the name without reading git configuration.
+        entry.scope_hint = format!("project:{name}");
+        let (bound, label) = MemoryServer::resolve_background_named_project(name, &guard, &[entry])
+            .unwrap()
+            .unwrap();
+        assert_eq!(bound, guard.db(&library).unwrap());
+        assert_eq!(label, name);
     }
 
     /// Change #2: named-project resolution prefers the manifest-recorded

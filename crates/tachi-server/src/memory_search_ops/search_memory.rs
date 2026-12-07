@@ -11,7 +11,10 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use cache::{invalidate_recall_cache_after_write, recall_cache_generation_fingerprint};
+pub(crate) use cache::{
+    invalidate_recall_cache_after_background_write, invalidate_recall_cache_after_write,
+    recall_cache_generation_fingerprint,
+};
 #[cfg(test)]
 pub(crate) use cache::{RecallCacheRaceHook, RecallCacheRacePoint, RecallCacheTestOverride};
 #[cfg(test)]

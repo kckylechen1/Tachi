@@ -32,7 +32,10 @@ const PROJECT_ID_HASH_HEX_LEN: usize = 24;
 /// dir on disk, resolution falls back to it via
 /// [`plan_c_existing_alias_db_for_root_in_home`] so existing data is never orphaned.
 pub(crate) fn plan_c_dir_name_from_root(project_root: &Path) -> Option<String> {
-    let canonical_root = std::fs::canonicalize(project_root).ok()?;
+    dir_name_at(&std::fs::canonicalize(project_root).ok()?)
+}
+
+fn dir_name_at(canonical_root: &Path) -> Option<String> {
     let raw = canonical_root.file_name()?.to_str()?;
     let sanitized = crate::utils::sanitize_safe_path_name(raw);
     let readable = if sanitized == "unnamed" && raw.trim() != "unnamed" {
@@ -44,7 +47,7 @@ pub(crate) fn plan_c_dir_name_from_root(project_root: &Path) -> Option<String> {
         .chars()
         .take(PROJECT_ID_PREFIX_MAX_LEN)
         .collect::<String>();
-    let identity = plan_c_alias_identity(&canonical_root);
+    let identity = plan_c_alias_identity(canonical_root);
     let hash = format!("{:x}", Blake2s256::digest(&identity));
     Some(format!("{prefix}-{}", &hash[..PROJECT_ID_HASH_HEX_LEN]))
 }
@@ -53,15 +56,11 @@ pub(crate) fn plan_c_dir_name_from_root(project_root: &Path) -> Option<String> {
 /// pre-#1228 scheme (added by #493). It remains a read/alias compatibility
 /// candidate only; new registrations never emit it.
 pub(crate) fn plan_c_previous_dir_name_from_root(project_root: &Path) -> Option<String> {
-    let raw = project_root.file_name()?.to_str()?;
-    let base = crate::utils::sanitize_safe_path_name(raw);
-    let canonical = std::fs::canonicalize(project_root)
-        .ok()?
-        .to_string_lossy()
-        .to_string();
-    let identity = plan_c_casefold_alias_identity(&canonical);
-    let hash = crate::utils::stable_hash(&identity);
-    Some(format!("{base}-{}", &hash[..8]))
+    previous_name_at(
+        project_root,
+        &std::fs::canonicalize(project_root).ok()?,
+        true,
+    )
 }
 
 /// Gen-2 (raw-canonical FNV-8) `<lossy-prefix>-<fnv8>` identity — the ORIGINAL
@@ -75,14 +74,22 @@ pub(crate) fn plan_c_previous_dir_name_from_root(project_root: &Path) -> Option<
 /// silently orphaned — a fail-closed violation (#1228 invariant #5). It remains
 /// a read/alias compatibility candidate only; new registrations never emit it.
 pub(crate) fn plan_c_previous_raw_dir_name_from_root(project_root: &Path) -> Option<String> {
-    let raw = project_root.file_name()?.to_str()?;
-    let base = crate::utils::sanitize_safe_path_name(raw);
-    // Gen-2 hashed the RAW canonical path string, not the case-folded one.
-    let canonical = std::fs::canonicalize(project_root)
-        .ok()?
-        .to_string_lossy()
-        .to_string();
-    let hash = crate::utils::stable_hash(&canonical);
+    previous_name_at(
+        project_root,
+        &std::fs::canonicalize(project_root).ok()?,
+        false,
+    )
+}
+
+fn previous_name_at(project_root: &Path, canonical: &Path, casefold: bool) -> Option<String> {
+    let base = crate::utils::sanitize_safe_path_name(project_root.file_name()?.to_str()?);
+    let path = canonical.to_string_lossy();
+    let identity = if casefold {
+        plan_c_casefold_alias_identity(&path)
+    } else {
+        path.into_owned()
+    };
+    let hash = crate::utils::stable_hash(&identity);
     Some(format!("{base}-{}", &hash[..8]))
 }
 
@@ -223,7 +230,8 @@ pub(crate) fn plan_c_alias_db_for_root_in_home(
             project_root.display()
         )
     })?;
-    if let Some(existing) = existing_compatible_alias_for_root(project_root, &current, tachi_home)?
+    if let Some(existing) =
+        existing_compatible_alias_for_root(project_root, &current, tachi_home, None)?
     {
         return Ok(existing);
     }
@@ -242,13 +250,13 @@ pub(crate) fn plan_c_existing_alias_db_for_root_in_home(
             project_root.display()
         )
     })?;
-    existing_compatible_alias_for_root(project_root, &current, tachi_home)
+    existing_compatible_alias_for_root(project_root, &current, tachi_home, None)
 }
 
 /// The four path-derived name generations for a repository root, newest
 /// first: gen-4 BLAKE2s, gen-3 case-folded FNV-8, gen-2 raw-canonical FNV-8,
 /// gen-1 bare basename. The alias-directory reconciliation set.
-fn plan_c_path_generation_names(project_root: &Path) -> Vec<String> {
+pub(crate) fn plan_c_path_generation_names(project_root: &Path) -> Vec<String> {
     let mut names = Vec::new();
     for name in [
         plan_c_dir_name_from_root(project_root),
@@ -264,6 +272,19 @@ fn plan_c_path_generation_names(project_root: &Path) -> Vec<String> {
         }
     }
     names
+}
+
+/// Names implied by this spelling alone. Used as negative evidence when a
+/// manifest root is inaccessible; these names cannot confer a binding.
+pub(crate) fn recorded_root_names(root: &Path) -> impl Iterator<Item = String> {
+    [
+        dir_name_at(root),
+        previous_name_at(root, root, true),
+        previous_name_at(root, root, false),
+        plan_c_legacy_dir_name_from_root(root),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// Every name a repository root's library answers to: the path generations
@@ -282,10 +303,11 @@ pub(crate) fn plan_c_root_derived_names(project_root: &Path) -> Vec<String> {
     names
 }
 
-fn existing_compatible_alias_for_root(
+pub(crate) fn existing_compatible_alias_for_root(
     project_root: &Path,
     current: &str,
     tachi_home: &Path,
+    background: Option<&super::BackgroundPaths>,
 ) -> Result<Option<PathBuf>, String> {
     // Reconcile every historical naming generation as one candidate set so no
     // pre-#1228 alias data is ever orphaned into a fresh empty DB:
@@ -310,25 +332,49 @@ fn existing_compatible_alias_for_root(
             paths.push(dir.join(filename));
         }
     }
-    resolve_existing_alias_paths(paths)
+    resolve_existing_alias_paths(paths, background)
 }
 
 pub(crate) fn plan_c_existing_named_alias_db_in_home(
     tachi_home: &Path,
     project_name: &str,
 ) -> Result<Option<PathBuf>, String> {
+    existing_named_alias(tachi_home, project_name, None)
+}
+
+pub(crate) fn existing_named_alias(
+    tachi_home: &Path,
+    project_name: &str,
+    background: Option<&super::BackgroundPaths>,
+) -> Result<Option<PathBuf>, String> {
     let dir = tachi_home.join("projects").join(project_name);
-    resolve_existing_alias_paths([
-        dir.join(memcore::MEMORY_DB_FILENAME),
-        dir.join(memcore::LEGACY_MEMORY_DB_FILENAME),
-    ])
+    resolve_existing_alias_paths(
+        [
+            dir.join(memcore::MEMORY_DB_FILENAME),
+            dir.join(memcore::LEGACY_MEMORY_DB_FILENAME),
+        ],
+        background,
+    )
 }
 
 fn resolve_existing_alias_paths(
     paths: impl IntoIterator<Item = PathBuf>,
+    background: Option<&super::BackgroundPaths>,
 ) -> Result<Option<PathBuf>, String> {
     let mut candidates = Vec::new();
     for path in paths {
+        if let Some(guard) = background {
+            match guard.inventory_db(&path) {
+                Ok(db) => {
+                    check_alias_db_readable(&db.path)
+                        .map_err(|e| format!("inspect {}: {e}", path.display()))?;
+                    candidates.push((path, std::ffi::OsString::from(db.identity)));
+                }
+                Err(super::BackgroundPathError::Missing(_)) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            continue;
+        }
         match std::fs::symlink_metadata(&path) {
             Ok(_) => {
                 let identity = std::fs::canonicalize(&path).map_err(|err| {
@@ -337,7 +383,7 @@ fn resolve_existing_alias_paths(
                         path.display()
                     )
                 })?;
-                candidates.push((path, identity));
+                candidates.push((path, identity.into_os_string()));
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
@@ -348,14 +394,10 @@ fn resolve_existing_alias_paths(
             }
         }
     }
-    if candidates.is_empty() {
+    let Some(((first_path, first_identity), rest)) = candidates.split_first() else {
         return Ok(None);
-    }
-    let first_identity = &candidates[0].1;
-    if candidates
-        .iter()
-        .any(|(_, identity)| identity != first_identity)
-    {
+    };
+    if !rest.iter().all(|(_, identity)| identity == first_identity) {
         let paths = candidates
             .iter()
             .map(|(path, _)| path.display().to_string())
@@ -365,7 +407,32 @@ fn resolve_existing_alias_paths(
             "Plan C project identity is ambiguous across divergent aliases: {paths}"
         ));
     }
-    Ok(Some(candidates.remove(0).0))
+    Ok(Some(first_path.clone()))
+}
+
+/// Check readability without opening and closing a file descriptor on Unix:
+/// closing any descriptor for a live SQLite DB inode drops every POSIX fcntl
+/// lock held by this process (including WAL SHARED locks).
+#[cfg(unix)]
+fn check_alias_db_readable(path: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL byte"))?;
+    // SAFETY: `c_path` is a valid NUL-terminated C string; `access(2)` does not
+    // open a file descriptor and therefore cannot disturb SQLite POSIX locks.
+    let rc = unsafe { libc::access(c_path.as_ptr(), libc::R_OK) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn check_alias_db_readable(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 pub(crate) fn plan_c_global_db_path(project_dir_name: &str) -> PathBuf {

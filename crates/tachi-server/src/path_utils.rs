@@ -1,4 +1,10 @@
 mod alias;
+mod background;
+#[cfg(test)]
+pub(crate) use background::protected_background_path;
+pub(crate) use background::{
+    absolute_configured_path, BackgroundPathError, BackgroundPaths, CheckedDb,
+};
 pub(crate) mod git_identity;
 mod home;
 mod named;
@@ -12,12 +18,13 @@ mod tests;
 pub(crate) use alias::validate_project_db_relpath;
 pub(crate) use alias::{
     canonical_db_leaf_exists_without_symlink, canonical_identity_for_display,
-    is_stable_caller_identity, plan_c_alias_db_for_root_in_home, plan_c_dir_name_from_root,
+    existing_compatible_alias_for_root, existing_named_alias, is_stable_caller_identity,
+    plan_c_alias_db_for_root_in_home, plan_c_dir_name_from_root,
     plan_c_existing_alias_db_for_root_in_home, plan_c_existing_named_alias_db_in_home,
     plan_c_global_db_path, plan_c_global_db_path_existing, plan_c_global_db_path_existing_in_home,
-    plan_c_global_db_path_in_home, plan_c_legacy_dir_name_from_root,
+    plan_c_global_db_path_in_home, plan_c_legacy_dir_name_from_root, plan_c_path_generation_names,
     plan_c_project_root_from_local_db, plan_c_project_root_from_local_db_in_home,
-    plan_c_root_derived_names, resolve_project_db_path,
+    plan_c_root_derived_names, recorded_root_names, resolve_project_db_path,
 };
 #[cfg(test)]
 pub(crate) use alias::{
@@ -70,8 +77,9 @@ pub(crate) use home::{
     tachi_home, OperatorConfigHome, OperatorConfigSource, TachiHomeResolution, TachiHomeSource,
 };
 pub(crate) use named::{
-    list_named_projects, list_named_projects_in_home, named_project_for_db_path,
-    named_project_for_db_path_in_home, named_project_from_path_in_home,
+    background_named_project_names, list_named_projects,
+    list_named_projects_for_background_in_home, list_named_projects_for_distill_cli_in_home,
+    named_project_for_db_path, named_project_for_db_path_in_home, named_project_from_path_in_home,
 };
 #[cfg(test)]
 pub(crate) use symlink::ensure_plan_c_symlink;

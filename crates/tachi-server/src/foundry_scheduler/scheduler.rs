@@ -9,7 +9,7 @@ use super::*;
 pub struct FoundryScheduler {
     workers: Arc<Mutex<BTreeMap<PathBuf, WorkerHandle>>>,
     cancel_root: tokio_util::sync::CancellationToken,
-    _manifest_task: tokio::task::JoinHandle<()>,
+    manifest_task: tokio::task::JoinHandle<()>,
 }
 
 impl FoundryScheduler {
@@ -56,42 +56,29 @@ impl FoundryScheduler {
         // Manifest-watcher task: reconciles the worker set against
         // disk every MANIFEST_REFRESH_INTERVAL.
         let manifest_workers = workers.clone();
-        let manifest_tx = foundry_tx.clone();
-        let manifest_global = own_global.clone();
-        let manifest_project = own_project.clone();
-        let manifest_path_owned = manifest_path.clone();
         let manifest_cancel = cancel_root.clone();
         let manifest_task = tokio::spawn(async move {
-            // Run an immediate reconcile before the first tick so workers
-            // come up at startup, not 60 s later.
-            reconcile_workers_with_scope(
-                &manifest_path_owned,
-                include_manifest,
-                &manifest_workers,
-                &manifest_tx,
-                &manifest_global,
-                manifest_project.as_deref(),
-                &manifest_cancel,
-            );
-
+            let reconcile = || {
+                reconcile_workers_with_scope(
+                    &manifest_path,
+                    include_manifest,
+                    &manifest_workers,
+                    &foundry_tx,
+                    &own_global,
+                    own_project.as_deref(),
+                    &manifest_cancel,
+                )
+            };
+            reconcile().await;
             let mut tick = interval(MANIFEST_REFRESH_INTERVAL);
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            // First .tick() returns immediately; consume it.
+            // First .tick() returns immediately; the initial discovery already ran.
             tick.tick().await;
             loop {
                 tokio::select! {
+                    biased;
                     _ = manifest_cancel.cancelled() => break,
-                    _ = tick.tick() => {
-                        reconcile_workers_with_scope(
-                            &manifest_path_owned,
-                            include_manifest,
-                            &manifest_workers,
-                            &manifest_tx,
-                            &manifest_global,
-                            manifest_project.as_deref(),
-                            &manifest_cancel,
-                        );
-                    }
+                    _ = tick.tick() => reconcile().await,
                 }
             }
         });
@@ -99,7 +86,7 @@ impl FoundryScheduler {
         Self {
             workers,
             cancel_root,
-            _manifest_task: manifest_task,
+            manifest_task,
         }
     }
 
@@ -111,6 +98,22 @@ impl FoundryScheduler {
             handle.cancel.cancel();
         }
     }
+
+    pub(crate) async fn shutdown_and_drain(mut self) {
+        self.shutdown();
+        self.manifest_task.abort();
+        let _ = (&mut self.manifest_task).await;
+        let workers = {
+            let mut map = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *map)
+        };
+        for handle in workers.values() {
+            handle.join.abort();
+        }
+        for handle in workers.into_values() {
+            let _ = handle.join.await;
+        }
+    }
 }
 
 impl Drop for FoundryScheduler {
@@ -119,7 +122,7 @@ impl Drop for FoundryScheduler {
     }
 }
 
-fn reconcile_workers_with_scope(
+async fn reconcile_workers_with_scope(
     manifest_path: &Path,
     include_manifest: bool,
     workers: &Arc<Mutex<BTreeMap<PathBuf, WorkerHandle>>>,
@@ -128,126 +131,242 @@ fn reconcile_workers_with_scope(
     own_project: Option<&Path>,
     cancel_root: &tokio_util::sync::CancellationToken,
 ) {
-    let by_path = if include_manifest {
-        manifest_worker_targets(manifest_path, own_global, own_project)
-    } else {
-        own_worker_targets(own_global, own_project)
-    };
-
+    if cancel_root.is_cancelled() {
+        return;
+    }
+    let file = manifest_path.to_owned();
+    let global = own_global.to_owned();
+    let project = own_project.map(Path::to_owned);
+    let result = tokio::task::spawn_blocking(move || {
+        worker_targets(&file, include_manifest, &global, project.as_deref())
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    if cancel_root.is_cancelled() {
+        return;
+    }
+    let by_path = result
+        .map_err(|error| error.to_string())
+        .flatten()
+        .unwrap_or_else(|error| {
+            tracing::warn!(path = %manifest_path.display(), %error, "foundry target discovery failed");
+            // An incomplete scan cannot keep existing workers authorized.
+            BTreeMap::new()
+        });
     reconcile_worker_targets(workers, foundry_tx, by_path, cancel_root);
 }
 
-fn manifest_worker_targets(
+fn worker_targets(
     manifest_path: &Path,
+    include_manifest: bool,
     own_global: &Path,
     own_project: Option<&Path>,
-) -> BTreeMap<PathBuf, (String, Route)> {
-    let manifest = match Manifest::load(manifest_path) {
-        Ok(m) => m,
-        Err(e) => {
-            // Manifest may not yet exist on a fresh install; log at debug
-            // level (stderr) and try again next tick.
-            eprintln!(
-                "[foundry-scheduler] manifest load failed ({}): {e}",
-                manifest_path.display()
-            );
-            return BTreeMap::new();
+) -> Result<BTreeMap<PathBuf, WorkerTarget>, Box<dyn std::error::Error>> {
+    #[cfg(test)]
+    {
+        let hook = DISCOVERY_HOOKS.lock().unwrap().remove(manifest_path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    let round = BackgroundRound::load(manifest_path)?;
+    let configured = |path: &Path| match round.configured(path) {
+        Ok(binding) => Some(binding),
+        Err(error) => {
+            tracing::debug!(path = %path.display(), %error, "foundry skipped configured DB");
+            None
         }
     };
-    let tachi_home = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-
-    let mut by_path: BTreeMap<PathBuf, (String, Route)> = BTreeMap::new();
-    for entry in &manifest.dbs {
-        let path = PathBuf::from(&entry.path);
-        // Only schedule against actual SQLite files. Manifest may carry
-        // stale paths; skip silently rather than spawning doomed workers.
-        match crate::path_utils::manifest_db_leaf_exists(entry) {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(error) => {
-                eprintln!(
-                    "[foundry-scheduler] refusing manifest DB {}: {error}",
-                    path.display()
-                );
-                continue;
+    let global = configured(own_global);
+    let project = own_project.and_then(configured);
+    let mut by_path = BTreeMap::new();
+    let mut identities = HashSet::new();
+    let mut insert = |mut binding: BackgroundBinding, label: String, route: Route| {
+        if !identities.insert(binding.db.identity.clone()) {
+            return;
+        }
+        binding.global_pool = matches!(route, Route::Global);
+        by_path.insert(
+            binding.db.path.clone(),
+            WorkerTarget {
+                binding,
+                label,
+                route,
+            },
+        );
+    };
+    if include_manifest {
+        if let Some(binding) = global.clone() {
+            match binding.into_unlisted_global(&round) {
+                Ok(binding) => insert(binding, "global".into(), Route::Global),
+                Err(error) => tracing::debug!(%error, "foundry skipped global fallback"),
             }
         }
-        let label = manifest_label_for(&path, &entry.scope_hint);
-        let route = classify_route_in_home(entry, &path, own_global, own_project, tachi_home);
-        by_path.insert(path, (label, route));
-    }
-    by_path
-}
-
-fn own_worker_targets(
-    own_global: &Path,
-    own_project: Option<&Path>,
-) -> BTreeMap<PathBuf, (String, Route)> {
-    let mut by_path = BTreeMap::new();
-    if own_global.exists() {
-        by_path.insert(
-            own_global.to_path_buf(),
-            ("global".to_string(), Route::Global),
-        );
-    }
-    if let Some(project) = own_project {
-        if project.exists() {
-            by_path.insert(
-                project.to_path_buf(),
-                ("project".to_string(), Route::Project),
-            );
+        for entry in round.policy.entries()? {
+            if !entry.allow_write || entry.schema_kind != "tachi" {
+                continue;
+            }
+            let resolved = round.manifest(entry).and_then(|mut binding| {
+                let route = classify_route_in_home(
+                    entry,
+                    &mut binding,
+                    global.as_ref(),
+                    project.as_ref(),
+                    &round,
+                )?;
+                Ok((binding, route))
+            });
+            match resolved {
+                Ok((binding, route)) => {
+                    let label = manifest_label_for(&binding.db.path, &entry.scope_hint);
+                    insert(binding, label, route);
+                }
+                Err(error) => {
+                    tracing::debug!(path = %entry.path, %error, "foundry skipped manifest DB")
+                }
+            }
+        }
+    } else {
+        if let Some(binding) = global {
+            insert(binding, "global".into(), Route::Global);
+        }
+        if let Some(binding) = project {
+            insert(binding, "project".into(), Route::Project);
         }
     }
-    by_path
+    Ok(by_path)
 }
 
 fn reconcile_worker_targets(
     workers: &Arc<Mutex<BTreeMap<PathBuf, WorkerHandle>>>,
     foundry_tx: &mpsc::Sender<FoundryMaintenanceItem>,
-    by_path: BTreeMap<PathBuf, (String, Route)>,
+    by_path: BTreeMap<PathBuf, WorkerTarget>,
     cancel_root: &tokio_util::sync::CancellationToken,
 ) {
-    let desired: HashSet<PathBuf> = by_path.keys().cloned().collect();
-
     let mut map = workers.lock().unwrap_or_else(|e| e.into_inner());
-
-    // Remove workers whose DBs are no longer in the manifest.
-    let to_remove: Vec<PathBuf> = map
-        .keys()
-        .filter(|p| !desired.contains(*p))
-        .cloned()
-        .collect();
-    for path in to_remove {
-        if let Some(handle) = map.remove(&path) {
-            handle.cancel.cancel();
-            // The task will exit on its own when it next sees the
-            // cancellation; we do not block-await here to keep the
-            // reconciler non-blocking.
-            handle.join.abort();
-        }
+    if cancel_root.is_cancelled() {
+        return;
     }
-
-    // Spawn workers for newly-listed DBs.
-    for (path, (label, route)) in by_path {
+    map.retain(|path, handle| {
+        if by_path.get(path) == Some(&handle.target) {
+            return true;
+        }
+        handle.cancel.cancel();
+        handle.join.abort();
+        false
+    });
+    for (path, target) in by_path {
         if map.contains_key(&path) {
             continue;
         }
         let cancel = cancel_root.child_token();
         let task_cancel = cancel.clone();
-        let task_path = path.clone();
-        let task_label = label.clone();
-        let task_route = route.clone();
         let task_tx = foundry_tx.clone();
+        let task_target = target.clone();
         let join = tokio::spawn(async move {
-            run_db_worker(task_path, task_label, task_route, task_tx, task_cancel).await;
+            run_db_worker(task_target, task_tx, task_cancel).await;
         });
-        map.insert(path.clone(), WorkerHandle { cancel, join });
+        map.insert(
+            path,
+            WorkerHandle {
+                target,
+                cancel,
+                join,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+type DiscoveryHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static DISCOVERY_HOOKS: Mutex<BTreeMap<PathBuf, DiscoveryHook>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+impl FoundryScheduler {
+    pub(crate) fn observe_next_discovery_for_test(
+        manifest_path: PathBuf,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> impl Drop {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DISCOVERY_HOOKS.lock().unwrap().remove(&self.0);
+            }
+        }
+
+        let previous = DISCOVERY_HOOKS
+            .lock()
+            .unwrap()
+            .insert(manifest_path.clone(), Box::new(hook));
+        assert!(previous.is_none(), "fixture already observes discovery");
+        Guard(manifest_path)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_scope_keeps_unlisted_own_global_without_overriding_denial() {
+        crate::test_support::assert_manifest_scheduler_scope(|file, global, bound| {
+            let targets = worker_targets(file, true, global, Some(bound)).unwrap();
+            if let Some(target) = targets.get(global) {
+                assert_eq!(target.route, Route::Global);
+            }
+            targets.into_keys().collect()
+        });
+    }
+
+    #[tokio::test]
+    async fn reconcile_replaces_changed_binding_and_cancels_workers_on_unavailable_policy() {
+        use crate::manifest::Manifest;
+        use crate::test_support::background_manifest_entry;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let global = home.join("global.db");
+        std::fs::write(&global, []).unwrap();
+        let file = home.join("manifest.json");
+        let workers = Arc::new(Mutex::new(BTreeMap::new()));
+        let (tx, _rx) = mpsc::channel(1);
+        let root = tokio_util::sync::CancellationToken::new();
+        let reconcile =
+            || reconcile_workers_with_scope(&file, true, &workers, &tx, &global, None, &root);
+        reconcile().await;
+        let previous = workers.lock().unwrap()[&global].cancel.clone();
+        let unlisted = workers.lock().unwrap()[&global].target.binding.clone();
+        let mut manifest = Manifest::empty();
+        let mut entry = background_manifest_entry(&global, DbRole::Global, true);
+        entry.scope_hint = "global".into();
+        manifest.dbs.push(entry);
+        manifest.save(&file).unwrap();
+        assert!(unlisted.recheck().is_err());
+        reconcile().await;
+        assert!(previous.is_cancelled());
+        let listed = workers.lock().unwrap()[&global].cancel.clone();
+        reconcile().await;
+        assert!(!listed.is_cancelled());
+
+        std::fs::write(&file, b"{").unwrap();
+        reconcile().await;
+        assert!(listed.is_cancelled());
+        assert!(workers.lock().unwrap().is_empty());
+        manifest.save(&file).unwrap();
+        reconcile().await;
+        let restored = workers.lock().unwrap()[&global].cancel.clone();
+
+        let _hook = FoundryScheduler::observe_next_discovery_for_test(file.clone(), || {
+            panic!("simulate a failed blocking discovery task");
+        });
+        reconcile().await;
+        assert!(restored.is_cancelled());
+        assert!(workers.lock().unwrap().is_empty());
+        reconcile().await;
+        assert!(workers.lock().unwrap().contains_key(&global));
+        root.cancel();
+    }
 
     #[test]
     fn own_worker_targets_only_include_daemon_dbs() {
@@ -262,15 +381,23 @@ mod tests {
         std::fs::write(&project, b"").expect("project db");
         std::fs::write(&unrelated, b"").expect("unrelated db");
 
-        let targets = own_worker_targets(&global, Some(&project));
+        let targets = worker_targets(
+            &tmp.path().join("manifest.json"),
+            false,
+            &global,
+            Some(&project),
+        )
+        .unwrap();
+        let global = std::fs::canonicalize(global).unwrap();
+        let project = std::fs::canonicalize(project).unwrap();
 
         assert_eq!(targets.len(), 2);
         assert!(matches!(
-            targets.get(&global).map(|(_, route)| route),
+            targets.get(&global).map(|target| &target.route),
             Some(Route::Global)
         ));
         assert!(matches!(
-            targets.get(&project).map(|(_, route)| route),
+            targets.get(&project).map(|target| &target.route),
             Some(Route::Project)
         ));
         assert!(!targets.contains_key(&unrelated));

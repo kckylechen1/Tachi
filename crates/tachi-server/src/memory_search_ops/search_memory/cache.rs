@@ -584,10 +584,21 @@ pub(crate) fn invalidate_recall_cache_after_write(
     server: &MemoryServer,
     context: &str,
 ) -> &'static str {
+    invalidate_recall_cache(server, context, false)
+}
+
+pub(crate) fn invalidate_recall_cache_after_background_write(
+    server: &MemoryServer,
+    context: &str,
+) -> &'static str {
+    invalidate_recall_cache(server, context, true)
+}
+
+fn invalidate_recall_cache(server: &MemoryServer, context: &str, background: bool) -> &'static str {
     if !recall_cache_read_enabled() {
         return "disabled";
     }
-    match server.with_global_store(|store| {
+    let invalidate = |store: &mut memcore::MemoryStore| {
         store
             .recall_cache_invalidate_all()
             .map_err(|e| e.to_string())?;
@@ -596,7 +607,17 @@ pub(crate) fn invalidate_recall_cache_after_write(
         // concurrent write-through's recheck+write critical section.
         RECALL_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
         Ok(())
-    }) {
+    };
+    let result = if background {
+        crate::server_methods::BackgroundRound::for_server(server).and_then(|round| {
+            let mut global = round.configured(&server.global_db_path_buf())?;
+            global.global_pool = true;
+            global.with_verified_store(server, false, invalidate)
+        })
+    } else {
+        server.with_global_store(invalidate)
+    };
+    match result {
         Ok(_) => "cleared",
         Err(err) => {
             tracing::warn!("[recall_cache] invalidation failed after {context}: {err}");

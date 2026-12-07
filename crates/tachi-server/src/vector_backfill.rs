@@ -1,6 +1,8 @@
 //! Shared vector embedding backfill for CLI and daemon sweep.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use memcore::{MemoryStore, VectorBackfillScope};
@@ -89,9 +91,14 @@ impl StoredVectorSweepState {
                     .map_err(|e| format!("invalid vector sweep schedule: {e}"))?;
                 Some(memcore::time_compat::rfc3339_compat(next))
             }
-            None if update.preserve_schedule => {
-                previous.and_then(|state| state.next_run_after.clone())
-            }
+            None if update.preserve_schedule => previous
+                .and_then(|state| state.next_run_after.as_deref())
+                .filter(|next| {
+                    next.parse::<jiff::Timestamp>()
+                        .map(|ts| ts > now)
+                        .unwrap_or(false)
+                })
+                .map(str::to_string),
             None => None,
         };
         let preserve_outcome = update.preserve_outcome && previous.is_some();
@@ -250,59 +257,54 @@ fn vector_sweep_state_table_exists(conn: &rusqlite::Connection) -> bool {
 ///
 /// Daemon sweeps must share `MemoryServer`'s `DbRuntime` handles instead of
 /// opening uncoordinated `MemoryStore::open` connections to the same physical
-/// database files. Standalone CLI/test paths without a server continue to use
-/// Standalone test paths without a server continue to use `DirectPath`.
+/// database files. A background target keeps its discovery-time identity
+/// across pool checkouts, provider awaits, and state writes.
 #[derive(Clone)]
 pub(crate) enum SweepStoreRoute {
-    ServerGlobal(crate::MemoryServer),
-    ServerPath(crate::MemoryServer, PathBuf),
+    ServerGlobal(
+        crate::MemoryServer,
+        crate::server_methods::BackgroundBinding,
+    ),
+    ServerPath(
+        crate::MemoryServer,
+        crate::server_methods::BackgroundBinding,
+    ),
     #[cfg(test)]
     DirectPath(PathBuf),
 }
 
-impl SweepStoreRoute {
-    async fn run_read<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut MemoryStore) -> Result<T, String> + Send + 'static,
-    ) -> Result<T, String> {
-        let route = self.clone();
-        tokio::task::spawn_blocking(move || match route {
-            Self::ServerGlobal(server) => server.with_global_store_read(f),
-            Self::ServerPath(server, path) => server.with_path_store_read(&path, f),
-            #[cfg(test)]
-            Self::DirectPath(path) => {
-                let db_str = path
-                    .to_str()
-                    .ok_or_else(|| format!("non-utf8 path: {}", path.display()))?;
-                let mut store = MemoryStore::open(db_str)
-                    .map_err(|e| format!("open {}: {e}", path.display()))?;
-                f(&mut store)
-            }
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("vector sweep read join error: {e}")))
-    }
+#[derive(Clone, Copy)]
+enum SweepAccess {
+    Read,
+    Write,
+}
 
-    async fn run_write<T: Send + 'static>(
+impl SweepStoreRoute {
+    async fn run<T: Send + 'static>(
         &self,
+        access: SweepAccess,
         f: impl FnOnce(&mut MemoryStore) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         let route = self.clone();
-        tokio::task::spawn_blocking(move || match route {
-            Self::ServerGlobal(server) => server.with_global_store(f),
-            Self::ServerPath(server, path) => server.with_path_store(&path, f),
-            #[cfg(test)]
-            Self::DirectPath(path) => {
-                let db_str = path
-                    .to_str()
-                    .ok_or_else(|| format!("non-utf8 path: {}", path.display()))?;
-                let mut store = MemoryStore::open(db_str)
-                    .map_err(|e| format!("open {}: {e}", path.display()))?;
-                f(&mut store)
-            }
+        tokio::task::spawn_blocking(move || {
+            let (server, binding) = match &route {
+                Self::ServerGlobal(server, db) | Self::ServerPath(server, db) => (server, db),
+                #[cfg(test)]
+                Self::DirectPath(path) => {
+                    let db_str = path
+                        .to_str()
+                        .ok_or_else(|| format!("non-utf8 path: {}", path.display()))?;
+                    let mut store = MemoryStore::open(db_str)
+                        .map_err(|e| format!("open {}: {e}", path.display()))?;
+                    return f(&mut store);
+                }
+            };
+            binding
+                .with_store(server, matches!(access, SweepAccess::Read), f)
+                .map_err(|e| format!("vector sweep refused {}: {e}", binding.db.path.display()))
         })
         .await
-        .unwrap_or_else(|e| Err(format!("vector sweep write join error: {e}")))
+        .unwrap_or_else(|e| Err(format!("vector sweep join error: {e}")))
     }
 }
 
@@ -330,7 +332,9 @@ pub(crate) async fn record_vector_sweep_state_with_route(
     update: VectorSweepStateUpdate,
 ) -> Result<(), String> {
     route
-        .run_write(move |store| record_vector_sweep_state_on_store(store, update))
+        .run(SweepAccess::Write, move |store| {
+            record_vector_sweep_state_on_store(store, update)
+        })
         .await
 }
 
@@ -583,7 +587,7 @@ pub(crate) async fn sweep_vectors_with_route(
     skip_recall_cache: bool,
 ) -> Result<VectorSweepOutcome, VectorSweepError> {
     let plan = route
-        .run_read(move |store| {
+        .run(SweepAccess::Read, move |store| {
             let (total, with_vec) = vector_counts_filtered(store, skip_recall_cache)?;
             let pending = total.saturating_sub(with_vec);
             if !auto_backfill_needed(total, with_vec, pending, auto_backfill_pending_threshold()) {
@@ -632,7 +636,9 @@ pub(crate) async fn sweep_vectors_with_route(
         };
         let chunk_owned = chunk.to_vec();
         match route
-            .run_write(move |store| apply_batch_vectors(store, &chunk_owned, prepared))
+            .run(SweepAccess::Write, move |store| {
+                apply_batch_vectors(store, &chunk_owned, prepared)
+            })
             .await
         {
             Ok(outcome) => {
@@ -890,6 +896,56 @@ mod tests {
         assert!(
             state.current_backfill_needed,
             "status read model must reflect current threshold, not stale last attempt"
+        );
+    }
+
+    #[test]
+    fn preserve_schedule_clears_expired_next_run_after_and_keeps_future_schedule() {
+        let now: jiff::Timestamp = "2026-12-06T12:00:00Z".parse().unwrap();
+        let past_prev = super::StoredVectorSweepState {
+            enabled: true,
+            disabled_reason: None,
+            skip_recall_cache: true,
+            last_run_at: "2026-07-28T00:00:00Z".to_string(),
+            embedded_count: 0,
+            failed_count: 0,
+            last_error: None,
+            last_provider_error: None,
+            next_run_after: Some("2026-07-28T00:30:00Z".to_string()),
+            interval_secs: Some(1800),
+            updated_at: "2026-07-28T00:00:00Z".to_string(),
+        };
+        let update = super::VectorSweepStateUpdate {
+            enabled: true,
+            disabled_reason: None,
+            skip_recall_cache: true,
+            embedded_count: 10,
+            failed_count: 0,
+            last_error: None,
+            last_provider_error: None,
+            interval_secs: None,
+            preserve_schedule: true,
+            preserve_outcome: false,
+        };
+
+        let cleared =
+            super::StoredVectorSweepState::from_update(update.clone(), Some(&past_prev), now)
+                .expect("from_update with expired next_run_after");
+        assert_eq!(
+            cleared.next_run_after, None,
+            "expired next_run_after must be cleared when a manual backfill runs without a schedule interval"
+        );
+
+        let future_prev = super::StoredVectorSweepState {
+            next_run_after: Some("2026-12-06T12:30:00Z".to_string()),
+            ..cleared
+        };
+        let preserved = super::StoredVectorSweepState::from_update(update, Some(&future_prev), now)
+            .expect("from_update with future next_run_after");
+        assert_eq!(
+            preserved.next_run_after.as_deref(),
+            Some("2026-12-06T12:30:00Z"),
+            "future daemon schedule must still be preserved when manual backfill runs"
         );
     }
 }

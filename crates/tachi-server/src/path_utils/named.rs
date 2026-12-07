@@ -115,24 +115,97 @@ pub(crate) fn list_named_projects() -> Vec<String> {
 }
 
 pub(crate) fn list_named_projects_in_home(tachi_home: &Path) -> Vec<String> {
-    let projects_dir = tachi_home.join("projects");
-    let Ok(entries) = std::fs::read_dir(&projects_dir) else {
+    list_named_projects_filtered(&tachi_home.join("projects"), None)
+}
+
+/// Apply the background path checks when discovering Plan-C DB files.
+pub(crate) fn list_named_projects_for_background_in_home(tachi_home: &Path) -> Vec<String> {
+    super::BackgroundPaths::new(tachi_home)
+        .map(|paths| background_named_project_names(&paths))
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "background Plan-C directory unavailable");
+            Vec::new()
+        })
+}
+
+pub(crate) fn background_named_project_names(paths: &super::BackgroundPaths) -> Vec<String> {
+    match paths.dir(&paths.app_home().join("projects")) {
+        Ok(dir) => list_named_projects_filtered(&dir, Some(paths)),
+        Err(error) => {
+            tracing::debug!(%error, "background Plan-C directory unavailable");
+            Vec::new()
+        }
+    }
+}
+
+fn project_directories(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+}
+
+/// The explicit distill command admits either readable filename and deduplicates
+/// current filenames. Its foreground resolver handles conflicts when it opens.
+pub(crate) fn list_named_projects_for_distill_cli_in_home(
+    home: &Path,
+) -> Vec<(String, Option<std::path::PathBuf>)> {
+    let Ok(paths) = super::BackgroundPaths::new(home) else {
         return Vec::new();
     };
+    let Ok(dir) = paths.dir(&paths.app_home().join("projects")) else {
+        return Vec::new();
+    };
+    project_directories(&dir)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let primary = paths
+                .inventory_db(&entry.path().join(memcore::MEMORY_DB_FILENAME))
+                .ok();
+            if primary.is_none()
+                && paths
+                    .inventory_db(&entry.path().join(memcore::LEGACY_MEMORY_DB_FILENAME))
+                    .is_err()
+            {
+                return None;
+            }
+            Some((name, primary.map(|db| db.path)))
+        })
+        .collect()
+}
+
+fn list_named_projects_filtered(
+    projects_dir: &Path,
+    background: Option<&super::BackgroundPaths>,
+) -> Vec<String> {
     let mut names = Vec::new();
-    for entry in entries.flatten() {
-        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
+    for entry in project_directories(projects_dir) {
         // `exists()` follows the symlink, so Plan-C aliases pointing at a live
         // repo DB count; broken aliases are skipped. Check both names since a
         // not-yet-migrated alias may still be the legacy-named symlink only.
-        let has_db = [
-            memcore::MEMORY_DB_FILENAME,
-            memcore::LEGACY_MEMORY_DB_FILENAME,
-        ]
-        .iter()
-        .any(|name| entry.path().join(name).exists());
+        let has_db = if let Some(paths) = background {
+            let Some(name) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            if !super::is_canonical_project_identity(&name) {
+                continue;
+            }
+            match super::alias::existing_named_alias(paths.app_home(), &name, Some(paths)) {
+                Ok(candidate) => candidate.is_some(),
+                Err(error) => {
+                    tracing::debug!(%name, %error, "background Plan-C name refused");
+                    false
+                }
+            }
+        } else {
+            [
+                memcore::MEMORY_DB_FILENAME,
+                memcore::LEGACY_MEMORY_DB_FILENAME,
+            ]
+            .iter()
+            .any(|name| entry.path().join(name).exists())
+        };
         if has_db {
             if let Some(name) = entry.file_name().to_str() {
                 names.push(name.to_string());
@@ -140,4 +213,95 @@ pub(crate) fn list_named_projects_in_home(tachi_home: &Path) -> Vec<String> {
         }
     }
     names
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_plan_c_refuses_unsafe_legacy_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let app = home.join(".app");
+        let mixed = app.join("projects/mixed");
+        let valid = app.join("projects/valid");
+        std::fs::create_dir_all(&mixed).unwrap();
+        std::fs::create_dir_all(&valid).unwrap();
+        let protected_db = home.join("Documents/db");
+        std::fs::create_dir_all(protected_db.parent().unwrap()).unwrap();
+        std::fs::write(&protected_db, []).unwrap();
+        std::fs::write(mixed.join(memcore::MEMORY_DB_FILENAME), []).unwrap();
+        std::os::unix::fs::symlink(protected_db, mixed.join(memcore::LEGACY_MEMORY_DB_FILENAME))
+            .unwrap();
+
+        let target = app.join("library.db");
+        let connection = rusqlite::Connection::open(&target).unwrap();
+        connection
+            .execute_batch("CREATE TABLE marker(id INTEGER)")
+            .unwrap();
+        drop(connection);
+        std::os::unix::fs::symlink(
+            "../../library.db",
+            valid.join(memcore::LEGACY_MEMORY_DB_FILENAME),
+        )
+        .unwrap();
+        let paths = crate::path_utils::BackgroundPaths::with_home(&app, home, true).unwrap();
+        assert_eq!(background_named_project_names(&paths), ["valid"]);
+        assert!(
+            crate::MemoryServer::resolve_background_named_project("mixed", &paths, &[]).is_err()
+        );
+        let (binding, label) =
+            crate::MemoryServer::resolve_background_named_project("valid", &paths, &[])
+                .unwrap()
+                .unwrap();
+        assert_eq!(binding, paths.db(&target).unwrap());
+        assert_eq!(label, "valid");
+    }
+
+    #[test]
+    fn background_named_project_names_preserves_sqlite_wal_posix_locks() {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let app = home.join(".app");
+        let project_dir = app.join("projects/wal-live");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let db_path = project_dir.join(memcore::MEMORY_DB_FILENAME);
+
+        let store = memcore::MemoryStore::open(db_path.to_str().unwrap()).unwrap();
+        let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+        let wal_before = std::fs::metadata(&wal_path)
+            .expect("live WAL store must create a -wal sidecar")
+            .ino();
+
+        let paths = crate::path_utils::BackgroundPaths::with_home(&app, home, false).unwrap();
+        assert_eq!(background_named_project_names(&paths), ["wal-live"]);
+
+        let status = Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import sqlite3, sys; \
+                 conn = sqlite3.connect(sys.argv[1]); \
+                 conn.execute('CREATE TABLE IF NOT EXISTS _wal_lock_probe(id INTEGER)'); \
+                 conn.execute('INSERT INTO _wal_lock_probe VALUES (1)'); \
+                 conn.commit(); \
+                 conn.close()",
+            )
+            .arg(&db_path)
+            .status()
+            .expect("spawn python3 sqlite3 child");
+        assert!(status.success(), "child writer exited with {status}");
+
+        let wal_after = std::fs::metadata(&wal_path)
+            .expect("closing child connection must not unlink live daemon's -wal")
+            .ino();
+        assert_eq!(
+            wal_after, wal_before,
+            "original -wal inode must survive because the daemon's POSIX SHARED lock remained intact"
+        );
+        drop(store);
+    }
 }

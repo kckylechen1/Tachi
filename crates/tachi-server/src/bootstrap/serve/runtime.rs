@@ -76,7 +76,7 @@ pub(super) enum DailyDistillGate {
 /// Named-project DBs the distill batch would actually scan, mirroring the
 /// runner's own `wiki` skip (`daily_distill/runner.rs:63`).
 fn distillable_named_projects(server: &crate::MemoryServer) -> Vec<String> {
-    crate::path_utils::list_named_projects_in_home(&server.tachi_home_dir())
+    crate::path_utils::list_named_projects_for_background_in_home(&server.tachi_home_dir())
         .into_iter()
         .filter(|name| !name.eq_ignore_ascii_case("wiki"))
         .collect()

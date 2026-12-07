@@ -1,6 +1,9 @@
+use crate::path_utils::{BackgroundPathError, CheckedDb};
 use crate::server_state::MemoryServer;
 use memcore::MemoryStore;
-use std::path::PathBuf;
+use std::path::Path;
+
+use super::types::DailyTargetDb;
 
 use super::{
     CategorySourceCount, DailyHealthPayload, DailyStageReport, DatabaseStats, DuplicateSummary,
@@ -13,8 +16,14 @@ pub(crate) async fn collect_health_stats(
     date: &str,
 ) -> Result<DailyStageReport, String> {
     let manifest_path = app_home.join("manifest.json");
-    let targets = load_manifest_targets(server, &manifest_path)?;
-    let databases = collect_database_stats_for_targets(targets).await?;
+    let targets = {
+        let server = server.clone();
+        let manifest_path = manifest_path.clone();
+        tokio::task::spawn_blocking(move || load_manifest_targets(&server, &manifest_path))
+            .await
+            .map_err(|e| format!("health target discovery worker failed: {e}"))??
+    };
+    let databases = collect_database_stats_for_targets(targets, app_home).await?;
     let db_count = databases.len();
     let failed_count = databases.iter().filter(|db| db.error.is_some()).count();
     let payload = DailyHealthPayload {
@@ -39,10 +48,14 @@ pub(crate) async fn collect_health_stats(
 
 pub(crate) async fn collect_database_stats_for_targets(
     targets: Vec<ManifestDbTarget>,
+    app_home: &Path,
 ) -> Result<Vec<DatabaseStats>, String> {
     let handles = targets
         .into_iter()
-        .map(|target| tokio::task::spawn_blocking(move || collect_database_stats(target)))
+        .map(|target| {
+            let home = app_home.to_owned();
+            tokio::task::spawn_blocking(move || collect_database_stats(target, &home))
+        })
         .collect::<Vec<_>>();
     let mut databases = Vec::with_capacity(handles.len());
 
@@ -60,65 +73,111 @@ pub(crate) fn load_manifest_targets(
     server: &MemoryServer,
     manifest_path: &std::path::Path,
 ) -> Result<Vec<ManifestDbTarget>, String> {
-    let manifest = crate::manifest::Manifest::load_or_empty(manifest_path);
-    let mut targets = manifest
-        .dbs
-        .into_iter()
-        .map(|entry| {
-            crate::path_utils::manifest_db_leaf_exists(&entry)?;
-            let path = PathBuf::from(&entry.path);
-            let name = manifest_db_name(&entry, &path);
-            let label = manifest_db_label(&entry, &path);
-            Ok(ManifestDbTarget {
-                name,
-                label,
-                path,
-                role: format!("{:?}", entry.role).to_ascii_lowercase(),
-                owner: entry.owner,
-                schema_kind: entry.schema_kind,
-                allow_write: entry.allow_write,
-                last_classification: entry.last_classification,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let round = crate::server_methods::BackgroundRound::load(manifest_path)?;
+    targets_from_round(server, &round)
+}
 
-    if targets.is_empty() {
-        targets.push(ManifestDbTarget {
-            name: "global".to_string(),
-            label: "global".to_string(),
-            path: server.global_db_path_buf(),
-            role: "global".to_string(),
-            owner: "tachi".to_string(),
-            schema_kind: "tachi".to_string(),
-            allow_write: true,
-            last_classification: "unknown".to_string(),
-        });
-        if let Some(project_path) = server.project_db_path_buf() {
-            targets.push(ManifestDbTarget {
-                name: "project".to_string(),
-                label: project_path
-                    .parent()
-                    .and_then(|p| p.file_name())
+pub(super) fn targets_from_round(
+    server: &MemoryServer,
+    round: &crate::server_methods::BackgroundRound,
+) -> Result<Vec<ManifestDbTarget>, String> {
+    let paths = &round.paths;
+    let mut targets = Vec::new();
+    let entries = round.policy.entries()?;
+    if entries.is_empty() {
+        let own = [
+            ("global", Some(server.global_db_path_buf())),
+            ("project", server.project_db_path_buf()),
+        ];
+        for (name, path) in own {
+            let Some(path) = path else { continue };
+            let Some(db) = daily_target_db(
+                &path,
+                crate::path_utils::absolute_configured_path(&path)
+                    .and_then(|path| paths.inventory_db(&path)),
+            ) else {
+                continue;
+            };
+            let label = if name == "project" {
+                path.parent()
+                    .and_then(Path::file_name)
                     .and_then(|s| s.to_str())
-                    .unwrap_or("project")
-                    .to_string(),
-                path: project_path,
-                role: "project".to_string(),
+                    .unwrap_or(name)
+            } else {
+                name
+            };
+            targets.push(ManifestDbTarget {
+                source: super::types::DailySource::Configured(path.clone()),
+                name: name.to_string(),
+                label: label.to_string(),
+                db,
+                role: name.to_string(),
                 owner: "tachi".to_string(),
                 schema_kind: "tachi".to_string(),
                 allow_write: true,
                 last_classification: "unknown".to_string(),
             });
         }
+        return Ok(targets);
+    }
+
+    for entry in entries {
+        let path = Path::new(&entry.path);
+        let Some(db) = daily_target_db(path, paths.manifest_db(entry)) else {
+            continue;
+        };
+        let denied = match &db {
+            DailyTargetDb::Checked(checked) => round.policy.explicitly_denies(
+                checked,
+                path,
+                crate::path_utils::canonical_project_scope_hint(&entry.scope_hint),
+            ),
+            // Keep resolution failures visible to maintenance and health.
+            DailyTargetDb::Unavailable { .. } => false,
+        };
+        let name = manifest_db_name(entry, path);
+        let label = manifest_db_label(entry, path);
+        targets.push(ManifestDbTarget {
+            source: super::types::DailySource::Manifest(entry.clone()),
+            name,
+            label,
+            db,
+            role: format!("{:?}", entry.role).to_ascii_lowercase(),
+            owner: entry.owner.clone(),
+            schema_kind: entry.schema_kind.clone(),
+            allow_write: entry.allow_write && !denied,
+            last_classification: entry.last_classification.clone(),
+        });
     }
 
     Ok(targets)
 }
 
-fn collect_database_stats(target: ManifestDbTarget) -> DatabaseStats {
+fn daily_target_db(
+    path: &Path,
+    result: Result<CheckedDb, BackgroundPathError>,
+) -> Option<DailyTargetDb> {
+    match result {
+        Ok(db) => Some(DailyTargetDb::Checked(db)),
+        Err(
+            error @ (BackgroundPathError::Protected(_)
+            | BackgroundPathError::Poke(_)
+            | BackgroundPathError::Fixture(_)),
+        ) => {
+            tracing::debug!(path = %path.display(), %error, "daily pipeline skipped DB");
+            None
+        }
+        Err(error) => Some(DailyTargetDb::Unavailable {
+            path: path.to_owned(),
+            error: error.to_string(),
+        }),
+    }
+}
+
+fn collect_database_stats(target: ManifestDbTarget, app_home: &Path) -> DatabaseStats {
     let mut stats = DatabaseStats {
         name: target.name.clone(),
-        path: target.path.display().to_string(),
+        path: target.db.path().display().to_string(),
         role: target.role,
         owner: target.owner,
         schema_kind: target.schema_kind,
@@ -133,7 +192,14 @@ fn collect_database_stats(target: ManifestDbTarget) -> DatabaseStats {
         error: None,
     };
 
-    let Some(db_path) = target.path.to_str() else {
+    let db = match target.db.for_open(app_home) {
+        Ok(db) => db,
+        Err(error) => {
+            stats.error = Some(error);
+            return stats;
+        }
+    };
+    let Some(db_path) = db.path.to_str() else {
         stats.error = Some("DB path contains invalid UTF-8".to_string());
         return stats;
     };
@@ -147,6 +213,7 @@ fn collect_database_stats(target: ManifestDbTarget) -> DatabaseStats {
     };
 
     let result = (|| -> Result<(), String> {
+        db.verify_handle(&store)?;
         let snapshot = store
             .collect_daily_health_snapshot()
             .map_err(|e| format!("collect daily health snapshot: {e}"))?;

@@ -1,4 +1,5 @@
-use super::{load_manifest_targets, DailyStageReport, ManifestDbTarget, TruthMaintenanceRoute};
+use super::{DailyStageReport, ManifestDbTarget, TruthMaintenanceRoute};
+use crate::server_methods::BackgroundRound;
 use crate::server_state::{DbScope, MemoryServer};
 use memcore::MemoryStore;
 use serde_json::{json, Value};
@@ -49,7 +50,7 @@ fn account_truth_maintenance_scope(targets: Vec<ManifestDbTarget>) -> TruthMaint
             exclusions.push(TruthMaintenanceExclusion {
                 target: target.name,
                 label: target.label,
-                path: target.path,
+                path: target.db.path().to_owned(),
             });
         }
     }
@@ -85,8 +86,28 @@ pub(crate) async fn run_truth_maintenance_stage(
     server: &MemoryServer,
     app_home: &std::path::Path,
 ) -> DailyStageReport {
-    let targets = match load_manifest_targets(server, &app_home.join("manifest.json")) {
-        Ok(targets) => targets,
+    let server = server.clone();
+    let app_home = app_home.to_owned();
+    tokio::task::spawn_blocking(move || run_truth_maintenance(&server, &app_home))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "truth maintenance worker failed");
+            truth_maintenance_stage(
+                "failed",
+                format!("truth maintenance worker failed: {error}"),
+                0,
+                Vec::new(),
+                Vec::new(),
+                vec![json!({"outcome": "incomplete", "reason": "worker_join_failed", "error": error.to_string()})],
+            )
+        })
+}
+
+fn run_truth_maintenance(server: &MemoryServer, app_home: &std::path::Path) -> DailyStageReport {
+    let (targets, round) = match BackgroundRound::load(&app_home.join("manifest.json"))
+        .and_then(|round| Ok((super::health::targets_from_round(server, &round)?, round)))
+    {
+        Ok(pair) => pair,
         Err(error) => {
             return truth_maintenance_stage(
                 "failed",
@@ -109,11 +130,10 @@ pub(crate) async fn run_truth_maintenance_stage(
     let mut progressed = Vec::new();
     let mut runnable = scope.runnable.into_iter();
     while let Some(target) = runnable.next() {
-        let route = resolve_truth_maintenance_route(server, &target);
         let target_name = target.name.clone();
         let target_label = target.label.clone();
-        let target_path = target.path.display().to_string();
-        if let Err(error) = run_truth_maintenance_for_target(server, target, route).await {
+        let target_path = target.db.path().display().to_string();
+        if let Err(error) = run_truth_maintenance_for_target(server, &round, target) {
             let mut incomplete = vec![json!({
                 "outcome": "incomplete",
                 "reason": "maintenance_error",
@@ -128,7 +148,7 @@ pub(crate) async fn run_truth_maintenance_stage(
                     "reason": "not_started_after_peer_error",
                     "target": remaining.name,
                     "label": remaining.label,
-                    "path": remaining.path,
+                    "path": remaining.db.path(),
                 })
             }));
             return truth_maintenance_stage(
@@ -161,85 +181,52 @@ pub(crate) async fn run_truth_maintenance_stage(
     )
 }
 
-pub(crate) fn resolve_truth_maintenance_route(
-    server: &MemoryServer,
+pub(super) fn resolve_truth_maintenance_route(
+    round: &BackgroundRound,
     target: &ManifestDbTarget,
-) -> TruthMaintenanceRoute {
-    resolve_truth_maintenance_route_for_paths_in_home(
-        &server.tachi_home_dir(),
-        &server.global_db_path_buf(),
-        server.project_db_path_buf().as_deref(),
-        target,
-    )
-}
-
-pub(crate) fn resolve_truth_maintenance_route_for_paths_in_home(
-    tachi_home: &std::path::Path,
-    global_db_path: &std::path::Path,
-    project_db_path: Option<&std::path::Path>,
-    target: &ManifestDbTarget,
-) -> TruthMaintenanceRoute {
-    let role_is_global = target.role == "global";
-    let target_db = if role_is_global {
+) -> Result<TruthMaintenanceRoute, String> {
+    let expected = target.db.for_open(round.paths.app_home())?;
+    let mut binding = match &target.source {
+        super::types::DailySource::Configured(path) => round.configured(path)?,
+        super::types::DailySource::Manifest(entry) => round.manifest(entry)?,
+    };
+    if binding.db != *expected {
+        return Err("truth maintenance target changed".into());
+    }
+    let target_db = if target.role == "global" {
         DbScope::Global
     } else {
         DbScope::Project
     };
-
-    if role_is_global {
-        return TruthMaintenanceRoute {
-            target_db,
-            named_project: None,
-            db_path: (!same_db_path(global_db_path, &target.path)).then(|| target.path.clone()),
-        };
+    if target_db == DbScope::Project {
+        round.reverse_named(&mut binding)?;
     }
-
-    if project_db_path.is_some_and(|path| same_db_path(path, &target.path)) {
-        return TruthMaintenanceRoute {
-            target_db,
-            named_project: None,
-            db_path: None,
-        };
-    }
-
-    if let Some(project_name) =
-        crate::path_utils::named_project_for_db_path_in_home(&target.path, tachi_home)
-    {
-        return TruthMaintenanceRoute {
-            target_db,
-            named_project: Some(project_name),
-            db_path: None,
-        };
-    }
-
-    TruthMaintenanceRoute {
-        target_db,
-        named_project: None,
-        db_path: Some(target.path.clone()),
-    }
+    Ok(TruthMaintenanceRoute { target_db, binding })
 }
 
-fn same_db_path(left: &std::path::Path, right: &std::path::Path) -> bool {
-    crate::manifest::canonicalize_db_path(left) == crate::manifest::canonicalize_db_path(right)
-}
-
-async fn run_truth_maintenance_for_target(
+fn run_truth_maintenance_for_target(
     server: &MemoryServer,
+    round: &BackgroundRound,
     target: ManifestDbTarget,
-    route: TruthMaintenanceRoute,
 ) -> Result<(), String> {
-    let Some(db_path) = target.path.to_str() else {
-        return Ok(());
-    };
-    // tachi#1585 D5: this store is opened outside the server's startup funnels,
-    // so it must be handed the server's already-resolved `KernelPolicy`
-    // explicitly — `memcore` reads no env of its own any more, and the
-    // embedding scan below (`entries_missing_vectors`) is gated on
-    // `policy.embed.raw_tier_enabled` (`TACHI_EMBED_RAW_TIER`). Reusing the
-    // startup resolution rather than re-resolving keeps one answer per process.
-    let store = MemoryStore::open_with_label(db_path, &target.label)
-        .map_err(|e| format!("open maintenance DB {}: {e}", target.label))?
-        .with_kernel_policy(server.db.kernel_policy.clone());
+    let mut route = resolve_truth_maintenance_route(round, &target)?;
+    if route.target_db == DbScope::Global {
+        route.binding.global_pool = round
+            .paths
+            .configured_db(&server.global_db_path_buf())
+            .is_ok_and(|global| global.identity == route.binding.db.identity);
+    }
+    route.binding.with_store(server, false, |store| {
+        run_truth_maintenance_on_store(server, &target, &route, store)
+    })
+}
+
+fn run_truth_maintenance_on_store(
+    server: &MemoryServer,
+    target: &ManifestDbTarget,
+    route: &TruthMaintenanceRoute,
+    store: &mut MemoryStore,
+) -> Result<(), String> {
     let recall_config = memcore::RecallConfig::get();
 
     store
@@ -271,22 +258,23 @@ async fn run_truth_maintenance_for_target(
     let needs_embed = store
         .entries_missing_vectors(50)
         .map_err(|e| format!("scan embedding candidates {}: {e}", target.label))?;
+    let queue_embedding = |entry: &memcore::MemoryEntry| {
+        let mut item = crate::enrichment::build_enrichment_item(
+            entry,
+            true,
+            false,
+            route.target_db,
+            None,
+            Some(route.binding.db.path.clone()),
+            None,
+            None,
+            entry.revision,
+        );
+        item.background = Some(route.binding.clone());
+        let _ = server.enrichment_lock().enrich_tx.try_send(item);
+    };
     for entry in &needs_embed {
-        let _ =
-            server
-                .enrichment_lock()
-                .enrich_tx
-                .try_send(crate::enrichment::build_enrichment_item(
-                    entry,
-                    true,  // needs_embedding
-                    false, // needs_summary
-                    route.target_db,
-                    route.named_project.clone(),
-                    route.db_path.clone(),
-                    None,
-                    None,
-                    entry.revision,
-                ));
+        queue_embedding(entry);
     }
 
     // tachi#1446 lever 6. `promote_memory_to_durable` below is irreversible, so
@@ -307,21 +295,7 @@ async fn run_truth_maintenance_for_target(
         store
             .promote_memory_to_durable(&entry.id)
             .map_err(|e| format!("promote memory {}: {e}", entry.id))?;
-        let _ =
-            server
-                .enrichment_lock()
-                .enrich_tx
-                .try_send(crate::enrichment::build_enrichment_item(
-                    entry,
-                    true,
-                    false,
-                    route.target_db,
-                    route.named_project.clone(),
-                    route.db_path.clone(),
-                    None,
-                    None,
-                    entry.revision,
-                ));
+        queue_embedding(entry);
     }
 
     Ok(())
@@ -333,9 +307,13 @@ mod tests {
 
     fn target(name: &str, allow_write: bool) -> ManifestDbTarget {
         ManifestDbTarget {
+            source: super::super::types::DailySource::Configured(format!("/{name}.db").into()),
             name: name.to_string(),
             label: format!("{name}-label"),
-            path: std::path::PathBuf::from(format!("/{name}.db")),
+            db: super::super::types::DailyTargetDb::Unavailable {
+                path: std::path::PathBuf::from(format!("/{name}.db")),
+                error: "fixture".to_string(),
+            },
             role: "project".to_string(),
             owner: "tachi".to_string(),
             schema_kind: "tachi".to_string(),

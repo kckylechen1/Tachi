@@ -36,8 +36,15 @@ fn capture_provenance_uses_server_home_after_environment_drift() {
     let _ambient = crate::test_support::EnvRestore::set_path("TACHI_HOME", ambient_home.path());
 
     let entry = crate::tests::make_entry("capture-env-drift-provenance");
-    persist_capture_entry(&server, DbScope::Project, Some(&project_name), None, &entry)
-        .expect("persist capture through server-bound project");
+    persist_capture_entry(
+        &server,
+        DbScope::Project,
+        Some(&project_name),
+        None,
+        None,
+        &entry,
+    )
+    .expect("persist capture through server-bound project");
 
     let stored = server
         .with_named_project_store_read(&project_name, |store| {

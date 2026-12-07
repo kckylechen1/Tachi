@@ -1,6 +1,6 @@
 mod completion;
 mod input;
-use crate::foundry_runtime_ops::enqueue_foundry_capture_maintenance;
+use crate::foundry_runtime_ops::enqueue_foundry_capture_maintenance_with_binding;
 use crate::server_state::{DbScope, MemoryServer};
 use completion::admitted_enrichment_is_terminal;
 use input::embedding_input_for_item;
@@ -135,11 +135,50 @@ pub(crate) struct EnrichmentItem {
     pub(crate) target_db: DbScope,
     pub(crate) named_project: Option<String>,
     pub(crate) db_path: Option<PathBuf>,
+    pub(crate) background: Option<crate::server_methods::BackgroundBinding>,
     pub(crate) foundry_agent_id: Option<String>,
     pub(crate) foundry_path_prefix: Option<String>,
     pub(crate) revision: i64,
     pub(crate) admitted_intent: Option<AdmittedEnrichmentIntentV1>,
     admitted_lease: Option<Arc<AdmittedLeaseControl>>,
+}
+
+impl EnrichmentItem {
+    /// Background bindings reload manifest policy on every store access.
+    async fn run_store_work<T: Send + 'static>(
+        &self,
+        server: &MemoryServer,
+        action: impl FnOnce(&MemoryServer, &Self) -> T + Send + 'static,
+    ) -> Option<T> {
+        if self.background.is_none() {
+            return Some(action(server, self));
+        }
+        let server = server.clone();
+        let item = self.clone();
+        match tokio::task::spawn_blocking(move || action(&server, &item)).await {
+            Ok(result) => Some(result),
+            Err(error) => {
+                tracing::warn!(%error, entry_id = %self.id, "background enrichment worker failed");
+                None
+            }
+        }
+    }
+
+    fn with_write_store<T>(
+        &self,
+        server: &MemoryServer,
+        action: impl FnOnce(&mut MemoryStore) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if let Some(binding) = &self.background {
+            binding.with_store(server, false, action)
+        } else if let Some(name) = &self.named_project {
+            server.with_named_project_store(name, action)
+        } else if let Some(path) = &self.db_path {
+            server.with_path_store(path, action)
+        } else {
+            server.with_store_for_scope(self.target_db, action)
+        }
+    }
 }
 
 /// Caller tags do not suppress extraction; see
@@ -285,6 +324,7 @@ pub(crate) fn build_enrichment_item(
         target_db,
         named_project,
         db_path,
+        background: None,
         foundry_agent_id,
         foundry_path_prefix,
         revision,
@@ -954,6 +994,7 @@ impl MemoryServer {
                 target_db,
                 named_project: named_project.clone(),
                 db_path: db_path.clone(),
+                background: None,
                 foundry_agent_id: None,
                 foundry_path_prefix: None,
                 revision: candidate.revision,
@@ -1017,7 +1058,26 @@ impl MemoryServer {
 
     /// Flush a batch: batch-embed all texts needing embedding, then update DB.
     pub(crate) async fn flush_enrichment_batch(&self, batch: &mut Vec<EnrichmentItem>) {
-        let items: Vec<EnrichmentItem> = std::mem::take(batch);
+        let mut items = Vec::with_capacity(batch.len());
+        for item in std::mem::take(batch) {
+            if let Some(binding) = item.background.clone() {
+                match tokio::task::spawn_blocking(move || binding.recheck()).await {
+                    Ok(Ok(())) => (),
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, entry_id = %item.id, "background enrichment binding refused");
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, entry_id = %item.id, "background enrichment discovery worker failed");
+                        continue;
+                    }
+                }
+            }
+            items.push(item);
+        }
+        if items.is_empty() {
+            return;
+        }
         let batch_size = items.len();
         tracing::info!("[enrichment-batcher] flushing batch of {batch_size} items");
 
@@ -1075,7 +1135,7 @@ impl MemoryServer {
                             "[enrichment-batcher] summary receipt failed for {}: {error}",
                             items[idx].id
                         );
-                        record_enrichment_failure(self, &items[idx], "summary", &error);
+                        record_stage_failure(self, &items[idx], "summary", &error).await;
                     }
                 },
                 Err(e) => {
@@ -1083,7 +1143,7 @@ impl MemoryServer {
                         "[enrichment-batcher] summary failed for {}: {e}",
                         items[idx].id
                     );
-                    record_enrichment_failure(self, &items[idx], "summary", &e);
+                    record_stage_failure(self, &items[idx], "summary", &e).await;
                 }
             }
         }
@@ -1155,7 +1215,7 @@ impl MemoryServer {
                                     "[enrichment-batcher] metadata receipt failed for {}: {error}",
                                     items[idx].id
                                 );
-                                record_enrichment_failure(self, &items[idx], "metadata", &error);
+                                record_stage_failure(self, &items[idx], "metadata", &error).await;
                             }
                         }
                     }
@@ -1165,7 +1225,7 @@ impl MemoryServer {
                         "[enrichment-batcher] metadata failed for {}: {e}",
                         items[idx].id
                     );
-                    record_enrichment_failure(self, &items[idx], "metadata", &e);
+                    record_stage_failure(self, &items[idx], "metadata", &e).await;
                 }
             }
         }
@@ -1257,7 +1317,7 @@ impl MemoryServer {
                                     items[idx].id
                                 );
                                 keyword_status_out[idx] = Some("failed");
-                                record_enrichment_failure(self, &items[idx], "keywords", &error);
+                                record_stage_failure(self, &items[idx], "keywords", &error).await;
                             }
                         }
                     }
@@ -1268,7 +1328,7 @@ impl MemoryServer {
                         items[idx].id
                     );
                     keyword_status_out[idx] = Some("failed");
-                    record_enrichment_failure(self, &items[idx], "keywords", &e);
+                    record_stage_failure(self, &items[idx], "keywords", &e).await;
                 }
             }
         }
@@ -1276,7 +1336,11 @@ impl MemoryServer {
         // Persist skipped status for items that never entered the LLM path.
         for (i, status) in keyword_status_out.iter().enumerate() {
             if active[i] && *status == Some("skipped") {
-                write_keyword_enrichment_status(self, &items[i], "skipped");
+                let _ = items[i]
+                    .run_store_work(self, |server, item| {
+                        write_keyword_enrichment_status(server, item, "skipped")
+                    })
+                    .await;
             }
         }
 
@@ -1334,7 +1398,7 @@ impl MemoryServer {
                 Err(error) => {
                     tracing::warn!("[enrichment-batcher] batch embedding failed: {error}");
                     for (item_idx, _) in &regular_embeddings {
-                        record_enrichment_failure(self, &items[*item_idx], "embedding", &error);
+                        record_stage_failure(self, &items[*item_idx], "embedding", &error).await;
                     }
                 }
             }
@@ -1363,7 +1427,7 @@ impl MemoryServer {
                         "[enrichment-batcher] admitted embedding failed for {}: {error}",
                         items[item_idx].id
                     );
-                    record_enrichment_failure(self, &items[item_idx], "embedding", &error);
+                    record_stage_failure(self, &items[item_idx], "embedding", &error).await;
                 }
             }
         }
@@ -1380,166 +1444,27 @@ impl MemoryServer {
         // stage was `skipped` with no other field write) never pays for a
         // DELETE against a table that could not possibly be stale.
         let mut any_field_write = false;
+        let mut foreground_write = false;
         for (i, item) in items.iter().enumerate() {
             if !active[i] || !self.admitted_enrichment_dispatch_is_active(item) {
                 continue;
             }
-            let new_vec = embed_results[i].as_deref();
-            let new_summary = summaries[i].as_deref();
-            let new_keywords = keywords_out[i].as_deref();
-            let new_entities = entities_out[i].as_deref();
-            let keyword_status = keyword_status_out[i];
-            let receipts = EnrichmentInvocationReceipts {
-                summary: summary_receipts[i].as_ref(),
-                metadata: metadata_receipts[i].as_ref(),
-                keywords: keyword_receipts[i].as_ref(),
+            let fields = EnrichmentFields {
+                vector: embed_results[i].take(),
+                summary: summaries[i].take(),
+                keywords: keywords_out[i].take(),
+                entities: entities_out[i].take(),
+                keyword_status: keyword_status_out[i],
+                summary_receipt: summary_receipts[i].take(),
+                metadata_receipt: metadata_receipts[i].take(),
+                keyword_receipt: keyword_receipts[i].take(),
             };
-
-            if new_vec.is_some()
-                || new_summary.is_some()
-                || new_keywords.is_some()
-                || new_entities.is_some()
-            {
-                let update_action = |store: &mut MemoryStore| {
-                    if let Some(intent) = item.admitted_intent.as_ref() {
-                        if !item
-                            .admitted_lease
-                            .as_ref()
-                            .is_some_and(|control| control.is_active())
-                            || !Self::renew_admitted_enrichment_owner(store, intent)?
-                        {
-                            return Ok(false);
-                        }
-                    }
-                    let updated = store
-                        .update_enrichment_fields_with_receipts(
-                            &item.id,
-                            new_summary,
-                            new_vec,
-                            new_keywords,
-                            new_entities,
-                            item.revision,
-                            receipts,
-                        )
-                        .map_err(|e| format!("Failed to update enriched entry: {e}"))?;
-                    if updated && new_vec.is_some() {
-                        if let Some(entry) = store
-                            .get(&item.id)
-                            .map_err(|e| format!("load enriched entry: {e}"))?
-                        {
-                            if let Err(err) =
-                                crate::memory_search_ops::apply_confidence_reinforcement_links(
-                                    store, &entry,
-                                )
-                            {
-                                tracing::warn!(
-                                    "[enrichment-batcher] confidence reinforcement failed for {}: {err}",
-                                    item.id
-                                );
-                            }
-                        }
-                    }
-                    Ok(updated)
-                };
-
-                let res = if let Some(ref project_name) = item.named_project {
-                    self.with_named_project_store(project_name, update_action)
-                } else if let Some(ref db_path) = item.db_path {
-                    self.with_path_store(db_path, update_action)
-                } else {
-                    self.with_store_for_scope(item.target_db, update_action)
-                };
-
-                match res {
-                    Ok(true) => {
-                        // This item's enriched fields (vector/summary/keywords/
-                        // entities) actually landed — searchable content
-                        // changed, so this batch must invalidate below.
-                        any_field_write = true;
-                        // Re-apply keyword status after field update: success path
-                        // clears failure metadata, so keyword stage outcome must
-                        // land after that write (including failed keyword stage
-                        // when other stages still succeeded).
-                        if let Some(status) = keyword_status {
-                            if status != "skipped" {
-                                write_keyword_enrichment_status(self, item, status);
-                            }
-                        }
-                        if new_vec.is_some() {
-                            if item.admitted_intent.is_none() {
-                                let contradiction_server = self.clone();
-                                let contradiction_id = item.id.clone();
-                                let contradiction_db = item.target_db;
-                                let contradiction_project = item.named_project.clone();
-                                let contradiction_path = item.db_path.clone();
-                                tokio::spawn(async move {
-                                    if let Err(err) =
-                                        crate::memory_search_ops::apply_auto_contradiction_detection(
-                                            &contradiction_server,
-                                            &contradiction_id,
-                                            contradiction_db,
-                                            contradiction_project.as_deref(),
-                                            contradiction_path.as_ref(),
-                                        )
-                                        .await
-                                    {
-                                        tracing::warn!(
-                                            "[enrichment-batcher] auto contradiction detection failed for {contradiction_id}: {err}"
-                                        );
-                                    }
-                                });
-
-                                let agent_id_owned = item
-                                    .foundry_agent_id
-                                    .clone()
-                                    .or_else(|| {
-                                        let guard = self.agent_runtime_read();
-                                        guard.agent_profile.as_ref().map(|p| p.agent_id.clone())
-                                    })
-                                    .unwrap_or_else(|| "system".to_string());
-
-                                let path_prefix_owned = match item.foundry_path_prefix.clone() {
-                                    Some(p) => p,
-                                    None => derive_path_prefix(self, item)
-                                        .unwrap_or_else(|| "/".to_string()),
-                                };
-
-                                if let Err(err) = enqueue_foundry_capture_maintenance(
-                                    self,
-                                    item.target_db,
-                                    item.named_project.clone(),
-                                    item.db_path.clone(),
-                                    &agent_id_owned,
-                                    &path_prefix_owned,
-                                    &[item.id.clone()],
-                                ) {
-                                    tracing::warn!(
-                                        "[enrichment-batcher] failed to enqueue foundry maintenance for {}: {err}",
-                                        item.id
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Ok(false) => tracing::debug!(
-                        "[enrichment-batcher] discarded {} (revision changed)",
-                        item.id
-                    ),
-                    Err(e) => {
-                        tracing::warn!(
-                            "[enrichment-batcher] DB update failed for {}: {e}",
-                            item.id
-                        );
-                        record_enrichment_failure(self, item, "db_update", &e);
-                    }
-                }
-            } else if let Some(status) = keyword_status {
-                // Keyword-only outcome with no field writes (failed already
-                // recorded; enriched/skipped still need status visibility when
-                // expand returned nothing new or pure skip).
-                if status == "enriched" || status == "failed" {
-                    write_keyword_enrichment_status(self, item, status);
-                }
+            let updated = item
+                .run_store_work(self, move |server, item| fields.apply(server, item))
+                .await;
+            if updated == Some(true) {
+                any_field_write = true;
+                foreground_write |= item.background.is_none();
             }
         }
 
@@ -1550,21 +1475,19 @@ impl MemoryServer {
             {
                 continue;
             }
-            let mark = |store: &mut MemoryStore| {
-                store
-                    .mark_metadata_extraction_attempted(&item.id, item.revision)
-                    .map_err(|e| format!("mark metadata extraction attempted: {e}"))
-            };
-            let res = if let Some(ref project_name) = item.named_project {
-                self.with_named_project_store(project_name, mark)
-            } else if let Some(ref db_path) = item.db_path {
-                self.with_path_store(db_path, mark)
-            } else {
-                self.with_store_for_scope(item.target_db, mark)
-            };
-            if let Err(err) = res {
-                tracing::warn!("[enrichment-batcher] {err} for {}", item.id);
-            }
+            let _ = item
+                .run_store_work(self, |server, item| {
+                    let mark = |store: &mut MemoryStore| {
+                        store
+                            .mark_metadata_extraction_attempted(&item.id, item.revision)
+                            .map_err(|e| format!("mark metadata extraction attempted: {e}"))
+                    };
+                    let res = item.with_write_store(server, mark);
+                    if let Err(err) = res {
+                        tracing::warn!("[enrichment-batcher] {err} for {}", item.id);
+                    }
+                })
+                .await;
         }
 
         // Admitted auto-ingest remains pending until the revision-checked
@@ -1580,11 +1503,187 @@ impl MemoryServer {
         // Batch-granularity recall-cache bust (not per item — see the
         // comment at this loop's start). Shares the same choke point +
         // epoch bump as `save_memory`'s and `contradiction`'s invalidation.
-        if any_field_write {
+        if foreground_write {
             crate::memory_search_ops::invalidate_recall_cache_after_write(self, "enrichment_flush");
+        } else if any_field_write {
+            let server = self.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                crate::memory_search_ops::invalidate_recall_cache_after_background_write(
+                    &server,
+                    "enrichment_flush",
+                );
+            })
+            .await
+            {
+                tracing::warn!(%error, "background enrichment cache invalidation worker failed");
+            }
         }
 
         tracing::info!("[enrichment-batcher] batch of {batch_size} complete");
+    }
+}
+
+struct EnrichmentFields {
+    vector: Option<Vec<f32>>,
+    summary: Option<String>,
+    keywords: Option<Vec<String>>,
+    entities: Option<Vec<String>>,
+    keyword_status: Option<&'static str>,
+    summary_receipt: Option<serde_json::Value>,
+    metadata_receipt: Option<serde_json::Value>,
+    keyword_receipt: Option<serde_json::Value>,
+}
+
+impl EnrichmentFields {
+    fn apply(self, server: &MemoryServer, item: &EnrichmentItem) -> bool {
+        let new_vec = self.vector.as_deref();
+        let new_summary = self.summary.as_deref();
+        let new_keywords = self.keywords.as_deref();
+        let new_entities = self.entities.as_deref();
+        let keyword_status = self.keyword_status;
+        let receipts = EnrichmentInvocationReceipts {
+            summary: self.summary_receipt.as_ref(),
+            metadata: self.metadata_receipt.as_ref(),
+            keywords: self.keyword_receipt.as_ref(),
+        };
+        if new_vec.is_some()
+            || new_summary.is_some()
+            || new_keywords.is_some()
+            || new_entities.is_some()
+        {
+            let update_action = |store: &mut MemoryStore| {
+                if let Some(intent) = item.admitted_intent.as_ref() {
+                    if !item
+                        .admitted_lease
+                        .as_ref()
+                        .is_some_and(|control| control.is_active())
+                        || !MemoryServer::renew_admitted_enrichment_owner(store, intent)?
+                    {
+                        return Ok(false);
+                    }
+                }
+                let updated = store
+                    .update_enrichment_fields_with_receipts(
+                        &item.id,
+                        new_summary,
+                        new_vec,
+                        new_keywords,
+                        new_entities,
+                        item.revision,
+                        receipts,
+                    )
+                    .map_err(|e| format!("Failed to update enriched entry: {e}"))?;
+                if updated && new_vec.is_some() {
+                    if let Some(entry) = store
+                        .get(&item.id)
+                        .map_err(|e| format!("load enriched entry: {e}"))?
+                    {
+                        if let Err(err) =
+                            crate::memory_search_ops::apply_confidence_reinforcement_links(
+                                store, &entry,
+                            )
+                        {
+                            tracing::warn!(
+                                "[enrichment-batcher] confidence reinforcement failed for {}: {err}",
+                                item.id
+                            );
+                        }
+                    }
+                }
+                Ok(updated)
+            };
+
+            let res = item.with_write_store(server, update_action);
+
+            match res {
+                Ok(true) => {
+                    // Re-apply keyword status after field update: success path
+                    // clears failure metadata, so keyword stage outcome must
+                    // land after that write (including failed keyword stage
+                    // when other stages still succeeded).
+                    if let Some(status) = keyword_status {
+                        if status != "skipped" {
+                            write_keyword_enrichment_status(server, item, status);
+                        }
+                    }
+                    if new_vec.is_some() {
+                        if item.admitted_intent.is_none() {
+                            let contradiction_server = server.clone();
+                            let contradiction_id = item.id.clone();
+                            let contradiction_db = item.target_db;
+                            let contradiction_project = item.named_project.clone();
+                            let contradiction_path = item.db_path.clone();
+                            let background = item.background.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) =
+                                    crate::memory_search_ops::apply_auto_contradiction_detection_with_binding(
+                                        &contradiction_server,
+                                        &contradiction_id,
+                                        contradiction_db,
+                                        contradiction_project.as_deref(),
+                                        contradiction_path.as_ref(),
+                                        background.as_ref(),
+                                    )
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        "[enrichment-batcher] auto contradiction detection failed for {contradiction_id}: {err}"
+                                    );
+                                }
+                            });
+
+                            let agent_id_owned = item
+                                .foundry_agent_id
+                                .clone()
+                                .or_else(|| {
+                                    let guard = server.agent_runtime_read();
+                                    guard.agent_profile.as_ref().map(|p| p.agent_id.clone())
+                                })
+                                .unwrap_or_else(|| "system".to_string());
+
+                            let path_prefix_owned = match item.foundry_path_prefix.clone() {
+                                Some(p) => p,
+                                None => derive_path_prefix(server, item)
+                                    .unwrap_or_else(|| "/".to_string()),
+                            };
+
+                            if let Err(err) = enqueue_foundry_capture_maintenance_with_binding(
+                                server,
+                                item.target_db,
+                                item.named_project.clone(),
+                                item.db_path.clone(),
+                                &agent_id_owned,
+                                &path_prefix_owned,
+                                &[item.id.clone()],
+                                item.background.as_ref(),
+                            ) {
+                                tracing::warn!(
+                                    "[enrichment-batcher] failed to enqueue foundry maintenance for {}: {err}",
+                                    item.id
+                                );
+                            }
+                        }
+                    }
+                    return true;
+                }
+                Ok(false) => tracing::debug!(
+                    "[enrichment-batcher] discarded {} (revision changed)",
+                    item.id
+                ),
+                Err(e) => {
+                    tracing::warn!("[enrichment-batcher] DB update failed for {}: {e}", item.id);
+                    record_enrichment_failure(server, item, "db_update", &e);
+                }
+            }
+        } else if let Some(status) = keyword_status {
+            // Keyword-only outcome with no field writes (failed already
+            // recorded; enriched/skipped still need status visibility when
+            // expand returned nothing new or pure skip).
+            if status == "enriched" || status == "failed" {
+                write_keyword_enrichment_status(server, item, status);
+            }
+        }
+        false
     }
 }
 
@@ -1602,19 +1701,27 @@ fn write_keyword_enrichment_status(server: &MemoryServer, item: &EnrichmentItem,
             .set_keyword_enrichment_status(&item.id, status)
             .map_err(|e| format!("set keyword enrichment status: {e}"))
     };
-    let res = if let Some(ref project_name) = item.named_project {
-        server.with_named_project_store(project_name, action)
-    } else if let Some(ref db_path) = item.db_path {
-        server.with_path_store(db_path, action)
-    } else {
-        server.with_store_for_scope(item.target_db, action)
-    };
+    let res = item.with_write_store(server, action);
     if let Err(err) = res {
         tracing::warn!(
             "[enrichment-batcher] failed to set keywords_status={status} for {}: {err}",
             item.id
         );
     }
+}
+
+async fn record_stage_failure(
+    server: &MemoryServer,
+    item: &EnrichmentItem,
+    stage: &'static str,
+    error: &str,
+) {
+    let error = error.to_owned();
+    let _ = item
+        .run_store_work(server, move |server, item| {
+            record_enrichment_failure(server, item, stage, &error);
+        })
+        .await;
 }
 
 fn record_enrichment_failure(
@@ -1650,13 +1757,7 @@ fn record_enrichment_failure(
             .record_enrichment_failure(&item.id, stage, error)
             .map_err(|e| format!("record enrichment failure: {e}"))
     };
-    let res = if let Some(ref project_name) = item.named_project {
-        server.with_named_project_store(project_name, action)
-    } else if let Some(ref db_path) = item.db_path {
-        server.with_path_store(db_path, action)
-    } else {
-        server.with_store_for_scope(item.target_db, action)
-    };
+    let res = item.with_write_store(server, action);
     if let Err(err) = res {
         tracing::warn!(
             "[enrichment-batcher] failed to record enrichment failure for {}: {err}",
@@ -1694,7 +1795,9 @@ fn derive_path_prefix(server: &MemoryServer, item: &EnrichmentItem) -> Option<St
             .get(&item.id)
             .map_err(|e| format!("derive path prefix get: {e}"))
     };
-    let entry = if let Some(name) = item.named_project.as_deref() {
+    let entry = if let Some(binding) = &item.background {
+        binding.with_store(server, true, lookup).ok()?
+    } else if let Some(name) = item.named_project.as_deref() {
         server.with_named_project_store_read(name, lookup).ok()?
     } else if let Some(db_path) = item.db_path.as_ref() {
         server.with_path_store_read(db_path, lookup).ok()?

@@ -1,16 +1,38 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use memcore::{ContinuityMetrics, MemoryEdge, MemoryEntry, TachiEventQuery, TachiEventRecord};
 use memory_server_runtime::EventDbRoute;
 
 use crate::memory_search_ops::save_memory::write_affinity::WriteAffinityError;
+use crate::server_methods::BackgroundBinding;
 use crate::{DbScope, MemoryServer};
+
+#[derive(Debug, Clone)]
+enum ContinuityDbPath {
+    Explicit(PathBuf),
+    Background(Arc<BackgroundBinding>),
+}
+
+impl ContinuityDbPath {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Explicit(path) => path,
+            Self::Background(binding) => &binding.db.path,
+        }
+    }
+}
+
+enum StoreAccess {
+    Read,
+    Write,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ContinuityEventTarget {
     target_db: DbScope,
     named_project: Option<String>,
-    db_path: Option<PathBuf>,
+    db_path: Option<ContinuityDbPath>,
 }
 
 impl ContinuityEventTarget {
@@ -22,7 +44,44 @@ impl ContinuityEventTarget {
         Self {
             target_db,
             named_project,
-            db_path,
+            db_path: db_path.map(ContinuityDbPath::Explicit),
+        }
+    }
+
+    pub(crate) fn for_background(binding: BackgroundBinding) -> Self {
+        Self {
+            target_db: DbScope::Project,
+            named_project: None,
+            db_path: Some(ContinuityDbPath::Background(Arc::new(binding))),
+        }
+    }
+
+    fn with_store<T>(
+        &self,
+        server: &MemoryServer,
+        access: StoreAccess,
+        operation: impl FnOnce(&mut memcore::MemoryStore) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if let Some(name) = self.named_project.as_deref() {
+            return match access {
+                StoreAccess::Read => server.with_named_project_store_read(name, operation),
+                StoreAccess::Write => server.with_named_project_store(name, operation),
+            };
+        }
+        let Some(path) = &self.db_path else {
+            return match access {
+                StoreAccess::Read => server.with_store_for_scope_read(self.target_db, operation),
+                StoreAccess::Write => server.with_store_for_scope(self.target_db, operation),
+            };
+        };
+        match path {
+            ContinuityDbPath::Background(binding) => {
+                binding.with_store(server, matches!(access, StoreAccess::Read), operation)
+            }
+            ContinuityDbPath::Explicit(path) => match access {
+                StoreAccess::Read => server.with_path_store_read(path, operation),
+                StoreAccess::Write => server.with_path_store(path, operation),
+            },
         }
     }
 
@@ -39,7 +98,7 @@ impl ContinuityEventTarget {
         let db_parent = self
             .db_path
             .as_ref()
-            .and_then(|path| path.parent())
+            .and_then(|path| path.path().parent())
             .and_then(|parent| parent.file_name())
             .and_then(|name| name.to_str());
         if let Some(label) = pick_label(
@@ -80,28 +139,12 @@ pub(super) fn write_event(
     target: &ContinuityEventTarget,
     event: &TachiEventRecord,
 ) -> Result<(), String> {
-    if let Some(project_name) = target.named_project.as_deref() {
-        server.with_named_project_store(project_name, |store| {
-            store
-                .insert_tachi_event_if_absent(event)
-                .map(|_| ())
-                .map_err(|e| format!("insert continuity event: {e}"))
-        })
-    } else if let Some(db_path) = target.db_path.as_ref() {
-        server.with_path_store(db_path, |store| {
-            store
-                .insert_tachi_event_if_absent(event)
-                .map(|_| ())
-                .map_err(|e| format!("insert continuity event: {e}"))
-        })
-    } else {
-        server.with_store_for_scope(target.target_db, |store| {
-            store
-                .insert_tachi_event_if_absent(event)
-                .map(|_| ())
-                .map_err(|e| format!("insert continuity event: {e}"))
-        })
-    }
+    target.with_store(server, StoreAccess::Write, |store| {
+        store
+            .insert_tachi_event_if_absent(event)
+            .map(|_| ())
+            .map_err(|e| format!("insert continuity event: {e}"))
+    })
 }
 
 pub(super) fn write_event_if_absent(
@@ -109,25 +152,11 @@ pub(super) fn write_event_if_absent(
     target: &ContinuityEventTarget,
     event: &TachiEventRecord,
 ) -> Result<bool, String> {
-    if let Some(project_name) = target.named_project.as_deref() {
-        server.with_named_project_store(project_name, |store| {
-            store
-                .insert_tachi_event_if_absent(event)
-                .map_err(|error| format!("insert continuity event: {error}"))
-        })
-    } else if let Some(db_path) = target.db_path.as_ref() {
-        server.with_path_store(db_path, |store| {
-            store
-                .insert_tachi_event_if_absent(event)
-                .map_err(|error| format!("insert continuity event: {error}"))
-        })
-    } else {
-        server.with_store_for_scope(target.target_db, |store| {
-            store
-                .insert_tachi_event_if_absent(event)
-                .map_err(|error| format!("insert continuity event: {error}"))
-        })
-    }
+    target.with_store(server, StoreAccess::Write, |store| {
+        store
+            .insert_tachi_event_if_absent(event)
+            .map_err(|error| format!("insert continuity event: {error}"))
+    })
 }
 
 pub(crate) fn read_events(
@@ -135,25 +164,11 @@ pub(crate) fn read_events(
     target: &ContinuityEventTarget,
     query: &TachiEventQuery,
 ) -> Result<Vec<TachiEventRecord>, String> {
-    if let Some(project_name) = target.named_project.as_deref() {
-        server.with_named_project_store_read(project_name, |store| {
-            store
-                .list_tachi_events(query)
-                .map_err(|e| format!("list continuity events: {e}"))
-        })
-    } else if let Some(db_path) = target.db_path.as_ref() {
-        server.with_path_store_read(db_path, |store| {
-            store
-                .list_tachi_events(query)
-                .map_err(|e| format!("list continuity events: {e}"))
-        })
-    } else {
-        server.with_store_for_scope_read(target.target_db, |store| {
-            store
-                .list_tachi_events(query)
-                .map_err(|e| format!("list continuity events: {e}"))
-        })
-    }
+    target.with_store(server, StoreAccess::Read, |store| {
+        store
+            .list_tachi_events(query)
+            .map_err(|e| format!("list continuity events: {e}"))
+    })
 }
 
 /// #1114 (codex round-1 B3 fix): resolve ONE routed destination for a
@@ -249,13 +264,7 @@ pub(super) fn upsert_projection_memory(
         Err(memcore::MemoryError::ProjectionRetired { .. }) => Ok(ProjectionWriteOutcome::Retired),
         Err(error) => Err(format!("upsert projection memory: {error}")),
     };
-    if let Some(project_name) = target.named_project.as_deref() {
-        server.with_named_project_store(project_name, write)
-    } else if let Some(db_path) = target.db_path.as_ref() {
-        server.with_path_store(db_path, write)
-    } else {
-        server.with_store_for_scope(target.target_db, write)
-    }
+    target.with_store(server, StoreAccess::Write, write)
 }
 
 pub(super) fn is_projection_retired(
@@ -268,13 +277,7 @@ pub(super) fn is_projection_retired(
             .is_projection_retired(id)
             .map_err(|error| format!("read projection retirement: {error}"))
     };
-    if let Some(project_name) = target.named_project.as_deref() {
-        server.with_named_project_store_read(project_name, read)
-    } else if let Some(db_path) = target.db_path.as_ref() {
-        server.with_path_store_read(db_path, read)
-    } else {
-        server.with_store_for_scope_read(target.target_db, read)
-    }
+    target.with_store(server, StoreAccess::Read, read)
 }
 
 pub(super) fn get_projection_memory(
@@ -282,25 +285,11 @@ pub(super) fn get_projection_memory(
     target: &ContinuityEventTarget,
     id: &str,
 ) -> Result<Option<MemoryEntry>, String> {
-    if let Some(project_name) = target.named_project.as_deref() {
-        server.with_named_project_store_read(project_name, |store| {
-            store
-                .get(id)
-                .map_err(|e| format!("get projection memory: {e}"))
-        })
-    } else if let Some(db_path) = target.db_path.as_ref() {
-        server.with_path_store_read(db_path, |store| {
-            store
-                .get(id)
-                .map_err(|e| format!("get projection memory: {e}"))
-        })
-    } else {
-        server.with_store_for_scope_read(target.target_db, |store| {
-            store
-                .get(id)
-                .map_err(|e| format!("get projection memory: {e}"))
-        })
-    }
+    target.with_store(server, StoreAccess::Read, |store| {
+        store
+            .get(id)
+            .map_err(|e| format!("get projection memory: {e}"))
+    })
 }
 
 /// tachi#1646: this is `persist_timeline_graph_edges`'s only edge-write
@@ -327,25 +316,11 @@ pub(super) fn add_memory_edge(
         );
     }
     let provenance = continuity_edge_provenance();
-    if let Some(project_name) = target.named_project.as_deref() {
-        server.with_named_project_store(project_name, |store| {
-            store
-                .add_edge_with_provenance(edge, &provenance)
-                .map_err(|e| format!("add continuity graph edge: {e}"))
-        })
-    } else if let Some(db_path) = target.db_path.as_ref() {
-        server.with_path_store(db_path, |store| {
-            store
-                .add_edge_with_provenance(edge, &provenance)
-                .map_err(|e| format!("add continuity graph edge: {e}"))
-        })
-    } else {
-        server.with_store_for_scope(target.target_db, |store| {
-            store
-                .add_edge_with_provenance(edge, &provenance)
-                .map_err(|e| format!("add continuity graph edge: {e}"))
-        })
-    }
+    target.with_store(server, StoreAccess::Write, |store| {
+        store
+            .add_edge_with_provenance(edge, &provenance)
+            .map_err(|e| format!("add continuity graph edge: {e}"))
+    })
 }
 
 pub(super) fn list_projection_memories(
@@ -354,25 +329,11 @@ pub(super) fn list_projection_memories(
     path_prefix: &str,
     limit: usize,
 ) -> Result<Vec<MemoryEntry>, String> {
-    if let Some(project_name) = target.named_project.as_deref() {
-        server.with_named_project_store_read(project_name, |store| {
-            store
-                .list_by_path(path_prefix, limit, false)
-                .map_err(|e| format!("list projected memories: {e}"))
-        })
-    } else if let Some(db_path) = target.db_path.as_ref() {
-        server.with_path_store_read(db_path, |store| {
-            store
-                .list_by_path(path_prefix, limit, false)
-                .map_err(|e| format!("list projected memories: {e}"))
-        })
-    } else {
-        server.with_store_for_scope_read(target.target_db, |store| {
-            store
-                .list_by_path(path_prefix, limit, false)
-                .map_err(|e| format!("list projected memories: {e}"))
-        })
-    }
+    target.with_store(server, StoreAccess::Read, |store| {
+        store
+            .list_by_path(path_prefix, limit, false)
+            .map_err(|e| format!("list projected memories: {e}"))
+    })
 }
 
 pub(super) fn continuity_metrics(
@@ -380,25 +341,11 @@ pub(super) fn continuity_metrics(
     target: &ContinuityEventTarget,
     limit: usize,
 ) -> Result<ContinuityMetrics, String> {
-    if let Some(project_name) = target.named_project.as_deref() {
-        server.with_named_project_store_read(project_name, |store| {
-            store
-                .continuity_metrics(limit)
-                .map_err(|e| format!("compute continuity metrics: {e}"))
-        })
-    } else if let Some(db_path) = target.db_path.as_ref() {
-        server.with_path_store_read(db_path, |store| {
-            store
-                .continuity_metrics(limit)
-                .map_err(|e| format!("compute continuity metrics: {e}"))
-        })
-    } else {
-        server.with_store_for_scope_read(target.target_db, |store| {
-            store
-                .continuity_metrics(limit)
-                .map_err(|e| format!("compute continuity metrics: {e}"))
-        })
-    }
+    target.with_store(server, StoreAccess::Read, |store| {
+        store
+            .continuity_metrics(limit)
+            .map_err(|e| format!("compute continuity metrics: {e}"))
+    })
 }
 
 #[cfg(test)]

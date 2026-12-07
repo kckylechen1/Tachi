@@ -1,3 +1,4 @@
+use crate::path_utils::{BackgroundPaths, CheckedDb};
 use crate::server_state::DbScope;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,10 +40,17 @@ pub(crate) struct DailyHealthPayload {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) enum DailySource {
+    Configured(PathBuf),
+    Manifest(crate::manifest::DbEntry),
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ManifestDbTarget {
+    pub(crate) source: DailySource,
     pub(crate) name: String,
     pub(crate) label: String,
-    pub(crate) path: PathBuf,
+    pub(crate) db: DailyTargetDb,
     pub(crate) role: String,
     pub(crate) owner: String,
     pub(crate) schema_kind: String,
@@ -50,11 +58,38 @@ pub(crate) struct ManifestDbTarget {
     pub(crate) last_classification: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Preserve a target-specific selection failure for health and maintenance accounting.
+#[derive(Debug, Clone)]
+pub(crate) enum DailyTargetDb {
+    Checked(CheckedDb),
+    Unavailable { path: PathBuf, error: String },
+}
+
+impl DailyTargetDb {
+    pub(super) fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Checked(db) => &db.path,
+            Self::Unavailable { path, .. } => path,
+        }
+    }
+
+    pub(super) fn for_open(&self, app_home: &std::path::Path) -> Result<&CheckedDb, String> {
+        match self {
+            Self::Checked(db) => {
+                BackgroundPaths::new(app_home)
+                    .and_then(|paths| paths.recheck(db))
+                    .map_err(|e| e.to_string())?;
+                Ok(db)
+            }
+            Self::Unavailable { error, .. } => Err(error.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct TruthMaintenanceRoute {
     pub(crate) target_db: DbScope,
-    pub(crate) named_project: Option<String>,
-    pub(crate) db_path: Option<PathBuf>,
+    pub(crate) binding: crate::server_methods::BackgroundBinding,
 }
 
 #[derive(Debug, Clone, Serialize)]

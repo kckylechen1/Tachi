@@ -524,6 +524,7 @@ fn replay_startup_foundry_jobs(
                     _ => DbScope::Global,
                 };
                 let item = FoundryMaintenanceItem {
+                    background: None,
                     job: job.spec,
                     target_db,
                     named_project: job.named_project,

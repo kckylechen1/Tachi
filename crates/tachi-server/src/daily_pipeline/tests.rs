@@ -4,11 +4,18 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tachi_llm::PersistedModelInvocationReceiptV1;
 
-fn manifest_target(role: &str, path: PathBuf) -> ManifestDbTarget {
+fn manifest_target(home: &Path, role: &str, path: PathBuf) -> ManifestDbTarget {
+    std::fs::create_dir_all(path.parent().expect("DB parent")).expect("mkdir");
+    std::fs::write(&path, b"not a SQLite file").expect("write fixture");
+    let db = crate::path_utils::BackgroundPaths::new(home)
+        .expect("fixture home")
+        .db(&path)
+        .expect("fixture DB");
     ManifestDbTarget {
+        source: types::DailySource::Configured(path),
         name: "target".to_string(),
         label: "target".to_string(),
-        path,
+        db: types::DailyTargetDb::Checked(db),
         role: role.to_string(),
         owner: "tachi".to_string(),
         schema_kind: "tachi".to_string(),
@@ -18,14 +25,102 @@ fn manifest_target(role: &str, path: PathBuf) -> ManifestDbTarget {
 }
 
 #[tokio::test]
+async fn filtered_only_manifest_entry_does_not_synthesize_bound_target() {
+    use crate::manifest::{DbRole, Manifest};
+    use crate::path_utils::BackgroundPaths;
+    use crate::server_methods::BackgroundRound;
+    use crate::test_support::background_manifest_entry;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let protected = home.join("Documents");
+    std::fs::create_dir(&protected).unwrap();
+    let bound = protected.join("project.db");
+    let global = home.join("global.db");
+    let server = MemoryServer::new_isolated_with_home_for_test(
+        global.clone(),
+        Some(bound.clone()),
+        home.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        server.project_db_path_buf().as_deref(),
+        Some(bound.as_path())
+    );
+    assert!(bound.is_file());
+    let file = home.join("manifest.json");
+    let load = || {
+        let mut paths = BackgroundPaths::with_home(&home, home.clone(), true).unwrap();
+        paths.set_probe(|path| {
+            assert!(!path
+                .components()
+                .any(|part| part.as_os_str() == "Documents"))
+        });
+        let round = BackgroundRound::load_with_paths(file.clone(), paths).unwrap();
+        health::targets_from_round(&server, &round).unwrap()
+    };
+    let mut manifest = Manifest::empty();
+    manifest
+        .dbs
+        .push(background_manifest_entry(&bound, DbRole::Project, false));
+    manifest.save(&file).unwrap();
+    assert!(load().is_empty());
+
+    manifest.dbs.clear();
+    manifest.save(&file).unwrap();
+    let targets = load();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].db.path(), global);
+    let safe_bound = home.join("safe.db");
+    server.activate_project_db(safe_bound.clone()).unwrap();
+    let targets = load();
+    assert_eq!(targets.len(), 2);
+    assert!(targets
+        .iter()
+        .any(|target| target.allow_write && target.db.path() == safe_bound));
+}
+
+#[tokio::test]
+async fn daily_health_counts_denied_aliases_and_reports_unreadable_targets() {
+    use crate::manifest::{DbRole, Manifest};
+    use crate::test_support::background_manifest_entry;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let db = home.join("global.db");
+    let server =
+        MemoryServer::new_isolated_with_home_for_test(db.clone(), None, home.clone()).unwrap();
+    let alias = home.join("alias.db");
+    std::fs::hard_link(&db, &alias).unwrap();
+    let mut manifest = Manifest::empty();
+    manifest.dbs = vec![
+        background_manifest_entry(&db, DbRole::Global, true),
+        background_manifest_entry(&alias, DbRole::Global, false),
+        background_manifest_entry(&home.join("missing.db"), DbRole::Project, true),
+    ];
+    manifest.save(&home.join("manifest.json")).unwrap();
+    let report = run_truth_maintenance_stage(&server, &home).await;
+    let scope = &report.details["scope_accounting"];
+    assert_eq!(scope["expected_exclusions"].as_array().unwrap().len(), 2);
+    assert_eq!(scope["incomplete"][0]["reason"], "maintenance_error");
+    assert_eq!(report.status, "failed");
+    let health = collect_health_stats(&server, &home, "2026-12-07")
+        .await
+        .unwrap();
+    assert_eq!(health.status, "partial");
+    assert!(health.details["databases"][2]["error"]
+        .as_str()
+        .unwrap()
+        .contains("missing"));
+}
+
+#[tokio::test]
 async fn collect_database_stats_for_targets_preserves_manifest_order() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mut first = manifest_target("global", tmp.path().join("first.db"));
+    let mut first = manifest_target(tmp.path(), "global", tmp.path().join("first.db"));
     first.name = "first".to_string();
-    let mut second = manifest_target("project", tmp.path().join("second.db"));
+    let mut second = manifest_target(tmp.path(), "project", tmp.path().join("second.db"));
     second.name = "second".to_string();
 
-    let stats = collect_database_stats_for_targets(vec![first, second])
+    let stats = collect_database_stats_for_targets(vec![first, second], tmp.path())
         .await
         .expect("stats");
 
@@ -42,7 +137,6 @@ async fn collect_database_stats_for_targets_preserves_manifest_order() {
 #[test]
 fn truth_maintenance_routes_external_project_target_by_path() {
     let tmp = crate::test_support::non_skipped_fixture_tempdir("daily-pipeline-");
-    let global = tmp.path().join("global").join("memory.db");
     let current_project = tmp
         .path()
         .join("workspace")
@@ -50,24 +144,23 @@ fn truth_maintenance_routes_external_project_target_by_path() {
         .join("memory.db");
     crate::test_support::assert_repo_local_db_fixture_not_skipped(&current_project);
     let external = tmp.path().join("agent").join("memory.db");
-    let target = manifest_target("agent", external.clone());
+    let target = manifest_target(tmp.path(), "agent", external.clone());
 
-    let route = resolve_truth_maintenance_route_for_paths_in_home(
-        tmp.path(),
-        &global,
-        Some(&current_project),
-        &target,
-    );
+    let round =
+        crate::server_methods::BackgroundRound::load(&tmp.path().join("manifest.json")).unwrap();
+    let route = resolve_truth_maintenance_route(&round, &target).unwrap();
 
     assert_eq!(route.target_db, DbScope::Project);
-    assert_eq!(route.named_project, None);
-    assert_eq!(route.db_path.as_deref(), Some(external.as_path()));
+    assert_eq!(route.binding.store_label(), None);
+    assert_eq!(
+        Some(route.binding.db.path.as_path()),
+        Some(external.canonicalize().unwrap().as_path())
+    );
 }
 
 #[test]
 fn truth_maintenance_routes_external_global_target_as_global_path() {
     let tmp = crate::test_support::non_skipped_fixture_tempdir("daily-pipeline-");
-    let global = tmp.path().join("global").join("memory.db");
     let current_project = tmp
         .path()
         .join("workspace")
@@ -75,44 +168,52 @@ fn truth_maintenance_routes_external_global_target_as_global_path() {
         .join("memory.db");
     crate::test_support::assert_repo_local_db_fixture_not_skipped(&current_project);
     let external_global = tmp.path().join("archive").join("global-memory.db");
-    let target = manifest_target("global", external_global.clone());
+    let target = manifest_target(tmp.path(), "global", external_global.clone());
 
-    let route = resolve_truth_maintenance_route_for_paths_in_home(
-        tmp.path(),
-        &global,
-        Some(&current_project),
-        &target,
-    );
+    let round =
+        crate::server_methods::BackgroundRound::load(&tmp.path().join("manifest.json")).unwrap();
+    let route = resolve_truth_maintenance_route(&round, &target).unwrap();
 
     assert_eq!(route.target_db, DbScope::Global);
-    assert_eq!(route.named_project, None);
-    assert_eq!(route.db_path.as_deref(), Some(external_global.as_path()));
+    assert_eq!(route.binding.store_label(), None);
+    assert_eq!(
+        Some(route.binding.db.path.as_path()),
+        Some(external_global.canonicalize().unwrap().as_path())
+    );
 }
 
 #[test]
 fn truth_maintenance_routes_plan_c_project_by_name() {
     let tmp = crate::test_support::non_skipped_fixture_tempdir("daily-pipeline-");
 
-    let global = tmp.path().join("global").join("memory.db");
     let current_project = tmp
         .path()
         .join("workspace")
         .join(".tachi")
         .join("memory.db");
     crate::test_support::assert_repo_local_db_fixture_not_skipped(&current_project);
-    let named = tmp.path().join("projects").join("sigil").join("memory.db");
-    let target = manifest_target("project", named);
+    let named = tmp
+        .path()
+        .join("projects")
+        .join("sigil")
+        .join(memcore::MEMORY_DB_FILENAME);
+    let target = manifest_target(tmp.path(), "project", named.clone());
+    std::fs::remove_file(&named).unwrap();
+    drop(memcore::MemoryStore::open_with_label(named.to_str().unwrap(), "sigil").unwrap());
+    let mut target = target;
+    let db = crate::path_utils::BackgroundPaths::new(tmp.path())
+        .unwrap()
+        .db(&named)
+        .unwrap();
+    target.db = types::DailyTargetDb::Checked(db);
 
-    let route = resolve_truth_maintenance_route_for_paths_in_home(
-        tmp.path(),
-        &global,
-        Some(&current_project),
-        &target,
-    );
+    let round =
+        crate::server_methods::BackgroundRound::load(&tmp.path().join("manifest.json")).unwrap();
+    let route = resolve_truth_maintenance_route(&round, &target).unwrap();
 
     assert_eq!(route.target_db, DbScope::Project);
-    assert_eq!(route.named_project.as_deref(), Some("sigil"));
-    assert_eq!(route.db_path, None);
+    assert_eq!(route.binding.store_label(), Some("sigil"));
+    assert_eq!(route.binding.db.path, named.canonicalize().unwrap());
 }
 
 #[tokio::test]

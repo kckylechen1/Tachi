@@ -26,6 +26,7 @@ mod prompt;
 mod runner;
 mod types;
 
+pub(crate) use runner::run_background_batch_distill;
 pub use runner::{run_daily_batch_distill, run_daily_batch_distill_with_options};
 
 #[cfg(test)]
@@ -55,3 +56,57 @@ use types::{CandidateGroup, DistillBatchReport, GroupPayload};
 
 #[cfg(test)]
 mod tests;
+
+/// Foreground commands keep their session routing. A scheduled batch pins
+/// each stage, including writes after model calls, to its discovered store.
+#[derive(Clone, Copy)]
+pub(crate) enum DistillTarget<'a> {
+    Explicit(Option<&'a str>),
+    Background(&'a crate::server_methods::BackgroundBinding),
+}
+
+impl<'a> From<Option<&'a str>> for DistillTarget<'a> {
+    fn from(name: Option<&'a str>) -> Self {
+        Self::Explicit(name)
+    }
+}
+
+impl DistillTarget<'_> {
+    fn recheck(self) -> Result<(), String> {
+        match self {
+            Self::Background(binding) => binding.recheck(),
+            Self::Explicit(_) => Ok(()),
+        }
+    }
+
+    fn record_store_error(
+        self,
+        report: &mut tachi_foundry::DistillBatchReport,
+        error: String,
+    ) -> Result<(), String> {
+        match self {
+            Self::Background(_) => Err(error),
+            Self::Explicit(_) => {
+                report.errors.push(error);
+                Ok(())
+            }
+        }
+    }
+
+    fn with_store<T>(
+        self,
+        server: &crate::MemoryServer,
+        read: bool,
+        action: impl FnOnce(&mut memcore::MemoryStore) -> Result<T, String>,
+    ) -> Result<T, String> {
+        match (self, read) {
+            (Self::Background(binding), _) => binding.with_store(server, read, action),
+            (Self::Explicit(Some(name)), true) => {
+                server.with_named_project_store_read(name, action)
+            }
+            (Self::Explicit(Some(name)), false) => server.with_named_project_store(name, action),
+            (Self::Explicit(None), true) => server.with_project_store_read(action),
+            (Self::Explicit(None), false) => server.with_project_store(action),
+        }
+    }
+}

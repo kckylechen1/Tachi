@@ -31,18 +31,21 @@ pub(in crate::foundry_runtime_ops) async fn process_recall_rerank_cache_job(
         return Ok(0);
     }
 
-    let source_entries = with_foundry_store_read(server, item, |store| {
-        let mut entries = Vec::new();
-        for memory_id in &item.memory_ids {
-            if let Some(entry) = store
-                .get(memory_id)
-                .map_err(|e| format!("Failed to load memory {memory_id} for recall cache: {e}"))?
-            {
-                entries.push(entry);
-            }
-        }
-        Ok(entries)
-    })?;
+    let source_entries = item
+        .run_store_work(server, |server, item| {
+            with_foundry_store_read(server, item, |store| {
+                let mut entries = Vec::new();
+                for memory_id in &item.memory_ids {
+                    if let Some(entry) = store.get(memory_id).map_err(|e| {
+                        format!("Failed to load memory {memory_id} for recall cache: {e}")
+                    })? {
+                        entries.push(entry);
+                    }
+                }
+                Ok(entries)
+            })
+        })
+        .await?;
 
     let queries = resolve_recall_cache_queries(server, item, &source_entries).await;
     if queries.is_empty() {
@@ -222,13 +225,17 @@ pub(in crate::foundry_runtime_ops) async fn process_recall_rerank_cache_job(
             tier: "raw".to_string(),
         };
 
-        persist_capture_entry(
-            server,
-            item.target_db,
-            item.named_project.as_deref(),
-            item.db_path.as_ref(),
-            &cache_entry,
-        )?;
+        item.run_store_work(server, move |server, item| {
+            persist_capture_entry(
+                server,
+                item.target_db,
+                item.named_project.as_deref(),
+                item.db_path.as_ref(),
+                item.background.as_ref(),
+                &cache_entry,
+            )
+        })
+        .await?;
         // PR #2 / Q4: intentionally NOT calling queue_capture_enrichment.
         // See module-level docs for the rationale.
         updated += 1;

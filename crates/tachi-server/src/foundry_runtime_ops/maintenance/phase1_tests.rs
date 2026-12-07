@@ -91,6 +91,7 @@ async fn unsupported_foundry_job_kinds_skip_with_explicit_reason() {
 
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         tx.send(crate::foundry_runtime_ops::FoundryMaintenanceItem {
+            background: None,
             job: replayed.spec,
             target_db: crate::server_state::DbScope::Global,
             named_project: None,

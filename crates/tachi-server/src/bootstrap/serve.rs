@@ -246,6 +246,27 @@ struct StartupHygiene {
     explicit_project_db: bool,
 }
 
+impl StartupHygiene {
+    fn spawn_wal_and_gc(
+        &self,
+        server: &MemoryServer,
+        maintain_named_projects: bool,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> [tokio::task::JoinHandle<()>; 2] {
+        [
+            spawn_wal_checkpoint(server, maintain_named_projects, shutdown.clone()),
+            spawn_background_gc(
+                server,
+                self.gc_enabled,
+                self.gc_initial_delay_secs,
+                self.gc_interval_secs,
+                maintain_named_projects,
+                shutdown.clone(),
+            ),
+        ]
+    }
+}
+
 struct ServerState {
     server: MemoryServer,
     background_shutdown: tokio_util::sync::CancellationToken,
@@ -1334,31 +1355,18 @@ fn build_server_state(
     if embedded_mcp_facade() {
         eprintln!("[embedded-mcp] owner background tasks disabled; forwarding to scoped daemon");
     } else {
-        let maintain_named_projects = !cli.daemon
-            || daemon::daemon_uses_manifest_background(
-                &ctx.app_home,
-                global_db_path,
-                hygiene.project_db_path.as_deref(),
-            );
-        bg_handles.push(spawn_wal_checkpoint(
-            &server,
-            maintain_named_projects,
-            background_shutdown.clone(),
-        ));
-        bg_handles.push(spawn_background_gc(
-            &server,
-            hygiene.gc_enabled,
-            hygiene.gc_initial_delay_secs,
-            hygiene.gc_interval_secs,
-            background_shutdown.clone(),
-        ));
+        if !cli.daemon {
+            bg_handles.extend(hygiene.spawn_wal_and_gc(&server, true, &background_shutdown));
+        }
         run_startup_integrity_checks(&server, hygiene.project_db_path.is_some())?;
         load_cached_skill_tools(&server);
-        bg_handles.push(report_pipeline_and_spawn_daily_distill(
-            &server,
-            &ctx.app_home,
-            background_shutdown.clone(),
-        ));
+        if !cli.daemon {
+            bg_handles.push(report_pipeline_and_spawn_daily_distill(
+                &server,
+                &ctx.app_home,
+                background_shutdown.clone(),
+            ));
+        }
     }
 
     Ok(ServerState {
@@ -1421,17 +1429,32 @@ async fn start_server_transport(
     if cli.inference_broker {
         return Err("The inference socket requires Unix.".into());
     }
-    let serve_result = serve_http_daemon(
-        server,
-        ctx.app_home.clone(),
-        global_db_path.to_path_buf(),
-        hygiene.project_db_path.clone(),
-        cli.port,
-        daemon_lock.ok_or("daemon transport requires startup singleton ownership")?,
-    )
-    .await;
+    let owner = daemon_lock.ok_or("daemon transport requires startup singleton ownership")?;
+    let (release, released) = tokio::sync::oneshot::channel();
+    let background = daemon::run_daemon_background(
+        released,
+        &server,
+        &ctx.app_home,
+        global_db_path,
+        hygiene,
+        background_shutdown.clone(),
+    );
+    let serve = async {
+        let result = serve_http_daemon(
+            server.clone(),
+            ctx.app_home.clone(),
+            global_db_path.to_path_buf(),
+            hygiene.project_db_path.clone(),
+            cli.port,
+            owner,
+            release,
+        )
+        .await;
+        background_shutdown.cancel();
+        result
+    };
+    let (serve_result, ()) = tokio::join!(serve, background);
 
-    background_shutdown.cancel();
     #[cfg(unix)]
     if let Some(task) = inference {
         task.await?;
