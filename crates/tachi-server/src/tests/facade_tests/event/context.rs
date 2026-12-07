@@ -382,6 +382,8 @@ async fn tachi_event_context_returns_lorebook_and_affect_guardrails() {
     affect.projection_hints = vec!["affect".to_string()];
     affect.payload = Some(json!({
         "emotion_key": "user:fomo",
+        "text": "不着急，也没有 panic; continue as planned.",
+        "markers": ["caller_reported"],
         "summary": "FOMO caution",
         "state": "FOMO",
         "intensity": 0.67,
@@ -499,8 +501,12 @@ async fn tachi_event_context_returns_lorebook_and_affect_guardrails() {
         json!("none")
     );
     assert_eq!(
-        parsed["affect"][0]["affect"]["signals"]["known_markers"][0],
-        json!("fomo")
+        parsed["affect"][0]["affect"]["signals"]["known_markers"],
+        json!(["caller_reported"])
+    );
+    assert!(
+        parsed["affect"][0]["affect"]["signals"]["language_switch"].is_null(),
+        "mixed-language text must not manufacture a caller observation"
     );
     assert_eq!(
         parsed["patterns"][0]["projection_key"],
