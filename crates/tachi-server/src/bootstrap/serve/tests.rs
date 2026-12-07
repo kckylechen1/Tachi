@@ -13,6 +13,7 @@ impl Drop for ClearOwnershipInject {
 fn startup_test_cli() -> Cli {
     Cli {
         daemon: false,
+        inference_broker: false,
         port: 6919,
         global_db: None,
         project_db: None,
@@ -866,6 +867,7 @@ async fn startup_plan_c_alias_refusal_precedes_legacy_copy_for_wrong_symlink() {
 fn remember_cli(global_db: std::path::PathBuf, allow_schema_migration: bool) -> Cli {
     Cli {
         daemon: false,
+        inference_broker: false,
         port: 6919,
         global_db: Some(global_db),
         project_db: None,
@@ -947,6 +949,7 @@ fn remember_cli_requires_flag_to_migrate_stamped_older_db_in_process() {
 fn backfill_fts_cli(global_db: std::path::PathBuf, allow_schema_migration: bool) -> Cli {
     Cli {
         daemon: false,
+        inference_broker: false,
         port: 6919,
         global_db: Some(global_db),
         project_db: None,
@@ -1115,6 +1118,7 @@ fn vault_status_does_not_create_project_alias_from_cwd() {
 
     let cli = Cli {
         daemon: false,
+        inference_broker: false,
         port: 6919,
         global_db: Some(app_home.join("global/tachi-memory.db")),
         project_db: None,

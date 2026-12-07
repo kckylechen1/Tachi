@@ -103,6 +103,9 @@ pub enum ProtocolKind {
     /// `POST {endpoint}` with an OpenAI chat-completions body — every one of
     /// the four chat lanes.
     OpenAiChatCompletions,
+    /// Official OpenAI text Responses API. Only the external inference broker speaks it.
+    #[serde(rename = "openai_responses")]
+    OpenAiResponses,
     /// `POST {base}/v1/embeddings` with a Voyage body.
     VoyageEmbeddings,
 }
@@ -111,6 +114,7 @@ impl ProtocolKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OpenAiChatCompletions => "openai_chat_completions",
+            Self::OpenAiResponses => "openai_responses",
             Self::VoyageEmbeddings => "voyage_embeddings",
         }
     }
@@ -118,6 +122,7 @@ impl ProtocolKind {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "openai_chat_completions" => Some(Self::OpenAiChatCompletions),
+            "openai_responses" => Some(Self::OpenAiResponses),
             "voyage_embeddings" => Some(Self::VoyageEmbeddings),
             _ => None,
         }

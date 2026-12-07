@@ -7,6 +7,10 @@ use tachi_bootstrap::cli::Cli;
 
 mod backfill;
 mod broker_cli;
+#[cfg(unix)]
+mod broker_inference;
+#[cfg(unix)]
+mod broker_inference_catalog;
 mod build_cli;
 mod clean_cli;
 mod cli_tool;
