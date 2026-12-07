@@ -359,11 +359,7 @@ async fn vault_owner_channel_rejects_missing_capability_and_request_overrides() 
     let fixture = tempfile::tempdir().unwrap();
     let global = fixture.path().join("memory.db");
     let server = crate::MemoryServer::new(global.clone(), None).unwrap();
-    {
-        let mut state = server.vault_write();
-        state.key = Some(crate::CachedVaultKey::copy_from(&[41; 32]));
-        state.unlock_time = Some(std::time::Instant::now());
-    }
+    crate::vault_test_api::seed_vault(&server, "legacy-owner-lock-password").unwrap();
     let (daemon, cancel, task) = spawn_test_http_daemon(server.clone(), &global).await;
     let url = daemon.url.replace("/mcp", "/internal/vault");
     let client = reqwest::Client::builder().no_proxy().build().unwrap();

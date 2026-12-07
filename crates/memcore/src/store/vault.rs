@@ -276,6 +276,11 @@ impl MemoryStore {
                 return Ok(current);
             }
         }
+        if verified.is_none() && tx.vault_get_config()?.is_none() {
+            return Err(MemoryError::InvalidArg(
+                "Vault not initialized. Run `tachi vault init` first.".into(),
+            ));
+        }
         let state = VaultAccessState {
             manually_locked: verified.is_none(),
             generation: current.generation.checked_add(1).ok_or_else(|| {
@@ -574,8 +579,28 @@ mod tests {
     }
 
     #[test]
+    fn pause_without_config_is_refused_without_persisting_custody() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.sqlite");
+        let name = path.to_str().unwrap();
+        let first = MemoryStore::open(name).unwrap();
+        let original = first.vault_access_state().unwrap();
+        let refused = first.vault_pause_access().unwrap_err();
+        assert!(matches!(
+            refused,
+            MemoryError::InvalidArg(ref message) if message.contains("not initialized")
+        ));
+        drop(first);
+
+        let second = MemoryStore::open(name).unwrap();
+        assert_eq!(second.vault_get_config().unwrap(), None);
+        assert_eq!(second.vault_access_state().unwrap(), original);
+    }
+
+    #[test]
     fn generic_hard_state_cannot_pause_or_resume_a_vault() {
         let store = MemoryStore::open_in_memory().unwrap();
+        store.vault_set_config(&VaultConfig::default()).unwrap();
         let namespace = "vault_local_access";
         assert!(store
             .insert_state_if_absent(namespace, "session", "false")

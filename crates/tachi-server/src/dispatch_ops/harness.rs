@@ -353,6 +353,10 @@ mod tests {
         let server = crate::MemoryServer::new(root.path().join("global.db"), None).unwrap();
         let generation = server
             .with_global_store(|store| {
+                // Pausing requires an initialized Vault.
+                store
+                    .vault_set_config(&memcore::vault::VaultConfig::default())
+                    .map_err(|error| error.to_string())?;
                 let previous = store
                     .vault_access_state()
                     .map_err(|error| error.to_string())?;

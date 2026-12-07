@@ -1497,12 +1497,8 @@ fn vault_lock_clears_key_and_provider_secrets() {
         uuid::Uuid::new_v4()
     ));
     let server = MemoryServer::new(db_path, None).expect("create test server");
-    let key = [9u8; 32];
-    {
-        let mut v = server.vault_write();
-        v.key = Some(crate::CachedVaultKey::copy_from(&key));
-        v.unlock_time = Some(Instant::now());
-    }
+    crate::vault_test_api::seed_vault(&server, "vault-lock-full-clear-password")
+        .expect("seed Vault");
     assert!(server.llm.set_provider_secret("OPENAI_API_KEY", "cached"));
 
     tokio::runtime::Builder::new_current_thread()
