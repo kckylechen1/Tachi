@@ -177,8 +177,7 @@ pub fn pending_tickets(
         .then(|| rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred))
         .transpose()
         .map_err(|e| format!("list tickets: {}", memcore::error::MemoryError::from(e)))?;
-    let mut tickets = ticket::list_tickets(store)?;
-    tickets.retain(|t| repo::same_repo(&t.source.repo_root, repo));
+    let tickets = ticket::list_tickets(store, repo)?;
     if tickets.is_empty() {
         return Ok(tickets);
     }

@@ -1072,7 +1072,7 @@ fn pending_queue_decodes_only_the_first_applicable_record_in_fifo_order() {
     store.set_state(TICKET_NS, "bad-ticket", "{}").unwrap();
     assert_eq!(
         pending_tickets(&store, Some(REPO)).unwrap_err(),
-        super::ticket::list_tickets(&store).unwrap_err()
+        super::ticket::list_tickets(&store, None).unwrap_err()
     );
 }
 

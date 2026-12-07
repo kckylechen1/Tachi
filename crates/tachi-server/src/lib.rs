@@ -53,25 +53,21 @@
 //! the ~17 tool routers, and `status_ops`; see the issue's staged plan). Until
 //! those gates land, `full` is the only compiling profile.
 
+// Crate-level clippy allows are a debt ledger, not a style preference.
+// New lints must not be added here quietly — scripts/check_clippy_allow_metadata.py
+// pins this list. Prefer item-level allows with reason/expiry/owner, or fix the lint.
+// `too_many_arguments` stays until call sites grow context/options structs.
 #![allow(
-    clippy::cast_abs_to_unsigned,
     clippy::cloned_ref_to_slice_refs,
     clippy::cmp_owned,
     clippy::collapsible_if,
-    clippy::collapsible_str_replace,
     clippy::derivable_impls,
     clippy::doc_overindented_list_items,
-    clippy::enum_variant_names,
     clippy::field_reassign_with_default,
     clippy::if_same_then_else,
     clippy::io_other_error,
-    clippy::let_and_return,
     clippy::manual_async_fn,
     clippy::manual_clamp,
-    clippy::manual_pattern_char_comparison,
-    clippy::manual_strip,
-    clippy::needless_range_loop,
-    clippy::needless_update,
     clippy::ptr_arg,
     clippy::redundant_closure,
     clippy::too_many_arguments,

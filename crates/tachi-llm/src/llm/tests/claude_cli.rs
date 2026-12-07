@@ -1,4 +1,4 @@
-//! The Claude CLI lane, run against a stand-in `claude` first on `PATH`.
+//! The Claude CLI lane, run against a fixture-local stand-in executable.
 
 use super::*;
 #[cfg(unix)]
@@ -15,10 +15,9 @@ impl StandIn {
     }
 }
 
-/// Puts a stand-in `claude` first on `PATH`, calls it with `user` under
-/// `limit`, and returns what the lane got back.
+/// Calls a stand-in `claude` with `user` under `limit`, without changing the
+/// process environment shared with other tests.
 #[cfg(unix)]
-#[allow(clippy::await_holding_lock)]
 async fn call_stand_in(
     body: &str,
     user: &str,
@@ -28,17 +27,15 @@ async fn call_stand_in(
 
     let dir = tempfile::tempdir().expect("stand-in directory");
     let script = dir.path().join("claude");
-    std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).expect("write the stand-in");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nexport PATH=/usr/bin:/bin\n{body}\n"),
+    )
+    .expect("write the stand-in");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
         .expect("make the stand-in executable");
 
-    let _guard = crate::test_support::global_test_lock().lock();
-    let mut path = dir.path().as_os_str().to_os_string();
-    path.push(":");
-    path.push(std::env::var_os("PATH").unwrap_or_default());
-    let _path = EnvRestore::set("PATH", path);
-
-    let result = LlmClient::call_claude_cli_within("system", user, limit).await;
+    let result = LlmClient::call_claude_cli_within(script.as_os_str(), "system", user, limit).await;
     (result, StandIn(dir))
 }
 

@@ -15,7 +15,7 @@ Carrier-neutral rules for all contributors, sessions, and agent harnesses. Curre
 - Establish workspace ownership before writing. Delegated writers and concurrent work must be isolated at a verified base.
 - Worktree hygiene: Whoever creates an isolated worktree or scratch target removes it at terminal state (merged or abandoned), including build and verification scratch. Leave no orphan trees or targets behind, and never remove another worker's.
 - Never discard, overwrite, stash, reset, clean, build over, or disturb another session's changes. Reconcile by commit tree, not branch name.
-- Assign build resources explicitly; do not invent uncoordinated private caches.
+- Use the assigned `CARGO_TARGET_DIR`. Local development installs and nextest census runs share `~/.cache/sigil-shared-target` by default. When a host check needs a cold build or the normal target is unwritable, allocate a fresh Cargo target with `mktemp -d /private/tmp/target-1234.XXXXXX` on macOS (replace `1234` with the task ID). For shared and temporary targets alike, pass the absolute path in Cargo’s argument list so the host can identify active builds, e.g. `cargo build --target-dir "$CARGO_TARGET_DIR"` with `CARGO_TARGET_DIR` set to that path. The creating task removes its temporary target after its final user exits.
 
 ## 3. Delivery and review canon
 
