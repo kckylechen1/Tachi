@@ -27,6 +27,8 @@ pub(crate) struct KeychainApiKeyScan {
     pub rotation_prefixes: HashSet<String>,
     pub source_readable: bool,
     pub acl_revision: Option<crate::vault_ops::VaultMaterializationRevision>,
+    /// The custody epoch observed in the snapshot that produced these rows.
+    pub access_epoch: Option<tachi_llm::ProviderVaultEpoch>,
 }
 
 pub(crate) fn load_keychain_vault_api_key_values(
@@ -38,6 +40,22 @@ pub(crate) fn load_keychain_vault_api_key_values(
         crate::vault_crypto::read_password_from_macos_keychain,
     )?
     .values)
+}
+
+/// One Keychain scan for callers that send a scanned credential to a provider.
+/// Values without a verified custody epoch are an error: nothing may admit them.
+pub(crate) fn load_keychain_vault_probe_material(
+    vault_db_path: &Path,
+) -> Result<KeychainApiKeyScan, Box<dyn std::error::Error>> {
+    let scan = load_keychain_vault_api_key_scan_with_reader(
+        vault_db_path,
+        &ApiKeyScanScope::All,
+        crate::vault_crypto::read_password_from_macos_keychain,
+    )?;
+    if !scan.values.is_empty() && scan.access_epoch.is_none() {
+        return Err("Keychain Vault values were read without a verified custody epoch".into());
+    }
+    Ok(scan)
 }
 
 fn record_keychain_listed_drop(
@@ -57,6 +75,7 @@ fn empty_keychain_scan() -> KeychainApiKeyScan {
         rotation_prefixes: HashSet::new(),
         source_readable: false,
         acl_revision: None,
+        access_epoch: None,
     }
 }
 
@@ -113,7 +132,9 @@ fn load_keychain_vault_api_key_scan_with_password(
     })?;
     let store = memcore::MemoryStore::open_read_only(vault_db_str)?;
     let transaction = store.begin_vault_read_transaction_shared()?;
-    transaction.vault_access_state()?.ensure_active()?;
+    // One snapshot supplies the rows and the custody epoch they were read under.
+    let state = transaction.vault_access_state()?;
+    state.ensure_active()?;
     let Some(config) = transaction.vault_get_config()? else {
         return Ok(empty_keychain_scan());
     };
@@ -161,6 +182,7 @@ fn load_keychain_vault_api_key_scan_with_password(
     )?;
     scan.rotation_prefixes = rotation_prefixes;
     scan.acl_revision = Some(acl_revision);
+    scan.access_epoch = tachi_llm::ProviderVaultEpoch::observed_active(vault_db_path, &state);
     transaction.commit()?;
     Ok(scan)
 }
@@ -372,6 +394,7 @@ fn scan_keychain_api_key_entries(
         rotation_prefixes: rotation_prefixes.clone(),
         source_readable: true,
         acl_revision: None,
+        access_epoch: None,
     })
 }
 

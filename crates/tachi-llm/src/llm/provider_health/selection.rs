@@ -64,6 +64,10 @@ impl super::super::LlmClient {
                 })
                 .filter(|entry| !entry.value.is_empty())
         });
+        // A per-member probe reports on its scanned credential only.
+        if state.probe_pinned {
+            return vault_value;
+        }
 
         vault_value.or_else(|| {
             keys.iter().find_map(|key| {
@@ -141,11 +145,12 @@ impl super::super::LlmClient {
                     .filter(|value| !value.is_empty())
             })
             .map(|value| (value, state.source_generation));
+        let pinned = state.probe_pinned;
         drop(state);
 
         pool_value
             .or_else(|| {
-                (key_id == logical_name)
+                (key_id == logical_name && !pinned)
                     .then(|| Self::first_env(&[logical_name]))
                     .flatten()
                     .filter(|value| !crate::provider_names::is_vault_alias(value))

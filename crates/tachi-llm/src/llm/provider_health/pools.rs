@@ -72,18 +72,58 @@ impl super::super::LlmClient {
         }
     }
 
-    /// Clone one logical provider pool under a read lock. Missing-alias recovery
-    /// calls this only for the affected key, avoiding a second full secret map.
-    pub(crate) fn provider_secret_pool_snapshot(
+    /// Clone one logical provider pool for last-known-good retention, under a
+    /// read lock. A durable publication reports the custody epoch its rows were
+    /// read under (`incoming`); it may reuse only a pool that the same Vault at
+    /// the same generation published and that is still active there. Legacy
+    /// unbound publications retain only unbound pools.
+    pub(crate) fn retained_provider_pool(
         &self,
         logical_name: &str,
+        incoming: Option<&crate::ProviderVaultEpoch>,
     ) -> Option<Vec<ProviderSecret>> {
         let state = self
             .provider_state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match (incoming, state.vault_epoch.as_ref()) {
+            (Some(incoming), Some(published)) => {
+                if !incoming.same_custody(published) {
+                    return None;
+                }
+            }
+            (None, None) => {}
+            _ => return None,
+        }
         state.check_vault_access().ok()?;
         state.secrets.get(logical_name).cloned()
+    }
+
+    /// Install one scanned member for a per-member probe, bound to the custody
+    /// epoch the scan observed. Every later selection re-reads that Vault and
+    /// refuses once it is locked or its generation moved; the client never
+    /// falls back to the process environment.
+    pub fn set_probe_member(
+        &self,
+        logical_name: &str,
+        secret: ProviderSecret,
+        epoch: &crate::ProviderVaultEpoch,
+    ) -> bool {
+        if secret.key_id.trim().is_empty() || secret.value.trim().is_empty() {
+            return false;
+        }
+        let mut state = self
+            .provider_state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.secrets.clear();
+        state.secrets.insert(logical_name.to_string(), vec![secret]);
+        state.vault_epoch = Some(epoch.clone());
+        state.source_generation = None;
+        state.listed_drops.clear();
+        state.indices.clear();
+        state.probe_pinned = true;
+        true
     }
 
     /// Validate every provider pool before any state lock is acquired. The
@@ -226,6 +266,7 @@ impl super::super::LlmClient {
                 .unwrap_or_else(|| previous.lane_config_overlay.clone()),
             cooldowns: previous.cooldowns.clone(),
             indices: previous.indices.clone(),
+            probe_pinned: false,
             health: previous.health.clone(),
             health_snapshots: previous.health_snapshots.clone(),
         };

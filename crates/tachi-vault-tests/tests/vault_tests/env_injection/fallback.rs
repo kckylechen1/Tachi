@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // serializes process-wide env across async vault setup
+#[allow(clippy::await_holding_lock)] // reason=Keep the process-wide same-name provider override stable across awaited Vault lock and unlock; expires=2027-03-07; owner=kckylechen1
 async fn manual_lock_pauses_the_vault_bound_provider_even_with_a_same_named_env_key() {
     let _guard = crate::utils::global_test_lock()
         .lock()

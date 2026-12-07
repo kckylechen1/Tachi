@@ -641,18 +641,18 @@ fn service_bindings(name: &str, reference: &str) -> Vec<(String, String)> {
     .unwrap()
 }
 
+type ServiceStart =
+    Box<dyn FnOnce(&[(String, String)]) -> Result<std::process::Child, Box<dyn std::error::Error>>>;
+
 /// Start `/bin/sh -c <script>` the way a registered local service is started.
-fn service_shell(
-    dir: &Path,
-    script: &str,
-) -> impl FnOnce(&[(String, String)]) -> Result<std::process::Child, Box<dyn std::error::Error>> {
+fn service_shell(dir: &Path, script: &str) -> ServiceStart {
     let cwd = dir.to_string_lossy().into_owned();
     let args = vec!["-c".to_string(), script.to_string()];
-    move |environment| {
+    Box::new(move |environment| {
         registered_service_command("/bin/sh", &cwd, &args, environment)
             .spawn()
             .map_err(Into::into)
-    }
+    })
 }
 
 fn access_count(store: &memcore::MemoryStore, name: &str) -> i64 {
@@ -709,7 +709,8 @@ fn service_lease_commit_refusal_never_calls_spawn() {
     // Refuse the lease commit on the connection that launches the service.
     store
         .connection_mut()
-        .commit_hook(Some(move || !hook.swap(true, Ordering::SeqCst)));
+        .commit_hook(Some(move || !hook.swap(true, Ordering::SeqCst)))
+        .expect("install the commit veto");
     let spawned = Cell::new(0);
     let error = launch_catalogued(
         &fixture,

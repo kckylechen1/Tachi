@@ -589,10 +589,9 @@ fn materialize_for_server_inner(
     let global = server.global_db_path_buf();
     let lane_config_values = std::cell::RefCell::new(None);
     let publication_fence = std::cell::RefCell::new(None);
-    let access_epoch = std::cell::RefCell::new(None);
     let health_recheck = std::cell::RefCell::new(None);
     let materialize_result =
-        tachi_llm::materialize_provider_secrets_from_durable_source_with_snapshot(
+        tachi_llm::materialize_provider_secrets_from_durable_source_with_epoch_and_snapshot(
             server.llm.as_ref(),
             provider_env_keys(),
             || {
@@ -632,11 +631,9 @@ fn materialize_for_server_inner(
                         source_path.display()
                     ));
                 }
-                *access_epoch.borrow_mut() = resolved.access_epoch;
-                Ok(load)
+                Ok((load, resolved.access_epoch))
             },
-            |mut provider_snapshot| {
-                provider_snapshot.bind_vault_epoch(access_epoch.borrow_mut().take());
+            |provider_snapshot| {
                 validate_admitted_provider_health(
                     &provider_snapshot,
                     health_recheck.borrow().as_deref(),
@@ -912,9 +909,8 @@ fn materialize_standalone_inner(
 ) -> Result<MaterializeReport, String> {
     let lane_config_values = std::cell::RefCell::new(None);
     let publication_fence = std::cell::RefCell::new(None);
-    let access_epoch = std::cell::RefCell::new(None);
     let health_recheck = std::cell::RefCell::new(None);
-    tachi_llm::materialize_provider_secrets_from_durable_source_with_snapshot(
+    tachi_llm::materialize_provider_secrets_from_durable_source_with_epoch_and_snapshot(
         llm,
         provider_env_keys(),
         || {
@@ -954,11 +950,9 @@ fn materialize_standalone_inner(
                     source_path.display()
                 ));
             }
-            *access_epoch.borrow_mut() = resolved.access_epoch;
-            Ok(load)
+            Ok((load, resolved.access_epoch))
         },
-        |mut provider_snapshot| {
-            provider_snapshot.bind_vault_epoch(access_epoch.borrow_mut().take());
+        |provider_snapshot| {
             validate_admitted_provider_health(
                 &provider_snapshot,
                 health_recheck.borrow().as_deref(),
@@ -1734,7 +1728,7 @@ mod tests {
     mod slot_keychain;
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[allow(clippy::await_holding_lock)] // reason=Serialize process-wide Keychain and provider alias overrides across awaited owner lock and unlock; expires=2027-03-07; owner=kckylechen1
     async fn manual_lock_denies_independent_provider_cache_and_background_reload() {
         let _guard = crate::utils::global_test_lock()
             .lock()
@@ -1801,7 +1795,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn model_refresh_is_independent_of_unrelated_server_ciphertext() {
         let _guard = crate::utils::global_test_lock()
             .lock()
@@ -2384,6 +2377,7 @@ mod tests {
             acl_revision: Some(
                 crate::vault_ops::vault_materialization_acl_revision_from_rows(&[], &[], &[]),
             ),
+            access_epoch: None,
         });
         assert!(load.load.pools.is_empty());
         assert!(load.load.listed_drops.is_empty());
