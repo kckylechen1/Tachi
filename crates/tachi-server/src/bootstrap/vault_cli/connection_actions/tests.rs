@@ -834,7 +834,9 @@ fn owner_lock_and_catalog_writers_do_not_wait_for_a_running_service() {
     service.target = ConnectionTarget::LocalService {
         program: "/bin/sh".into(),
         cwd: fixture.dir.path().to_string_lossy().into_owned(),
-        args: vec!["-c".into(), "echo $$ > service-pid; sleep 60".into()],
+        // `exec` makes the recorded pid the sleeping process itself, so the
+        // kill at the end of the test leaves no orphan behind.
+        args: vec!["-c".into(), "echo $$ > service-pid; exec sleep 60".into()],
         env: BTreeMap::from([("SERVICE_API_KEY".into(), "vault:EXA_KEY".into())]),
     };
     put_connection(&fixture.db, service, false).unwrap();
