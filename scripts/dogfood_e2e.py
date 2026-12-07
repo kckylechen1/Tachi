@@ -605,10 +605,11 @@ def reiclaw_inference_socket(ctx: Context) -> None:
             ctx.require("private inference socket", sock.stat().st_mode & 0o777 == 0o600, sock.stat().st_mode)
             command("vault", "lock")
             hello = exchange("hello")
+            ctx.require("broker supports calls without a spend ceiling", "uncapped_calls" in hello["capabilities"], hello)
             correlation = {"conversation": str(uuid.uuid4()), "turn": str(uuid.uuid4()), "agent": "default", "purpose": "chat"}
             request = {"scope": correlation, "id": f"{hello['epoch']}.{hello['tick']}.{uuid.uuid4()}"}
             call = {"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": marker}]}],
-                    "max_output_tokens": 16, "budget_micros": 1000, "deadline_ms": 2000, "stream": False}
+                    "max_output_tokens": 16, "deadline_ms": 2000, "stream": False}
             admitted = exchange("admit", **request, alias="openai.default", call=call)
             ctx.require("admitted enrolled profile", admitted.get("state") == "admitted", admitted)
             bound = {**request, "binding": admitted["binding"]}
