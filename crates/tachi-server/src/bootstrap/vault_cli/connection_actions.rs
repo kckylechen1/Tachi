@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use memcore::vault::{VaultEntry, VaultKeyRotation};
 use tachi_bootstrap::cli::ConnectionAction;
 
 use super::keys::{read_vault_config_for_key, read_verified_vault_key};
@@ -12,6 +13,9 @@ use crate::vault_ops::connections::{
 };
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
+
+/// A catalogued launch lost its reservation before the handoff.
+const LAUNCH_SUPERSEDED: &str = "Vault changed before connection launch; retry";
 
 /// Reuse the existing env-run subprocess boundary. The MCP prepare operation
 /// only describes this command; it never invokes this handler or authorizes it.
@@ -32,6 +36,18 @@ fn execute_connection_action<T>(
     action: ConnectionAction,
     spawn: impl FnOnce(&Path, &[String], &[(String, String)]) -> Result<T, Box<dyn std::error::Error>>,
     finish: impl FnOnce(T) -> CliResult,
+) -> CliResult {
+    execute_connection_action_with_hook(global_db_path, action, spawn, finish, || {})
+}
+
+/// `after_password` runs once the owner password is verified and before the
+/// catalogued launch. Production passes a no-op.
+fn execute_connection_action_with_hook<T>(
+    global_db_path: &PathBuf,
+    action: ConnectionAction,
+    spawn: impl FnOnce(&Path, &[String], &[(String, String)]) -> Result<T, Box<dyn std::error::Error>>,
+    finish: impl FnOnce(T) -> CliResult,
+    after_password: impl FnOnce(),
 ) -> CliResult {
     match action {
         ConnectionAction::List => print_json(&load_catalog(global_db_path)?),
@@ -86,7 +102,7 @@ fn execute_connection_action<T>(
             let connection = select_connection(&catalog, &name, &context)?;
             connection.check_execution(&context)?;
             match &connection.target {
-                ConnectionTarget::Api { env, .. } | ConnectionTarget::LocalService { env, .. } => {
+                ConnectionTarget::Api { .. } | ConnectionTarget::LocalService { .. } => {
                     let service =
                         matches!(&connection.target, ConnectionTarget::LocalService { .. });
                     if service && (custom_cwd || !command.is_empty()) {
@@ -99,7 +115,7 @@ fn execute_connection_action<T>(
                         return Err("Command must contain a program and no NUL bytes".into());
                     }
                     let config = read_vault_config_for_key(global_db_path)?;
-                    let mut store = open_cli_store(global_db_path)?;
+                    let store = open_cli_store(global_db_path)?;
                     let state = store.vault_access_state()?;
                     state.ensure_active()?;
                     let keychain = keychain
@@ -114,31 +130,67 @@ fn execute_connection_action<T>(
                         password_file.as_deref(),
                         insecure_password_file,
                     )?;
-                    if service {
-                        let child = spawn_registered_service(
+                    after_password();
+                    // Password entry took time. Launch only the registration this
+                    // invocation selected, under the custody generation that was
+                    // active before it.
+                    let launch = CataloguedLaunch {
+                        store: &store,
+                        key: key.bytes(),
+                        config: &config,
+                        generation: state.generation,
+                    };
+                    let wait: Box<dyn FnOnce() -> CliResult> =
+                        crate::vault_ops::connections::with_catalog_revision(
                             global_db_path,
-                            &name,
-                            &context,
                             catalog.revision,
-                            &store,
-                            key.bytes(),
-                            state.generation,
+                            |catalog| {
+                                let connection = select_connection(catalog, &name, &context)?;
+                                connection.check_execution(&context)?;
+                                match &connection.target {
+                                    ConnectionTarget::Api { env, .. } if !service => {
+                                        let child = launch.deliver(
+                                            &parse_api_bindings(env)?,
+                                            || {},
+                                            |env| spawn(&cwd, &command, env),
+                                        )?;
+                                        let wait: Box<dyn FnOnce() -> CliResult> =
+                                            Box::new(|| finish(child));
+                                        Ok(wait)
+                                    }
+                                    ConnectionTarget::LocalService {
+                                        program,
+                                        cwd,
+                                        args,
+                                        env,
+                                        ..
+                                    } if service => {
+                                        let child = launch.deliver(
+                                            &parse_api_bindings(env)?,
+                                            || {},
+                                            |env| {
+                                                registered_service_command(program, cwd, args, env)
+                                                    .spawn()
+                                                    .map_err(Into::into)
+                                            },
+                                        )?;
+                                        let wait: Box<dyn FnOnce() -> CliResult> = Box::new(|| {
+                                            crate::bootstrap::env_cmd::wait_for_project_command(
+                                                child,
+                                            )
+                                        });
+                                        Ok(wait)
+                                    }
+                                    _ => Err(
+                                        "Connection catalog changed; prepare the connection again"
+                                            .into(),
+                                    ),
+                                }
+                            },
                         )?;
-                        drop(key);
-                        drop(store);
-                        crate::bootstrap::env_cmd::wait_for_project_command(child)
-                    } else {
-                        let exports = crate::vault_ops::resolve_explicit_environment(
-                            &mut store,
-                            key.bytes(),
-                            parse_api_bindings(env)?,
-                        )?;
-                        drop(key);
-                        let child = exports.deliver(&store, |env| spawn(&cwd, &command, env))?;
-                        drop(exports);
-                        drop(store);
-                        finish(child)
-                    }
+                    drop(key);
+                    drop(store);
+                    wait()
                 }
                 ConnectionTarget::Ssh { alias, remote_cwd } => {
                     let remote_command = ssh_remote_command(&command, remote_cwd.as_deref())?;
@@ -184,59 +236,144 @@ fn parse_api_bindings(
         .collect()
 }
 
-fn spawn_registered_service(
-    db: &Path,
-    name: &str,
-    context: &crate::vault_ops::connections::ConnectionContext,
-    revision: u64,
-    store: &memcore::MemoryStore,
-    key: &[u8; 32],
-    generation: u64,
-) -> Result<std::process::Child, Box<dyn std::error::Error>> {
-    crate::vault_ops::connections::with_catalog_revision(db, revision, |catalog| {
-        let connection = select_connection(catalog, name, context)?;
-        connection.check_execution(context)?;
-        let ConnectionTarget::LocalService {
-            program,
-            cwd,
-            args,
-            env,
-        } = &connection.target
-        else {
-            return Err("Connection is not a registered local service".into());
-        };
+fn registered_service_command(
+    program: &str,
+    cwd: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env.iter().map(|(name, value)| (name, value)))
+        .stdin(std::process::Stdio::null());
+    command
+}
 
-        // Both fences extend through spawn: a competing edit either wins before
-        // selection or waits until the registered program receives its credentials.
-        let transaction = store.begin_vault_transaction_shared()?;
-        let environment = crate::vault_ops::resolve_environment_in_transaction(
-            &transaction,
-            key,
-            parse_api_bindings(env)?,
-            Some(generation),
-        )?;
-        let mut child = std::process::Command::new(program)
-            .args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(
-                environment
-                    .as_slice()
-                    .iter()
-                    .map(|(name, value)| (name, value)),
-            )
-            .stdin(std::process::Stdio::null())
-            .spawn()?;
-        if let Err(error) = transaction.commit() {
-            // Do not detach a service when its lease bookkeeping failed.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "Service started but its Vault lease could not be committed: {error}"
-            )
-            .into());
+/// One catalogued launch. `bindings` come from a validated registration.
+struct CataloguedLaunch<'a> {
+    store: &'a memcore::MemoryStore,
+    key: &'a [u8; 32],
+    config: &'a memcore::vault::VaultConfig,
+    generation: u64,
+}
+
+impl CataloguedLaunch<'_> {
+    /// Resolve the bindings once. Their access accounting is committed before
+    /// `publish` receives the environment, and `publish` runs inside a second
+    /// fence that found the committed state unchanged. `before_handoff` runs
+    /// between the two fences.
+    fn deliver<T>(
+        &self,
+        bindings: &[(String, String)],
+        before_handoff: impl FnOnce(),
+        publish: impl FnOnce(&[(String, String)]) -> Result<T, Box<dyn std::error::Error>>,
+    ) -> Result<T, Box<dyn std::error::Error>> {
+        let (environment, committed) = {
+            let transaction = self.store.begin_vault_transaction_shared()?;
+            self.check(&transaction)?;
+            let environment = crate::vault_ops::resolve_environment_in_transaction(
+                &transaction,
+                self.key,
+                bindings.iter().cloned(),
+                Some(self.generation),
+            )?;
+            let committed = observe_launch(&transaction, bindings)?;
+            transaction.commit()?;
+            (environment, committed)
+        };
+        before_handoff();
+        // No writes here: the fence only keeps lock, unlock and competing
+        // reservations out until the child holds the credentials.
+        let fence = self.store.begin_vault_transaction_shared()?;
+        self.check(&fence)?;
+        if observe_launch(&fence, bindings)? != committed {
+            return Err(LAUNCH_SUPERSEDED.into());
         }
-        Ok(child)
+        publish(environment.as_slice())
+    }
+
+    fn check(
+        &self,
+        transaction: &memcore::store::vault::VaultTransaction<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        transaction
+            .vault_access_state()?
+            .ensure_same_active(self.generation)?;
+        if transaction.vault_get_config()?.as_ref() != Some(self.config) {
+            return Err(LAUNCH_SUPERSEDED.into());
+        }
+        Ok(())
+    }
+}
+
+/// The rows one launch reservation read or advanced.
+#[derive(PartialEq)]
+struct LaunchObservation {
+    entries: Vec<(String, Option<VaultEntry>)>,
+    rotations: Vec<(String, Option<VaultKeyRotation>)>,
+    /// The complete member set of each present rotation, sorted by name.
+    members: Vec<Vec<VaultEntry>>,
+}
+
+fn observe_launch(
+    transaction: &memcore::store::vault::VaultTransaction<'_>,
+    bindings: &[(String, String)],
+) -> Result<LaunchObservation, Box<dyn std::error::Error>> {
+    let mut references: Vec<&str> = bindings
+        .iter()
+        .map(|(_, reference)| reference.as_str())
+        .collect();
+    references.sort_unstable();
+    references.dedup();
+    // A reference is a rotation prefix or one of its members.
+    let mut prefixes = references.clone();
+    for reference in &references {
+        if let Some((prefix, _)) = crate::provider_config::parse_rotation_member_name(reference) {
+            prefixes.push(prefix);
+        }
+    }
+    prefixes.sort_unstable();
+    prefixes.dedup();
+    let entries = references
+        .iter()
+        .map(|name| Ok(((*name).to_string(), transaction.vault_get_entry(name)?)))
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    let rotations = prefixes
+        .iter()
+        .map(|prefix| {
+            Ok((
+                (*prefix).to_string(),
+                transaction.vault_get_rotation(prefix)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    let members = if rotations.iter().any(|(_, rotation)| rotation.is_some()) {
+        let all = transaction.vault_list_entries()?;
+        rotations
+            .iter()
+            .filter_map(|(prefix, rotation)| rotation.as_ref().map(|_| prefix.as_str()))
+            .map(|prefix| {
+                let mut set: Vec<VaultEntry> = all
+                    .iter()
+                    .filter(|entry| {
+                        memcore::api_key_pool_member_index(&entry.name, prefix).is_some()
+                    })
+                    .cloned()
+                    .collect();
+                set.sort_by(|left, right| left.name.cmp(&right.name));
+                Ok(set)
+            })
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?
+    } else {
+        Vec::new()
+    };
+    Ok(LaunchObservation {
+        entries,
+        rotations,
+        members,
     })
 }
 

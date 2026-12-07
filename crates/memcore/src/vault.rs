@@ -211,7 +211,7 @@ pub struct VaultConfig {
 }
 
 /// A secret entry stored in vault_entries table.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultEntry {
     pub name: String,
     pub encrypted_value: String, // base64-encoded ciphertext
@@ -226,7 +226,7 @@ pub struct VaultEntry {
 }
 
 /// Multi-key rotation state for a secret name prefix.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultKeyRotation {
     pub prefix: String,            // e.g., "GEMINI_API_KEY"
     pub current_index: i64,        // which key is current (1, 2, 3...)

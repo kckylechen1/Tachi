@@ -551,16 +551,27 @@ fn local_service_rechecks_entry_acl_and_current_value_at_final_handoff() {
     let context = context_for_cli(fixture.dir.path());
     let store = open_cli_store(&fixture.db).unwrap();
     let session = store.vault_access_state().unwrap();
-    let fixture_key = fixture.key.bytes();
+    let ConnectionTarget::LocalService { cwd, args, .. } = &prepared
+        .connections
+        .iter()
+        .find(|connection| connection.name == "service")
+        .unwrap()
+        .target
+    else {
+        panic!("the fixture registers a local service");
+    };
+    let bindings = service_bindings("MODEL_API_KEY", "MODEL_KEY");
     let launch = || {
-        spawn_registered_service(
-            &fixture.db,
-            "service",
-            &context,
-            prepared.revision,
+        launch_catalogued(
+            &fixture,
             &store,
-            fixture_key,
-            session.generation,
+            &bindings,
+            || {},
+            |environment| {
+                registered_service_command("/bin/sh", cwd, args, environment)
+                    .spawn()
+                    .map_err(Into::into)
+            },
         )
     };
     // Initial catalog checks and key verification succeeded. A different
@@ -600,4 +611,276 @@ fn local_service_rechecks_entry_acl_and_current_value_at_final_handoff() {
             .access_count,
         1
     );
+}
+
+/// Drive the catalogued lease the way a verified launch does, with the
+/// caller's own store and a hook between the two fences.
+fn launch_catalogued(
+    fixture: &VaultFixture,
+    store: &memcore::MemoryStore,
+    bindings: &[(String, String)],
+    before_handoff: impl FnOnce(),
+    publish: impl FnOnce(&[(String, String)]) -> Result<std::process::Child, Box<dyn std::error::Error>>,
+) -> Result<std::process::Child, Box<dyn std::error::Error>> {
+    let config = store.vault_get_config().unwrap().unwrap();
+    let generation = store.vault_access_state().unwrap().generation;
+    CataloguedLaunch {
+        store,
+        key: fixture.key.bytes(),
+        config: &config,
+        generation,
+    }
+    .deliver(bindings, before_handoff, publish)
+}
+
+fn service_bindings(name: &str, reference: &str) -> Vec<(String, String)> {
+    parse_api_bindings(&BTreeMap::from([(
+        name.to_string(),
+        format!("vault:{reference}"),
+    )]))
+    .unwrap()
+}
+
+/// Start `/bin/sh -c <script>` the way a registered local service is started.
+fn service_shell(
+    dir: &Path,
+    script: &str,
+) -> impl FnOnce(&[(String, String)]) -> Result<std::process::Child, Box<dyn std::error::Error>> {
+    let cwd = dir.to_string_lossy().into_owned();
+    let args = vec!["-c".to_string(), script.to_string()];
+    move |environment| {
+        registered_service_command("/bin/sh", &cwd, &args, environment)
+            .spawn()
+            .map_err(Into::into)
+    }
+}
+
+fn access_count(store: &memcore::MemoryStore, name: &str) -> i64 {
+    store.vault_get_entry(name).unwrap().unwrap().access_count
+}
+
+#[test]
+fn pending_api_run_refuses_replacement_by_fixed_service() {
+    let fixture = VaultFixture::new();
+    fixture.put_secret("EXA_KEY", None);
+    put_connection(&fixture.db, api_connection("API_KEY", "EXA_KEY"), false).unwrap();
+    let mut replacement = api_connection("API_KEY", "EXA_KEY");
+    replacement.target = ConnectionTarget::LocalService {
+        program: "/bin/sh".into(),
+        cwd: fixture.dir.path().to_string_lossy().into_owned(),
+        args: vec!["-c".into(), "printf started > service-marker".into()],
+        env: BTreeMap::from([("SERVICE_API_KEY".into(), "vault:EXA_KEY".into())]),
+    };
+    let spawned = Cell::new(0);
+    // The owner replaces the registration while this invocation reads the password.
+    let error = execute_connection_action_with_hook(
+        &fixture.db,
+        run_action(fixture.dir.path(), &fixture.password_file),
+        |_, _, _| {
+            spawned.set(spawned.get() + 1);
+            Ok(())
+        },
+        |()| Ok(()),
+        || {
+            put_connection(&fixture.db, replacement, true).unwrap();
+        },
+    )
+    .expect_err("a pending API launch must not run against a replaced registration")
+    .to_string();
+    assert!(error.contains("Connection catalog changed"), "{error}");
+    assert_eq!(spawned.get(), 0);
+    assert!(!fixture.dir.path().join("service-marker").exists());
+    assert_eq!(
+        access_count(&open_cli_store(&fixture.db).unwrap(), "EXA_KEY"),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn service_lease_commit_refusal_never_calls_spawn() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let fixture = VaultFixture::new();
+    fixture.put_secret("EXA_KEY", None);
+    let mut store = open_cli_store(&fixture.db).unwrap();
+    let vetoed = std::sync::Arc::new(AtomicBool::new(false));
+    let hook = vetoed.clone();
+    // Refuse the lease commit on the connection that launches the service.
+    store
+        .connection_mut()
+        .commit_hook(Some(move || !hook.swap(true, Ordering::SeqCst)));
+    let spawned = Cell::new(0);
+    let error = launch_catalogued(
+        &fixture,
+        &store,
+        &service_bindings("SERVICE_API_KEY", "EXA_KEY"),
+        || {},
+        |environment| {
+            spawned.set(spawned.get() + 1);
+            service_shell(fixture.dir.path(), "printf started > handoff")(environment)
+        },
+    )
+    .expect_err("a refused lease commit must not start the service")
+    .to_string();
+    assert!(
+        vetoed.load(Ordering::SeqCst),
+        "the lease commit was never attempted"
+    );
+    assert!(!error.contains("synthetic-api-value"), "{error}");
+    assert_eq!(spawned.get(), 0);
+    assert_eq!(access_count(&store, "EXA_KEY"), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn committed_service_lease_refuses_entry_change_before_spawn() {
+    let fixture = VaultFixture::new();
+    fixture.put_secret("MODEL_KEY", None);
+    let store = open_cli_store(&fixture.db).unwrap();
+    let spawned = Cell::new(0);
+    let error = launch_catalogued(
+        &fixture,
+        &store,
+        &service_bindings("SERVICE_API_KEY", "MODEL_KEY"),
+        || fixture.put_secret("MODEL_KEY", Some(vec!["bound-worker".into()])),
+        |environment| {
+            spawned.set(spawned.get() + 1);
+            service_shell(fixture.dir.path(), "printf started > handoff")(environment)
+        },
+    )
+    .expect_err("a revoked entry must not reach the service after its reservation committed")
+    .to_string();
+    assert!(
+        error.contains("Vault changed before connection launch"),
+        "{error}"
+    );
+    assert_eq!(spawned.get(), 0);
+    assert!(!fixture.dir.path().join("handoff").exists());
+    assert_eq!(
+        access_count(&store, "MODEL_KEY"),
+        1,
+        "the refused handoff keeps its committed reservation"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn committed_service_lease_hands_off_an_unchanged_rotation_once() {
+    let fixture = VaultFixture::new();
+    fixture.put_secret("POOL_1", None);
+    fixture.put_secret("POOL_2", None);
+    let store = open_cli_store(&fixture.db).unwrap();
+    store
+        .vault_set_rotation(&memcore::vault::VaultKeyRotation {
+            prefix: "POOL".to_string(),
+            current_index: 1,
+            total_keys: 2,
+            rotation_strategy: "round_robin".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        })
+        .unwrap();
+    let spawned = Cell::new(0);
+    let mut child = launch_catalogued(
+        &fixture,
+        &store,
+        &service_bindings("SERVICE_API_KEY", "POOL"),
+        || {},
+        |environment| {
+            spawned.set(spawned.get() + 1);
+            service_shell(
+                fixture.dir.path(),
+                r#"test "$SERVICE_API_KEY" = synthetic-api-value && printf ok > handoff"#,
+            )(environment)
+        },
+    )
+    .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        std::fs::read_to_string(fixture.dir.path().join("handoff")).unwrap(),
+        "ok"
+    );
+    assert_eq!(spawned.get(), 1);
+    assert_eq!(access_count(&store, "POOL_1"), 1);
+    assert_eq!(access_count(&store, "POOL_2"), 0);
+    assert_eq!(
+        store
+            .vault_get_rotation("POOL")
+            .unwrap()
+            .unwrap()
+            .current_index,
+        2
+    );
+}
+
+struct KillOnDrop(i32);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("kill")
+            .arg(self.0.to_string())
+            .status();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn owner_lock_and_catalog_writers_do_not_wait_for_a_running_service() {
+    let fixture = VaultFixture::new();
+    fixture.put_secret("EXA_KEY", None);
+    let mut service = api_connection("API_KEY", "EXA_KEY");
+    service.target = ConnectionTarget::LocalService {
+        program: "/bin/sh".into(),
+        cwd: fixture.dir.path().to_string_lossy().into_owned(),
+        args: vec!["-c".into(), "echo $$ > service-pid; sleep 60".into()],
+        env: BTreeMap::from([("SERVICE_API_KEY".into(), "vault:EXA_KEY".into())]),
+    };
+    put_connection(&fixture.db, service, false).unwrap();
+    let action = ConnectionAction::Run {
+        name: "service".into(),
+        expect_revision: None,
+        cwd: None,
+        stdin_password: false,
+        keychain: false,
+        password_file: Some(fixture.password_file.clone()),
+        insecure_password_file: false,
+        command: vec![],
+    };
+    let db = fixture.db.clone();
+    let runner = std::thread::spawn(move || {
+        run_connection_action(&db, action).map_err(|error| error.to_string())
+    });
+    let pid_file = fixture.dir.path().join("service-pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let pid = loop {
+        if let Ok(pid) = std::fs::read_to_string(&pid_file)
+            .unwrap_or_default()
+            .trim()
+            .parse::<i32>()
+        {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the registered service did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let service = KillOnDrop(pid);
+    let owner = open_cli_store(&fixture.db).unwrap();
+    assert!(owner.vault_pause_access().unwrap().manually_locked);
+    let mut lock_name = catalog_path(&fixture.db).into_os_string();
+    lock_name.push(".lock");
+    let catalog_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_name)
+        .unwrap();
+    catalog_lock
+        .try_lock()
+        .expect("the catalog is free while the registered service runs");
+    drop(catalog_lock);
+    drop(service);
+    assert!(runner.join().unwrap().is_err());
 }
