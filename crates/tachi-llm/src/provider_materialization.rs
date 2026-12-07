@@ -77,10 +77,19 @@ fn push_skipped_alias(report: &mut MaterializeReport, key: String, class: AliasS
 
 /// Local durable authority for a published set of provider credentials. A client
 /// may outlive the daemon that granted access, or load a fallback Vault.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderVaultEpoch {
     path: std::path::PathBuf,
     generation: Option<u64>,
+}
+
+/// An open write transaction on one Vault file. Dropping it rolls back.
+pub(crate) struct CustodyFence(rusqlite::Connection);
+
+impl Drop for CustodyFence {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("ROLLBACK");
+    }
 }
 
 impl ProviderVaultEpoch {
@@ -124,6 +133,25 @@ impl ProviderVaultEpoch {
     /// Both epochs name the same Vault file at the same verified generation.
     pub(crate) fn same_custody(&self, other: &Self) -> bool {
         self.path == other.path && self.generation.is_some() && self.generation == other.generation
+    }
+
+    /// Hold lock, unlock and every other writer out of this Vault until the
+    /// guard drops, and refuse unless this epoch is still the active one.
+    /// The open never creates the file.
+    pub(crate) fn fence(&self) -> Result<CustodyFence, String> {
+        let connection = rusqlite::Connection::open_with_flags(
+            &self.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .map_err(|error| format!("Vault DB: {error}"))?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(1))
+            .map_err(|error| format!("Vault DB: {error}"))?;
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|error| format!("Vault DB: {error}"))?;
+        self.check_connection(&connection)?;
+        Ok(CustodyFence(connection))
     }
 
     fn read(path: &std::path::Path) -> Result<memcore::vault::VaultAccessState, String> {
@@ -775,12 +803,15 @@ mod tests {
         let other_vault = dir.path().join("b.sqlite");
         let other_vault = other_vault.to_str().expect("UTF-8 path");
 
-        assert!(publish(
-            supplied,
-            VaultSourceAvailability::Readable,
-            epoch(default_vault, 0)
-        )
-        .is_empty());
+        let seed = || {
+            assert!(publish(
+                supplied.clone(),
+                VaultSourceAvailability::Readable,
+                epoch(default_vault, 0)
+            )
+            .is_empty());
+        };
+        seed();
         assert_eq!(
             publish(HashMap::new(), unavailable, epoch(default_vault, 0)),
             vec!["TACHI_TEST_CUSTODY_KEY"],
@@ -790,11 +821,15 @@ mod tests {
             publish(HashMap::new(), unavailable, epoch(default_vault, 1)).is_empty(),
             "another generation of the same Vault must not inherit the pool"
         );
+        // Each refusal below starts from a published pool again, so an empty
+        // report comes from the refusal and not from an already empty state.
+        seed();
         assert!(
             publish(HashMap::new(), unavailable, epoch(other_vault, 0)).is_empty(),
             "another Vault must not inherit the pool"
         );
 
+        seed();
         let unbound = materialize_provider_secrets_from_durable_source_with_epoch_and_snapshot(
             &llm,
             ["TACHI_TEST_CUSTODY_KEY"],
@@ -811,6 +846,67 @@ mod tests {
         assert!(
             unbound.retained_from_last_known_good.is_empty(),
             "a bound pool must not survive an unbound publication"
+        );
+    }
+
+    #[test]
+    fn probe_admission_holds_the_vault_fence_through_the_credential_handoff() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("temp Vault");
+        let db = dir.path().join("vault.sqlite");
+        let open =
+            || memcore::MemoryStore::open(db.to_str().expect("UTF-8 path")).expect("Vault store");
+        let epoch = ProviderVaultEpoch::observed_active(&db, &open().vault_access_state().unwrap())
+            .expect("active epoch");
+        let llm = LlmClient::new().expect("llm client");
+        assert!(llm.set_probe_member(
+            "TACHI_TEST_FENCED_KEY",
+            ProviderSecret {
+                key_id: "TACHI_TEST_FENCED_KEY_1".to_string(),
+                value: "scanned-member".to_string(),
+            },
+            &epoch,
+        ));
+
+        // While the attempt receives its credential, an owner's lock cannot commit.
+        let owner = rusqlite::Connection::open(&db).expect("owner connection");
+        owner
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("no wait");
+        let locked_out = std::sync::Arc::new(AtomicBool::new(false));
+        let observed = locked_out.clone();
+        LlmClient::set_probe_admission_hook_for_tests(move || {
+            observed.store(
+                owner.execute_batch("BEGIN IMMEDIATE").is_err(),
+                Ordering::SeqCst,
+            );
+        });
+        assert_eq!(
+            llm.provider_secret_for_tests(&["TACHI_TEST_FENCED_KEY"])
+                .as_deref(),
+            Some("scanned-member"),
+        );
+        assert!(
+            locked_out.load(Ordering::SeqCst),
+            "the owner's lock committed inside the admission"
+        );
+        assert!(
+            llm.provider_secret_for_tests(&["TACHI_TEST_FENCED_KEY"])
+                .is_some(),
+            "the fence is released once the attempt holds its credential"
+        );
+
+        // Once the owner's lock has committed, the next attempt is refused.
+        let store = open();
+        store
+            .vault_set_config(&memcore::vault::VaultConfig::default())
+            .expect("initialize");
+        store.vault_pause_access().expect("owner lock");
+        assert!(
+            llm.provider_secret_for_tests(&["TACHI_TEST_FENCED_KEY"])
+                .is_none(),
+            "a member scanned before the lock must not reach a new attempt"
         );
     }
 

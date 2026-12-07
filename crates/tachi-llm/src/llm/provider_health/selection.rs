@@ -1,9 +1,75 @@
 use super::*;
 
+/// Runs once while a per-member probe holds its admission fence.
+#[cfg(any(test, feature = "test-support"))]
+static PROBE_ADMISSION_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
 impl super::super::LlmClient {
+    /// Install a hook that runs once, while a per-member probe holds the
+    /// admission fence on its Vault.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_probe_admission_hook_for_tests(hook: impl FnOnce() + Send + 'static) {
+        *PROBE_ADMISSION_HOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn run_probe_admission_hook_for_tests(&self) {}
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn run_probe_admission_hook_for_tests(&self) {
+        let hook = PROBE_ADMISSION_HOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// The custody epoch of a per-member probe, or `None` for every other client.
+    fn probe_epoch(&self) -> Option<crate::ProviderVaultEpoch> {
+        let state = self
+            .provider_state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .probe_pinned
+            .then(|| state.vault_epoch.clone())
+            .flatten()
+    }
+
+    /// A per-member probe hands its scanned credential to an attempt only under
+    /// a write fence on the Vault that supplied it. This lock is not held while
+    /// the fence is taken: publication takes the Vault fence first, then this lock.
+    fn select_under_probe_fence<T>(
+        &self,
+        probe_epoch: crate::ProviderVaultEpoch,
+        select: impl FnOnce(&mut ProviderState) -> Option<T>,
+    ) -> Option<T> {
+        let _fence = probe_epoch.fence().ok()?;
+        self.run_probe_admission_hook_for_tests();
+        let mut state = self
+            .provider_state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.vault_epoch.as_ref() != Some(&probe_epoch) {
+            return None;
+        }
+        select(&mut state)
+    }
+
     fn select_secret(&self, keys: &[&str]) -> Option<SelectedProviderSecret> {
         let now = Instant::now();
         let now_utc = Self::now_utc();
+        if let Some(probe_epoch) = self.probe_epoch() {
+            return self.select_under_probe_fence(probe_epoch, |state| {
+                self.select_secret_from_state(keys, state, now, now_utc)
+            });
+        }
         let mut state = self
             .provider_state
             .write()
@@ -129,41 +195,58 @@ impl super::super::LlmClient {
         logical_name: &str,
         key_id: &str,
     ) -> Option<SelectedProviderSecret> {
+        if let Some(probe_epoch) = self.probe_epoch() {
+            return self.select_under_probe_fence(probe_epoch, |state| {
+                self.member_secret_from_state(logical_name, key_id, state)
+            });
+        }
         let state = self
             .provider_state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.check_vault_access().ok()?;
-        let pool_value = state
+        let pool_value = self.member_secret_from_state(logical_name, key_id, &state);
+        drop(state);
+
+        pool_value.or_else(|| {
+            (key_id == logical_name)
+                .then(|| Self::first_env(&[logical_name]))
+                .flatten()
+                .filter(|value| !crate::provider_names::is_vault_alias(value))
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(|value| SelectedProviderSecret {
+                    logical_name: logical_name.to_string(),
+                    key_id: key_id.to_string(),
+                    value,
+                    credential_generation: None,
+                })
+        })
+    }
+
+    /// The named pool member, without the environment fallback.
+    fn member_secret_from_state(
+        &self,
+        logical_name: &str,
+        key_id: &str,
+        state: &ProviderState,
+    ) -> Option<SelectedProviderSecret> {
+        state.check_vault_access().ok()?;
+        state
             .secrets
             .get(logical_name)
             .and_then(|entries| {
                 entries
                     .iter()
                     .find(|entry| entry.key_id == key_id)
-                    .map(|entry| entry.value.trim().to_string())
-                    .filter(|value| !value.is_empty())
+                    .map(|entry| SelectedProviderSecret {
+                        logical_name: logical_name.to_string(),
+                        key_id: key_id.to_string(),
+                        value: entry.value.trim().to_string(),
+                        credential_generation: state.source_generation,
+                    })
             })
-            .map(|value| (value, state.source_generation));
-        let pinned = state.probe_pinned;
-        drop(state);
-
-        pool_value
-            .or_else(|| {
-                (key_id == logical_name && !pinned)
-                    .then(|| Self::first_env(&[logical_name]))
-                    .flatten()
-                    .filter(|value| !crate::provider_names::is_vault_alias(value))
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .map(|value| (value, None))
-            })
-            .map(|(value, credential_generation)| SelectedProviderSecret {
-                logical_name: logical_name.to_string(),
-                key_id: key_id.to_string(),
-                value,
-                credential_generation,
-            })
+            .filter(|selected| !selected.value.is_empty())
     }
 
     fn selected_secret_readonly_from_state(
@@ -603,14 +686,40 @@ impl super::super::LlmClient {
     ) {
         let now = Instant::now();
         let now_utc = Self::now_utc();
+        if let Some(probe_epoch) = self.probe_epoch() {
+            let selected = self.select_under_probe_fence(probe_epoch, |state| {
+                self.lane_secret_from_state(lane, state, now, now_utc).2
+            });
+            let state = self
+                .provider_state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (config, authority) =
+                self.lane_with_overlay_and_authority(lane, &state.lane_config_overlay);
+            return (config, authority, selected);
+        }
         let mut state = self
             .provider_state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.lane_secret_from_state(lane, &mut state, now, now_utc)
+    }
+
+    fn lane_secret_from_state(
+        &self,
+        lane: ChatLane,
+        state: &mut ProviderState,
+        now: Instant,
+        now_utc: Timestamp,
+    ) -> (
+        ChatLaneConfig,
+        LaneAuthority,
+        Option<SelectedProviderSecret>,
+    ) {
         let (config, authority) =
             self.lane_with_overlay_and_authority(lane, &state.lane_config_overlay);
         let keys = config.api_key_envs.clone();
-        let selected = self.select_secret_from_state(&keys, &mut state, now, now_utc);
+        let selected = self.select_secret_from_state(&keys, state, now, now_utc);
         (config, authority, selected)
     }
 
