@@ -319,3 +319,85 @@ fn value_string_array(row: &Value, key: &str) -> Vec<String> {
         })
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod execution_tests {
+    use super::*;
+    use axum::{extract::State, routing::post, Json, Router};
+    use std::sync::{Arc, Mutex};
+    use tachi_llm::llm::{ChatLaneConfig, ProviderRuntimeConfig};
+    use tachi_llm::{LlmClient, RerankConfig, RerankProviderKind};
+
+    #[tokio::test]
+    async fn unusable_provider_result_preserves_hybrid_rows_and_reports_fallback() {
+        let response = Arc::new(Mutex::new(json!({"data": []})));
+        let app = Router::new()
+            .route(
+                "/rerank",
+                post(|State(body): State<Arc<Mutex<Value>>>| async move {
+                    Json(body.lock().unwrap().clone())
+                }),
+            )
+            .with_state(response.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/rerank", listener.local_addr().unwrap());
+        let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let unused = ChatLaneConfig {
+            base_url: "https://unused.test/v1/chat/completions".into(),
+            model: "unused".into(),
+            api_key_envs: vec![],
+        };
+        let mut server = crate::tests::make_server();
+        server.replace_llm(
+            LlmClient::new_with_config(
+                ProviderRuntimeConfig {
+                    extract: unused.clone(),
+                    summary: unused.clone(),
+                    reasoning: unused.clone(),
+                    distill: unused,
+                    rerank: RerankConfig {
+                        provider: RerankProviderKind::Local,
+                        local_endpoint: Some(endpoint),
+                    },
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let rows = vec![
+            json!({"id": "a", "text": "first candidate", "score": {"final": 0.9},
+                "relevance": 0.8, "recall_quality": {"vector_coverage": 1.0}}),
+            json!({"id": "b", "text": "second candidate", "score": {"final": 0.88},
+                "relevance": 0.7, "recall_quality": {"status": "degraded",
+                    "degraded": "lexical_only: unavailable embedding"}}),
+            json!({"id": "c", "text": "third candidate", "score": {"final": 0.4}}),
+        ];
+        for body in [
+            json!({"data": []}),
+            json!({"data": [{"index": 3, "relevance_score": 0.9}]}),
+        ] {
+            *response.lock().unwrap() = body;
+            let (actual, policy) =
+                apply_search_rerank_policy(&server, "choose candidates", rows.clone(), 2, true)
+                    .await;
+            assert_eq!(policy, SearchRerankPolicy::Fallback);
+            assert_eq!(actual.len(), 2);
+            for (row, original) in actual.iter().zip(&rows) {
+                let mut expected = original.clone();
+                expected["recall_quality"] = row["recall_quality"].clone();
+                assert_eq!(
+                    row, &expected,
+                    "fallback must preserve every non-quality field"
+                );
+            }
+            assert_eq!(actual[0]["recall_quality"]["status"], "degraded");
+            assert_eq!(actual[0]["recall_quality"]["vector_coverage"], 1.0);
+            assert!(actual[0]["recall_quality"]["degraded"]
+                .as_str()
+                .unwrap()
+                .starts_with("rerank_fallback:"));
+            assert_eq!(actual[1]["recall_quality"], rows[1]["recall_quality"]);
+        }
+        provider.abort();
+    }
+}

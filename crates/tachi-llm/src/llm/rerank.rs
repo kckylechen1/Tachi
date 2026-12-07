@@ -184,9 +184,12 @@ pub(super) fn parse_rerank_response_items(json: &Value) -> Result<Vec<(usize, f6
 
     let mut out = Vec::with_capacity(data.len());
     for item in data {
-        let filtered_index = item["index"]
-            .as_u64()
-            .ok_or("Invalid rerank response: missing index")? as usize;
+        let filtered_index = usize::try_from(
+            item["index"]
+                .as_u64()
+                .ok_or("Invalid rerank response: missing index")?,
+        )
+        .map_err(|_| "Invalid rerank response: index out of range")?;
         let relevance = item
             .get("relevance_score")
             .or_else(|| item.get("score"))
@@ -197,15 +200,22 @@ pub(super) fn parse_rerank_response_items(json: &Value) -> Result<Vec<(usize, f6
     Ok(out)
 }
 
-fn remap_filtered_indices(pairs: Vec<(usize, f64)>, index_map: &[usize]) -> Vec<(usize, f64)> {
+fn remap_filtered_indices(
+    pairs: Vec<(usize, f64)>,
+    index_map: &[usize],
+) -> Result<Vec<(usize, f64)>, String> {
+    if pairs.is_empty() {
+        return Err("Invalid rerank response: no results".to_string());
+    }
     pairs
         .into_iter()
         .map(|(filtered_index, relevance)| {
-            let orig_index = index_map
+            // Indices refer to the submitted, non-empty documents. Falling
+            // back to the filtered index can silently score a different row.
+            index_map
                 .get(filtered_index)
-                .copied()
-                .unwrap_or(filtered_index);
-            (orig_index, relevance)
+                .map(|&orig_index| (orig_index, relevance))
+                .ok_or_else(|| "Invalid rerank response: index out of range".to_string())
         })
         .collect()
 }
@@ -385,16 +395,18 @@ impl super::LlmClient {
             .ok_or("Invalid Voyage rerank response: missing data array")?;
         let mut pairs = Vec::with_capacity(data.len());
         for item in data {
-            let filtered_index = item["index"]
-                .as_u64()
-                .ok_or("Invalid Voyage rerank response: missing index")?
-                as usize;
+            let filtered_index = usize::try_from(
+                item["index"]
+                    .as_u64()
+                    .ok_or("Invalid Voyage rerank response: missing index")?,
+            )
+            .map_err(|_| "Invalid Voyage rerank response: index out of range")?;
             let relevance = item["relevance_score"]
                 .as_f64()
                 .ok_or("Invalid Voyage rerank response: missing relevance_score")?;
             pairs.push((filtered_index, relevance));
         }
-        Ok(remap_filtered_indices(pairs, &index_map))
+        remap_filtered_indices(pairs, &index_map)
     }
 
     /// Local OpenAI-compatible `/rerank` HTTP arm. No model download.
@@ -487,7 +499,7 @@ impl super::LlmClient {
             }
         })?;
         let pairs = parse_rerank_response_items(&json)?;
-        Ok(remap_filtered_indices(pairs, &index_map))
+        remap_filtered_indices(pairs, &index_map)
     }
 }
 
