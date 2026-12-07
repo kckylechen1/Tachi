@@ -47,6 +47,20 @@ outcomes appear in the acceptance receipt as `observational_*_excluded`, but
 they do not block the aggregate. `.github/acceptance-plan.json` records this
 per job. Windows releases remain prohibited until #1963 is fixed.
 
+The tachi-server leg also builds a native debug binary and runs the loopback
+MCP smoke tests. In the Actions run, download the
+`tachi-windows-smoke-<tested-commit-sha>` artifact and extract `tachi.exe`.
+Check `tachi.exe --version` against the tested commit (for a PR, typically the
+CI merge commit), then run the matching checkout's scenarios in PowerShell:
+
+```powershell
+python scripts/dogfood_e2e.py --tachi C:\path\to\tachi.exe --only headerless_connector_learns_what_is_missing,save_get_and_miss
+```
+
+The script uses disposable data and a loopback daemon. The artifact and these
+observational checks are not a Windows release or evidence of native Staff,
+cross-host execution, or ext4 certification.
+
 The Linux `rust-linux` job is observational as well. It runs the
 workspace tests and doc tests on `ubuntu-24.04` under the same owner
 admission and applicability as `rust`; the macOS `rust` job remains the

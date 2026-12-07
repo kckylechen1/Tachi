@@ -52,7 +52,7 @@ pub fn tokenize(s: &str) -> Vec<String> {
 /// everything else separates. A pure-ASCII string is lowercased byte-wise,
 /// which is what `str::to_lowercase` does for ASCII, and borrowed when it has
 /// no uppercase letters.
-fn for_each_token(s: &str, mut on_token: impl FnMut(&str) -> bool) -> bool {
+pub(crate) fn for_each_token(s: &str, mut on_token: impl FnMut(&str) -> bool) -> bool {
     let lower: std::borrow::Cow<'_, str> = if s.is_ascii() {
         if s.bytes().any(|b| b.is_ascii_uppercase()) {
             std::borrow::Cow::Owned(s.to_ascii_lowercase())

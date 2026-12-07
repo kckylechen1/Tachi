@@ -38,7 +38,10 @@ class DevInstallTests(unittest.TestCase):
             """#!/bin/sh
 set -eu
 printf '%s\\n' \"$*\" > \"$FAKE_CARGO_ARGS\"
-if [ \"$*\" != \"build --locked --release --bin tachi\" ]; then
+if [ "$#" -ne 7 ] ||
+   [ "$1" != build ] || [ "$2" != --locked ] || [ "$3" != --release ] ||
+   [ "$4" != --bin ] || [ "$5" != tachi ] ||
+   [ "$6" != --target-dir ] || [ "$7" != "$CARGO_TARGET_DIR" ]; then
   echo \"unexpected cargo invocation: $*\" >&2
   exit 64
 fi
@@ -100,7 +103,7 @@ chmod +x \"$CARGO_TARGET_DIR/release/tachi\"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             (self.root / "cargo-args").read_text(encoding="utf-8").strip(),
-            "build --locked --release --bin tachi",
+            f"build --locked --release --bin tachi --target-dir {self.root / 'target'}",
         )
         self.assertIn("release literal gate passed", result.stdout)
         self.assertIn("tachi 1.9.0-test", result.stdout)
@@ -110,6 +113,16 @@ chmod +x \"$CARGO_TARGET_DIR/release/tachi\"
         backups = list(destination.parent.glob("tachi.backup.*"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_text(encoding="utf-8"), "old binary")
+
+    def test_relative_target_is_visible_as_an_absolute_cargo_argument(self) -> None:
+        target = self.root / "relative target"
+        relative = os.path.relpath(target, ROOT)
+        result = self.run_install(self.fake_binary(), {"CARGO_TARGET_DIR": relative})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = (self.root / "cargo-args").read_text(encoding="utf-8").strip()
+        passed = Path(argv.split(" --target-dir ", 1)[1])
+        self.assertTrue(passed.is_absolute())
+        self.assertTrue(passed.samefile(target))
 
     def test_installed_path_stays_occupied_while_the_binary_is_replaced(self) -> None:
         destination = self.home / "bin/tachi"

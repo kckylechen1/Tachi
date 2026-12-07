@@ -252,9 +252,9 @@ impl Broker {
             && bytes.len() <= MAX_REQUEST
             && bytes.last() == Some(&b'\n')
         {
-            match serde_json::from_slice::<Envelope>(&bytes) {
-                Ok(Envelope { v: 1, request }) => self.handle(request, &mut r, &mut w).await,
-                _ => Err("invalid_request"),
+            match Envelope::decode(&bytes) {
+                Ok(request) => self.handle(request, &mut r, &mut w).await,
+                Err(error) => Err(error),
             }
         } else {
             Err("invalid_frame")
@@ -277,7 +277,7 @@ impl Broker {
                 Ok(json!({
                     "v":1, "epoch":self.epoch,"tick":self.started.elapsed().as_secs(),
                     "paused":self.paused(),"active":active,"alias":catalog::ALIAS,"wire":"responses",
-                    "capabilities":["text","function_tools","stream","cancel"],
+                    "capabilities":["text","function_tools","stream","cancel","uncapped_calls"],
                     "limits":{"frame_bytes":MAX_REQUEST,"output_tokens":8192,"deadline_ms":60000,"inflight":INFLIGHT,"ttl_seconds":TTL}
                 }))
             }
@@ -306,18 +306,6 @@ impl Broker {
                 call.body(&profile.model)?;
                 if call.max_output_tokens > profile.context_tokens {
                     return Err("unsupported_request");
-                }
-                // Reserve the catalog's full model context at the enrolled upper input
-                // rate. Byte counts cannot guarantee an upstream tokenizer's charges.
-                if wire::charge(
-                    u64::from(profile.context_tokens),
-                    u64::from(call.max_output_tokens),
-                    profile.prompt_micros_per_mtok,
-                    profile.completion_micros_per_mtok,
-                )
-                .is_none_or(|cost| cost > call.budget_micros)
-                {
-                    return Err("budget_exceeded");
                 }
                 let mut entries = self.entries.lock().await;
                 entries.retain(|_, e| e.expires > self.started.elapsed().as_secs() || e.active());

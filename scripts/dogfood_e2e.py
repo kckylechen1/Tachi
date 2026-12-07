@@ -605,10 +605,11 @@ def reiclaw_inference_socket(ctx: Context) -> None:
             ctx.require("private inference socket", sock.stat().st_mode & 0o777 == 0o600, sock.stat().st_mode)
             command("vault", "lock")
             hello = exchange("hello")
+            ctx.require("broker supports calls without a spend ceiling", "uncapped_calls" in hello["capabilities"], hello)
             correlation = {"conversation": str(uuid.uuid4()), "turn": str(uuid.uuid4()), "agent": "default", "purpose": "chat"}
             request = {"scope": correlation, "id": f"{hello['epoch']}.{hello['tick']}.{uuid.uuid4()}"}
             call = {"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": marker}]}],
-                    "max_output_tokens": 16, "budget_micros": 1000, "deadline_ms": 2000, "stream": False}
+                    "max_output_tokens": 16, "deadline_ms": 2000, "stream": False}
             admitted = exchange("admit", **request, alias="openai.default", call=call)
             ctx.require("admitted enrolled profile", admitted.get("state") == "admitted", admitted)
             bound = {**request, "binding": admitted["binding"]}
@@ -3042,6 +3043,8 @@ def exact_ties_within_top_k_reach_the_reranker(ctx: Context) -> None:
     preference decides the order."""
     requests: list[tuple[str, dict]] = []
     requests_lock = threading.Lock()
+    response_mode = "valid"
+    rerank_modes: list[str] = []
 
     class RerankFixture(BaseHTTPRequestHandler):
         def log_message(self, *_args) -> None:
@@ -3071,6 +3074,13 @@ def exact_ties_within_top_k_reach_the_reranker(ctx: Context) -> None:
                         {"index": len(documents) - 1 - position,
                          "relevance_score": 0.95 - position * 0.3}
                         for position in range(count)]}
+                    with requests_lock:
+                        mode = response_mode
+                        rerank_modes.append(mode)
+                    if mode == "empty":
+                        response = {"data": []}
+                    elif mode == "out_of_range":
+                        response = {"data": [{"index": len(documents), "relevance_score": 0.95}]}
                 else:
                     self.send_error(404, "unexpected provider route")
                     return
@@ -3132,6 +3142,27 @@ def exact_ties_within_top_k_reach_the_reranker(ctx: Context) -> None:
                     if section.get("name") == "Memory" for row in section.get("rows", [])]
             if not ok:
                 error = raw
+            for mode in ("empty", "out_of_range"):
+                with requests_lock:
+                    response_mode = mode
+                fallback_ok, fallback_payload, fallback_raw = session.call(
+                    "tachi_memory", action="search", query="exact tie sentinel query token",
+                    content_scope="memory", path_prefix="/notes/scratch/rerank-ties/",
+                    format="full", top_k=2, enable_rerank=True,
+                    auto_conversation_scope=False, multi_evidence_pack=False,
+                )
+                fallback_rows = [row for section in (fallback_payload or {}).get("sections", [])
+                                 if section.get("name") == "Memory" for row in section.get("rows", [])]
+                ctx.check(
+                    f"{mode} rerank response falls back to hybrid results",
+                    fallback_ok and len(fallback_rows) == 2
+                    and all(row.get("id") in seeded for row in fallback_rows)
+                    and fallback_rows[0].get("rerank_diagnostics", {}).get("policy") == "fallback"
+                    and all(row.get("recall_quality", {}).get("degraded", "").startswith("rerank_fallback:")
+                            and "rerank_score" not in row for row in fallback_rows),
+                    [{"id": row.get("id"), "quality": row.get("recall_quality"),
+                      "rerank": row.get("rerank_diagnostics")} for row in fallback_rows] or fallback_raw[:500],
+                )
         except Exception as failure:
             error = f"{type(failure).__name__}: {failure}"
         finally:
@@ -3152,6 +3183,9 @@ def exact_ties_within_top_k_reach_the_reranker(ctx: Context) -> None:
                   diagnostic.get("policy") == "applied", diagnostic)
         with requests_lock:
             rerank_calls = [body for path, body in requests if path == "/v1/rerank"]
+            observed_modes = list(rerank_modes)
+        ctx.check("each rerank response is observed over HTTP",
+                  observed_modes == ["valid", "empty", "out_of_range"], observed_modes)
         documents = rerank_calls[0].get("documents", []) if rerank_calls else []
         ctx.check("rerank provider saw the tied documents",
                   len(documents) == 3, rerank_calls[:1])

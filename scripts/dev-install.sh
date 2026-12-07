@@ -7,6 +7,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_DIR="${HOME}/bin"
 DESTINATION="${INSTALL_DIR}/tachi"
 TARGET_DIR="${CARGO_TARGET_DIR:-${HOME}/.cache/sigil-shared-target}"
+if [[ "${TARGET_DIR}" != /* ]]; then
+  TARGET_DIR="${ROOT}/${TARGET_DIR}"
+fi
 RELEASE_BINARY="${TARGET_DIR}/release/tachi"
 SENTINELS=(
   "[action=respond/send|required] Stable recipient AgentIdentity id."
@@ -33,7 +36,7 @@ next_backup_path() {
 }
 
 cd "${ROOT}"
-CARGO_TARGET_DIR="${TARGET_DIR}" cargo build --locked --release --bin tachi
+CARGO_TARGET_DIR="${TARGET_DIR}" cargo build --locked --release --bin tachi --target-dir "${TARGET_DIR}"
 [[ -f "${RELEASE_BINARY}" ]] || fail "release build did not produce ${RELEASE_BINARY}"
 
 literal_dump="$(mktemp)"

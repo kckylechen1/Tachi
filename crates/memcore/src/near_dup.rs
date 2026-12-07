@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::scorer::tokenize;
+use crate::scorer::{for_each_token, tokenize};
 use crate::types::MemoryEntry;
 
 /// Provisional hard cap on raw rows compared in one near-duplicate scan
@@ -65,33 +65,46 @@ pub fn near_duplicate_raw_pairs(
         return Vec::new();
     }
 
-    let token_sets: Vec<HashSet<String>> = raw_indices
-        .iter()
-        .map(|&index| tokenize(&entries[index].text).into_iter().collect())
-        .collect();
-
-    // A token appears once per row, and each posting is in raw input order.
-    let mut postings: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (row, tokens) in token_sets.iter().enumerate() {
-        for token in tokens {
-            postings.entry(token.as_str()).or_default().push(row);
-        }
+    let mut token_ids = HashMap::<String, usize>::new();
+    let mut postings = Vec::<(Vec<usize>, usize)>::new();
+    let mut row_terms = Vec::with_capacity(raw_indices.len());
+    for (row, &index) in raw_indices.iter().enumerate() {
+        let mut terms = Vec::new();
+        for_each_token(&entries[index].text, |token| {
+            let id = match token_ids.get(token) {
+                Some(&id) => id,
+                None => {
+                    let id = postings.len();
+                    token_ids.insert(token.to_owned(), id);
+                    postings.push((Vec::new(), 0));
+                    id
+                }
+            };
+            let rows = &mut postings[id].0;
+            if rows.last() != Some(&row) {
+                rows.push(row);
+                terms.push(id);
+            }
+            true
+        });
+        row_terms.push(terms);
     }
 
     let mut pairs = Vec::new();
     let mut intersections = vec![0usize; raw_indices.len()];
     for (left, &i) in raw_indices.iter().enumerate().take(raw_indices.len() - 1) {
         intersections.fill(0);
-        for token in &token_sets[left] {
-            let posting = &postings[token.as_str()];
-            let first_right = posting.partition_point(|&row| row <= left);
-            for &right in &posting[first_right..] {
+        for &id in &row_terms[left] {
+            let (rows, cursor) = &mut postings[id];
+            // Rows visit each term once in posting order, so advance past left.
+            *cursor += 1;
+            for &right in &rows[*cursor..] {
                 intersections[right] += 1;
             }
         }
         for (right, &j) in raw_indices.iter().enumerate().skip(left + 1) {
             let intersection = intersections[right];
-            let union = token_sets[left].len() + token_sets[right].len() - intersection;
+            let union = row_terms[left].len() + row_terms[right].len() - intersection;
             let similarity = intersection as f64 / union.max(1) as f64;
             if similarity + f64::EPSILON >= threshold {
                 pairs.push((i, j, similarity));
