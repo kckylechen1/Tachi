@@ -67,7 +67,7 @@ impl CheckedDb {
 pub(crate) struct BackgroundPaths {
     home: PathBuf,
     physical_home: PathBuf,
-    app_home: PathBuf,
+    raw_app_home: PathBuf,
     physical_app_home: PathBuf,
     tcc: bool,
     #[cfg(unix)]
@@ -186,7 +186,7 @@ impl BackgroundPaths {
             physical_home: home.clone(),
             home,
             physical_app_home: app_home.clone(),
-            app_home,
+            raw_app_home: app_home,
             tcc,
             #[cfg(unix)]
             home_identity: None,
@@ -206,7 +206,7 @@ impl BackgroundPaths {
                 guard.home_identity = Some(dir_identity(&metadata));
             }
         }
-        let (physical, metadata) = guard.walk(&guard.app_home, true, false)?;
+        let (physical, metadata) = guard.walk(&guard.raw_app_home, true, false)?;
         if !metadata.is_dir() {
             return Err(Error::FileType(physical));
         }
@@ -230,7 +230,7 @@ impl BackgroundPaths {
     /// Recover a raw Plan-C name even when its DB leaf no longer exists
     /// and the record spells the application home through a safe link.
     pub(crate) fn recorded_project_name(&self, path: &Path) -> Option<String> {
-        if let Some(name) = super::named_project_from_path_in_home(path, &self.app_home)
+        if let Some(name) = super::named_project_from_path_in_home(path, &self.raw_app_home)
             .or_else(|| super::named_project_from_path_in_home(path, self.app_home()))
         {
             return Some(name);
@@ -254,7 +254,7 @@ impl BackgroundPaths {
         {
             return Err(Error::Protected(path.into()));
         }
-        if [&self.app_home, &self.physical_app_home]
+        if [&self.raw_app_home, &self.physical_app_home]
             .iter()
             .any(|root| poke_sandbox(path, root))
         {

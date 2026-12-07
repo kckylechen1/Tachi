@@ -366,7 +366,7 @@ fn resolve_existing_alias_paths(
         if let Some(guard) = background {
             match guard.inventory_db(&path) {
                 Ok(db) => {
-                    std::fs::File::open(&db.path)
+                    check_alias_db_readable(&db.path)
                         .map_err(|e| format!("inspect {}: {e}", path.display()))?;
                     candidates.push((path, std::ffi::OsString::from(db.identity)));
                 }
@@ -408,6 +408,31 @@ fn resolve_existing_alias_paths(
         ));
     }
     Ok(Some(first_path.clone()))
+}
+
+/// Check readability without opening and closing a file descriptor on Unix:
+/// closing any descriptor for a live SQLite DB inode drops every POSIX fcntl
+/// lock held by this process (including WAL SHARED locks).
+#[cfg(unix)]
+fn check_alias_db_readable(path: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL byte"))?;
+    // SAFETY: `c_path` is a valid NUL-terminated C string; `access(2)` does not
+    // open a file descriptor and therefore cannot disturb SQLite POSIX locks.
+    let rc = unsafe { libc::access(c_path.as_ptr(), libc::R_OK) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn check_alias_db_readable(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 pub(crate) fn plan_c_global_db_path(project_dir_name: &str) -> PathBuf {

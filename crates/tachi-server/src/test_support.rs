@@ -412,6 +412,80 @@ impl NativeAdapterFixture {
     }
 }
 
+pub(crate) fn background_manifest_entry(
+    path: &Path,
+    role: crate::manifest::DbRole,
+    allow_write: bool,
+) -> crate::manifest::DbEntry {
+    crate::manifest::DbEntry {
+        path: path.to_str().unwrap().into(),
+        role,
+        owner: "tachi".into(),
+        schema_kind: "tachi".into(),
+        vec_enabled: false,
+        allow_write,
+        last_doctor_at: String::new(),
+        last_classification: String::new(),
+        scope_hint: String::new(),
+        notes: String::new(),
+        aliases: Vec::new(),
+    }
+}
+
+/// Both manifest schedulers must make the same membership decision, including
+/// when a hard link supplies the only record for their configured global DB.
+pub(crate) fn assert_manifest_scheduler_scope(
+    discover: impl Fn(&Path, &Path, &Path) -> Vec<PathBuf>,
+) {
+    use crate::manifest::{DbRole, Manifest};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let file = home.join("manifest.json");
+    let global = home.join("global.db");
+    let bound = home.join("bound.db");
+    let project = home.join("project.db");
+    let alias = home.join("alias.db");
+    for path in [&global, &bound, &project] {
+        std::fs::write(path, []).unwrap();
+    }
+    std::fs::hard_link(&global, &alias).unwrap();
+    let paths = || {
+        let mut paths = discover(&file, &global, &bound);
+        paths.sort();
+        paths
+    };
+    assert_eq!(paths(), [global.clone()]);
+    let mut manifest = Manifest::empty();
+    manifest
+        .dbs
+        .push(background_manifest_entry(&project, DbRole::Project, true));
+    manifest.save(&file).unwrap();
+    assert_eq!(paths(), [global.clone(), project.clone()]);
+    manifest
+        .dbs
+        .push(background_manifest_entry(&alias, DbRole::Global, false));
+    manifest
+        .dbs
+        .push(background_manifest_entry(&global, DbRole::Global, true));
+    manifest.save(&file).unwrap();
+    assert_eq!(paths(), [project.clone()]);
+
+    manifest.dbs.pop();
+    manifest.dbs[1].allow_write = true;
+    manifest.dbs[1].schema_kind = "unknown".into();
+    manifest.save(&file).unwrap();
+    assert_eq!(paths(), [project.clone()]);
+    manifest.dbs[1].schema_kind = "tachi".into();
+    manifest
+        .dbs
+        .push(background_manifest_entry(&global, DbRole::Global, true));
+    manifest.save(&file).unwrap();
+    let selected = paths();
+    assert_eq!(selected.len(), 2);
+    assert!(selected.contains(&project));
+    assert!(selected.contains(&alias) || selected.contains(&global));
+}
+
 #[cfg(test)]
 mod tests {
     use super::{non_skipped_fixture_base, with_tachi_home, CwdRestore, EnvRestore};
@@ -513,78 +587,4 @@ mod tests {
             base.display()
         );
     }
-}
-
-pub(crate) fn background_manifest_entry(
-    path: &Path,
-    role: crate::manifest::DbRole,
-    allow_write: bool,
-) -> crate::manifest::DbEntry {
-    crate::manifest::DbEntry {
-        path: path.to_str().unwrap().into(),
-        role,
-        owner: "tachi".into(),
-        schema_kind: "tachi".into(),
-        vec_enabled: false,
-        allow_write,
-        last_doctor_at: String::new(),
-        last_classification: String::new(),
-        scope_hint: String::new(),
-        notes: String::new(),
-        aliases: Vec::new(),
-    }
-}
-
-/// Both manifest schedulers must make the same membership decision, including
-/// when a hard link supplies the only record for their configured global DB.
-pub(crate) fn assert_manifest_scheduler_scope(
-    discover: impl Fn(&Path, &Path, &Path) -> Vec<PathBuf>,
-) {
-    use crate::manifest::{DbRole, Manifest};
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let file = home.join("manifest.json");
-    let global = home.join("global.db");
-    let bound = home.join("bound.db");
-    let project = home.join("project.db");
-    let alias = home.join("alias.db");
-    for path in [&global, &bound, &project] {
-        std::fs::write(path, []).unwrap();
-    }
-    std::fs::hard_link(&global, &alias).unwrap();
-    let paths = || {
-        let mut paths = discover(&file, &global, &bound);
-        paths.sort();
-        paths
-    };
-    assert_eq!(paths(), [global.clone()]);
-    let mut manifest = Manifest::empty();
-    manifest
-        .dbs
-        .push(background_manifest_entry(&project, DbRole::Project, true));
-    manifest.save(&file).unwrap();
-    assert_eq!(paths(), [global.clone(), project.clone()]);
-    manifest
-        .dbs
-        .push(background_manifest_entry(&alias, DbRole::Global, false));
-    manifest
-        .dbs
-        .push(background_manifest_entry(&global, DbRole::Global, true));
-    manifest.save(&file).unwrap();
-    assert_eq!(paths(), [project.clone()]);
-
-    manifest.dbs.pop();
-    manifest.dbs[1].allow_write = true;
-    manifest.dbs[1].schema_kind = "unknown".into();
-    manifest.save(&file).unwrap();
-    assert_eq!(paths(), [project.clone()]);
-    manifest.dbs[1].schema_kind = "tachi".into();
-    manifest
-        .dbs
-        .push(background_manifest_entry(&global, DbRole::Global, true));
-    manifest.save(&file).unwrap();
-    let selected = paths();
-    assert_eq!(selected.len(), 2);
-    assert!(selected.contains(&project));
-    assert!(selected.contains(&alias) || selected.contains(&global));
 }

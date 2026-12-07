@@ -258,4 +258,50 @@ mod tests {
         assert_eq!(binding, paths.db(&target).unwrap());
         assert_eq!(label, "valid");
     }
+
+    #[test]
+    fn background_named_project_names_preserves_sqlite_wal_posix_locks() {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let app = home.join(".app");
+        let project_dir = app.join("projects/wal-live");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let db_path = project_dir.join(memcore::MEMORY_DB_FILENAME);
+
+        let store = memcore::MemoryStore::open(db_path.to_str().unwrap()).unwrap();
+        let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+        let wal_before = std::fs::metadata(&wal_path)
+            .expect("live WAL store must create a -wal sidecar")
+            .ino();
+
+        let paths = crate::path_utils::BackgroundPaths::with_home(&app, home, false).unwrap();
+        assert_eq!(background_named_project_names(&paths), ["wal-live"]);
+
+        let status = Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import sqlite3, sys; \
+                 conn = sqlite3.connect(sys.argv[1]); \
+                 conn.execute('CREATE TABLE IF NOT EXISTS _wal_lock_probe(id INTEGER)'); \
+                 conn.execute('INSERT INTO _wal_lock_probe VALUES (1)'); \
+                 conn.commit(); \
+                 conn.close()",
+            )
+            .arg(&db_path)
+            .status()
+            .expect("spawn python3 sqlite3 child");
+        assert!(status.success(), "child writer exited with {status}");
+
+        let wal_after = std::fs::metadata(&wal_path)
+            .expect("closing child connection must not unlink live daemon's -wal")
+            .ino();
+        assert_eq!(
+            wal_after, wal_before,
+            "original -wal inode must survive because the daemon's POSIX SHARED lock remained intact"
+        );
+        drop(store);
+    }
 }

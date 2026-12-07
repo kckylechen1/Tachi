@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 
 pub(crate) enum BackgroundPolicy {
     Absent,
-    Loaded { manifest: Manifest, denies: Denials },
+    Loaded {
+        manifest: Manifest,
+        denies: Box<Denials>,
+    },
     Unavailable(String),
 }
 
@@ -179,7 +182,10 @@ impl BackgroundPolicy {
             Err(error) => return Self::Unavailable(format!("read {}: {error}", file.display())),
         };
         let denies = Denials::from_records(paths, &manifest.dbs);
-        Self::Loaded { manifest, denies }
+        Self::Loaded {
+            manifest,
+            denies: Box::new(denies),
+        }
     }
 
     pub(crate) fn entries(&self) -> Result<&[DbEntry], String> {
