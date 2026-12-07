@@ -3,6 +3,7 @@
 use crate::db;
 use crate::error::MemoryError;
 use crate::vault::accounts::{AccountCustody, ProviderAccount, ProviderAccountAlias};
+use crate::vault::VaultAccessState;
 use crate::vault::{
     api_key_pool_member_index, VaultConfig, VaultEntry, VaultKeyHealth, VaultKeyRotation,
     SECRET_TYPE_API_KEY,
@@ -87,6 +88,10 @@ impl VaultTransaction<'_> {
 
     pub fn vault_entry_exists(&self, name: &str) -> Result<bool, MemoryError> {
         db::vault_entry_exists(self.connection(), name)
+    }
+
+    pub fn vault_access_state(&self) -> Result<VaultAccessState, MemoryError> {
+        db::vault_access_state(self.connection())
     }
 
     pub fn vault_get_config(&self) -> Result<Option<VaultConfig>, MemoryError> {
@@ -221,6 +226,74 @@ impl MemoryStore {
     }
 
     // ─── Vault Entries ───────────────────────────────────────────────────────
+
+    pub fn vault_access_state(&self) -> Result<VaultAccessState, MemoryError> {
+        db::vault_access_state(&self.conn)
+    }
+
+    /// Capture the config and generation before owner-password verification.
+    pub fn vault_unlock_context(&self) -> Result<(VaultConfig, VaultAccessState), MemoryError> {
+        let tx = self.begin_vault_read_transaction_shared()?;
+        let config = tx.vault_get_config()?.ok_or_else(|| {
+            MemoryError::InvalidArg("Vault not initialized. Run `tachi vault init` first.".into())
+        })?;
+        let state = tx.vault_access_state()?;
+        tx.commit()?;
+        Ok((config, state))
+    }
+
+    /// Pause this database until a later, verified owner unlock. Each request fences
+    /// any unlock that was still deriving its key when the owner pressed lock.
+    pub fn vault_pause_access(&self) -> Result<VaultAccessState, MemoryError> {
+        self.transition_vault_access(None)
+    }
+
+    /// Resume only the config and generation against which the password was verified.
+    pub fn vault_resume_after_verification(
+        &self,
+        config: &VaultConfig,
+        generation: u64,
+    ) -> Result<VaultAccessState, MemoryError> {
+        self.transition_vault_access(Some((config, generation)))
+    }
+
+    fn transition_vault_access(
+        &self,
+        verified: Option<(&VaultConfig, u64)>,
+    ) -> Result<VaultAccessState, MemoryError> {
+        let tx = self.begin_vault_transaction_shared()?;
+        let current = tx.vault_access_state()?;
+        if let Some((expected_config, generation)) = verified {
+            if generation != current.generation
+                || tx.vault_get_config()?.as_ref() != Some(expected_config)
+            {
+                return Err(MemoryError::InvalidArg(
+                    "Vault changed while verifying unlock. Retry explicitly.".into(),
+                ));
+            }
+            if !current.manually_locked {
+                tx.commit()?;
+                return Ok(current);
+            }
+        }
+        if verified.is_none() && tx.vault_get_config()?.is_none() {
+            return Err(MemoryError::InvalidArg(
+                "Vault not initialized. Run `tachi vault init` first.".into(),
+            ));
+        }
+        let state = VaultAccessState {
+            manually_locked: verified.is_none(),
+            generation: current.generation.checked_add(1).ok_or_else(|| {
+                MemoryError::InvalidArg("Vault access generation exhausted".into())
+            })?,
+        };
+        {
+            let _write = db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
+            db::write_vault_access_state(tx.connection(), state)?;
+        }
+        tx.commit()?;
+        Ok(state)
+    }
 
     /// Get vault configuration (returns None if not initialized).
     pub fn vault_get_config(&self) -> Result<Option<VaultConfig>, MemoryError> {
@@ -457,6 +530,89 @@ mod tests {
 
     #[path = "vault_failure_injection.rs"]
     mod failure_injection;
+
+    #[test]
+    fn owner_pause_fences_verified_unlocks_across_store_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.sqlite");
+        let name = path.to_str().unwrap();
+        let first = MemoryStore::open(name).unwrap();
+        let config = VaultConfig::default();
+        first.vault_set_config(&config).unwrap();
+        let (_, original) = first.vault_unlock_context().unwrap();
+        let paused = first.vault_pause_access().unwrap();
+        drop(first);
+
+        let second = MemoryStore::open(name).unwrap();
+        assert!(second
+            .vault_access_state()
+            .unwrap()
+            .ensure_active()
+            .is_err());
+        assert!(second
+            .vault_resume_after_verification(&config, original.generation)
+            .is_err());
+        let later_pause = second.vault_pause_access().unwrap();
+        assert!(second
+            .vault_resume_after_verification(&config, paused.generation)
+            .is_err());
+
+        let different_config = VaultConfig {
+            salt: "replaced".into(),
+            ..config.clone()
+        };
+        assert!(second
+            .vault_resume_after_verification(&different_config, later_pause.generation)
+            .is_err());
+        let resumed = second
+            .vault_resume_after_verification(&config, later_pause.generation)
+            .unwrap();
+        assert!(resumed.ensure_same_active(original.generation).is_err());
+        assert_eq!(
+            MemoryStore::open_read_only(name)
+                .unwrap()
+                .vault_access_state()
+                .unwrap(),
+            resumed
+        );
+        resumed.ensure_active().unwrap();
+    }
+
+    #[test]
+    fn pause_without_config_is_refused_without_persisting_custody() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.sqlite");
+        let name = path.to_str().unwrap();
+        let first = MemoryStore::open(name).unwrap();
+        let original = first.vault_access_state().unwrap();
+        let refused = first.vault_pause_access().unwrap_err();
+        assert!(matches!(
+            refused,
+            MemoryError::InvalidArg(ref message) if message.contains("not initialized")
+        ));
+        drop(first);
+
+        let second = MemoryStore::open(name).unwrap();
+        assert_eq!(second.vault_get_config().unwrap(), None);
+        assert_eq!(second.vault_access_state().unwrap(), original);
+    }
+
+    #[test]
+    fn generic_hard_state_cannot_pause_or_resume_a_vault() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        store.vault_set_config(&VaultConfig::default()).unwrap();
+        let namespace = "vault_local_access";
+        assert!(store
+            .insert_state_if_absent(namespace, "session", "false")
+            .is_err());
+        let paused = store.vault_pause_access().unwrap();
+        assert!(store.set_state(namespace, "session", "false").is_err());
+        assert!(store
+            .set_state_if_version(namespace, "session", "false", 1)
+            .is_err());
+        assert!(store.delete_state(namespace, "session").is_err());
+        assert_eq!(store.vault_access_state().unwrap(), paused);
+    }
 
     fn test_entry(name: &str) -> VaultEntry {
         VaultEntry {

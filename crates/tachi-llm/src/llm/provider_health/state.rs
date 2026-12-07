@@ -115,6 +115,10 @@ impl ProviderHealthSnapshot {
 #[derive(Default)]
 pub(in crate::llm) struct ProviderState {
     pub(in crate::llm) secrets: HashMap<String, Vec<ProviderSecret>>,
+    pub(in crate::llm) vault_epoch: Option<crate::ProviderVaultEpoch>,
+    /// Set on a per-member probe client: it reports on its scanned credential
+    /// only, so selection never falls back to the process environment.
+    pub(in crate::llm) probe_pinned: bool,
     /// Opaque generation of the durable source that supplied `secrets`.
     /// Consumers compare it with the durable rows' opaque revision, including
     /// ciphertext and nonce. Plaintext never participates in generation checks.
@@ -131,6 +135,14 @@ pub(in crate::llm) struct ProviderState {
     pub(in crate::llm) indices: HashMap<String, usize>,
     pub(in crate::llm) health: HashMap<String, HashMap<String, VaultKeyHealth>>,
     pub(in crate::llm) health_snapshots: HashMap<String, HashMap<String, ProviderHealthSnapshot>>,
+}
+
+impl ProviderState {
+    pub(in crate::llm) fn check_vault_access(&self) -> Result<(), String> {
+        self.vault_epoch
+            .as_ref()
+            .map_or(Ok(()), |epoch| epoch.check())
+    }
 }
 
 #[derive(Debug, Clone)]

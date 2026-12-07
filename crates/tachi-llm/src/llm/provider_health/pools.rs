@@ -55,18 +55,75 @@ impl super::super::LlmClient {
         true
     }
 
-    /// Clone one logical provider pool under a read lock. Missing-alias recovery
-    /// calls this only for the affected key, avoiding a second full secret map.
-    pub(crate) fn provider_secret_pool_snapshot(
+    /// During startup there is no prior publication. Bind even an empty client
+    /// before returning a pause error, so same-name environment credentials
+    /// cannot replace a denied Vault read on the first request.
+    pub(crate) fn bind_provider_source_before_refresh(
+        &self,
+        epoch: &crate::ProviderVaultEpoch,
+        denied: bool,
+    ) {
+        let mut state = self
+            .provider_state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if denied || state.secrets.is_empty() {
+            state.vault_epoch = Some(epoch.clone());
+        }
+    }
+
+    /// Clone one logical provider pool for last-known-good retention, under a
+    /// read lock. A durable publication reports the custody epoch its rows were
+    /// read under (`incoming`); it may reuse only a pool that the same Vault at
+    /// the same generation published and that is still active there. Legacy
+    /// unbound publications retain only unbound pools.
+    pub(crate) fn retained_provider_pool(
         &self,
         logical_name: &str,
+        incoming: Option<&crate::ProviderVaultEpoch>,
     ) -> Option<Vec<ProviderSecret>> {
-        self.provider_state
+        let state = self
+            .provider_state
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .secrets
-            .get(logical_name)
-            .cloned()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match (incoming, state.vault_epoch.as_ref()) {
+            (Some(incoming), Some(published)) => {
+                if !incoming.same_custody(published) {
+                    return None;
+                }
+            }
+            (None, None) => {}
+            _ => return None,
+        }
+        state.check_vault_access().ok()?;
+        state.secrets.get(logical_name).cloned()
+    }
+
+    /// Install one scanned member for a per-member probe, bound to the custody
+    /// epoch the scan observed. Every later selection re-reads that Vault and
+    /// refuses once it is locked or its generation moved; the client never
+    /// falls back to the process environment.
+    pub fn set_probe_member(
+        &self,
+        logical_name: &str,
+        secret: ProviderSecret,
+        epoch: &crate::ProviderVaultEpoch,
+    ) -> bool {
+        if secret.key_id.trim().is_empty() || secret.value.trim().is_empty() {
+            return false;
+        }
+        let mut state = self
+            .provider_state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.secrets.clear();
+        state.secrets.insert(logical_name.to_string(), vec![secret]);
+        state.vault_epoch = Some(epoch.clone());
+        state.source_generation = None;
+        state.listed_drops.clear();
+        state.indices.clear();
+        state.probe_pinned = true;
+        true
     }
 
     /// Validate every provider pool before any state lock is acquired. The
@@ -118,7 +175,7 @@ impl super::super::LlmClient {
             replacement,
             retained_logical_names,
             self.provider_health_memory_snapshot(),
-            (None, HashMap::new()),
+            (None, None, HashMap::new()),
             lane_config_overlay,
             commit_companion_projection,
         )
@@ -129,7 +186,11 @@ impl super::super::LlmClient {
         replacement: HashMap<String, Vec<ProviderSecret>>,
         retained_logical_names: &HashSet<String>,
         health_baseline: HashMap<String, HashMap<String, VaultKeyHealth>>,
-        source: (Option<u64>, HashMap<String, crate::AliasSkipClass>),
+        source: (
+            Option<u64>,
+            Option<crate::ProviderVaultEpoch>,
+            HashMap<String, crate::AliasSkipClass>,
+        ),
         lane_config_overlay: Option<LaneConfigOverlay>,
         commit_companion_projection: P,
     ) -> Result<usize, String>
@@ -151,14 +212,18 @@ impl super::super::LlmClient {
         replacement: HashMap<String, Vec<ProviderSecret>>,
         retained_logical_names: &HashSet<String>,
         health_baseline: HashMap<String, HashMap<String, VaultKeyHealth>>,
-        source: (Option<u64>, HashMap<String, crate::AliasSkipClass>),
+        source: (
+            Option<u64>,
+            Option<crate::ProviderVaultEpoch>,
+            HashMap<String, crate::AliasSkipClass>,
+        ),
         lane_config_overlay: Option<LaneConfigOverlay>,
         publication: (Option<Box<dyn FnOnce() + Send>>, P),
     ) -> Result<usize, String>
     where
         P: FnOnce() -> Result<(), String>,
     {
-        let (source_generation, listed_drops) = source;
+        let (source_generation, vault_epoch, listed_drops) = source;
         let (before_companion_commit, commit_companion_projection) = publication;
         let loaded = replacement.len();
         let replacement_logical_names = replacement.keys().cloned().collect::<HashSet<_>>();
@@ -194,12 +259,14 @@ impl super::super::LlmClient {
         let previous = std::mem::take(&mut *state);
         let mut next = ProviderState {
             secrets: replacement,
+            vault_epoch,
             source_generation,
             listed_drops,
             lane_config_overlay: lane_config_overlay
                 .unwrap_or_else(|| previous.lane_config_overlay.clone()),
             cooldowns: previous.cooldowns.clone(),
             indices: previous.indices.clone(),
+            probe_pinned: false,
             health: previous.health.clone(),
             health_snapshots: previous.health_snapshots.clone(),
         };
@@ -256,7 +323,7 @@ impl super::super::LlmClient {
             replacement,
             retained_logical_names,
             self.provider_health_memory_snapshot(),
-            (None, HashMap::new()),
+            (None, None, HashMap::new()),
             lane_config_overlay,
             (
                 Some(Box::new(before_companion_commit)),

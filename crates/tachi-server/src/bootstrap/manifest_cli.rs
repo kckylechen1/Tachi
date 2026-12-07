@@ -670,8 +670,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let global_db = dir.path().join("global.db");
 
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(async {
+        // Closing the seeding process leaves a cold Vault with no owner pause.
+        {
             let seed = crate::MemoryServer::new(global_db.clone(), None).expect("seed server");
             crate::vault_test_api::seed_vault(&seed, "r1605-password")
                 .expect("seed unlocked vault");
@@ -686,10 +686,7 @@ mod tests {
                 },
             )
             .expect("vault set");
-            crate::vault_ops::handle_vault_lock(&seed)
-                .await
-                .expect("vault lock");
-        });
+        }
 
         // Pre-fix construction: the exact call the run-daily step used to make.
         let bare = crate::MemoryServer::new_with_migration_authority(

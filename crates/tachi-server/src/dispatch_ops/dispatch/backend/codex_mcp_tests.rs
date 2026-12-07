@@ -502,7 +502,7 @@ async fn codex_inventory_uses_materialized_home_and_refusal_cleans_only_its_run(
     fixture
         .server
         .with_global_store(|store| {
-            apply_credential_materialization(
+            tachi_credential_profile::apply_credential_materialization(
                 "context",
                 &prior_profile,
                 "codex",
@@ -564,7 +564,7 @@ async fn codex_inventory_uses_materialized_home_and_refusal_cleans_only_its_run(
     fixture
         .server
         .with_global_store(|store| {
-            apply_credential_materialization(
+            tachi_credential_profile::apply_credential_materialization(
                 "other",
                 &other_profile,
                 "codex",

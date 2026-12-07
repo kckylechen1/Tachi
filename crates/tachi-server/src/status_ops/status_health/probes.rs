@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::inference::is_auth_error;
 use super::rotation::collect_rotation_sources;
 use super::types::{ProviderProbeReport, ProviderProbeResult, ProviderRotationGroupProbe};
-use crate::provider_config::keychain_scan::load_keychain_vault_api_key_values;
+use crate::provider_config::keychain_scan::load_keychain_vault_probe_material;
 use crate::status_ops::ApiKeyRotationMemberStatus;
 
 pub(crate) const PROVIDER_HEALTH_PERSIST_PHASE: &str = "provider_health_persist";
@@ -326,15 +326,14 @@ pub(super) async fn run_rotation_group_probes(
     if rotation_sources.is_empty() {
         return Vec::new();
     }
-    let values = match load_keychain_vault_api_key_values(global_db_path) {
-        Ok(values) => values,
+    let (values, access_epoch) = match load_keychain_vault_probe_material(global_db_path) {
+        Ok(scan) => (scan.values, scan.access_epoch),
         Err(err) => {
             tracing::warn!("[vault] keychain vault read failed during rotation probes: {err}");
-            Vec::new()
+            (Vec::new(), None)
         }
-    }
-    .into_iter()
-    .collect::<HashMap<_, _>>();
+    };
+    let values = values.into_iter().collect::<HashMap<_, _>>();
     let probed_at = memcore::time_compat::rfc3339_compat(jiff::Timestamp::now());
 
     let mut groups = Vec::new();
@@ -343,16 +342,16 @@ pub(super) async fn run_rotation_group_probes(
         for key_id in &source.members {
             let (status, message) = match values.get(key_id) {
                 Some(value) => {
-                    probe_rotation_member(global_db_path, &logical_name, key_id, value.clone())
-                        .await
+                    probe_rotation_member(
+                        global_db_path,
+                        &logical_name,
+                        key_id,
+                        value.clone(),
+                        access_epoch.as_ref(),
+                    )
+                    .await
                 }
-                None => (
-                    "unavailable".to_string(),
-                    Some(
-                        "Vault key material unavailable; unlock Vault/Keychain for live probe"
-                            .to_string(),
-                    ),
-                ),
+                None => vault_material_unavailable(),
             };
             keys.push(ApiKeyRotationMemberStatus {
                 name: key_id.clone(),
@@ -387,26 +386,45 @@ pub(super) async fn run_rotation_group_probes(
     groups
 }
 
+/// The scan predates the probe. Its credential is admitted only while the
+/// Vault that supplied it is still at the scanned, active generation.
+fn admitted_epoch(
+    epoch: Option<&tachi_llm::ProviderVaultEpoch>,
+) -> Option<&tachi_llm::ProviderVaultEpoch> {
+    epoch.filter(|epoch| epoch.check().is_ok())
+}
+
+fn vault_material_unavailable() -> (String, Option<String>) {
+    (
+        "unavailable".to_string(),
+        Some("Vault key material unavailable; unlock Vault/Keychain for live probe".to_string()),
+    )
+}
+
 async fn probe_rotation_member(
     global_db_path: &Path,
     logical_name: &str,
     key_id: &str,
     value: String,
+    epoch: Option<&tachi_llm::ProviderVaultEpoch>,
 ) -> (String, Option<String>) {
+    let Some(epoch) = admitted_epoch(epoch) else {
+        return vault_material_unavailable();
+    };
     let client = match tachi_llm::LlmClient::new() {
         Ok(client) => client,
         Err(err) => return ("failed".to_string(), Some(err)),
     };
-    if let Err(err) = client.clear_provider_secrets() {
-        return ("failed".to_string(), Some(err));
-    }
-    client.set_provider_secret_pool(
+    if !client.set_probe_member(
         logical_name,
-        vec![tachi_llm::ProviderSecret {
+        tachi_llm::ProviderSecret {
             key_id: key_id.to_string(),
             value: value.clone(),
-        }],
-    );
+        },
+        epoch,
+    ) {
+        return vault_material_unavailable();
+    }
 
     let result = match logical_name {
         "VOYAGE_API_KEY" => {
@@ -478,8 +496,14 @@ async fn probe_rotation_member(
         // registry whether this key's family has a documented, non-generating
         // authentication endpoint, and probes this member by name if it does.
         _ => {
-            return probe_member_auth_from_registry(global_db_path, logical_name, key_id, value)
-                .await
+            return probe_member_auth_from_registry(
+                global_db_path,
+                logical_name,
+                key_id,
+                value,
+                epoch,
+            )
+            .await
         }
     };
 
@@ -510,6 +534,7 @@ async fn probe_member_auth_from_registry(
     logical_name: &str,
     key_id: &str,
     value: String,
+    epoch: &tachi_llm::ProviderVaultEpoch,
 ) -> (String, Option<String>) {
     let unsupported = || {
         (
@@ -527,16 +552,16 @@ async fn probe_member_auth_from_registry(
         Ok(client) => client,
         Err(err) => return ("failed".to_string(), Some(err)),
     };
-    if let Err(err) = client.clear_provider_secrets() {
-        return ("failed".to_string(), Some(err));
-    }
-    client.set_provider_secret_pool(
+    if !client.set_probe_member(
         logical_name,
-        vec![tachi_llm::ProviderSecret {
+        tachi_llm::ProviderSecret {
             key_id: key_id.to_string(),
             value,
-        }],
-    );
+        },
+        epoch,
+    ) {
+        return vault_material_unavailable();
+    }
 
     let (result, _health) = client
         .probe_member_auth_and_record(descriptor, logical_name, key_id)
@@ -602,6 +627,286 @@ fn classify_provider_probe_error(err: String) -> (String, Option<String>) {
         "failed"
     };
     (status.to_string(), Some(err))
+}
+
+#[cfg(test)]
+mod rotation_probe_custody {
+    use super::*;
+
+    /// A loopback Voyage endpoint. It records the bearer token of every request,
+    /// answers with one embedding, and can act after the first request instead of
+    /// answering it.
+    struct VoyagePeer {
+        url: String,
+        bearers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl VoyagePeer {
+        fn spawn(after_first_request: Option<Box<dyn FnOnce() + Send + 'static>>) -> Self {
+            use std::io::{Read, Write};
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind peer");
+            listener.set_nonblocking(true).expect("nonblocking peer");
+            let url = format!(
+                "http://127.0.0.1:{}",
+                listener.local_addr().expect("peer address").port()
+            );
+            let bearers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let (seen, halted) = (bearers.clone(), stop.clone());
+            let thread = std::thread::spawn(move || {
+                let mut after_first_request = after_first_request;
+                while !halted.load(Ordering::SeqCst) {
+                    let mut stream = match listener.accept() {
+                        Ok(accepted) => accepted.0,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    // The client sends its whole request and then waits for a
+                    // response, so a short read timeout marks the end of it.
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 2048];
+                    while let Ok(read) = stream.read(&mut buffer) {
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    let bearer = request
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("authorization").then(|| {
+                                value
+                                    .trim()
+                                    .strip_prefix("Bearer ")
+                                    .unwrap_or_default()
+                                    .to_string()
+                            })
+                        })
+                        .unwrap_or_default();
+                    seen.lock().unwrap().push(bearer);
+                    if seen.lock().unwrap().len() == 1 {
+                        if let Some(after) = after_first_request.take() {
+                            after();
+                            // No response: the client sees a transport failure.
+                            continue;
+                        }
+                    }
+                    // The default Voyage model reports 1024 dimensions.
+                    let body = serde_json::json!({
+                        "object": "list",
+                        "data": [{"object": "embedding", "embedding": vec![0.0_f64; 1024]}],
+                        "model": "fixture",
+                    })
+                    .to_string();
+                    let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                }
+            });
+            Self {
+                url,
+                bearers,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn bearers(&self) -> Vec<String> {
+            self.bearers.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for VoyagePeer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    const PROBE_MEMBER: &str = "VOYAGE_API_KEY_1";
+    const PROBE_MEMBER_VALUE: &str = "scanned-member-value";
+
+    /// A Vault holding one Voyage rotation member.
+    struct ProbeVault {
+        _dir: tempfile::TempDir,
+        db: std::path::PathBuf,
+        password: &'static str,
+        config: memcore::vault::VaultConfig,
+    }
+
+    impl ProbeVault {
+        fn new() -> Self {
+            use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+            let dir = tempfile::tempdir().expect("temp fixture");
+            let db = dir.path().join("memory.db");
+            let password = "rotation-probe-password";
+            let salt = b"1234567890123456";
+            let key = crate::vault_crypto::DerivedVaultKey::derive(password, salt)
+                .expect("derive fixture key");
+            let config = memcore::vault::VaultConfig {
+                salt: B64.encode(salt),
+                verifier: crate::vault_crypto::create_verifier(key.bytes()).expect("verifier"),
+                kdf_algorithm: "argon2id".to_string(),
+                kdf_params: crate::vault_crypto::active_kdf_params_json().to_string(),
+                cipher: memcore::vault::VaultCipher::Aes256Gcm,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            };
+            let (encrypted_value, nonce) =
+                crate::vault_crypto::encrypt(key.bytes(), PROBE_MEMBER_VALUE.as_bytes())
+                    .expect("encrypt fixture member");
+            let store = memcore::MemoryStore::open(db.to_str().expect("UTF-8 path"))
+                .expect("fixture store");
+            store
+                .vault_set_config(&config)
+                .expect("configure fixture Vault");
+            store
+                .vault_upsert_entry(&memcore::vault::VaultEntry {
+                    name: PROBE_MEMBER.to_string(),
+                    encrypted_value,
+                    nonce,
+                    secret_type: "api_key".to_string(),
+                    description: "Synthetic rotation member".to_string(),
+                    allowed_agents: None,
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                    updated_at: "2026-01-01T00:00:00Z".to_string(),
+                    accessed_at: String::new(),
+                    access_count: 0,
+                })
+                .expect("seed member");
+            Self {
+                _dir: dir,
+                db,
+                password,
+                config,
+            }
+        }
+
+        /// A real Keychain scan with an injected password, as the daemon makes it.
+        fn scan(&self) -> crate::provider_config::keychain_scan::KeychainApiKeyScan {
+            crate::provider_config::keychain_scan::load_keychain_vault_api_key_scan_with_reader(
+                &self.db,
+                &crate::provider_config::ApiKeyScanScope::All,
+                || Ok(self.password.to_string()),
+            )
+            .expect("readable scan")
+        }
+
+        fn open(&self) -> memcore::MemoryStore {
+            memcore::MemoryStore::open(self.db.to_str().expect("UTF-8 path"))
+                .expect("fixture store")
+        }
+    }
+
+    #[test]
+    fn rotation_probe_refuses_member_scanned_before_lock_and_unlock() {
+        let _lock = crate::utils::global_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let vault = ProbeVault::new();
+        let scanned = vault.scan();
+        let epoch = scanned
+            .access_epoch
+            .expect("a readable scan carries its custody epoch");
+        let peer = VoyagePeer::spawn(None);
+        let _base = crate::test_support::EnvRestore::set("VOYAGE_BASE_URL", &peer.url);
+        let _decoy = crate::test_support::EnvRestore::set("VOYAGE_API_KEY", "ambient-decoy");
+        let owner = vault.open();
+        let paused = owner.vault_pause_access().unwrap();
+        owner
+            .vault_resume_after_verification(&vault.config, paused.generation)
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (status, message) = runtime.block_on(probe_rotation_member(
+            &vault.db,
+            "VOYAGE_API_KEY",
+            PROBE_MEMBER,
+            PROBE_MEMBER_VALUE.to_string(),
+            Some(&epoch),
+        ));
+        assert_eq!(status, "unavailable", "{message:?}");
+        assert!(
+            peer.bearers().is_empty(),
+            "a member scanned before the lock must not reach the provider: {:?}",
+            peer.bearers()
+        );
+
+        // Control: the unlocked Vault admits a fresh scan, and the request carries
+        // the scanned member rather than the same-name environment credential.
+        let fresh = vault.scan();
+        let (status, message) = runtime.block_on(probe_rotation_member(
+            &vault.db,
+            "VOYAGE_API_KEY",
+            PROBE_MEMBER,
+            PROBE_MEMBER_VALUE.to_string(),
+            fresh.access_epoch.as_ref(),
+        ));
+        assert_eq!(status, "ok", "{message:?}");
+        assert_eq!(peer.bearers(), vec![PROBE_MEMBER_VALUE.to_string()]);
+    }
+
+    #[test]
+    fn rotation_probe_rechecks_custody_before_transport_retry() {
+        let _lock = crate::utils::global_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let vault = ProbeVault::new();
+        let epoch = vault.scan().access_epoch.expect("custody epoch");
+        let db = vault.db.clone();
+        // The owner locks the Vault after the first attempt went out and before
+        // the provider answers it.
+        let peer = VoyagePeer::spawn(Some(Box::new(move || {
+            memcore::MemoryStore::open(db.to_str().expect("UTF-8 path"))
+                .unwrap()
+                .vault_pause_access()
+                .unwrap();
+        })));
+        let _base = crate::test_support::EnvRestore::set("VOYAGE_BASE_URL", &peer.url);
+        let _attempts = crate::test_support::EnvRestore::set("TACHI_RECALL_PROVIDER_ATTEMPTS", "2");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (status, message) = runtime.block_on(probe_rotation_member(
+            &vault.db,
+            "VOYAGE_API_KEY",
+            PROBE_MEMBER,
+            PROBE_MEMBER_VALUE.to_string(),
+            Some(&epoch),
+        ));
+        assert_eq!(
+            peer.bearers().len(),
+            1,
+            "the retry after the owner's lock must not be sent: {:?}",
+            peer.bearers()
+        );
+        assert_ne!(status, "ok");
+        assert_ne!(
+            status, "auth_failed",
+            "a request that was never sent has no provider verdict: {message:?}"
+        );
+    }
 }
 
 #[cfg(test)]

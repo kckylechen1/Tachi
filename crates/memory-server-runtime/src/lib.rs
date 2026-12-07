@@ -497,6 +497,8 @@ impl Drop for CachedVaultKey {
 }
 
 pub struct VaultState {
+    /// Durable manual-lock generation at which the cached key was admitted.
+    pub access_generation: u64,
     pub key: Option<CachedVaultKey>,
     pub unlock_time: Option<Instant>,
     pub failed_attempts: (u32, Option<Instant>),

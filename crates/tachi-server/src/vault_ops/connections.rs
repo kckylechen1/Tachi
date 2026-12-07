@@ -13,7 +13,9 @@ mod storage;
 mod tests;
 
 pub(crate) use discovery::{handle_connections, ConnectionQuery};
-pub(crate) use storage::{catalog_path, load_catalog, put_connection, remove_connection};
+pub(crate) use storage::{
+    catalog_path, load_catalog, put_connection, remove_connection, with_catalog_revision,
+};
 
 pub(crate) const CATALOG_VERSION: u32 = 1;
 pub(crate) const MAX_CATALOG_BYTES: u64 = 512 * 1024;
@@ -69,6 +71,13 @@ pub(crate) enum ConnectionTarget {
         #[serde(default)]
         model: Option<String>,
     },
+    LocalService {
+        program: String,
+        cwd: String,
+        #[serde(default)]
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    },
     Ssh {
         /// An already trusted OpenSSH Host alias on the execution host.
         alias: String,
@@ -81,6 +90,7 @@ pub(crate) enum ConnectionTarget {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ConnectionKind {
     Api,
+    LocalService,
     Ssh,
 }
 
@@ -95,6 +105,7 @@ impl Connection {
     pub(crate) fn kind(&self) -> ConnectionKind {
         match self.target {
             ConnectionTarget::Api { .. } => ConnectionKind::Api,
+            ConnectionTarget::LocalService { .. } => ConnectionKind::LocalService,
             ConnectionTarget::Ssh { .. } => ConnectionKind::Ssh,
         }
     }
@@ -185,6 +196,31 @@ fn safe_text(value: &str, max: usize) -> bool {
         && !value.contains("-----BEGIN")
 }
 
+fn validate_bindings(env: &BTreeMap<String, String>) -> Result<(), String> {
+    if env.is_empty() || env.len() > 64 {
+        return Err("Connection must declare 1 to 64 Vault environment bindings".into());
+    }
+    for (name, reference) in env {
+        if name.len() > 128
+            || !crate::utils::is_shell_env_name(name)
+            || reference
+                .strip_prefix("vault:")
+                .is_none_or(|secret| !valid_name(secret))
+        {
+            return Err(
+                "Connection bindings must map environment names to vault:NAME references".into(),
+            );
+        }
+        if reference
+            .strip_prefix("vault:")
+            .is_some_and(crate::vault_ops::is_lane_slot_secret_name)
+        {
+            return Err("Connection bindings require direct Vault secrets or pools; lane slots are not supported".into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_connection(connection: &Connection) -> Result<(), String> {
     if !valid_name(&connection.name) {
         return Err("Invalid connection name".into());
@@ -218,29 +254,7 @@ pub(crate) fn validate_connection(connection: &Connection) -> Result<(), String>
             endpoint,
             model,
         } => {
-            if env.is_empty() || env.len() > 64 {
-                return Err(
-                    "API connection must declare 1 to 64 Vault environment bindings".into(),
-                );
-            }
-            for (name, reference) in env {
-                if name.len() > 128
-                    || !crate::utils::is_shell_env_name(name)
-                    || reference
-                        .strip_prefix("vault:")
-                        .is_none_or(|secret| !valid_name(secret))
-                {
-                    return Err(
-                        "API bindings must map environment names to vault:NAME references".into(),
-                    );
-                }
-                if reference
-                    .strip_prefix("vault:")
-                    .is_some_and(crate::vault_ops::is_lane_slot_secret_name)
-                {
-                    return Err("Connection bindings require direct Vault secrets or pools; lane slots are not supported".into());
-                }
-            }
+            validate_bindings(env)?;
             if let Some(endpoint) = endpoint {
                 let parsed =
                     url::Url::parse(endpoint).map_err(|_| "Invalid API endpoint".to_string())?;
@@ -258,6 +272,34 @@ pub(crate) fn validate_connection(connection: &Connection) -> Result<(), String>
             }
             if model.as_ref().is_some_and(|model| !safe_text(model, 256)) {
                 return Err("Invalid model name".into());
+            }
+        }
+        ConnectionTarget::LocalService {
+            program,
+            cwd,
+            args,
+            env,
+        } => {
+            if [program, cwd]
+                .iter()
+                .any(|path| !safe_text(path, 4096) || !Path::new(path).is_absolute())
+            {
+                return Err(
+                    "Local services require an absolute program and working directory".into(),
+                );
+            }
+            if args.len() > 128
+                || args
+                    .iter()
+                    .any(|arg| arg.len() > 4096 || arg.chars().any(char::is_control))
+            {
+                return Err("Local service arguments exceed supported limits".into());
+            }
+            validate_bindings(env)?;
+            if env.keys().any(|name| {
+                !memcore::child_env::is_credential_env_name(name) && !name.ends_with("_APP_KEY")
+            }) {
+                return Err("Local service bindings must use credential environment names".into());
             }
         }
         ConnectionTarget::Ssh { alias, remote_cwd } => {

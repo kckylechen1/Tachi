@@ -1,38 +1,21 @@
 use super::*;
 
-// #1680/D3 fixture repair: this test's key used to be a synthetic sentinel
-// (`TACHI_ENV_FALLBACK_API_KEY`) that was never a registered provider name
-// under any `KeyClass`. It only materialized into the LLM provider cache
-// because pre-#1680 `materialize_for_server_inner` admitted every
-// Vault-stored `*_API_KEY` pool unconditionally — the exact discrimination-2
-// violation PR-A's `filter_model_provider_pools` (provider_config.rs) fixes
-// by admitting only registered `KeyClass::ModelApi` pool names. The test's
-// semantic assertion (locking the vault clears only the Vault override; the
-// env fallback survives) is orthogonal to which specific key is used, so the
-// fix is to re-register the sentinel onto a real ModelApi name —
-// `ZHIPUAI_API_KEY`, chosen because nothing else in this crate mutates it
-// via raw process env (grepped repo-wide), so it carries the same
-// collision-free property the old synthetic name had. Assertion expected
-// values and priority logic are byte-for-byte unchanged; only the key name
-// changed, plus a `global_test_lock` guard added (this file's established
-// convention for any test mutating ambient process env — see
-// `rotation.rs`/`child_policy.rs` — which this test was missing even under
-// its old unique sentinel name).
-//
-// codex NEEDS-FIXES OK-BUT-6: the raw `std::env::set_var`/`remove_var` pair
-// leaked `ZHIPUAI_API_KEY` into the process environment on panic (the
-// unconditional `remove_var` at the end never runs if an `.expect(...)`
-// above it fails). Switched to `crate::test_support::EnvRestore` (this
-// file's sibling `rotation.rs` already uses it) — its `Drop` impl restores
-// the prior value unconditionally, including on panic/early-return.
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // serializes process-wide env across async vault setup
-async fn vault_lock_preserves_env_provider_fallback() {
+#[allow(clippy::await_holding_lock)] // reason=Keep the process-wide same-name provider override stable across awaited Vault lock and unlock; expires=2027-03-07; owner=kckylechen1
+async fn manual_lock_pauses_the_vault_bound_provider_even_with_a_same_named_env_key() {
     let _guard = crate::utils::global_test_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _env = crate::test_support::EnvRestore::set("ZHIPUAI_API_KEY", "env-secret");
     let server = make_server();
+    assert_eq!(
+        server
+            .llm
+            .provider_secret_for_tests(&["ZHIPUAI_API_KEY"])
+            .as_deref(),
+        Some("env-secret"),
+        "an independently configured client can use its environment"
+    );
 
     server
         .seed_vault("env-fallback-password")
@@ -63,16 +46,25 @@ async fn vault_lock_preserves_env_provider_fallback() {
         .await
         .expect("vault_lock should succeed");
 
+    assert!(server
+        .llm
+        .provider_secret_for_tests(&["ZHIPUAI_API_KEY"])
+        .is_none());
+    server
+        .vault_unlock(Parameters(VaultUnlockParams {
+            password: "env-fallback-password".to_owned(),
+            password_fifo_path: None,
+            use_keychain: false,
+        }))
+        .await
+        .expect("explicit unlock resumes provider");
     assert_eq!(
         server
             .llm
             .provider_secret_for_tests(&["ZHIPUAI_API_KEY"])
             .as_deref(),
-        Some("env-secret"),
-        "locking vault must clear only vault overrides and preserve env fallback"
+        Some("vault-secret")
     );
-    // `_env` (EnvRestore) restores/removes ZHIPUAI_API_KEY on drop, including
-    // on an earlier panic — no explicit remove_var needed or wanted here.
 }
 
 /// #1680/D3 default-deny discriminator (positive contract): a synthetic

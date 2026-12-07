@@ -202,6 +202,8 @@ impl AutoStaffExecEnv {
 }
 
 pub(super) struct BackgroundDispatchContext {
+    pub(super) credential_handoff:
+        Option<crate::dispatch_ops::credential_handoff::CredentialHandoff>,
     pub(super) server: MemoryServer,
     pub(super) dispatch_id: String,
     pub(super) agent: String,

@@ -111,8 +111,58 @@ pub(crate) fn is_model_provider_pool_name(name: &str) -> bool {
         || parse_rotation_member_name(name).is_some_and(|(prefix, _)| allowed.contains(prefix))
 }
 
-/// Syntactic API-key names admitted by both unlocked-server and Keychain
-/// Vault scans. Registration/class filtering happens after this scan.
+/// Select ciphertext for the consumer before decryption. Owner health checks
+/// and child environment materialization retain their cross-provider scope.
+pub(crate) enum ApiKeyScanScope {
+    All,
+    ModelRuntime(HashSet<String>),
+}
+
+impl ApiKeyScanScope {
+    pub(crate) fn model_runtime() -> Self {
+        let mut names = provider_env_keys();
+        // Explicit aliases to unknown entries still undergo existing integrity
+        // checks. Final publication admits only registered model accounts.
+        let referenced: Vec<_> = names
+            .iter()
+            .filter_map(|name| {
+                let value = crate::vault_crypto::ZeroizingString::new(std::env::var(name).ok()?);
+                let target = parse_vault_alias(&value)?;
+                tachi_llm::provider_names::validate_vault_alias_name(target).ok()?;
+                let prefix =
+                    parse_rotation_member_name(target).map_or(target, |(prefix, _)| prefix);
+                key_registry::account_class_for_env_name(prefix)
+                    .is_none()
+                    .then(|| target.to_owned())
+            })
+            .collect();
+        names.extend(referenced);
+        Self::ModelRuntime(names)
+    }
+
+    pub(crate) fn includes(&self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::ModelRuntime(names) => {
+                names.contains(name)
+                    || parse_rotation_member_name(name)
+                        .is_some_and(|(prefix, _)| names.contains(prefix))
+            }
+        }
+    }
+
+    pub(crate) fn includes_rotation(&self, prefix: &str) -> bool {
+        let Self::ModelRuntime(names) = self else {
+            return true;
+        };
+        self.includes(prefix)
+            || names.iter().any(|name| {
+                parse_rotation_member_name(name).is_some_and(|(parent, _)| parent == prefix)
+            })
+    }
+}
+
+/// Syntactic API-key names admitted by both unlocked-server and Keychain scans.
 pub(crate) fn is_provider_api_key_name(name: &str) -> bool {
     name.ends_with("_API_KEY")
         || parse_rotation_member_name(name).is_some_and(|(prefix, _)| prefix.ends_with("_API_KEY"))
@@ -150,11 +200,15 @@ fn vault_api_key_load_with_password_for_tests(
     global_db_path: &Path,
     password: Option<&str>,
 ) -> Result<VaultSourceLoad, String> {
-    let scan = keychain_scan::load_keychain_vault_api_key_scan_with_reader(global_db_path, || {
-        password
-            .map(str::to_owned)
-            .ok_or_else(|| "no vault password found in Keychain (test fixture)".to_string())
-    })
+    let scan = keychain_scan::load_keychain_vault_api_key_scan_with_reader(
+        global_db_path,
+        &ApiKeyScanScope::model_runtime(),
+        || {
+            password
+                .map(str::to_owned)
+                .ok_or_else(|| "no vault password found in Keychain (test fixture)".to_string())
+        },
+    )
     .map_err(|err| format!("Keychain Vault provider read failed: {err}"))?;
     Ok(durable_load_from_keychain_scan(scan))
 }
@@ -231,14 +285,20 @@ fn promote_configured_rotation_prefix_drops(
 /// the cached pool) or "cannot tell right now" (retain it). See
 /// [`tachi_llm::VaultSourceAvailability`].
 struct ResolvedVaultLoad {
+    access_epoch: Option<tachi_llm::ProviderVaultEpoch>,
     load: tachi_llm::DurableVaultLoad,
     lane_config_values: LaneConfigValues,
     source_path: std::path::PathBuf,
     acl_revision: Option<VaultMaterializationRevision>,
 }
 
-fn resolved_vault_load(source: VaultSourceLoad, source_path: &Path) -> ResolvedVaultLoad {
+fn resolved_vault_load(
+    source: VaultSourceLoad,
+    source_path: &Path,
+    access_epoch: Option<tachi_llm::ProviderVaultEpoch>,
+) -> ResolvedVaultLoad {
     ResolvedVaultLoad {
+        access_epoch,
         load: source.load,
         lane_config_values: source.lane_config_values,
         source_path: source_path.to_path_buf(),
@@ -255,6 +315,7 @@ fn resolve_vault_pools(
         server,
         global_db_path,
         &vault_api_key_load_from_keychain,
+        None,
     )
 }
 
@@ -262,12 +323,14 @@ fn resolve_vault_pools_with_keychain_loader<F>(
     server: Option<&MemoryServer>,
     global_db_path: &Path,
     keychain_loader: &F,
+    consumer: Option<&LlmClient>,
 ) -> Result<ResolvedVaultLoad, String>
 where
     F: Fn(&Path) -> Result<VaultSourceLoad, String>,
 {
     // Starts unavailable and is only promoted by a read that actually
     // succeeded: an unproven source must never license retention.
+    let primary_epoch = tachi_llm::ProviderVaultEpoch::active_at(global_db_path, consumer)?;
     let mut availability = VaultSourceAvailability::LockedOrUnavailable;
     if let Some(server) = server {
         match vault_api_key_pool_load_from_server(server) {
@@ -276,7 +339,7 @@ where
                     || !source.load.listed_drops.is_empty()
                     || !source.lane_config_values.is_empty() =>
             {
-                return Ok(resolved_vault_load(source, global_db_path));
+                return Ok(resolved_vault_load(source, global_db_path, primary_epoch));
             }
             // Unlocked and genuinely empty: the Vault answered, it just has
             // nothing. That is a readable source.
@@ -302,13 +365,13 @@ where
     }
     let keychain = keychain_loader(global_db_path)?;
     if keychain.load.availability == VaultSourceAvailability::Readable {
-        return Ok(resolved_vault_load(keychain, global_db_path));
+        return Ok(resolved_vault_load(keychain, global_db_path, primary_epoch));
     }
     if !keychain.load.pools.is_empty()
         || !keychain.load.listed_drops.is_empty()
         || !keychain.lane_config_values.is_empty()
     {
-        return Ok(resolved_vault_load(keychain, global_db_path));
+        return Ok(resolved_vault_load(keychain, global_db_path, primary_epoch));
     }
     if vault_config_exists(global_db_path)? {
         return Ok(resolved_vault_load(
@@ -318,6 +381,7 @@ where
                 acl_revision: None,
             },
             global_db_path,
+            primary_epoch,
         ));
     }
 
@@ -330,9 +394,11 @@ where
                 acl_revision: None,
             },
             global_db_path,
+            primary_epoch,
         ));
     }
 
+    let fallback_epoch = tachi_llm::ProviderVaultEpoch::active_at(&default_global, consumer)?;
     let fallback = keychain_loader(&default_global)?;
     if should_use_default_vault_fallback(&fallback.load) {
         tracing::warn!(
@@ -340,7 +406,11 @@ where
             global_db_path.display(),
             default_global.display()
         );
-        return Ok(resolved_vault_load(fallback, &default_global));
+        return Ok(resolved_vault_load(
+            fallback,
+            &default_global,
+            fallback_epoch,
+        ));
     }
     if vault_config_exists(&default_global)? {
         return Ok(resolved_vault_load(
@@ -353,6 +423,7 @@ where
                 acl_revision: None,
             },
             &default_global,
+            fallback_epoch,
         ));
     }
     Ok(resolved_vault_load(
@@ -362,6 +433,7 @@ where
             acl_revision: None,
         },
         &default_global,
+        fallback_epoch,
     ))
 }
 
@@ -519,7 +591,7 @@ fn materialize_for_server_inner(
     let publication_fence = std::cell::RefCell::new(None);
     let health_recheck = std::cell::RefCell::new(None);
     let materialize_result =
-        tachi_llm::materialize_provider_secrets_from_durable_source_with_snapshot(
+        tachi_llm::materialize_provider_secrets_from_durable_source_with_epoch_and_snapshot(
             server.llm.as_ref(),
             provider_env_keys(),
             || {
@@ -527,6 +599,7 @@ fn materialize_for_server_inner(
                     Some(server),
                     &global,
                     keychain_loader,
+                    Some(server.llm.as_ref()),
                 )?;
                 let expected_revision = resolved.acl_revision;
                 let source_path = resolved.source_path.clone();
@@ -542,18 +615,23 @@ fn materialize_for_server_inner(
                         .map_err(|error| {
                             format!("Failed to fence Vault provider publication: {error}")
                         })?;
+                    let epoch = resolved
+                        .access_epoch
+                        .as_ref()
+                        .ok_or("Vault DB appeared during provider refresh; retry")?;
+                    epoch.check_connection(fence.connection())?;
                     if let Some(expected_revision) = expected_revision {
                         *health_recheck.borrow_mut() =
                             fenced_provider_health_recheck(fence.connection(), expected_revision)?;
                     }
                     *publication_fence.borrow_mut() = Some(fence);
-                } else if expected_revision.is_some() {
+                } else if expected_revision.is_some() || resolved.access_epoch.is_some() {
                     return Err(format!(
                         "Vault source {} disappeared before provider publication",
                         source_path.display()
                     ));
                 }
-                Ok(load)
+                Ok((load, resolved.access_epoch))
             },
             |provider_snapshot| {
                 validate_admitted_provider_health(
@@ -832,12 +910,16 @@ fn materialize_standalone_inner(
     let lane_config_values = std::cell::RefCell::new(None);
     let publication_fence = std::cell::RefCell::new(None);
     let health_recheck = std::cell::RefCell::new(None);
-    tachi_llm::materialize_provider_secrets_from_durable_source_with_snapshot(
+    tachi_llm::materialize_provider_secrets_from_durable_source_with_epoch_and_snapshot(
         llm,
         provider_env_keys(),
         || {
-            let resolved =
-                resolve_vault_pools_with_keychain_loader(None, global_db_path, keychain_loader)?;
+            let resolved = resolve_vault_pools_with_keychain_loader(
+                None,
+                global_db_path,
+                keychain_loader,
+                Some(llm),
+            )?;
             let expected_revision = resolved.acl_revision;
             let source_path = resolved.source_path.clone();
             *lane_config_values.borrow_mut() = Some(resolved.lane_config_values);
@@ -852,18 +934,23 @@ fn materialize_standalone_inner(
                     .map_err(|error| {
                         format!("Failed to fence standalone Vault publication: {error}")
                     })?;
+                let epoch = resolved
+                    .access_epoch
+                    .as_ref()
+                    .ok_or("Vault DB appeared during provider refresh; retry")?;
+                epoch.check_connection(fence.connection())?;
                 if let Some(expected_revision) = expected_revision {
                     *health_recheck.borrow_mut() =
                         fenced_provider_health_recheck(fence.connection(), expected_revision)?;
                 }
                 *publication_fence.borrow_mut() = Some(fence);
-            } else if expected_revision.is_some() {
+            } else if expected_revision.is_some() || resolved.access_epoch.is_some() {
                 return Err(format!(
                     "Vault source {} disappeared before standalone publication",
                     source_path.display()
                 ));
             }
-            Ok(load)
+            Ok((load, resolved.access_epoch))
         },
         |provider_snapshot| {
             validate_admitted_provider_health(
@@ -951,9 +1038,15 @@ pub(crate) fn auto_unlock_vault_key_from_keychain(server: &MemoryServer) -> Resu
         return Ok(false);
     }
 
-    let Some(config) = server
-        .with_global_store_read(|store| store.vault_get_config().map_err(|e| e.to_string()))?
-    else {
+    let (config, access) = server.with_global_store_read(|store| {
+        let tx = store
+            .begin_vault_read_transaction_shared()
+            .map_err(|error| error.to_string())?;
+        let access = tx.vault_access_state().map_err(|e| e.to_string())?;
+        access.ensure_active().map_err(|e| e.to_string())?;
+        Ok((tx.vault_get_config().map_err(|e| e.to_string())?, access))
+    })?;
+    let Some(config) = config else {
         return Ok(false);
     };
 
@@ -970,11 +1063,27 @@ pub(crate) fn auto_unlock_vault_key_from_keychain(server: &MemoryServer) -> Resu
     crate::vault_crypto::zero_string(&mut password);
     let key = key_result?;
 
-    {
+    server.with_global_store(|store| {
+        let tx = store
+            .begin_vault_transaction_shared()
+            .map_err(|error| error.to_string())?;
+        tx.vault_access_state()
+            .and_then(|state| state.ensure_same_active(access.generation))
+            .map_err(|error| error.to_string())?;
+        if tx
+            .vault_get_config()
+            .map_err(|error| error.to_string())?
+            .as_ref()
+            != Some(&config)
+        {
+            return Err("Vault config changed during Keychain unlock; retry".into());
+        }
         let mut v = server.vault_write();
         v.key = Some(crate::CachedVaultKey::copy_from(key.bytes()));
         v.unlock_time = Some(std::time::Instant::now());
-    }
+        v.access_generation = access.generation;
+        Ok(())
+    })?;
 
     Ok(true)
 }
@@ -1619,6 +1728,147 @@ mod tests {
     mod slot_keychain;
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // reason=Serialize process-wide Keychain and provider alias overrides across awaited owner lock and unlock; expires=2027-03-07; owner=kckylechen1
+    async fn manual_lock_denies_independent_provider_cache_and_background_reload() {
+        let _guard = crate::utils::global_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _password = EnvRestore::set("TACHI_TEST_KEYCHAIN_PASSWORD", "cache-pause-password");
+        let _auto = EnvRestore::set("TACHI_TEST_ALLOW_KEYCHAIN_AUTO_UNLOCK", "1");
+        let _alias = EnvRestore::set("VOYAGE_API_KEY", "vault:VOYAGE_API_KEY");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("memory.db");
+        let owner = MemoryServer::new(db.clone(), None).expect("owner");
+        crate::vault_test_api::seed_vault(&owner, "cache-pause-password").expect("init");
+        crate::vault_test_api::seed_vault_secret(
+            &owner,
+            crate::vault_test_api::VaultSecretFixture {
+                name: "VOYAGE_API_KEY".into(),
+                value: "fixture".into(),
+                secret_type: "api_key".into(),
+                description: String::new(),
+                allowed_agents: None,
+            },
+        )
+        .expect("enroll fixture");
+
+        let consumer = LlmClient::new().expect("independent LLM client");
+        materialize_standalone(&consumer, &db).expect("load initial provider pool");
+        assert!(consumer.has_usable_secret_readonly(&["VOYAGE_API_KEY"]));
+        crate::vault_ops::handle_vault_lock(&owner)
+            .await
+            .expect("lock");
+        assert!(consumer
+            .provider_secret_for_tests(&["VOYAGE_API_KEY"])
+            .is_none());
+        assert!(!consumer.has_usable_secret_readonly(&["VOYAGE_API_KEY"]));
+        let error = materialize_standalone(&consumer, &db).expect_err("paused standalone loader");
+        assert!(error.contains("manually locked"), "{error}");
+        bootstrap_provider_runtime(&owner);
+        assert!(owner.vault_read().key.is_none());
+
+        // A new client must also honor the pause if its environment contains
+        // a duplicate of a credential that would normally come from the Vault.
+        let duplicate = EnvRestore::set("VOYAGE_API_KEY", "fixture-env-duplicate");
+        let fresh = LlmClient::new().expect("fresh LLM client");
+        assert!(materialize_standalone(&fresh, &db).is_err());
+        assert!(fresh
+            .provider_secret_for_tests(&["VOYAGE_API_KEY"])
+            .is_none());
+        drop(duplicate);
+
+        crate::vault_ops::handle_vault_unlock(
+            &owner,
+            crate::vault_ops::VaultUnlockParams {
+                password: "cache-pause-password".into(),
+                password_fifo_path: None,
+                use_keychain: false,
+            },
+        )
+        .await
+        .expect("verified explicit unlock");
+        assert!(consumer
+            .provider_secret_for_tests(&["VOYAGE_API_KEY"])
+            .is_none());
+        materialize_standalone(&consumer, &db).expect("load new provider generation");
+        assert!(consumer.has_usable_secret_readonly(&["VOYAGE_API_KEY"]));
+    }
+
+    #[tokio::test]
+    async fn model_refresh_is_independent_of_unrelated_server_ciphertext() {
+        let _guard = crate::utils::global_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let password = "model-isolation-fixture";
+        let _password = EnvRestore::set("TACHI_TEST_KEYCHAIN_PASSWORD", password);
+        let _alias = EnvRestore::set("VOYAGE_API_KEY", "vault:VOYAGE_API_KEY");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("memory.db");
+        let server = MemoryServer::new(db_path.clone(), None).expect("server");
+        crate::vault_test_api::seed_vault(&server, password).expect("seed Vault");
+        for name in ["VOYAGE_API_KEY", "TAVILY_API_KEY", "WEATHER_API_KEY_1"] {
+            crate::vault_test_api::seed_vault_secret(
+                &server,
+                crate::vault_test_api::VaultSecretFixture {
+                    name: name.into(),
+                    value: name.into(),
+                    secret_type: "api_key".into(),
+                    description: String::new(),
+                    allowed_agents: None,
+                },
+            )
+            .expect("seed entry");
+        }
+        server
+            .with_global_store(|store| {
+                for name in ["TAVILY_API_KEY", "WEATHER_API_KEY_1"] {
+                    let mut entry = store
+                        .vault_get_entry(name)
+                        .map_err(|e| e.to_string())?
+                        .expect("seeded");
+                    entry.encrypted_value = "invalid-ciphertext".into();
+                    store
+                        .vault_upsert_entry(&entry)
+                        .map_err(|e| e.to_string())?;
+                }
+                let now = memcore::db::now_utc_iso();
+                store
+                    .vault_set_rotation(&memcore::vault::VaultKeyRotation {
+                        prefix: "WEATHER_API_KEY".into(),
+                        current_index: 1,
+                        total_keys: 1,
+                        rotation_strategy: "round_robin".into(),
+                        created_at: now.clone(),
+                        updated_at: now,
+                    })
+                    .map_err(|e| e.to_string())
+            })
+            .expect("damage only the non-model credentials");
+        assert!(crate::vault_ops::read_unlocked_vault_secret(
+            &server,
+            "TAVILY_API_KEY",
+            None,
+            false
+        )
+        .is_err());
+        materialize_for_server(&server).expect("unlocked model refresh");
+        assert_eq!(
+            server
+                .llm
+                .provider_secret_for_tests(&["VOYAGE_API_KEY"])
+                .as_deref(),
+            Some("VOYAGE_API_KEY")
+        );
+        let llm = LlmClient::new().expect("standalone client");
+        materialize_standalone(&llm, &db_path).expect("standalone Keychain model refresh");
+        assert_eq!(
+            llm.provider_secret_for_tests(&["VOYAGE_API_KEY"])
+                .as_deref(),
+            Some("VOYAGE_API_KEY")
+        );
+    }
+
+    #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn standalone_keychain_publication_refuses_acl_revision_drift() {
         let _guard = crate::utils::global_test_lock()
@@ -2127,6 +2377,7 @@ mod tests {
             acl_revision: Some(
                 crate::vault_ops::vault_materialization_acl_revision_from_rows(&[], &[], &[]),
             ),
+            access_epoch: None,
         });
         assert!(load.load.pools.is_empty());
         assert!(load.load.listed_drops.is_empty());
@@ -2158,7 +2409,7 @@ mod tests {
                 acl_revision: None,
             })
         };
-        let resolved = resolve_vault_pools_with_keychain_loader(None, &custom_db, &loader)
+        let resolved = resolve_vault_pools_with_keychain_loader(None, &custom_db, &loader, None)
             .expect("resolve default fallback");
         let load = resolved.load;
         assert!(load.pools.is_empty());

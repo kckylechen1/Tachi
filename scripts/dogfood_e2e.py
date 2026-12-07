@@ -574,11 +574,15 @@ def reiclaw_inference_socket(ctx: Context) -> None:
         db = daemon.home / "fixture.db"
         daemon.env["MEMORY_DB_PATH"] = str(db)
         sock = daemon.app_home / "inference" / "v1.sock"
-        def command(*args: str, data: str | None = None) -> None:
+        def command(*args: str, data: str | None = None, expect_refusal: bool = False) -> None:
             proc = subprocess.run([str(daemon.tachi), "--no-project-db", *args],
                                   env=daemon.env, cwd=daemon.home, input=data, text=True,
                                   capture_output=True, timeout=30)
-            ctx.require(" ".join(args[:3]), proc.returncode == 0, proc.stderr)
+            if expect_refusal:
+                ctx.require("paused service refused", proc.returncode != 0
+                            and "manually locked" in proc.stderr.lower(), proc.stderr)
+            else:
+                ctx.require(" ".join(args[:3]), proc.returncode == 0, proc.stderr)
         def exchange(op: str, **fields) -> dict:
             with socket.socket(socket.AF_UNIX) as client:
                 client.settimeout(5)
@@ -599,6 +603,24 @@ def reiclaw_inference_socket(ctx: Context) -> None:
             account, = conn.execute("SELECT account_id FROM provider_accounts WHERE provider_kind='openai'").fetchone()
         command("broker", "enroll-responses", "--account-id", account, "--model", "fixture-model",
                 "--context-tokens", "65536", "--prompt-micros-per-mtok", "100", "--completion-micros-per-mtok", "200")
+        # A separate fixed service uses the same Vault, with its own credential.
+        command("vault", "set", "CALENDAR_TOKEN", *pw, "--value-stdin", data="calendar-fixture\n")
+        registered = daemon.home / "calendar.json"
+        received = daemon.home / "calendar-received"
+        registered.write_text(json.dumps({
+            "name": "calendar", "purpose": "Exercise the registered local service",
+            "target": {"kind": "local_service", "program": str(Path(sys.executable).resolve()),
+                       "cwd": str(daemon.home), "env": {"CALENDAR_TOKEN": "vault:CALENDAR_TOKEN"},
+                       "args": ["-I", "-c", "import os,pathlib; "
+                                "assert os.environ['CALENDAR_TOKEN'] == 'calendar-fixture'; "
+                                "assert 'OPENAI_API_KEY' not in os.environ; "
+                                "pathlib.Path('calendar-received').touch()"]},
+        }))
+        command("vault", "connection", "put", "--file", str(registered))
+        service = ("vault", "connection", "run", "calendar", *pw)
+        command(*service)
+        ctx.require("fixed service received only its binding", received.is_file(), "receipt")
+        received.unlink()
         marker = f"private-inference-{ctx.tag}"
         try:
             daemon.start()
@@ -623,6 +645,12 @@ def reiclaw_inference_socket(ctx: Context) -> None:
             daemon.stop()
             ctx.require("owned socket removed at shutdown", not sock.exists(), str(sock))
             daemon.start()
+            command(*service, expect_refusal=True)
+            ctx.require("manual lock survived restart and prevented service spawn",
+                        not received.exists(), "receipt absent")
+            command("vault", "unlock", *pw)
+            command(*service)
+            ctx.require("explicit owner unlock restored the fixed service", received.is_file(), "receipt")
             ctx.check("stale binding refused after restart", exchange("receipt", **bound).get("error") == "binding_denied", "prior epoch")
             ctx.check("stale invocation cannot be readmitted", exchange("admit", **request, alias="openai.default", call=call).get("error") == "expired_id", "prior epoch")
         finally:

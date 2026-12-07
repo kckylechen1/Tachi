@@ -64,6 +64,8 @@ pub(in crate::dispatch_ops::dispatch) fn spawn_background_dispatch(ctx: Backgrou
         mcp_cleanup: McpCleanup(mcp_config_path),
         managed_run_guard,
     };
+    let credential_handoff = ctx.credential_handoff;
+    let managed_handoff = credential_handoff.clone();
     let background = async move {
         #[cfg(any(unix, windows))]
         let _status_hint =
@@ -136,18 +138,21 @@ pub(in crate::dispatch_ops::dispatch) fn spawn_background_dispatch(ctx: Backgrou
                     let observer = crate::staffing_ops::presence::current_worker();
                     let outcome = match tokio::spawn(crate::staffing_ops::presence::observe_runner(
                         observer,
-                        async move {
-                            run_managed_custom_subprocess_outcome(
-                                cmd,
-                                timeout,
-                                receiver,
-                                &managed_run_dir,
-                                require_postflight_containment,
-                                managed_cwd_authority,
-                                output_projection,
-                            )
-                            .await
-                        },
+                        crate::dispatch_ops::credential_handoff::HANDOFF.scope(
+                            managed_handoff,
+                            async move {
+                                run_managed_custom_subprocess_outcome(
+                                    cmd,
+                                    timeout,
+                                    receiver,
+                                    &managed_run_dir,
+                                    require_postflight_containment,
+                                    managed_cwd_authority,
+                                    output_projection,
+                                )
+                                .await
+                            },
+                        ),
                     ))
                     .await
                     {
@@ -1319,7 +1324,8 @@ pub(in crate::dispatch_ops::dispatch) fn spawn_background_dispatch(ctx: Backgrou
         mark_background_dispatch_cleanup_complete(&d_id);
     };
     let background_dispatch = tokio::task::spawn(crate::staffing_ops::presence::observe_runner(
-        observer, background,
+        observer,
+        crate::dispatch_ops::credential_handoff::HANDOFF.scope(credential_handoff, background),
     ));
     // Production detaches the dispatch: nobody joins it, and dropping the
     // handle keeps it running. A test-only capture seam can take the handle so
@@ -1358,6 +1364,7 @@ mod tests {
             .expect("runtime");
         let entered = runtime.enter();
         spawn_background_dispatch(BackgroundDispatchContext {
+            credential_handoff: None,
             server,
             dispatch_id: "handover-never-polled".to_string(),
             agent: "codex".to_string(),

@@ -8,7 +8,11 @@ const VAULT_ADMIN_PATH: &str = "/internal/vault";
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::bootstrap) enum VaultAdminRequest {
     Status {},
+    // An upgraded CLI sends names an old daemon rejects even if it replaces a
+    // compatible daemon between status preflight and the transition request.
+    #[serde(rename = "durable_lock", alias = "lock")]
     Lock {},
+    #[serde(rename = "durable_unlock_fifo", alias = "unlock_fifo")]
     UnlockFifo {
         password_fifo_path: String,
     },

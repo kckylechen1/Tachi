@@ -75,6 +75,112 @@ fn push_skipped_alias(report: &mut MaterializeReport, key: String, class: AliasS
     report.skipped_alias_classes.push((key, class));
 }
 
+/// Local durable authority for a published set of provider credentials. A client
+/// may outlive the daemon that granted access, or load a fallback Vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderVaultEpoch {
+    path: std::path::PathBuf,
+    generation: Option<u64>,
+}
+
+/// An open write transaction on one Vault file. Dropping it rolls back.
+pub(crate) struct CustodyFence(rusqlite::Connection);
+
+impl Drop for CustodyFence {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("ROLLBACK");
+    }
+}
+
+impl ProviderVaultEpoch {
+    pub fn active_at(
+        path: &std::path::Path,
+        consumer: Option<&LlmClient>,
+    ) -> Result<Option<Self>, String> {
+        let state = match path.try_exists() {
+            Ok(false) => return Ok(None),
+            Ok(true) => Self::read(path),
+            Err(error) => Err(format!("Vault DB: {error}")),
+        };
+        let epoch = Self {
+            path: path.to_owned(),
+            generation: state.as_ref().ok().map(|state| state.generation),
+        };
+        if let Some(consumer) = consumer {
+            let denied = !state.as_ref().is_ok_and(|state| !state.manually_locked);
+            consumer.bind_provider_source_before_refresh(&epoch, denied);
+        }
+        state?.ensure_active().map_err(|error| error.to_string())?;
+        Ok(Some(epoch))
+    }
+
+    /// The custody epoch of an access state the caller read active in its own
+    /// snapshot of `path`.
+    pub fn observed_active(
+        path: &std::path::Path,
+        state: &memcore::vault::VaultAccessState,
+    ) -> Option<Self> {
+        (!state.manually_locked).then(|| Self {
+            path: path.to_owned(),
+            generation: Some(state.generation),
+        })
+    }
+
+    pub fn generation(&self) -> Option<u64> {
+        self.generation
+    }
+
+    /// Both epochs name the same Vault file at the same verified generation.
+    pub(crate) fn same_custody(&self, other: &Self) -> bool {
+        self.path == other.path && self.generation.is_some() && self.generation == other.generation
+    }
+
+    /// Hold lock, unlock and every other writer out of this Vault until the
+    /// guard drops, and refuse unless this epoch is still the active one.
+    /// The open never creates the file.
+    pub(crate) fn fence(&self) -> Result<CustodyFence, String> {
+        let connection = rusqlite::Connection::open_with_flags(
+            &self.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .map_err(|error| format!("Vault DB: {error}"))?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(1))
+            .map_err(|error| format!("Vault DB: {error}"))?;
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|error| format!("Vault DB: {error}"))?;
+        self.check_connection(&connection)?;
+        Ok(CustodyFence(connection))
+    }
+
+    fn read(path: &std::path::Path) -> Result<memcore::vault::VaultAccessState, String> {
+        let connection =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|error| format!("Vault DB: {error}"))?;
+        memcore::db::vault_access_state(&connection).map_err(|error| format!("Vault DB: {error}"))
+    }
+
+    pub fn check_connection(&self, connection: &rusqlite::Connection) -> Result<(), String> {
+        let state = memcore::db::vault_access_state(connection)
+            .map_err(|error| format!("Vault DB: {error}"))?;
+        self.check_state(state)
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        self.check_state(Self::read(&self.path)?)
+    }
+
+    fn check_state(&self, state: memcore::vault::VaultAccessState) -> Result<(), String> {
+        let generation = self
+            .generation
+            .ok_or("Vault access has not been verified; retry provider refresh")?;
+        state
+            .ensure_same_active(generation)
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// Validated, unpublished provider materialization state.
 ///
 /// The resolved pools stay private so callers cannot publish part of the
@@ -84,6 +190,7 @@ fn push_skipped_alias(report: &mut MaterializeReport, key: String, class: AliasS
 /// the companion commit succeed.
 pub struct ProviderMaterializationSnapshot {
     resolved_pools: HashMap<String, Vec<ProviderSecret>>,
+    vault_epoch: Option<ProviderVaultEpoch>,
     retained_logical_names: HashSet<String>,
     source_generation: Option<u64>,
     listed_drops: HashMap<String, AliasSkipClass>,
@@ -91,6 +198,10 @@ pub struct ProviderMaterializationSnapshot {
 }
 
 impl ProviderMaterializationSnapshot {
+    pub fn bind_vault_epoch(&mut self, epoch: Option<ProviderVaultEpoch>) {
+        self.vault_epoch = epoch;
+    }
+
     pub fn report(&self) -> &MaterializeReport {
         &self.report
     }
@@ -133,6 +244,7 @@ impl ProviderMaterializationSnapshot {
         let Self {
             resolved_pools,
             retained_logical_names,
+            vault_epoch,
             source_generation,
             listed_drops,
             report: _,
@@ -141,7 +253,7 @@ impl ProviderMaterializationSnapshot {
             resolved_pools,
             &retained_logical_names,
             health_baseline,
-            (source_generation, listed_drops),
+            (source_generation, vault_epoch, listed_drops),
             lane_config_overlay,
             commit_companion_projection,
         )?;
@@ -410,20 +522,59 @@ where
     >,
     P: FnOnce(T) -> Result<(), String>,
 {
+    materialize_provider_secrets_from_durable_source_with_epoch_and_snapshot(
+        llm,
+        provider_keys,
+        || load_vault_pools().map(|load| (load, None)),
+        prepare_runtime_snapshot,
+        commit_companion_projection,
+    )
+}
+
+/// Same as [`materialize_provider_secrets_from_durable_source_with_snapshot`]
+/// for a source that reports the custody epoch its rows were read under. The
+/// snapshot carries that epoch from the start, so last-known-good retention can
+/// refuse a pool that a different Vault, or another generation, published.
+pub fn materialize_provider_secrets_from_durable_source_with_epoch_and_snapshot<I, S, F, C, P, T>(
+    llm: &LlmClient,
+    provider_keys: I,
+    load_vault_source: F,
+    prepare_runtime_snapshot: C,
+    commit_companion_projection: P,
+) -> Result<MaterializeReport, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    F: FnOnce() -> Result<(DurableVaultLoad, Option<ProviderVaultEpoch>), String>,
+    C: FnOnce(
+        ProviderMaterializationSnapshot,
+    ) -> Result<
+        (
+            ProviderMaterializationSnapshot,
+            Option<LaneConfigOverlay>,
+            T,
+        ),
+        String,
+    >,
+    P: FnOnce(T) -> Result<(), String>,
+{
     let _materialization_guard = llm.provider_materialization_guard()?;
     // Capture the in-memory health state before reading the durable source.
     // A provider outcome may arrive while Vault is being scanned; publication
     // must distinguish that newer observation from health belonging to a
     // replaced credential with the same logical/key identity.
     let health_baseline = llm.provider_health_memory_snapshot();
-    let load = load_vault_pools()?;
+    let (load, access_epoch) = load_vault_source()?;
     let snapshot = prepare_provider_materialization_under_guard(
         llm,
         &load.pools,
         provider_keys,
         load.availability,
         &load.listed_drops,
-        load.source_generation,
+        SourceAuthority {
+            generation: load.source_generation,
+            epoch: access_epoch,
+        },
         None,
     )?;
     let (snapshot, lane_config_overlay, companion_projection) = prepare_runtime_snapshot(snapshot)?;
@@ -457,12 +608,19 @@ where
         provider_keys,
         availability,
         &HashMap::new(),
-        None,
+        SourceAuthority::default(),
         after_missing_alias_snapshot,
     )?;
     let report = snapshot.report.clone();
     snapshot.publish(llm, health_baseline, None, || Ok(()))?;
     Ok(report)
+}
+
+/// Where the resolved pools came from, as far as retention is concerned.
+#[derive(Default)]
+struct SourceAuthority {
+    generation: Option<u64>,
+    epoch: Option<ProviderVaultEpoch>,
 }
 
 fn prepare_provider_materialization_under_guard<I, S>(
@@ -471,7 +629,7 @@ fn prepare_provider_materialization_under_guard<I, S>(
     provider_keys: I,
     availability: VaultSourceAvailability,
     listed_drops: &HashMap<String, AliasSkipClass>,
-    source_generation: Option<u64>,
+    source: SourceAuthority,
     mut after_missing_alias_snapshot: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<ProviderMaterializationSnapshot, String>
 where
@@ -534,7 +692,7 @@ where
                 // serve the cached copy would defeat its revocation.
                 let retained_pool = match availability {
                     VaultSourceAvailability::LockedOrUnavailable => {
-                        llm.provider_secret_pool_snapshot(&key)
+                        llm.retained_provider_pool(&key, source.epoch.as_ref())
                     }
                     VaultSourceAvailability::Readable => None,
                 };
@@ -582,8 +740,9 @@ where
     report.loaded = resolved_pools.len();
     Ok(ProviderMaterializationSnapshot {
         resolved_pools,
+        vault_epoch: source.epoch,
         retained_logical_names,
-        source_generation,
+        source_generation: source.generation,
         listed_drops: listed_drops.clone(),
         report,
     })
@@ -592,6 +751,164 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_requires_the_same_vault_custody() {
+        let _env = EnvGuard::set("TACHI_TEST_CUSTODY_KEY", "vault:CUSTODY_TARGET");
+        let llm = LlmClient::new().expect("llm client");
+        let epoch = |path: &str, generation: u64| {
+            ProviderVaultEpoch::observed_active(
+                std::path::Path::new(path),
+                &memcore::vault::VaultAccessState {
+                    manually_locked: false,
+                    generation,
+                },
+            )
+            .expect("active custody epoch")
+        };
+        let supplied = HashMap::from([(
+            "CUSTODY_TARGET".to_string(),
+            vec![ProviderSecret {
+                key_id: "CUSTODY_TARGET_1".to_string(),
+                value: "fixture-member".to_string(),
+            }],
+        )]);
+        let publish = |pools: HashMap<String, Vec<ProviderSecret>>,
+                       availability: VaultSourceAvailability,
+                       access_epoch: ProviderVaultEpoch| {
+            materialize_provider_secrets_from_durable_source_with_epoch_and_snapshot(
+                &llm,
+                ["TACHI_TEST_CUSTODY_KEY"],
+                || {
+                    Ok((
+                        DurableVaultLoad::from_pools(pools, availability),
+                        Some(access_epoch),
+                    ))
+                },
+                |snapshot| Ok((snapshot, None, ())),
+                |()| Ok(()),
+            )
+            .expect("publication")
+            .retained_from_last_known_good
+        };
+        let unavailable = VaultSourceAvailability::LockedOrUnavailable;
+
+        // A real, active default Vault: retention also re-checks the epoch
+        // the pool was published under.
+        let dir = tempfile::tempdir().expect("temp Vaults");
+        let default_vault = dir.path().join("a.sqlite");
+        memcore::MemoryStore::open(default_vault.to_str().expect("UTF-8 path"))
+            .expect("default Vault");
+        let default_vault = default_vault.to_str().expect("UTF-8 path");
+        let other_vault = dir.path().join("b.sqlite");
+        let other_vault = other_vault.to_str().expect("UTF-8 path");
+
+        let seed = || {
+            assert!(publish(
+                supplied.clone(),
+                VaultSourceAvailability::Readable,
+                epoch(default_vault, 0)
+            )
+            .is_empty());
+        };
+        seed();
+        assert_eq!(
+            publish(HashMap::new(), unavailable, epoch(default_vault, 0)),
+            vec!["TACHI_TEST_CUSTODY_KEY"],
+            "the same Vault at the same generation keeps its last-known-good pool"
+        );
+        assert!(
+            publish(HashMap::new(), unavailable, epoch(default_vault, 1)).is_empty(),
+            "another generation of the same Vault must not inherit the pool"
+        );
+        // Each refusal below starts from a published pool again, so an empty
+        // report comes from the refusal and not from an already empty state.
+        seed();
+        assert!(
+            publish(HashMap::new(), unavailable, epoch(other_vault, 0)).is_empty(),
+            "another Vault must not inherit the pool"
+        );
+
+        seed();
+        let unbound = materialize_provider_secrets_from_durable_source_with_epoch_and_snapshot(
+            &llm,
+            ["TACHI_TEST_CUSTODY_KEY"],
+            || {
+                Ok((
+                    DurableVaultLoad::from_pools(HashMap::new(), unavailable),
+                    None,
+                ))
+            },
+            |snapshot| Ok((snapshot, None, ())),
+            |()| Ok(()),
+        )
+        .expect("unbound publication");
+        assert!(
+            unbound.retained_from_last_known_good.is_empty(),
+            "a bound pool must not survive an unbound publication"
+        );
+    }
+
+    #[test]
+    fn probe_admission_holds_the_vault_fence_through_the_credential_handoff() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("temp Vault");
+        let db = dir.path().join("vault.sqlite");
+        let open =
+            || memcore::MemoryStore::open(db.to_str().expect("UTF-8 path")).expect("Vault store");
+        let epoch = ProviderVaultEpoch::observed_active(&db, &open().vault_access_state().unwrap())
+            .expect("active epoch");
+        let llm = LlmClient::new().expect("llm client");
+        assert!(llm.set_probe_member(
+            "TACHI_TEST_FENCED_KEY",
+            ProviderSecret {
+                key_id: "TACHI_TEST_FENCED_KEY_1".to_string(),
+                value: "scanned-member".to_string(),
+            },
+            &epoch,
+        ));
+
+        // While the attempt receives its credential, an owner's lock cannot commit.
+        let owner = rusqlite::Connection::open(&db).expect("owner connection");
+        owner
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("no wait");
+        let locked_out = std::sync::Arc::new(AtomicBool::new(false));
+        let observed = locked_out.clone();
+        LlmClient::set_probe_admission_hook_for_tests(move || {
+            observed.store(
+                owner.execute_batch("BEGIN IMMEDIATE").is_err(),
+                Ordering::SeqCst,
+            );
+        });
+        assert_eq!(
+            llm.provider_secret_for_tests(&["TACHI_TEST_FENCED_KEY"])
+                .as_deref(),
+            Some("scanned-member"),
+        );
+        assert!(
+            locked_out.load(Ordering::SeqCst),
+            "the owner's lock committed inside the admission"
+        );
+        assert!(
+            llm.provider_secret_for_tests(&["TACHI_TEST_FENCED_KEY"])
+                .is_some(),
+            "the fence is released once the attempt holds its credential"
+        );
+
+        // Once the owner's lock has committed, the next attempt is refused.
+        let store = open();
+        store
+            .vault_set_config(&memcore::vault::VaultConfig::default())
+            .expect("initialize");
+        store.vault_pause_access().expect("owner lock");
+        assert!(
+            llm.provider_secret_for_tests(&["TACHI_TEST_FENCED_KEY"])
+                .is_none(),
+            "a member scanned before the lock must not reach a new attempt"
+        );
+    }
 
     #[test]
     fn companion_commit_holds_provider_state_write_boundary_until_publish() {

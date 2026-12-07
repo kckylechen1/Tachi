@@ -328,6 +328,7 @@ pub(super) fn decrypt_named_secret_value(
     let transaction = store
         .begin_vault_transaction_shared()
         .map_err(|e| format!("begin Vault profile-read transaction: {e}"))?;
+    transaction.vault_access_state()?.ensure_active()?;
     let entry = transaction
         .vault_get_entry(name)
         .map_err(|e| format!("vault_get_entry: {e}"))?
@@ -411,6 +412,7 @@ pub(super) fn decrypt_profile_secret_values(
     insecure_password_file: bool,
 ) -> Result<std::collections::HashMap<String, String>, Box<dyn std::error::Error>> {
     let store_ro = open_cli_store_read_only(global_db_path)?;
+    store_ro.vault_access_state()?.ensure_active()?;
     let config = store_ro
         .vault_get_config()
         .map_err(|e| format!("vault_get_config: {e}"))?

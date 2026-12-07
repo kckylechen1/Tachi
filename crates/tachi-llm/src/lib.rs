@@ -40,8 +40,10 @@ pub use llm::{
 pub use provider_materialization::materialize_provider_secrets;
 pub use provider_materialization::{
     group_api_key_values_by_configured_rotations, materialize_provider_secrets_from_durable_source,
+    materialize_provider_secrets_from_durable_source_with_epoch_and_snapshot,
     materialize_provider_secrets_from_durable_source_with_snapshot, AliasSkipClass,
-    DurableVaultLoad, MaterializeReport, ProviderMaterializationSnapshot, VaultSourceAvailability,
+    DurableVaultLoad, MaterializeReport, ProviderMaterializationSnapshot, ProviderVaultEpoch,
+    VaultSourceAvailability,
 };
 pub use provider_names::{
     is_lane_slot_secret_name, is_vault_alias, parse_rotation_member_name, parse_vault_alias,

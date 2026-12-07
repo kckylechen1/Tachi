@@ -52,6 +52,17 @@ pub fn apply_codex_mcp_config(
     inventory: &mut Command,
     config_path: &Path,
 ) -> Result<(), String> {
+    apply_codex_mcp_config_with_spawn(worker, inventory, config_path, Command::spawn)
+}
+
+/// Same projection with a host admission callback for the inventory child.
+/// Only process creation runs in the callback; collecting output stays bounded here.
+pub fn apply_codex_mcp_config_with_spawn(
+    worker: &mut Command,
+    inventory: &mut Command,
+    config_path: &Path,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<std::process::Child>,
+) -> Result<(), String> {
     let raw = std::fs::read(config_path).map_err(|error| format!("read MCP config: {error}"))?;
     let config: Value =
         serde_json::from_slice(&raw).map_err(|error| format!("parse MCP config: {error}"))?;
@@ -60,7 +71,8 @@ pub fn apply_codex_mcp_config(
     project(&config, &BTreeSet::new(), &namespace, |name| {
         worker_environment(worker, name)
     })?;
-    let existing = inspect_inventory_command(inventory, INVENTORY_TIMEOUT, Duration::from_secs(1))?;
+    let existing =
+        inspect_inventory_command(inventory, INVENTORY_TIMEOUT, Duration::from_secs(1), spawn)?;
     let projection = project(&config, &existing, &namespace, |name| {
         worker_environment(worker, name)
     })?;
@@ -81,6 +93,7 @@ fn inspect_inventory_command(
     _command: &mut Command,
     _timeout: Duration,
     _stdout_timeout: Duration,
+    _spawn: impl FnOnce(&mut Command) -> std::io::Result<std::process::Child>,
 ) -> Result<BTreeSet<String>, String> {
     Err("Codex MCP injection requires a Unix owned process group for configuration inspection. This platform has no supported probe ownership boundary; use an explicitly configured Staff profile with MCP injection disabled to keep the existing Codex configuration.".into())
 }
@@ -92,6 +105,7 @@ fn inspect_inventory_command(
     command: &mut Command,
     timeout: Duration,
     stdout_timeout: Duration,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<std::process::Child>,
 ) -> Result<BTreeSet<String>, String> {
     use std::os::fd::AsRawFd;
 
@@ -99,7 +113,7 @@ fn inspect_inventory_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut process = GroupProcess::spawn(command).map_err(|error| {
+    let mut process = GroupProcess::spawn_with(command, spawn).map_err(|error| {
         format!("Cannot inspect Codex MCP configuration before injection: {error}")
     })?;
     let mut stdout = process
