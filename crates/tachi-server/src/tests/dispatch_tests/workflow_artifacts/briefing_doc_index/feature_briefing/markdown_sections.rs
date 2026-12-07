@@ -33,16 +33,14 @@ async fn tachi_task_briefing_supports_markdown_layered_sections() {
         "## Board State",
         "## Guide / SOP",
         "## Feedback Rules",
-        "## Native Subagent Handoff",
-        "## Relevant Skills / Profiles",
         "## Wiki Decisions / Lessons",
         "## Memory Fragments / Checkpoints",
         "## Eval Evidence",
     ] {
         assert!(body.contains(section), "missing {section}: {body}");
     }
-    assert!(body.contains("Handoff context:"), "{body}");
-    assert!(body.contains("host harness's native subagent"), "{body}");
+    assert!(!body.contains("Handoff context:"), "{body}");
+    assert!(!body.contains("host harness's native subagent"), "{body}");
     assert!(!body.contains("tachi_task(action=\"dispatch\")"), "{body}");
     assert!(!body.contains("## Next Action"), "{body}");
 }

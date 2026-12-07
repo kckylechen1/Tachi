@@ -78,7 +78,6 @@ const INTERNALIZED_GRAPH_STATE_MCP_NAMES: &[&str] = &[
 const WRITE_ROUTE_NAMES: &[&str] = &[
     "archive_memory",
     "capture_session",
-    "compact_rollup",
     "compact_session_memory",
     "ingest_event",
     "sync_memories",
@@ -88,6 +87,8 @@ const WRITE_ROUTE_NAMES: &[&str] = &[
 ];
 
 const RETIRED_NATIVE_ALIASES: &[&str] = &[
+    "compact_context",
+    "compact_rollup",
     // Hub upstream MCP proxy, virtual capabilities, and web search are retired.
     "vc_register",
     "vc_bind",

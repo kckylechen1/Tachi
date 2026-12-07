@@ -414,8 +414,8 @@ The ordering is load-bearing:
 1. Stable mental model first: accepted summaries, continue memory, profile
    memory, and other durable projections that define the conversation frame.
 2. Immediate recall second: search results triggered by the current turn.
-3. Reflection third: synthesized guidance when the kernel supports it and host
-   policy allows it.
+3. Host reflection third: the host may synthesize from the supplied evidence
+   under its own policy. Tachi does not generate a second answer.
 
 This follows the Hindsight/OMP mental-model-before-recall shape: the agent first
 knows the stable conversation model, then reads fresh recall hits. The adapter
@@ -430,7 +430,7 @@ The generic adapter exposes only a small memory surface to the host:
 |---|---|---|---|---|
 | `retain` / `save` | `tachi_memory(action="save")` or kernel save API | yes | current save path; `retain` is adapter vocabulary | Stores durable user/session facts with provenance and policy labels. |
 | `recall` / `search` | `tachi_memory(action="search")` or kernel search API | yes | current search path | Returns ranked memory rows plus source, scope, and confidence metadata. |
-| `reflect` / `synthesize` | `tachi_memory(action="ask")`, distill/read-model API, or no-op | optional | partially current through ask/distill; adapter reflection API is target | Produces synthesis only when the kernel and adapter policy support it. |
+| `reflect` / `synthesize` | host model using `tachi_memory(action="ask")` evidence | optional | host-owned; ask is evidence-only | The host composes the answer; ask rejects `synthesize=true`. Daily distillation is a separate maintenance path. |
 | `status` / `readiness` | `tachi_status` plus `runtime_info` | yes | current semantic owners | Reports compact health/warnings and runtime/profile identity without creating or repairing stores. |
 | `read_by_id` | `tachi_memory(action="get")` or kernel get API | optional | current get path | Allowed only when the host policy permits direct memory reads. |
 | `edit` | kernel update/edit API | optional | proposed/target | Allowed only where the kernel has reviewed edit semantics. |

@@ -1,10 +1,6 @@
 use super::super::*;
 use super::board::{feature_board, feature_needles, feature_run_artifacts};
 use super::compact::{compact_feature_previews, compact_feature_structure};
-use super::dispatch::{
-    compact_route_recommendation, feature_dispatch_recommendation, relevant_feature_profiles,
-    suggested_feature_handoff,
-};
 use super::docs::{
     build_feature_doc_index, canonical_doc_refs, feature_briefing_query, project_work_records,
 };
@@ -345,25 +341,8 @@ pub(crate) async fn feature_briefing(
     let memory_rows = memory_rows?;
     let eval_rows = eval_rows?;
 
-    // #1690 C3 slice A: static native-skill projection, same as the task brief
-    // path — no scoring/telemetry/pattern signals.
-    let routing = build_task_brief_routing(&query);
-    let skills = native_skill_suggestions(&routing.selected_sops, 5);
-    let route_recommendation = feature_dispatch_recommendation(server, params, &query);
     let current_stage = infer_feature_stage(&run_artifacts, &board);
-    let guide_hits = feature_guide_hits(
-        server,
-        params,
-        &query,
-        &current_stage,
-        &route_recommendation,
-        top_k,
-    );
-    let feedback_profile = params.profile.as_deref().or_else(|| {
-        route_recommendation
-            .get("recommended_profile")
-            .and_then(Value::as_str)
-    });
+    let guide_hits = feature_guide_hits(server, params, &query, &current_stage, top_k);
     let feedback_stage = params
         .stage
         .clone()
@@ -376,7 +355,7 @@ pub(crate) async fn feature_briefing(
                 .clone()
                 .unwrap_or_else(|| "current feature handoff".to_string()),
             task_type: params.task_type.clone(),
-            profile: feedback_profile.map(str::to_string),
+            profile: params.profile.clone(),
             stage: Some(feedback_stage),
             keywords: Vec::new(),
             scope_hints: feature_needles(params),
@@ -385,8 +364,6 @@ pub(crate) async fn feature_briefing(
     )
     .await;
     let feedback_rules_trace = crate::feedback_rule_ops::feedback_rules_trace(&feedback_rules);
-    let suggested_handoff = suggested_feature_handoff(params, &query, &route_recommendation);
-    let relevant_profiles = relevant_feature_profiles(&route_recommendation);
     // #1001: presence 工位表 + advisory collision warnings. Read-only,
     // failure-safe (empty board on any storage error) — never fails briefing.
     // Single call point (Scope item 3) — see `claims_ops::presence_briefing_section`.
@@ -433,15 +410,6 @@ pub(crate) async fn feature_briefing(
         "board_state": board,
         "canonical_docs": canonical_docs,
         "run_artifacts": run_artifacts,
-        "guide_sop": {
-            "intent": routing.intent,
-            "selected_sops": routing.selected_sops,
-            "tool_plan": routing.tool_plan,
-            "recommended_skills": skills,
-        },
-        "route_recommendation": route_recommendation,
-        "relevant_profiles": relevant_profiles,
-        "suggested_handoff": suggested_handoff,
         "guide_hits": guide_hits,
         "feedback_rules": feedback_rules_trace,
         "memory_fragments": memory_fragments,
@@ -471,7 +439,6 @@ pub(crate) async fn feature_briefing(
     }
 
     if params.compact.unwrap_or(true) {
-        compact_route_recommendation(&mut response["route_recommendation"]);
         compact_feature_previews(&mut response);
         compact_feature_structure(&mut response);
     }
@@ -499,41 +466,41 @@ mod a2a_response_tests {
     }
 
     #[tokio::test]
-    async fn compact_brief_omits_candidate_matrices_but_keeps_evidence_limits() {
-        let server = MemoryServer::new(
-            crate::utils::test_fixture_path(format!(
-                "compact-brief-{}.sqlite",
-                uuid::Uuid::new_v4()
-            )),
-            None,
-        )
-        .unwrap();
+    async fn brief_returns_task_facts_without_writing_route_recommendations() {
+        let server = crate::tests::make_server();
+        let recommendation_count = || {
+            server
+                .with_global_store_read(|store| {
+                    store
+                        .connection()
+                        .query_row("SELECT COUNT(*) FROM route_recommendations", [], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap()
+        };
+        let before = recommendation_count();
         let mut params = briefing_params("json");
-        let compact: Value = serde_json::from_str(
-            &handle_tachi_feature_briefing(&server, &params)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        let route = &compact["route_recommendation"];
-        assert!(route.get("candidates").is_none());
-        assert!(route["ledger_evidence"]
-            .get("eligible_candidates")
-            .is_none());
-        assert_eq!(route["evidence_backed"], false);
-        assert_eq!(route["ledger_evidence"]["usable_rows"], 0);
-        assert!(route["ledger_evidence"].get("hard_gates").is_some());
-        assert!(route.get("decision").is_some());
-        params.compact = Some(false);
-        let full: Value = serde_json::from_str(
-            &handle_tachi_feature_briefing(&server, &params)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(full["route_recommendation"]["candidates"].is_array());
-        assert!(full["route_recommendation"]["ledger_evidence"]["eligible_candidates"].is_array());
-        assert!(full.to_string().len() > compact.to_string().len());
+        params.profile = Some("review".to_string());
+        for compact in [true, false] {
+            params.compact = Some(compact);
+            let response: Value = serde_json::from_str(
+                &handle_tachi_feature_briefing(&server, &params)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(response["objective"], "plan the reviewed slice");
+            assert!(response["canonical_docs"].is_array());
+            assert!(response["guide_hits"].is_array());
+            assert_eq!(
+                recommendation_count(),
+                before,
+                "brief must not record a routing consultation"
+            );
+            assert!(response.get("route_recommendation").is_none());
+        }
     }
 
     fn seed_response(

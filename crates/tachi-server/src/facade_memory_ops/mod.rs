@@ -61,6 +61,9 @@ pub(crate) async fn handle_tachi_memory(
 ) -> Result<String, String> {
     params.normalize_scopes()?;
     let action = params.action.to_ascii_lowercase();
+    if action == "ask" && params.synthesize {
+        return Err("action='ask' returns evidence only; synthesize=true is retired. Omit synthesize and compose the answer in the host harness.".to_string());
+    }
     if should_forward_facade_read(&action) {
         if let Some(body) =
             crate::cli_client::maybe_forward_server_read(server, "tachi_memory", &params).await?

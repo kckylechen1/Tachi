@@ -4,7 +4,6 @@ use rmcp::handler::server::wrapper::Parameters;
 use serde_json::{json, Value};
 
 mod builtin_ingest;
-mod compact_context;
 mod compact_session;
 mod discover;
 mod document;

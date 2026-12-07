@@ -356,11 +356,11 @@ compound foundry distills unless the query plan asks for them. Old compound
 distills may support exploration; they cannot crowd out an exact current-work
 anchor.
 
-`ask` is evidence-pack composition plus optional synthesis. Its confidence comes
-from required-anchor coverage, claim coverage, authority, and contradiction
-state. An LLM may lower confidence or summarize the pack; it may not upgrade the
-evidence confidence. Truncated synthesis returns `partial`, never
-`completed/high/gaps=[]`.
+`ask` composes evidence packs; answer synthesis belongs to the host model. The
+`synthesize=true` ask input is retired. Required-anchor coverage, authority, and
+contradiction state still constrain evidence confidence, and historical evidence
+is not promoted to verified-current fact. The response preserves source refs,
+conflicts, timestamps, and unresolved anchors without prescribing a reasoning plan.
 
 Feature briefing with an issue ref must resolve the issue snapshot or return
 `ref_only/missing_anchor` without a dispatch recommendation. It must not infer a

@@ -630,7 +630,10 @@ not a model-facing Memory action and is not hidden inside `save`.
 
 ### Neural Foundry (Context Lifecycle & Evolution)
 
-`recall_context`, `capture_session`, `compact_context`, `section_build`, `compact_rollup`, `compact_session_memory`
+`recall_context`, `capture_session`, `section_build`, `compact_session_memory`
+
+Session compaction belongs to the host harness. The former `compact_context` and
+`compact_rollup` tools are retired; `compact_session_memory` still persists host-produced artifacts.
 
 ### Capability Hub
 

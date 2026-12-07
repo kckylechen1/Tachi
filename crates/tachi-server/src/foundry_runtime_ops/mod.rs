@@ -72,15 +72,6 @@ struct SessionCaptureDraft {
     location: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct CompactContextDraft {
-    compacted_text: String,
-    #[serde(default)]
-    salient_topics: Vec<String>,
-    #[serde(default)]
-    durable_signals: Vec<String>,
-}
-
 #[derive(Debug, Clone)]
 struct RecallScope {
     search_prefixes: Vec<Option<String>>,
@@ -104,9 +95,8 @@ fn default_capture_importance() -> f64 {
 pub(crate) use daily_distill::run_daily_batch_distill_with_options;
 pub(crate) use daily_distill::{run_background_batch_distill, run_daily_batch_distill};
 pub(crate) use handlers::{
-    handle_capture_session, handle_compact_context, handle_compact_rollup,
-    handle_compact_session_memory, handle_recall_context, handle_section_build,
-    COMPACT_CONTEXT_PERSIST_REFUSAL,
+    handle_capture_session, handle_compact_session_memory, handle_recall_context,
+    handle_section_build,
 };
 pub(crate) use maintenance::{
     enqueue_foundry_capture_maintenance_with_binding, run_foundry_maintenance_worker,

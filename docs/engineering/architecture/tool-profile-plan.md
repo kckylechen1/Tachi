@@ -82,28 +82,43 @@ The OpenClaw plugin, memory tools, lifecycle hooks and experimental passthroughs
 are removed. The historical `openclaw` profile alias does not provide an
 installed adapter or authorize public HTTP management.
 
-### Compaction primitive
+### Host-owned reasoning and session compaction
 
-`Tachi` now exposes `compact_context` as a runtime-only API.
+The host model and harness own general task planning, answer composition, and
+session-window compaction. Tachi supplies shared facts, durable artifacts, and
+managed-execution state.
 
-- Input
-  - `agent_id`
-  - `conversation_id`
-  - `window_id`
-  - `messages`
-  - token-budget hints
-- Output
-  - `compacted_text`
-  - `estimated_tokens`
-  - topic/signal summaries for later section work
+- `tachi_task(action="brief")` returns work state, documents, applicable guides,
+  feedback rules, memory evidence, and presence. Its legacy fallback no longer
+  chooses SOPs, tool order, or profiles, and does not write routing-consultation
+  records. Its now-unreachable recommendation front end is removed; agent-eval
+  route projection, historical recommendation facts, and Staff risk checks remain.
+- `tachi_memory(action="ask")` returns evidence and grounding metadata. It rejects
+  `synthesize=true` before daemon forwarding. The `thinking` object retains
+  evidence quality, conflicts, history, and anchor coverage, without prescribed
+  next steps. Deterministic runtime DB-binding answers and the `consolidate`
+  propose/review/apply lifecycle remain. Legacy `synthesize` and `model` fields
+  are hidden from discovery; their wire parsing remains compatible, with the
+  explicit ask rejection above and no model-selection effect on other actions.
+- `compact_context` and `compact_rollup` are retired MCP tools. Hosts compact
+  their own context and can persist artifacts through `compact_session_memory`.
+  Existing `compact_rollup` artifact kinds and relationship history remain valid.
+- Reviewed Skill documents retain one canonical source and native export.
+  `tachi_skill(action="run")` and dynamic skill tools remain gated document-read
+  compatibility for registered skills that have not been exported. They do not
+  execute workflows, and no separate Skill runtime is planned.
 
-This is a typed runtime primitive. The OpenClaw adapter is retired; there is no pending OpenClaw compaction-hook implementation in this plan.
+Daily batch distillation remains scheduled with its existing source links and
+retrieval behavior. Further automatic-learning policy is frozen pending measured
+retrieval benefit, adoption, distortion/correction, and cost. S4 positive-authority
+establishment remains deferred; existing pending candidates and evidence receipts
+remain readable. Neither freeze disables current storage or background maintenance.
 
 ### Capability recommendation primitive (RETIRED by #1690 C3)
 
 The first-pass capability-recommendation layer (capability, skill, and toolchain recommendation routes) was **deleted end-to-end** in #1690 C3 (the "second model brain" tool family; the router rejects these tools as unknown).
 
-Historical behavior (deterministic ranking over Hub capabilities, visibility/callability-aware and host-aware scoring, Pack/projection-aware toolchain suggestions, and host-tool inference) is kept for record only. The surviving internal dispatch-profile recommendation consumes the DecisionFactLedger and abstains when no usable evidence exists.
+Historical behavior (deterministic ranking over Hub capabilities, visibility/callability-aware and host-aware scoring, Pack/projection-aware toolchain suggestions, and host-tool inference) is kept for record only. The former internal dispatch-profile recommendation front end is also retired. The retained agent-eval route projection consumes the DecisionFactLedger and abstains when no usable evidence exists.
 
 ## Why This Split
 

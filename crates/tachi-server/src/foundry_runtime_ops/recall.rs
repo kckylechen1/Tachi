@@ -2,8 +2,7 @@ use super::helpers::{
     build_foundry_agent_root, build_openclaw_agent_root, dedup_strings,
     normalize_path_prefix_value, path_is_within_prefix,
 };
-use super::{CompactContextDraft, RecallScope, SessionCaptureDraft};
-use crate::server_state::MemoryServer;
+use super::{RecallScope, SessionCaptureDraft};
 use serde_json::Value;
 use tachi_foundry::build_foundry_distill_root;
 
@@ -182,38 +181,6 @@ pub(super) fn build_wiki_context(rows: &[Value]) -> String {
         "\n<wiki-knowledge>\n{}\n</wiki-knowledge>\n",
         wiki_lines.join("\n\n")
     )
-}
-
-pub(super) fn parse_compact_context_response(raw: &str) -> Result<CompactContextDraft, String> {
-    let json_str = tachi_llm::LlmClient::extract_json_payload(raw)?;
-    let parsed: CompactContextDraft = serde_json::from_str(json_str).map_err(|e| {
-        format!(
-            "Failed to parse compact_context JSON: {e} — response was: {}",
-            json_str
-        )
-    })?;
-    Ok(parsed)
-}
-
-pub(super) async fn run_compaction_model(
-    server: &MemoryServer,
-    prompt: &str,
-    payload: &serde_json::Value,
-    max_output_tokens: usize,
-) -> Result<CompactContextDraft, String> {
-    let request = serde_json::to_string_pretty(payload)
-        .map_err(|e| format!("Failed to serialize compaction payload: {e}"))?;
-    let raw = server
-        .llm
-        .call_extract_llm(
-            prompt,
-            &request,
-            None,
-            0.1,
-            max_output_tokens.max(128).min(u32::MAX as usize) as u32,
-        )
-        .await?;
-    parse_compact_context_response(&raw)
 }
 
 pub(super) fn parse_session_capture_response(

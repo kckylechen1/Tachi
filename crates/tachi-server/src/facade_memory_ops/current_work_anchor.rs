@@ -292,7 +292,7 @@ pub(crate) fn overall_grounding_status(required_anchors: &[RecallEvidenceV1]) ->
 /// Render each resolved anchor as a synthetic evidence row shaped like the
 /// rows `evidence_format::evidence_rows`/`evidence_score` already expect
 /// (`relevance`, `path`, `summary`, `topic`, `section`), and PREPEND them
-/// ahead of the generic search evidence. `build_thinking_scaffold` re-sorts
+/// ahead of the generic search evidence. `build_evidence_summary` re-sorts
 /// by score, so a grounded anchor's `relevance=1.0` naturally sorts first;
 /// prepending (rather than only score-boosting) additionally guarantees the
 /// anchor wins ties against any other row that also normalizes to `1.0`

@@ -9,15 +9,15 @@ use crate::MemoryServer;
 use serde_json::{json, Value};
 pub(crate) use tachi_dispatch::DispatchProfileDef;
 pub(crate) use tachi_dispatch::{
-    profile_uses_opencode_adapter, resolve_dispatch_profile, DispatchRisk, ResolvedDispatchProfile,
-    RoutePolicyRuleRecord, DISPATCH_PROFILES, PROFILE_CARD_OVERLAY_NS, ROUTE_POLICY_RULE_NS,
+    resolve_dispatch_profile, DispatchRisk, ResolvedDispatchProfile, DISPATCH_PROFILES,
+    PROFILE_CARD_OVERLAY_NS, ROUTE_POLICY_RULE_NS,
 };
 // tachi#1675 BUG-8 follow-up: `RoutePolicyRuleLoadout` has no remaining
 // production reference in this crate (the last one, `policy::rules`, was
 // deleted — see the module doc on `dispatch_profile::policy`) — only
 // `dispatch_profile::tests::scoring` still names the bare type directly.
 #[cfg(test)]
-pub(crate) use tachi_dispatch::RoutePolicyRuleLoadout;
+pub(crate) use tachi_dispatch::{RoutePolicyRuleLoadout, RoutePolicyRuleRecord};
 
 /// Server-side registry callers can request a slim or full dispatch-profile
 /// projection. The operator `tachi card` command does not use this model-facing
@@ -119,8 +119,7 @@ pub(crate) use self::policy::{content_digest_hex, route_policy_source_revision};
 #[cfg(test)]
 pub(crate) use self::routing::resolve_and_apply_dispatch_profile;
 pub(crate) use self::routing::{
-    classify_dispatch_risk, handle_dispatch_recommendation,
-    resolve_and_apply_dispatch_profile_for_server,
+    classify_dispatch_risk, resolve_and_apply_dispatch_profile_for_server,
 };
 pub(crate) fn resolve_and_apply_staff_assignment_profile_for_server(
     server: &MemoryServer,
