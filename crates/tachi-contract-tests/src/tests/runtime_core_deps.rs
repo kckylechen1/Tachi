@@ -72,3 +72,76 @@ fn runtime_core_dependencies_stay_within_allowlist() {
         }
     }
 }
+
+/// Architectural tier of a workspace crate (`core < domain < server_shell`).
+/// Returns `None` for test-only crates that are not depended on by product crates.
+fn crate_layer_tier(name: &str) -> Option<u8> {
+    match name {
+        // Tier 0: core (storage, leaf crypto/utilities, wire params, bootstrap)
+        "vault-kit" | "memcore" | "tachi-runtime-core" | "tachi-params" | "tachi-bootstrap" => {
+            Some(0)
+        }
+        // Tier 1: domain (portable kernel, runtime, hub, dispatch, foundry, llm, reaper/cleaner)
+        "portable-kernel"
+        | "memory-server-runtime"
+        | "tachi-hub"
+        | "tachi-dispatch"
+        | "tachi-foundry"
+        | "tachi-llm"
+        | "tachi-credential-profile"
+        | "tachi-build-broker"
+        | "tachi-clean"
+        | "tachi-exec-env-reaper" => Some(1),
+        // Tier 2: server shells (CLI, router, binaries)
+        "portable-server" | "tachi-server" => Some(2),
+        // Standalone test-only workspace crates
+        "tachi-contract-tests"
+        | "tachi-bootstrap-tests"
+        | "tachi-delivery-tests"
+        | "tachi-vault-tests" => None,
+        _ => panic!(
+            "Unclassified workspace crate '{name}'. Classify it in \
+             crates/tachi-contract-tests/src/tests/runtime_core_deps.rs::crate_layer_tier() \
+             (core=0 < domain=1 < server_shell=2)."
+        ),
+    }
+}
+
+/// Every dependency kind of a product crate counts, dev-dependencies included,
+/// like `runtime_core_dependencies_stay_within_allowlist` above.
+#[test]
+fn workspace_dependency_direction_has_no_upward_edges() {
+    let metadata = workspace_metadata();
+    let packages = metadata["packages"].as_array().expect("packages array");
+    let workspace_names: BTreeSet<&str> = packages
+        .iter()
+        .filter_map(|package| package["name"].as_str())
+        .collect();
+
+    for package in packages {
+        let pkg_name = package["name"].as_str().expect("package name");
+        let Some(pkg_tier) = crate_layer_tier(pkg_name) else {
+            continue;
+        };
+        for dep in package["dependencies"]
+            .as_array()
+            .expect("dependencies array")
+        {
+            let dep_name = dep["name"].as_str().expect("dependency name");
+            if !workspace_names.contains(dep_name) {
+                continue;
+            }
+            let dep_tier = crate_layer_tier(dep_name).unwrap_or_else(|| {
+                panic!(
+                    "Product crate '{pkg_name}' must not depend on test-only workspace crate '{dep_name}'"
+                )
+            });
+            assert!(
+                dep_tier <= pkg_tier,
+                "Upward architectural dependency forbidden: '{pkg_name}' (tier {pkg_tier}) \
+                 depends on '{dep_name}' (tier {dep_tier}). Keep dependencies flowing downward \
+                 (core=0 < domain=1 < server_shell=2); move shared logic to a lower-tier crate."
+            );
+        }
+    }
+}
