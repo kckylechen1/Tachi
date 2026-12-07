@@ -1,6 +1,6 @@
 # macOS Release, Native Adapter, and Dogfood Verification
 
-Hosted CI is the merge gate, not the user's platform. Use this runbook for release candidates and changes to macOS platform paths, native Staff adapters, or HTTP MCP workflows.
+Hosted CI is the merge gate, not the user's platform. Use this runbook for release candidates and changes to macOS platform paths, native Staff adapters, the worker prompt, MCP injection, sandbox profiles, or HTTP MCP workflows.
 
 ## 1. Release candidates & macOS platform paths
 
@@ -28,5 +28,5 @@ python3 scripts/native_acceptance.py --tachi <candidate>
 ## 3. HTTP MCP dogfood workflows
 
 - Dogfood verifies user- and agent-visible workflows over HTTP MCP.
-- Reuse an existing scenario when it covers the changed behavior; add or update one when coverage is missing, and report the affected candidate run.
+- Reuse an existing scenario when it covers the changed behavior; add or update one when coverage is missing. Report the affected candidate run.
 - A bug found in dogfood gets a discriminating regression scenario before the fix.

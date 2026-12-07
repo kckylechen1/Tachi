@@ -107,6 +107,8 @@ fn crate_layer_tier(name: &str) -> Option<u8> {
     }
 }
 
+/// Every dependency kind of a product crate counts, dev-dependencies included,
+/// like `runtime_core_dependencies_stay_within_allowlist` above.
 #[test]
 fn workspace_dependency_direction_has_no_upward_edges() {
     let metadata = workspace_metadata();
@@ -125,10 +127,6 @@ fn workspace_dependency_direction_has_no_upward_edges() {
             .as_array()
             .expect("dependencies array")
         {
-            let kind = dep["kind"].as_str();
-            if kind == Some("dev") {
-                continue;
-            }
             let dep_name = dep["name"].as_str().expect("dependency name");
             if !workspace_names.contains(dep_name) {
                 continue;
