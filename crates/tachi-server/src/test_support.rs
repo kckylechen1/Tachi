@@ -73,9 +73,12 @@ fn non_skipped_fixture_base() -> PathBuf {
         .and_then(Path::parent)
         .map(|repo| repo.join("target"));
 
-    std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
+    // Restricted hosts can supply a writable non-temporary fixture root
+    // independently of the required Cargo build target.
+    std::env::var_os("TACHI_TEST_FIXTURE_ROOT")
         .into_iter()
+        .chain(std::env::var_os("CARGO_TARGET_DIR"))
+        .map(PathBuf::from)
         .chain(repo_target)
         .chain(account_home().map(|home| home.join(".cache/sigil-repo-local-db-fixtures")))
         .map(absolutize)

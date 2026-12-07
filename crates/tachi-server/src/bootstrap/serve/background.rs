@@ -1112,11 +1112,9 @@ mod tests {
             .join("repo-live")
             .join(".tachi")
             .join(memcore::MEMORY_DB_FILENAME);
-        let poke_sandbox_db = tmp
-            .path()
-            .join(".tachi")
+        let poke_sandbox_db = home
             .join("runs")
-            .join("poke_deadbeef")
+            .join("poke_20261207T091523Z_deadbeef")
             .join("sandbox")
             .join(".tachi")
             .join(memcore::MEMORY_DB_FILENAME);

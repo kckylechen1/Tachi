@@ -6,7 +6,8 @@ use tokio::task::JoinHandle;
 
 use crate::continuity_ops::{self, ContinuityEventTarget};
 use crate::manifest::Manifest;
-use crate::{DbScope, MemoryServer};
+use crate::path_utils::{BackgroundPathError, BackgroundPaths, CheckedDb};
+use crate::MemoryServer;
 
 pub(crate) struct ContinuityProjectionScheduler {
     cancel_tx: tokio::sync::watch::Sender<()>,
@@ -102,7 +103,15 @@ fn run_projection_pass(
     own_project: Option<&Path>,
     include_manifest: bool,
 ) {
-    for target in projection_targets(manifest_path, own_global, own_project, include_manifest) {
+    let targets = match projection_targets(manifest_path, own_global, own_project, include_manifest)
+    {
+        Ok(targets) => targets,
+        Err(error) => {
+            tracing::warn!(target: "tachi::continuity_projector", %error, "continuity target discovery failed");
+            return;
+        }
+    };
+    for target in targets {
         match continuity_ops::project_auto_continuity_events_for_target(
             server,
             target,
@@ -147,63 +156,79 @@ fn projection_targets(
     own_global: &Path,
     own_project: Option<&Path>,
     include_manifest: bool,
-) -> Vec<ContinuityEventTarget> {
+) -> Result<Vec<ContinuityEventTarget>, String> {
+    let app_home = manifest_path
+        .parent()
+        .ok_or("manifest path has no parent")?;
+    let paths = BackgroundPaths::new(app_home).map_err(|e| e.to_string())?;
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
-    let mut push_path = |path: PathBuf| {
-        if path.exists() && seen.insert(path.clone()) {
-            targets.push(ContinuityEventTarget::new(
-                DbScope::Project,
-                None,
-                Some(path),
-            ));
+    let mut push = |result: Result<CheckedDb, BackgroundPathError>| match result {
+        Ok(db) if seen.insert(db.path.clone()) => {
+            targets.push(ContinuityEventTarget::for_background(db));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::debug!(
+                target: "tachi::continuity_projector", %error,
+                "continuity projection skipped DB"
+            );
         }
     };
 
     if include_manifest {
-        if let Ok(manifest) = Manifest::load(manifest_path) {
-            for entry in manifest.dbs {
-                if !entry.allow_write || entry.schema_kind != "tachi" {
-                    continue;
-                }
-                let path = PathBuf::from(&entry.path);
-                if let Some(reason) = crate::manifest::manifest_background_skip_reason(&path) {
-                    tracing::debug!(
-                        target: "tachi::continuity_projector",
-                        path = %entry.path,
-                        reason,
-                        "continuity projection skipped manifest DB"
-                    );
-                    continue;
-                }
-                match crate::path_utils::manifest_db_leaf_exists(&entry) {
-                    Ok(true) => push_path(path),
-                    Ok(false) => continue,
-                    Err(error) => {
-                        tracing::warn!(
-                            target: "tachi::continuity_projector",
-                            path = %entry.path,
-                            error = %error,
-                            "continuity projection refused manifest DB"
-                        );
-                    }
-                }
+        let manifest_path = paths
+            .configured_file(manifest_path)
+            .map_err(|e| e.to_string())?;
+        let manifest = Manifest::load(&manifest_path)
+            .map_err(|e| format!("load {}: {e}", manifest_path.display()))?;
+        for entry in &manifest.dbs {
+            if entry.allow_write && entry.schema_kind == "tachi" {
+                push(paths.manifest_db(entry));
             }
         }
     } else {
-        push_path(own_global.to_path_buf());
+        push(paths.configured_db(own_global));
         if let Some(project) = own_project {
-            push_path(project.to_path_buf());
+            push(paths.configured_db(project));
         }
     }
 
-    targets
+    Ok(targets)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn projection_pass_refuses_sidecar_added_after_target_selection() {
+        let tmp = TempDir::new().expect("tmp");
+        let home = tmp.path();
+        let global = home.join("global.db");
+        let server =
+            MemoryServer::new_isolated_with_home_for_test(global.clone(), None, home.to_owned())
+                .expect("isolated server");
+        let target = projection_targets(&home.join("manifest.json"), &global, None, false)
+            .expect("scoped discovery")
+            .pop()
+            .expect("global target");
+        continuity_ops::project_auto_continuity_events_for_target(&server, target.clone(), 1)
+            .expect("safe target opens");
+        let sandbox = home.join("runs/poke_20261207T012345Z_cafebabe/sandbox");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let journal = sandbox.join("journal");
+        std::fs::write(&journal, b"").unwrap();
+        std::os::unix::fs::symlink(journal, home.join("global.db-journal")).unwrap();
+        let error = continuity_ops::project_auto_continuity_events_for_target(&server, target, 1)
+            .expect_err("unsafe sidecar must be refused before the next SQLite open");
+        assert!(
+            error.contains("sandbox") || error.contains("global.db-journal"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn projection_targets_scoped_mode_uses_only_daemon_dbs() {
@@ -218,7 +243,13 @@ mod tests {
         std::fs::write(&project, b"").expect("project");
         std::fs::write(&unrelated, b"").expect("unrelated");
 
-        let targets = projection_targets(Path::new("missing.json"), &global, Some(&project), false);
+        let targets = projection_targets(
+            &tmp.path().join("missing.json"),
+            &global,
+            Some(&project),
+            false,
+        )
+        .expect("targets");
         assert_eq!(targets.len(), 2);
     }
 }

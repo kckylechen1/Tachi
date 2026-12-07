@@ -8,16 +8,17 @@ use tachi_foundry::classify_foundry_route;
 pub(super) fn classify_route_in_home(
     entry: &crate::manifest::DbEntry,
     db_path: &Path,
-    own_global: &Path,
+    own_global: Option<&Path>,
     own_project: Option<&Path>,
     tachi_home: &Path,
 ) -> Route {
-    let own_global_match = paths_equal(db_path, own_global);
-    let own_project_match = own_project.is_some_and(|project| paths_equal(db_path, project));
+    let own_global_match = own_global == Some(db_path);
+    let own_project_match = own_project == Some(db_path);
     let named_project = if own_global_match || own_project_match {
         None
     } else {
-        crate::path_utils::named_project_for_db_path_in_home(db_path, tachi_home)
+        crate::path_utils::named_project_from_path_in_home(Path::new(&entry.path), tachi_home)
+            .or_else(|| crate::path_utils::named_project_for_db_path_in_home(db_path, tachi_home))
     };
     let path_route_eligible = entry.allow_write
         && entry.schema_kind == "tachi"
@@ -33,16 +34,6 @@ pub(super) fn classify_route_in_home(
         path_route_eligible,
         &entry.scope_hint,
     )
-}
-
-pub(super) fn paths_equal(a: &Path, b: &Path) -> bool {
-    // Manifest paths are pre-canonicalized by the doctor / manifest
-    // pipeline; we compare via std::fs::canonicalize when possible to
-    // tolerate symlinks but fall back to lexical equality.
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a == b,
-    }
 }
 
 /// Build a short label for logs / status. Prefers manifest-supplied

@@ -1,4 +1,5 @@
 use super::{load_manifest_targets, DailyStageReport, ManifestDbTarget, TruthMaintenanceRoute};
+use crate::path_utils::BackgroundPaths;
 use crate::server_state::{DbScope, MemoryServer};
 use memcore::MemoryStore;
 use serde_json::{json, Value};
@@ -49,7 +50,7 @@ fn account_truth_maintenance_scope(targets: Vec<ManifestDbTarget>) -> TruthMaint
             exclusions.push(TruthMaintenanceExclusion {
                 target: target.name,
                 label: target.label,
-                path: target.path,
+                path: target.db.path().to_owned(),
             });
         }
     }
@@ -109,11 +110,10 @@ pub(crate) async fn run_truth_maintenance_stage(
     let mut progressed = Vec::new();
     let mut runnable = scope.runnable.into_iter();
     while let Some(target) = runnable.next() {
-        let route = resolve_truth_maintenance_route(server, &target);
         let target_name = target.name.clone();
         let target_label = target.label.clone();
-        let target_path = target.path.display().to_string();
-        if let Err(error) = run_truth_maintenance_for_target(server, target, route).await {
+        let target_path = target.db.path().display().to_string();
+        if let Err(error) = run_truth_maintenance_for_target(server, target).await {
             let mut incomplete = vec![json!({
                 "outcome": "incomplete",
                 "reason": "maintenance_error",
@@ -128,7 +128,7 @@ pub(crate) async fn run_truth_maintenance_stage(
                     "reason": "not_started_after_peer_error",
                     "target": remaining.name,
                     "label": remaining.label,
-                    "path": remaining.path,
+                    "path": remaining.db.path(),
                 })
             }));
             return truth_maintenance_stage(
@@ -186,15 +186,24 @@ pub(crate) fn resolve_truth_maintenance_route_for_paths_in_home(
         DbScope::Project
     };
 
+    let same_db = |path: &std::path::Path| {
+        let super::types::DailyTargetDb::Checked(target_db) = &target.db else {
+            return false;
+        };
+        BackgroundPaths::new(tachi_home)
+            .and_then(|paths| paths.configured_db(path))
+            .is_ok_and(|db| db.identity == target_db.identity)
+    };
+
     if role_is_global {
         return TruthMaintenanceRoute {
             target_db,
             named_project: None,
-            db_path: (!same_db_path(global_db_path, &target.path)).then(|| target.path.clone()),
+            db_path: (!same_db(global_db_path)).then(|| target.db.path().to_owned()),
         };
     }
 
-    if project_db_path.is_some_and(|path| same_db_path(path, &target.path)) {
+    if project_db_path.is_some_and(same_db) {
         return TruthMaintenanceRoute {
             target_db,
             named_project: None,
@@ -203,7 +212,7 @@ pub(crate) fn resolve_truth_maintenance_route_for_paths_in_home(
     }
 
     if let Some(project_name) =
-        crate::path_utils::named_project_for_db_path_in_home(&target.path, tachi_home)
+        crate::path_utils::named_project_for_db_path_in_home(target.db.path(), tachi_home)
     {
         return TruthMaintenanceRoute {
             target_db,
@@ -215,22 +224,16 @@ pub(crate) fn resolve_truth_maintenance_route_for_paths_in_home(
     TruthMaintenanceRoute {
         target_db,
         named_project: None,
-        db_path: Some(target.path.clone()),
+        db_path: Some(target.db.path().to_owned()),
     }
-}
-
-fn same_db_path(left: &std::path::Path, right: &std::path::Path) -> bool {
-    crate::manifest::canonicalize_db_path(left) == crate::manifest::canonicalize_db_path(right)
 }
 
 async fn run_truth_maintenance_for_target(
     server: &MemoryServer,
     target: ManifestDbTarget,
-    route: TruthMaintenanceRoute,
 ) -> Result<(), String> {
-    let Some(db_path) = target.path.to_str() else {
-        return Ok(());
-    };
+    let db = target.db.for_open(&server.tachi_home_dir())?;
+    let db_path = db.path.to_str().ok_or("DB path contains invalid UTF-8")?;
     // tachi#1585 D5: this store is opened outside the server's startup funnels,
     // so it must be handed the server's already-resolved `KernelPolicy`
     // explicitly — `memcore` reads no env of its own any more, and the
@@ -240,6 +243,8 @@ async fn run_truth_maintenance_for_target(
     let store = MemoryStore::open_with_label(db_path, &target.label)
         .map_err(|e| format!("open maintenance DB {}: {e}", target.label))?
         .with_kernel_policy(server.db.kernel_policy.clone());
+    db.verify_handle(&store)?;
+    let route = resolve_truth_maintenance_route(server, &target);
     let recall_config = memcore::RecallConfig::get();
 
     store
@@ -335,7 +340,10 @@ mod tests {
         ManifestDbTarget {
             name: name.to_string(),
             label: format!("{name}-label"),
-            path: std::path::PathBuf::from(format!("/{name}.db")),
+            db: super::super::types::DailyTargetDb::Unavailable {
+                path: std::path::PathBuf::from(format!("/{name}.db")),
+                error: "fixture".to_string(),
+            },
             role: "project".to_string(),
             owner: "tachi".to_string(),
             schema_kind: "tachi".to_string(),

@@ -43,6 +43,7 @@ use tachi_foundry::FoundryRoute as Route;
 
 use crate::foundry_runtime_ops::FoundryMaintenanceItem;
 use crate::manifest::{DbRole, Manifest};
+use crate::path_utils::{BackgroundPaths, CheckedDb};
 use crate::DbScope;
 
 mod routing;
@@ -52,7 +53,7 @@ mod worker;
 
 use routing::{classify_route_in_home, manifest_label_for, path_hash};
 pub use scheduler::FoundryScheduler;
-use types::WorkerHandle;
+use types::{WorkerHandle, WorkerTarget};
 pub use types::{MANIFEST_REFRESH_INTERVAL, POLL_INTERVAL};
 use worker::run_db_worker;
 
@@ -83,7 +84,7 @@ mod tests {
         let r = classify_route_in_home(
             &entry(DbRole::Global, "global"),
             &global,
-            &global,
+            Some(&global),
             None,
             Path::new("/tmp/sched-tachi-home"),
         );
@@ -97,7 +98,7 @@ mod tests {
         let r = classify_route_in_home(
             &entry(DbRole::Project, "project"),
             &project,
-            &global,
+            Some(&global),
             Some(&project),
             Path::new("/tmp/sched-tachi-home"),
         );
@@ -111,7 +112,7 @@ mod tests {
         let r = classify_route_in_home(
             &entry(DbRole::Project, ""),
             &np,
-            &global,
+            Some(&global),
             None,
             Path::new("/tmp/sched-tachi-home"),
         );
@@ -141,7 +142,7 @@ mod tests {
         let r = classify_route_in_home(
             &entry(DbRole::Project, "project:Quant_Analyzer"),
             &local_db,
-            &global,
+            Some(&global),
             None,
             &tachi_home,
         );
@@ -169,7 +170,7 @@ mod tests {
         let r = classify_route_in_home(
             &entry(DbRole::Agent, "agent"),
             &agent,
-            &global,
+            Some(&global),
             None,
             Path::new("/tmp/sched-tachi-home"),
         );
@@ -185,7 +186,7 @@ mod tests {
         let r = classify_route_in_home(
             &e,
             &weird,
-            &global,
+            Some(&global),
             None,
             Path::new("/tmp/sched-tachi-home"),
         );

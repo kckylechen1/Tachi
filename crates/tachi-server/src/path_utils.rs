@@ -1,4 +1,10 @@
 mod alias;
+mod background;
+#[cfg(test)]
+pub(crate) use background::protected_background_path;
+pub(crate) use background::{
+    absolute_configured_path, BackgroundPathError, BackgroundPaths, CheckedDb,
+};
 pub(crate) mod git_identity;
 mod home;
 mod named;

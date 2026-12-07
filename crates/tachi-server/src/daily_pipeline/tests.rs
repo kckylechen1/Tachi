@@ -4,11 +4,17 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tachi_llm::PersistedModelInvocationReceiptV1;
 
-fn manifest_target(role: &str, path: PathBuf) -> ManifestDbTarget {
+fn manifest_target(home: &Path, role: &str, path: PathBuf) -> ManifestDbTarget {
+    std::fs::create_dir_all(path.parent().expect("DB parent")).expect("mkdir");
+    std::fs::write(&path, b"not a SQLite file").expect("write fixture");
+    let db = crate::path_utils::BackgroundPaths::new(home)
+        .expect("fixture home")
+        .db(&path)
+        .expect("fixture DB");
     ManifestDbTarget {
         name: "target".to_string(),
         label: "target".to_string(),
-        path,
+        db: types::DailyTargetDb::Checked(db),
         role: role.to_string(),
         owner: "tachi".to_string(),
         schema_kind: "tachi".to_string(),
@@ -20,12 +26,12 @@ fn manifest_target(role: &str, path: PathBuf) -> ManifestDbTarget {
 #[tokio::test]
 async fn collect_database_stats_for_targets_preserves_manifest_order() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mut first = manifest_target("global", tmp.path().join("first.db"));
+    let mut first = manifest_target(tmp.path(), "global", tmp.path().join("first.db"));
     first.name = "first".to_string();
-    let mut second = manifest_target("project", tmp.path().join("second.db"));
+    let mut second = manifest_target(tmp.path(), "project", tmp.path().join("second.db"));
     second.name = "second".to_string();
 
-    let stats = collect_database_stats_for_targets(vec![first, second])
+    let stats = collect_database_stats_for_targets(vec![first, second], tmp.path())
         .await
         .expect("stats");
 
@@ -50,7 +56,7 @@ fn truth_maintenance_routes_external_project_target_by_path() {
         .join("memory.db");
     crate::test_support::assert_repo_local_db_fixture_not_skipped(&current_project);
     let external = tmp.path().join("agent").join("memory.db");
-    let target = manifest_target("agent", external.clone());
+    let target = manifest_target(tmp.path(), "agent", external.clone());
 
     let route = resolve_truth_maintenance_route_for_paths_in_home(
         tmp.path(),
@@ -61,7 +67,10 @@ fn truth_maintenance_routes_external_project_target_by_path() {
 
     assert_eq!(route.target_db, DbScope::Project);
     assert_eq!(route.named_project, None);
-    assert_eq!(route.db_path.as_deref(), Some(external.as_path()));
+    assert_eq!(
+        route.db_path.as_deref(),
+        Some(external.canonicalize().unwrap().as_path())
+    );
 }
 
 #[test]
@@ -75,7 +84,7 @@ fn truth_maintenance_routes_external_global_target_as_global_path() {
         .join("memory.db");
     crate::test_support::assert_repo_local_db_fixture_not_skipped(&current_project);
     let external_global = tmp.path().join("archive").join("global-memory.db");
-    let target = manifest_target("global", external_global.clone());
+    let target = manifest_target(tmp.path(), "global", external_global.clone());
 
     let route = resolve_truth_maintenance_route_for_paths_in_home(
         tmp.path(),
@@ -86,7 +95,10 @@ fn truth_maintenance_routes_external_global_target_as_global_path() {
 
     assert_eq!(route.target_db, DbScope::Global);
     assert_eq!(route.named_project, None);
-    assert_eq!(route.db_path.as_deref(), Some(external_global.as_path()));
+    assert_eq!(
+        route.db_path.as_deref(),
+        Some(external_global.canonicalize().unwrap().as_path())
+    );
 }
 
 #[test]
@@ -101,7 +113,7 @@ fn truth_maintenance_routes_plan_c_project_by_name() {
         .join("memory.db");
     crate::test_support::assert_repo_local_db_fixture_not_skipped(&current_project);
     let named = tmp.path().join("projects").join("sigil").join("memory.db");
-    let target = manifest_target("project", named);
+    let target = manifest_target(tmp.path(), "project", named);
 
     let route = resolve_truth_maintenance_route_for_paths_in_home(
         tmp.path(),

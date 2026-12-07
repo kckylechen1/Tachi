@@ -80,6 +80,57 @@ impl MemoryServer {
         self.db.activate_project_db(db_path)
     }
 
+    /// Runtime pools retain their opening spelling. A bound project can match
+    /// by its cached physical key even after its original parent link moved.
+    pub(crate) fn recheck_background_store(
+        &self,
+        db: &crate::path_utils::CheckedDb,
+        global_pool: bool,
+    ) -> Result<(), String> {
+        let guard = crate::path_utils::BackgroundPaths::new(&self.tachi_home_dir())
+            .map_err(|error| error.to_string())?;
+        guard.recheck(db).map_err(|error| error.to_string())?;
+
+        let pool_path = if global_pool {
+            self.global_db_path_buf()
+        } else {
+            let binding = self
+                .db
+                .project_db
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|state| (state.canonical_key.clone(), state.db_path.clone()));
+            let Some((bound_key, bound_path)) = binding else {
+                return Ok(());
+            };
+            if *bound_path == db.path {
+                return Ok(());
+            }
+            // Use the same key as DbRuntime. Canonicalization is only on the
+            // already rechecked physical DB, never the old bound spelling.
+            if bound_key != db.path
+                && bound_key
+                    != std::fs::canonicalize(&db.path).map_err(|e| {
+                        format!("resolve runtime key for {}: {e}", db.path.display())
+                    })?
+            {
+                return Ok(());
+            }
+            (*bound_path).clone()
+        };
+        if pool_path != db.path {
+            let current = guard.configured_db(&pool_path).map_err(|e| e.to_string())?;
+            if current.identity != db.identity {
+                return Err(format!(
+                    "background pool DB identity changed: {}",
+                    pool_path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_path_store<T>(
         &self,
         db_path: &Path,

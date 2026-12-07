@@ -39,11 +39,8 @@ mod sweep;
 pub use gc::gc_manifest;
 pub use model::{DbEntry, DbRole, Manifest};
 pub use render::render_manifest;
-#[cfg(test)]
-pub(crate) use schema::is_macos_protected_background_path_for_home;
 pub use schema::{
-    canonicalize_db_path, classify_db_schema, is_archival_db_path, manifest_background_skip_reason,
-    should_skip_path, SchemaKind,
+    canonicalize_db_path, classify_db_schema, is_archival_db_path, should_skip_path, SchemaKind,
 };
 pub use sweep::{apply_sweep, plan_sweep};
 

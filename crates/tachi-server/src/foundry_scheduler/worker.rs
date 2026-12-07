@@ -5,16 +5,14 @@ use super::*;
 /// rows, and either re-injects them into the shared `foundry_tx` (for
 /// routable DBs) or warns about them as orphans (for everything else).
 pub(super) async fn run_db_worker(
-    db_path: PathBuf,
-    label: String,
-    route: Route,
+    target: WorkerTarget,
     foundry_tx: mpsc::Sender<FoundryMaintenanceItem>,
     cancel: tokio_util::sync::CancellationToken,
 ) {
     // Stagger startup by a small jitter derived from the path so 30+
     // workers don't all tick at the same wall-clock instant. The jitter
     // is bounded to half the poll interval.
-    let jitter_secs = (path_hash(&db_path) % POLL_INTERVAL.as_secs()) as u64;
+    let jitter_secs = (path_hash(&target.db.path) % POLL_INTERVAL.as_secs()) as u64;
     tokio::time::sleep(Duration::from_secs(jitter_secs)).await;
 
     let mut tick = interval_at(Instant::now(), POLL_INTERVAL);
@@ -25,7 +23,7 @@ pub(super) async fn run_db_worker(
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tick.tick() => {
-                run_one_poll(&db_path, &label, &route, &foundry_tx, &mut ledger).await;
+                run_one_poll(&target, &foundry_tx, &mut ledger).await;
             }
         }
     }
@@ -107,12 +105,14 @@ fn open_poll_store(path_str: &str) -> Result<MemoryStore, memcore::MemoryError> 
 /// it takes no startup lock. It is unlabelled for the same reason as
 /// [`open_poll_store`]: it resolves the store's own stamp and confers none.
 fn probe_poll_store(
-    path_str: &str,
+    db: &CheckedDb,
     running_before: &str,
     now: jiff::Timestamp,
-) -> Result<FoundryPendingProbe, memcore::MemoryError> {
-    let store = MemoryStore::open_read_only(path_str)?;
-    probe_pending_foundry_jobs(store.connection(), running_before, now)
+) -> Result<FoundryPendingProbe, String> {
+    let path = db.path.to_str().ok_or("non-UTF8 foundry DB path")?;
+    let store = MemoryStore::open_read_only(path).map_err(|e| e.to_string())?;
+    db.verify_handle(&store)?;
+    probe_pending_foundry_jobs(store.connection(), running_before, now).map_err(|e| e.to_string())
 }
 
 /// What one poll did, for tests and diagnostics.
@@ -146,22 +146,15 @@ fn warn_orphan_pending(label: &str, reason: &str, count: usize) {
 }
 
 pub(super) async fn run_one_poll(
-    db_path: &Path,
-    label: &str,
-    route: &Route,
+    target: &WorkerTarget,
     foundry_tx: &mpsc::Sender<FoundryMaintenanceItem>,
     ledger: &mut InjectionLedger,
 ) -> PollOutcome {
-    // A full open is not cheap: it takes the process-wide startup lock and
-    // runs schema init (a write transaction and several fsyncs) on every
-    // call. So the poll first probes read-only, and takes the full open only
-    // when there is work: a pending row this worker has not sent within
-    // `REINJECT_WINDOW`, or a failed row the retry sweep would act on. A
-    // probe that fails (for example on a DB the read door refuses but schema
-    // init repairs) falls back to the full open, as every poll did before, as
-    // long as the file still exists. Both run on a blocking thread so we
-    // never stall the tokio runtime if the DB is locked by a writer.
-    let path_owned = db_path.to_path_buf();
+    // The full open initializes the schema. Only a successful read probe
+    // that finds work admits that second open.
+    let label = &target.label;
+    let route = &target.route;
+    let probe_target = target.clone();
     let now = jiff::Timestamp::now();
     // Same bytes the previous chrono `to_rfc3339()` produced (AutoSi +00:00):
     // the cutof is compared against `foundry_jobs.created_at` rows.
@@ -169,16 +162,13 @@ pub(super) async fn run_one_poll(
         now - jiff::SignedDuration::from_secs(crate::foundry_runtime_ops::STUCK_THRESHOLD_SECS),
     );
     let probe_cutoff = running_cutoff.clone();
-    let probe: Result<Result<FoundryPendingProbe, String>, String> =
-        tokio::task::spawn_blocking(move || -> Result<Result<_, String>, String> {
-            let path_str = path_owned
-                .to_str()
-                .ok_or_else(|| format!("non-utf8 db path: {}", path_owned.display()))?;
-            Ok(probe_poll_store(path_str, &probe_cutoff, now)
-                .map_err(|e| format!("probe {}: {e}", path_owned.display())))
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("poll join error: {e}")));
+    let probe = tokio::task::spawn_blocking(move || {
+        let path = probe_target.checked_open_path()?;
+        probe_poll_store(&probe_target.db, &probe_cutoff, now)
+            .map_err(|error| format!("probe {path}: {error}"))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("poll join error: {e}")));
 
     let capacity = if matches!(route, Route::Orphan(_)) {
         0
@@ -187,7 +177,7 @@ pub(super) async fn run_one_poll(
     };
     let read = match probe {
         Err(e) => Err(e),
-        Ok(Ok(probe)) => {
+        Ok(probe) => {
             ledger.retain_pending(&probe.pending);
             let at = Instant::now();
             if !probe.retry_sweep_due {
@@ -198,17 +188,9 @@ pub(super) async fn run_one_poll(
             let has_work = probe.retry_sweep_due
                 || (capacity > 0 && probe.pending.iter().any(|m| !ledger.recently_sent(m, at)));
             if has_work {
-                load_pending_full(db_path, running_cutoff, capacity, ledger).await
+                load_pending_full(target, running_cutoff, capacity, ledger).await
             } else {
                 Ok(PollRead::Idle)
-            }
-        }
-        Ok(Err(probe_error)) => {
-            if db_path.is_file() {
-                tracing::debug!(target: "tachi::foundry_scheduler", label = %label, error = %probe_error, "foundry scheduler probe failed; using the full open");
-                load_pending_full(db_path, running_cutoff, capacity, ledger).await
-            } else {
-                Err(probe_error)
             }
         }
     };
@@ -257,7 +239,7 @@ pub(super) async fn run_one_poll(
                     target_db,
                     named_project,
                     db_path: if matches!(route, Route::Path) {
-                        Some(db_path.to_path_buf())
+                        Some(target.db.path.clone())
                     } else {
                         None
                     },
@@ -294,19 +276,17 @@ pub(super) async fn run_one_poll(
 /// The full-open half of a poll: open write-capable, run
 /// the normal retry sweep, then hydrate only jobs that can enter the channel.
 async fn load_pending_full(
-    db_path: &Path,
+    target: &WorkerTarget,
     running_cutoff: String,
     capacity: usize,
     ledger: &InjectionLedger,
 ) -> Result<PollRead, String> {
-    let path_owned = db_path.to_path_buf();
+    let target = target.clone();
     let ledger = ledger.clone();
     tokio::task::spawn_blocking(move || -> Result<PollRead, String> {
-        let path_str = path_owned
-            .to_str()
-            .ok_or_else(|| format!("non-utf8 db path: {}", path_owned.display()))?;
-        let store =
-            open_poll_store(path_str).map_err(|e| format!("open {}: {e}", path_owned.display()))?;
+        let path = target.checked_open_path()?;
+        let store = open_poll_store(path).map_err(|e| format!("open {path}: {e}"))?;
+        target.db.verify_handle(&store)?;
         let at = Instant::now();
         let batch = load_pending_foundry_jobs_batch(
             store.connection(),
@@ -393,6 +373,7 @@ mod tests {
     struct PollRig {
         _tmp: tempfile::TempDir,
         db: PathBuf,
+        target: WorkerTarget,
         tx: mpsc::Sender<FoundryMaintenanceItem>,
         rx: mpsc::Receiver<FoundryMaintenanceItem>,
         ledger: InjectionLedger,
@@ -407,7 +388,14 @@ mod tests {
             let tmp = tempfile::tempdir().expect("tmp");
             let db = empty_store(tmp.path(), "poll.db");
             let (tx, rx) = mpsc::channel(capacity);
+            let target = WorkerTarget {
+                app_home: tmp.path().to_owned(),
+                db: BackgroundPaths::new(tmp.path()).unwrap().db(&db).unwrap(),
+                label: "test".into(),
+                route: Route::Global,
+            };
             Self {
+                target,
                 _tmp: tmp,
                 db,
                 tx,
@@ -417,7 +405,7 @@ mod tests {
         }
 
         async fn poll(&mut self) -> PollOutcome {
-            run_one_poll(&self.db, "test", &Route::Global, &self.tx, &mut self.ledger).await
+            run_one_poll(&self.target, &self.tx, &mut self.ledger).await
         }
     }
 
@@ -491,7 +479,7 @@ mod tests {
         let before = std::fs::read(&db).expect("read db bytes");
 
         let probe = probe_poll_store(
-            db.to_str().expect("utf8 db path"),
+            &BackgroundPaths::new(tmp.path()).unwrap().db(&db).unwrap(),
             &running_cutoff(),
             jiff::Timestamp::now(),
         )
@@ -522,8 +510,12 @@ mod tests {
                 .expect("stamp fixture db the way the pre-fix poll did"),
         );
 
-        probe_poll_store(db_str, &running_cutoff(), jiff::Timestamp::now())
-            .expect("probe must succeed");
+        probe_poll_store(
+            &BackgroundPaths::new(tmp.path()).unwrap().db(&db).unwrap(),
+            &running_cutoff(),
+            jiff::Timestamp::now(),
+        )
+        .expect("probe must succeed");
 
         assert!(
             role_stamp(&db).is_some_and(|stamp| stamp.contains("project:legacy-poll-proj")),
@@ -535,19 +527,38 @@ mod tests {
     #[tokio::test]
     async fn scheduler_poll_never_creates_a_missing_db() {
         let mut rig = PollRig::new(REINJECT_WINDOW);
-        let missing = rig.db.with_file_name("missing.db");
+        let missing = rig.db.clone();
+        std::fs::remove_file(&missing).expect("remove discovered fixture");
 
-        assert!(probe_poll_store(
-            missing.to_str().expect("utf8 db path"),
-            &running_cutoff(),
-            jiff::Timestamp::now()
-        )
-        .is_err());
+        assert!(
+            probe_poll_store(&rig.target.db, &running_cutoff(), jiff::Timestamp::now()).is_err()
+        );
         assert!(!missing.exists(), "the probe must not create the DB");
 
-        rig.db = missing.clone();
         assert_eq!(rig.poll().await, PollOutcome::Error);
         assert!(!missing.exists(), "the poll must not create the DB");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_poll_rechecks_sidecars_after_discovery() {
+        let rig = PollRig::new(REINJECT_WINDOW);
+        insert_job(&rig.db, "retry", "failed", 3600, "{}");
+        let sandbox = rig
+            .target
+            .app_home
+            .join("runs/poke_20261207T103055Z_deadbeef/sandbox");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let sidecar = rig.db.with_extension("db-journal");
+        let protected_journal = sandbox.join("journal");
+        std::fs::write(&protected_journal, b"").unwrap();
+        std::os::unix::fs::symlink(&protected_journal, &sidecar).unwrap();
+
+        let result = load_pending_full(&rig.target, running_cutoff(), 1, &rig.ledger).await;
+        assert!(matches!(result, Err(error) if error.starts_with("refusing ")));
+        assert!(!marker_path(&rig.db).exists());
+        std::fs::remove_file(sidecar).unwrap();
+        assert_eq!(status_of(&rig.db, "retry"), "failed");
     }
 
     /// An empty queue is answered by the probe alone: no full open, so no

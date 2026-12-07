@@ -178,13 +178,14 @@ mod win32 {
     }
 }
 
-fn physical_db_identity_at_path(path: &Path) -> Option<String> {
+/// Stable filesystem identity in the same format as an opened MemoryStore handle.
+pub fn stable_physical_db_identity_at_path(path: &Path) -> std::io::Result<Option<String>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let metadata = std::fs::metadata(path).ok()?;
+        let metadata = std::fs::metadata(path)?;
         if has_stable_unix_file_identity(metadata.dev(), metadata.ino()) {
-            return Some(format!("unix:{}:{}", metadata.dev(), metadata.ino()));
+            return Ok(Some(format!("unix:{}:{}", metadata.dev(), metadata.ino())));
         }
     }
     #[cfg(windows)]
@@ -198,15 +199,21 @@ fn physical_db_identity_at_path(path: &Path) -> Option<String> {
                 let vol = info.dwVolumeSerialNumber;
                 let file_idx = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
                 if vol != 0 && file_idx != 0 {
-                    return Some(format!("windows:{vol}:{file_idx}"));
+                    return Ok(Some(format!("windows:{vol}:{file_idx}")));
                 }
             }
         }
     }
-    Some(format!(
-        "path:{}",
-        std::fs::canonicalize(path).ok()?.display()
-    ))
+    Ok(None)
+}
+
+fn physical_db_identity_at_path(path: &Path) -> Option<String> {
+    stable_physical_db_identity_at_path(path).ok()?.or_else(|| {
+        Some(format!(
+            "path:{}",
+            std::fs::canonicalize(path).ok()?.display()
+        ))
+    })
 }
 
 #[cfg(unix)]
