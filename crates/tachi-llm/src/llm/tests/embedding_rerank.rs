@@ -518,6 +518,93 @@ fn voyage_env(base: &str) -> (EnvRestore, EnvRestore, EnvRestore, EnvRestore, En
     )
 }
 
+async fn rerank_fixture_response(
+    provider: RerankProviderKind,
+    response: Value,
+    documents: &[String],
+) -> Result<Vec<(usize, f64)>, String> {
+    let (base, task) = fixed_response_mock(
+        "/v1/rerank",
+        axum::http::StatusCode::OK,
+        response.to_string(),
+    )
+    .await;
+    let _env = voyage_env(&base);
+    let client = recall_client(RerankConfig {
+        provider,
+        local_endpoint: (provider == RerankProviderKind::Local)
+            .then(|| format!("{base}/v1/rerank")),
+    });
+    let result = client.rerank("which doc?", documents, 2).await;
+    task.abort();
+    result
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // reason=serializes provider-env tests with the crate test lock held across awaits; expires=2027-06-07; owner=kckylechen1
+async fn rerank_rejects_empty_provider_results() {
+    let _guard = crate::test_support::global_test_lock().lock();
+    let docs = ["first".to_string(), "second".to_string()];
+    for (provider, response) in [
+        (RerankProviderKind::Voyage, json!({"data": []})),
+        (RerankProviderKind::Local, json!({"data": []})),
+        (RerankProviderKind::Local, json!({"results": []})),
+    ] {
+        let error = rerank_fixture_response(provider, response, &docs)
+            .await
+            .expect_err("an empty answer must reach hybrid fallback, not count as applied");
+        assert!(error.contains("no results"), "{provider:?}: {error}");
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // reason=serializes provider-env tests with the crate test lock held across awaits; expires=2027-06-07; owner=kckylechen1
+async fn rerank_rejects_filtered_index_that_aliases_an_original_document() {
+    let _guard = crate::test_support::global_test_lock().lock();
+    let docs = ["first".to_string(), " ".to_string(), "third".to_string()];
+    for provider in [RerankProviderKind::Voyage, RerankProviderKind::Local] {
+        let error = rerank_fixture_response(
+            provider,
+            json!({"data": [{"index": 2, "relevance_score": 0.9}]}),
+            &docs,
+        )
+        .await
+        .expect_err("index 2 is outside the two submitted documents, not original row 2");
+        assert!(
+            error.contains("index out of range"),
+            "{provider:?}: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // reason=serializes provider-env tests with the crate test lock held across awaits; expires=2027-06-07; owner=kckylechen1
+async fn rerank_keeps_valid_partial_results_and_tied_scores() {
+    let _guard = crate::test_support::global_test_lock().lock();
+    let docs = ["first", " ", "third", "fourth"].map(str::to_string);
+    for (provider, response) in [
+        (
+            RerankProviderKind::Voyage,
+            json!({"data": [
+                {"index": 2, "relevance_score": 0.5},
+                {"index": 0, "relevance_score": 0.5}
+            ]}),
+        ),
+        (
+            RerankProviderKind::Local,
+            json!({"results": [
+                {"index": 2, "score": 0.5},
+                {"index": 0, "score": 0.5}
+            ]}),
+        ),
+    ] {
+        let order = rerank_fixture_response(provider, response, &docs)
+            .await
+            .expect("a valid subset retains response order and original document indices");
+        assert_eq!(order, [(3, 0.5), (0, 0.5)], "{provider:?}");
+    }
+}
+
 async fn rerank_error(client: &LlmClient) -> String {
     match client.rerank("which doc?", &["doc".to_string()], 1).await {
         Ok(_) => panic!("a refused provider answer must fail the rerank"),
