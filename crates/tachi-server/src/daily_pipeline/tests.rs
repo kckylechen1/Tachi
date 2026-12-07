@@ -25,6 +25,94 @@ fn manifest_target(home: &Path, role: &str, path: PathBuf) -> ManifestDbTarget {
 }
 
 #[tokio::test]
+async fn filtered_only_manifest_entry_does_not_synthesize_bound_target() {
+    use crate::manifest::{DbRole, Manifest};
+    use crate::path_utils::BackgroundPaths;
+    use crate::server_methods::BackgroundRound;
+    use crate::test_support::background_manifest_entry;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let protected = home.join("Documents");
+    std::fs::create_dir(&protected).unwrap();
+    let bound = protected.join("project.db");
+    let global = home.join("global.db");
+    let server = MemoryServer::new_isolated_with_home_for_test(
+        global.clone(),
+        Some(bound.clone()),
+        home.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        server.project_db_path_buf().as_deref(),
+        Some(bound.as_path())
+    );
+    assert!(bound.is_file());
+    let file = home.join("manifest.json");
+    let load = || {
+        let mut paths = BackgroundPaths::with_home(&home, home.clone(), true).unwrap();
+        paths.set_probe(|path| {
+            assert!(!path
+                .components()
+                .any(|part| part.as_os_str() == "Documents"))
+        });
+        let round = BackgroundRound::load_with_paths(file.clone(), paths).unwrap();
+        health::targets_from_round(&server, &round).unwrap()
+    };
+    let mut manifest = Manifest::empty();
+    manifest
+        .dbs
+        .push(background_manifest_entry(&bound, DbRole::Project, false));
+    manifest.save(&file).unwrap();
+    assert!(load().is_empty());
+
+    manifest.dbs.clear();
+    manifest.save(&file).unwrap();
+    let targets = load();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].db.path(), global);
+    let safe_bound = home.join("safe.db");
+    server.activate_project_db(safe_bound.clone()).unwrap();
+    let targets = load();
+    assert_eq!(targets.len(), 2);
+    assert!(targets
+        .iter()
+        .any(|target| target.allow_write && target.db.path() == safe_bound));
+}
+
+#[tokio::test]
+async fn daily_health_counts_denied_aliases_and_reports_unreadable_targets() {
+    use crate::manifest::{DbRole, Manifest};
+    use crate::test_support::background_manifest_entry;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let db = home.join("global.db");
+    let server =
+        MemoryServer::new_isolated_with_home_for_test(db.clone(), None, home.clone()).unwrap();
+    let alias = home.join("alias.db");
+    std::fs::hard_link(&db, &alias).unwrap();
+    let mut manifest = Manifest::empty();
+    manifest.dbs = vec![
+        background_manifest_entry(&db, DbRole::Global, true),
+        background_manifest_entry(&alias, DbRole::Global, false),
+        background_manifest_entry(&home.join("missing.db"), DbRole::Project, true),
+    ];
+    manifest.save(&home.join("manifest.json")).unwrap();
+    let report = run_truth_maintenance_stage(&server, &home).await;
+    let scope = &report.details["scope_accounting"];
+    assert_eq!(scope["expected_exclusions"].as_array().unwrap().len(), 2);
+    assert_eq!(scope["incomplete"][0]["reason"], "maintenance_error");
+    assert_eq!(report.status, "failed");
+    let health = collect_health_stats(&server, &home, "2026-12-07")
+        .await
+        .unwrap();
+    assert_eq!(health.status, "partial");
+    assert!(health.details["databases"][2]["error"]
+        .as_str()
+        .unwrap()
+        .contains("missing"));
+}
+
+#[tokio::test]
 async fn collect_database_stats_for_targets_preserves_manifest_order() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut first = manifest_target(tmp.path(), "global", tmp.path().join("first.db"));

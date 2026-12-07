@@ -1,4 +1,4 @@
-use crate::manifest::{BackgroundPolicy, DbEntry};
+use crate::manifest::{BackgroundPolicy, DbEntry, DbRole};
 use crate::path_utils::{BackgroundPaths, CheckedDb};
 use crate::MemoryServer;
 use memcore::MemoryStore;
@@ -10,14 +10,20 @@ pub(crate) struct BackgroundRound {
     manifest_path: PathBuf,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Source {
     Configured(PathBuf),
-    Manifest(DbEntry),
+    UnlistedGlobal(PathBuf),
+    Manifest {
+        path: String,
+        role: DbRole,
+        scope_hint: String,
+        schema_kind: String,
+    },
     Named,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct BackgroundBinding {
     pub db: CheckedDb,
     source: Source,
@@ -32,6 +38,13 @@ impl BackgroundRound {
             .map_err(|e| e.to_string())?;
         let paths = BackgroundPaths::new(manifest_path.parent().ok_or("manifest has no parent")?)
             .map_err(|e| e.to_string())?;
+        Self::load_with_paths(manifest_path, paths)
+    }
+
+    pub(crate) fn load_with_paths(
+        manifest_path: PathBuf,
+        paths: BackgroundPaths,
+    ) -> Result<Self, String> {
         let policy = BackgroundPolicy::load(&paths, &manifest_path);
         policy.entries()?;
         Ok(Self {
@@ -87,7 +100,12 @@ impl BackgroundRound {
         Ok(BackgroundBinding {
             db,
             global_pool: false,
-            source: Source::Manifest(entry.clone()),
+            source: Source::Manifest {
+                path: entry.path.clone(),
+                role: entry.role,
+                scope_hint: entry.scope_hint.clone(),
+                schema_kind: entry.schema_kind.clone(),
+            },
             manifest_path: self.manifest_path.clone(),
             named: None,
         })
@@ -97,8 +115,8 @@ impl BackgroundRound {
     /// additional name/role proof. Both addresses must still identify this DB.
     pub fn reverse_named(&self, binding: &mut BackgroundBinding) -> Result<Option<String>, String> {
         let raw = match &binding.source {
-            Source::Configured(path) => path.as_path(),
-            Source::Manifest(entry) => Path::new(&entry.path),
+            Source::Configured(path) | Source::UnlistedGlobal(path) => path.as_path(),
+            Source::Manifest { path, .. } => Path::new(path),
             Source::Named => return Ok(binding.named.as_ref().map(|(name, _)| name.clone())),
         };
         let verify_name = |binding: &mut BackgroundBinding, name: String| {
@@ -153,8 +171,8 @@ impl BackgroundRound {
             Err(crate::path_utils::BackgroundPathError::Missing(_)) => (),
             Err(error) => return Err(error.to_string()),
         }
-        if let Source::Manifest(entry) = &binding.source {
-            if let Some(name) = crate::path_utils::canonical_project_scope_hint(&entry.scope_hint) {
+        if let Source::Manifest { scope_hint, .. } = &binding.source {
+            if let Some(name) = crate::path_utils::canonical_project_scope_hint(scope_hint) {
                 return verify_name(binding, name.to_owned());
             }
         }
@@ -163,6 +181,19 @@ impl BackgroundRound {
 }
 
 impl BackgroundBinding {
+    /// Keep the configured global only while raw inventory leaves it unlisted.
+    pub fn into_unlisted_global(mut self, round: &BackgroundRound) -> Result<Self, String> {
+        let Source::Configured(path) = self.source else {
+            return Err("global fallback requires a configured binding".into());
+        };
+        if !round.policy.is_unlisted(&round.paths, &path, &self.db)? {
+            return Err("global DB is listed in the manifest".into());
+        }
+        self.source = Source::UnlistedGlobal(path);
+        self.global_pool = true;
+        Ok(self)
+    }
+
     pub fn store_label(&self) -> Option<&str> {
         self.named.as_ref().map(|(_, label)| label.as_str())
     }
@@ -171,16 +202,24 @@ impl BackgroundBinding {
         let round = BackgroundRound::load(&self.manifest_path)?;
         let current = match &self.source {
             Source::Configured(path) => Some(round.configured(path)?),
-            Source::Manifest(entry) => {
+            Source::UnlistedGlobal(path) => {
+                Some(round.configured(path)?.into_unlisted_global(&round)?)
+            }
+            Source::Manifest {
+                path,
+                role,
+                scope_hint,
+                schema_kind,
+            } => {
                 let current = round
                     .policy
                     .entries()?
                     .iter()
                     .find(|e| {
-                        e.path == entry.path
-                            && e.role == entry.role
-                            && e.scope_hint == entry.scope_hint
-                            && e.schema_kind == entry.schema_kind
+                        e.path == *path
+                            && e.role == *role
+                            && e.scope_hint == *scope_hint
+                            && e.schema_kind == *schema_kind
                     })
                     .ok_or("background manifest binding changed")?;
                 Some(round.manifest(current)?)

@@ -153,7 +153,11 @@ fn worker_targets(
     let global = configured(own_global);
     let project = own_project.and_then(configured);
     let mut by_path = BTreeMap::new();
+    let mut identities = HashSet::new();
     let mut insert = |mut binding: BackgroundBinding, label: String, route: Route| {
+        if !identities.insert(binding.db.identity.clone()) {
+            return;
+        }
         binding.global_pool = matches!(route, Route::Global);
         by_path.insert(
             binding.db.path.clone(),
@@ -165,7 +169,16 @@ fn worker_targets(
         );
     };
     if include_manifest {
+        if let Some(binding) = global.clone() {
+            match binding.into_unlisted_global(&round) {
+                Ok(binding) => insert(binding, "global".into(), Route::Global),
+                Err(error) => tracing::debug!(%error, "foundry skipped global fallback"),
+            }
+        }
         for entry in round.policy.entries()? {
+            if !entry.allow_write || entry.schema_kind != "tachi" {
+                continue;
+            }
             let resolved = round.manifest(entry).and_then(|mut binding| {
                 let route = classify_route_in_home(
                     entry,
@@ -205,10 +218,7 @@ fn reconcile_worker_targets(
 ) {
     let mut map = workers.lock().unwrap_or_else(|e| e.into_inner());
     map.retain(|path, handle| {
-        if by_path
-            .get(path)
-            .is_some_and(|target| target.binding.db.identity == handle.identity)
-        {
+        if by_path.get(path) == Some(&handle.target) {
             return true;
         }
         handle.cancel.cancel();
@@ -222,14 +232,14 @@ fn reconcile_worker_targets(
         let cancel = cancel_root.child_token();
         let task_cancel = cancel.clone();
         let task_tx = foundry_tx.clone();
-        let identity = target.binding.db.identity.clone();
+        let task_target = target.clone();
         let join = tokio::spawn(async move {
-            run_db_worker(target, task_tx, task_cancel).await;
+            run_db_worker(task_target, task_tx, task_cancel).await;
         });
         map.insert(
             path,
             WorkerHandle {
-                identity,
+                target,
                 cancel,
                 join,
             },
@@ -240,6 +250,56 @@ fn reconcile_worker_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_scope_keeps_unlisted_own_global_without_overriding_denial() {
+        crate::test_support::assert_manifest_scheduler_scope(|file, global, bound| {
+            let targets = worker_targets(file, true, global, Some(bound)).unwrap();
+            if let Some(target) = targets.get(global) {
+                assert_eq!(target.route, Route::Global);
+            }
+            targets.into_keys().collect()
+        });
+    }
+
+    #[tokio::test]
+    async fn reconcile_replaces_changed_binding_and_cancels_workers_on_unavailable_policy() {
+        use crate::manifest::Manifest;
+        use crate::test_support::background_manifest_entry;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let global = home.join("global.db");
+        std::fs::write(&global, []).unwrap();
+        let file = home.join("manifest.json");
+        let workers = Arc::new(Mutex::new(BTreeMap::new()));
+        let (tx, _rx) = mpsc::channel(1);
+        let root = tokio_util::sync::CancellationToken::new();
+        let reconcile =
+            || reconcile_workers_with_scope(&file, true, &workers, &tx, &global, None, &root);
+        reconcile();
+        let previous = workers.lock().unwrap()[&global].cancel.clone();
+        let unlisted = workers.lock().unwrap()[&global].target.binding.clone();
+        let mut manifest = Manifest::empty();
+        let mut entry = background_manifest_entry(&global, DbRole::Global, true);
+        entry.scope_hint = "global".into();
+        manifest.dbs.push(entry);
+        manifest.save(&file).unwrap();
+        assert!(unlisted.recheck().is_err());
+        reconcile();
+        assert!(previous.is_cancelled());
+        let listed = workers.lock().unwrap()[&global].cancel.clone();
+        reconcile();
+        assert!(!listed.is_cancelled());
+
+        std::fs::write(&file, b"{").unwrap();
+        reconcile();
+        assert!(listed.is_cancelled());
+        assert!(workers.lock().unwrap().is_empty());
+        manifest.save(&file).unwrap();
+        reconcile();
+        assert!(workers.lock().unwrap().contains_key(&global));
+        root.cancel();
+    }
 
     #[test]
     fn own_worker_targets_only_include_daemon_dbs() {

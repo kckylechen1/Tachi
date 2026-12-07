@@ -5,8 +5,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 
 use crate::continuity_ops::{self, ContinuityEventTarget};
-use crate::manifest::Manifest;
-use crate::path_utils::{BackgroundPathError, BackgroundPaths, CheckedDb};
+use crate::server_methods::{BackgroundBinding, BackgroundRound};
 use crate::MemoryServer;
 
 pub(crate) struct ContinuityProjectionScheduler {
@@ -114,7 +113,7 @@ fn run_projection_pass(
     for target in targets {
         match continuity_ops::project_auto_continuity_events_for_target(
             server,
-            target,
+            ContinuityEventTarget::for_background(target),
             projection_limit(),
         ) {
             Ok(report) => {
@@ -156,41 +155,36 @@ fn projection_targets(
     own_global: &Path,
     own_project: Option<&Path>,
     include_manifest: bool,
-) -> Result<Vec<ContinuityEventTarget>, String> {
-    let app_home = manifest_path
-        .parent()
-        .ok_or("manifest path has no parent")?;
-    let paths = BackgroundPaths::new(app_home).map_err(|e| e.to_string())?;
+) -> Result<Vec<BackgroundBinding>, String> {
+    let round = BackgroundRound::load(manifest_path)?;
+    let global = round.configured(own_global);
+    let global_identity = global
+        .as_ref()
+        .ok()
+        .map(|binding| binding.db.identity.clone());
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
-    let mut push = |result: Result<CheckedDb, BackgroundPathError>| match result {
-        Ok(db) if seen.insert(db.path.clone()) => {
-            targets.push(ContinuityEventTarget::for_background(db));
+    let mut push = |binding: Result<BackgroundBinding, String>| match binding {
+        Ok(mut binding) if seen.insert(binding.db.identity.clone()) => {
+            binding.global_pool = global_identity.as_ref() == Some(&binding.db.identity);
+            targets.push(binding);
         }
         Ok(_) => {}
-        Err(error) => {
-            tracing::debug!(
-                target: "tachi::continuity_projector", %error,
-                "continuity projection skipped DB"
-            );
-        }
+        Err(error) => tracing::debug!(
+            target: "tachi::continuity_projector", %error, "continuity projection skipped DB"
+        ),
     };
-
     if include_manifest {
-        let manifest_path = paths
-            .configured_file(manifest_path)
-            .map_err(|e| e.to_string())?;
-        let manifest = Manifest::load(&manifest_path)
-            .map_err(|e| format!("load {}: {e}", manifest_path.display()))?;
-        for entry in &manifest.dbs {
+        push(global.and_then(|binding| binding.into_unlisted_global(&round)));
+        for entry in round.policy.entries()? {
             if entry.allow_write && entry.schema_kind == "tachi" {
-                push(paths.manifest_db(entry));
+                push(round.manifest(entry));
             }
         }
     } else {
-        push(paths.configured_db(own_global));
+        push(global);
         if let Some(project) = own_project {
-            push(paths.configured_db(project));
+            push(round.configured(project));
         }
     }
 
@@ -201,6 +195,46 @@ fn projection_targets(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn manifest_scope_keeps_unlisted_own_global_without_overriding_denial() {
+        crate::test_support::assert_manifest_scheduler_scope(|file, global, bound| {
+            projection_targets(file, global, Some(bound), true)
+                .unwrap()
+                .into_iter()
+                .map(|target| target.db.path)
+                .collect()
+        });
+    }
+
+    #[tokio::test]
+    async fn projection_rechecks_unlisted_global_before_open() {
+        use crate::manifest::{DbRole, Manifest};
+        use crate::test_support::background_manifest_entry;
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let global = home.join("global.db");
+        let file = home.join("manifest.json");
+        let server =
+            MemoryServer::new_isolated_with_home_for_test(global.clone(), None, home.to_owned())
+                .unwrap();
+        Manifest::empty().save(&file).unwrap();
+        let binding = projection_targets(&file, &global, None, true)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let target = ContinuityEventTarget::for_background(binding);
+        continuity_ops::project_auto_continuity_events_for_target(&server, target.clone(), 1)
+            .expect("unlisted global projects successfully");
+        let mut manifest = Manifest::empty();
+        manifest
+            .dbs
+            .push(background_manifest_entry(&global, DbRole::Global, false));
+        manifest.save(&file).unwrap();
+        let error = continuity_ops::project_auto_continuity_events_for_target(&server, target, 1)
+            .expect_err("revocation must reach the pending projection");
+        assert!(error.contains("writes denied"), "{error}");
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -215,6 +249,7 @@ mod tests {
             .expect("scoped discovery")
             .pop()
             .expect("global target");
+        let target = ContinuityEventTarget::for_background(target);
         continuity_ops::project_auto_continuity_events_for_target(&server, target.clone(), 1)
             .expect("safe target opens");
         let sandbox = home.join("runs/poke_20261207T012345Z_cafebabe/sandbox");

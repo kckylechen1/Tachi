@@ -1,23 +1,24 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use memcore::{ContinuityMetrics, MemoryEdge, MemoryEntry, TachiEventQuery, TachiEventRecord};
 use memory_server_runtime::EventDbRoute;
 
 use crate::memory_search_ops::save_memory::write_affinity::WriteAffinityError;
-use crate::path_utils::CheckedDb;
+use crate::server_methods::BackgroundBinding;
 use crate::{DbScope, MemoryServer};
 
 #[derive(Debug, Clone)]
 enum ContinuityDbPath {
     Explicit(PathBuf),
-    Background(CheckedDb),
+    Background(Arc<BackgroundBinding>),
 }
 
 impl ContinuityDbPath {
     fn path(&self) -> &Path {
         match self {
             Self::Explicit(path) => path,
-            Self::Background(db) => &db.path,
+            Self::Background(binding) => &binding.db.path,
         }
     }
 }
@@ -47,11 +48,11 @@ impl ContinuityEventTarget {
         }
     }
 
-    pub(crate) fn for_background(db: CheckedDb) -> Self {
+    pub(crate) fn for_background(binding: BackgroundBinding) -> Self {
         Self {
             target_db: DbScope::Project,
             named_project: None,
-            db_path: Some(ContinuityDbPath::Background(db)),
+            db_path: Some(ContinuityDbPath::Background(Arc::new(binding))),
         }
     }
 
@@ -73,18 +74,14 @@ impl ContinuityEventTarget {
                 StoreAccess::Write => server.with_store_for_scope(self.target_db, operation),
             };
         };
-        if let ContinuityDbPath::Background(db) = path {
-            server.recheck_background_store(db, false)?;
-        }
-        let checked_operation = |store: &mut memcore::MemoryStore| {
-            if let ContinuityDbPath::Background(db) = path {
-                db.verify_handle(store)?;
+        match path {
+            ContinuityDbPath::Background(binding) => {
+                binding.with_store(server, matches!(access, StoreAccess::Read), operation)
             }
-            operation(store)
-        };
-        match access {
-            StoreAccess::Read => server.with_path_store_read(path.path(), checked_operation),
-            StoreAccess::Write => server.with_path_store(path.path(), checked_operation),
+            ContinuityDbPath::Explicit(path) => match access {
+                StoreAccess::Read => server.with_path_store_read(path, operation),
+                StoreAccess::Write => server.with_path_store(path, operation),
+            },
         }
     }
 

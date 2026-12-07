@@ -190,6 +190,49 @@ impl BackgroundPolicy {
         }
     }
 
+    /// A filtered or ineligible record can still list this store. Compare
+    /// the leaf identity without requiring an eligible manifest DB or sidecars.
+    pub(crate) fn is_unlisted(
+        &self,
+        paths: &BackgroundPaths,
+        source: &Path,
+        db: &CheckedDb,
+    ) -> Result<bool, String> {
+        for entry in self.entries()? {
+            let raw = Path::new(&entry.path);
+            if raw == source || raw == db.path {
+                return Ok(false);
+            }
+            match paths.inventory_identity(raw) {
+                Ok((_, identity)) if identity == db.identity => return Ok(false),
+                Ok(_)
+                | Err(BackgroundPathError::Missing(_) | BackgroundPathError::BrokenLink(_)) => {}
+                Err(
+                    BackgroundPathError::Protected(_)
+                    | BackgroundPathError::Poke(_)
+                    | BackgroundPathError::Fixture(_),
+                ) if db.single_link => {}
+                Err(error) => return Err(format!("cannot establish unlisted global: {error}")),
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn explicitly_denies(
+        &self,
+        db: &CheckedDb,
+        source: &Path,
+        name: Option<&str>,
+    ) -> bool {
+        let Self::Loaded { denies, .. } = self else {
+            return false;
+        };
+        denies.identities.contains(&db.identity)
+            || denies.paths.contains(source)
+            || denies.paths.contains(&db.path)
+            || name.is_some_and(|s| denies.matches_name(s))
+    }
+
     pub(crate) fn authorize(
         &self,
         db: &CheckedDb,
@@ -204,11 +247,7 @@ impl BackgroundPolicy {
         if let Some(error) = &denies.unknown_identity {
             return Err(format!("unresolved background write denial: {error}"));
         }
-        if denies.identities.contains(&db.identity)
-            || denies.paths.contains(source)
-            || denies.paths.contains(&db.path)
-            || name.is_some_and(|s| denies.matches_name(s))
-        {
+        if self.explicitly_denies(db, source, name) {
             return Err(format!(
                 "background writes denied for {}",
                 db.path.display()
@@ -231,19 +270,11 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     fn entry(path: &Path) -> DbEntry {
-        DbEntry {
-            path: path.to_str().unwrap().into(),
-            role: crate::manifest::DbRole::Project,
-            owner: "tachi".into(),
-            schema_kind: "tachi".into(),
-            vec_enabled: false,
-            allow_write: false,
-            last_doctor_at: String::new(),
-            last_classification: String::new(),
-            scope_hint: String::new(),
-            notes: String::new(),
-            aliases: Vec::new(),
-        }
+        crate::test_support::background_manifest_entry(
+            path,
+            crate::manifest::DbRole::Project,
+            false,
+        )
     }
 
     fn save(paths: &BackgroundPaths, records: Vec<DbEntry>) -> BackgroundPolicy {

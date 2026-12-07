@@ -11,12 +11,12 @@ pub const MANIFEST_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Per-DB worker handle. The scheduler holds one per active manifest DB.
 pub(super) struct WorkerHandle {
-    pub(super) identity: String,
+    pub(super) target: WorkerTarget,
     pub(super) cancel: tokio_util::sync::CancellationToken,
     pub(super) join: tokio::task::JoinHandle<()>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct WorkerTarget {
     pub(super) binding: BackgroundBinding,
     pub(super) label: String,

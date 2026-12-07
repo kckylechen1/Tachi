@@ -77,34 +77,19 @@ pub(super) fn targets_from_round(
 ) -> Result<Vec<ManifestDbTarget>, String> {
     let paths = &round.paths;
     let mut targets = Vec::new();
-    for entry in round.policy.entries()? {
-        let path = Path::new(&entry.path);
-        let Some(db) = daily_target_db(path, paths.manifest_db(entry)) else {
-            continue;
-        };
-        let name = manifest_db_name(entry, path);
-        let label = manifest_db_label(entry, path);
-        targets.push(ManifestDbTarget {
-            source: super::types::DailySource::Manifest(entry.clone()),
-            name,
-            label,
-            db,
-            role: format!("{:?}", entry.role).to_ascii_lowercase(),
-            owner: entry.owner.clone(),
-            schema_kind: entry.schema_kind.clone(),
-            allow_write: entry.allow_write,
-            last_classification: entry.last_classification.clone(),
-        });
-    }
-
-    if targets.is_empty() {
+    let entries = round.policy.entries()?;
+    if entries.is_empty() {
         let own = [
             ("global", Some(server.global_db_path_buf())),
             ("project", server.project_db_path_buf()),
         ];
         for (name, path) in own {
             let Some(path) = path else { continue };
-            let Some(db) = daily_target_db(&path, paths.configured_db(&path)) else {
+            let Some(db) = daily_target_db(
+                &path,
+                crate::path_utils::absolute_configured_path(&path)
+                    .and_then(|path| paths.inventory_db(&path)),
+            ) else {
                 continue;
             };
             let label = if name == "project" {
@@ -127,6 +112,36 @@ pub(super) fn targets_from_round(
                 last_classification: "unknown".to_string(),
             });
         }
+        return Ok(targets);
+    }
+
+    for entry in entries {
+        let path = Path::new(&entry.path);
+        let Some(db) = daily_target_db(path, paths.manifest_db(entry)) else {
+            continue;
+        };
+        let denied = match &db {
+            DailyTargetDb::Checked(checked) => round.policy.explicitly_denies(
+                checked,
+                path,
+                crate::path_utils::canonical_project_scope_hint(&entry.scope_hint),
+            ),
+            // Keep resolution failures visible to maintenance and health.
+            DailyTargetDb::Unavailable { .. } => false,
+        };
+        let name = manifest_db_name(entry, path);
+        let label = manifest_db_label(entry, path);
+        targets.push(ManifestDbTarget {
+            source: super::types::DailySource::Manifest(entry.clone()),
+            name,
+            label,
+            db,
+            role: format!("{:?}", entry.role).to_ascii_lowercase(),
+            owner: entry.owner.clone(),
+            schema_kind: entry.schema_kind.clone(),
+            allow_write: entry.allow_write && !denied,
+            last_classification: entry.last_classification.clone(),
+        });
     }
 
     Ok(targets)
