@@ -17,10 +17,16 @@ fn unsupported_foundry_job_reason(kind: &memcore::FoundryJobKind) -> String {
     format!("unsupported_foundry_job_kind:{}", foundry_job_label(kind))
 }
 
-async fn handle_foundry_maintenance_item(
+enum FoundryClaim {
+    NotLeased,
+    AlreadyClaimed,
+    Acquired(String),
+}
+
+fn claim_foundry_maintenance_item(
     server: &MemoryServer,
     item: &FoundryMaintenanceItem,
-) -> Result<FoundryMaintenanceOutcome, String> {
+) -> Result<FoundryClaim, String> {
     let running_cutoff = memcore::time_compat::millis_z(
         jiff::Timestamp::now()
             - jiff::SignedDuration::from_secs(crate::foundry_runtime_ops::STUCK_THRESHOLD_SECS),
@@ -30,7 +36,7 @@ async fn handle_foundry_maintenance_item(
             .map_err(|e| format!("Failed to lease foundry job {}: {e}", item.job.id))
     })?;
     let Some(lease) = lease else {
-        return Ok(FoundryMaintenanceOutcome::NotClaimed);
+        return Ok(FoundryClaim::NotLeased);
     };
 
     let worker = foundry_worker_name(&item.job.kind);
@@ -54,34 +60,52 @@ async fn handle_foundry_maintenance_item(
             .map_err(|e| format!("Failed to claim foundry job {}: {e}", item.job.id))
     })?;
 
-    if !claimed {
-        return Ok(FoundryMaintenanceOutcome::Terminal(
-            memcore::FoundryJobStatus::Skipped,
-            Some("event_already_claimed".to_string()),
-        ));
-    }
+    Ok(if claimed {
+        FoundryClaim::Acquired(event_hash)
+    } else {
+        FoundryClaim::AlreadyClaimed
+    })
+}
+
+async fn handle_foundry_maintenance_item(
+    server: &MemoryServer,
+    item: &FoundryMaintenanceItem,
+) -> Result<FoundryMaintenanceOutcome, String> {
+    let event_hash = match item
+        .run_store_work(server, claim_foundry_maintenance_item)
+        .await?
+    {
+        FoundryClaim::NotLeased => return Ok(FoundryMaintenanceOutcome::NotClaimed),
+        FoundryClaim::AlreadyClaimed => {
+            return Ok(FoundryMaintenanceOutcome::Terminal(
+                memcore::FoundryJobStatus::Skipped,
+                Some("event_already_claimed".to_string()),
+            ))
+        }
+        FoundryClaim::Acquired(event_hash) => event_hash,
+    };
 
     let result = match item.job.kind {
-        memcore::FoundryJobKind::MemoryNeighborhood => {
-            process_memory_neighborhood_job(server, item)
-                .await
-                .map(|_| {
-                    FoundryMaintenanceOutcome::Terminal(memcore::FoundryJobStatus::Completed, None)
-                })
-        }
+        memcore::FoundryJobKind::MemoryNeighborhood => item
+            .run_store_work(server, process_memory_neighborhood_job)
+            .await
+            .map(|_| {
+                FoundryMaintenanceOutcome::Terminal(memcore::FoundryJobStatus::Completed, None)
+            }),
         memcore::FoundryJobKind::RecallRerankCache => process_recall_rerank_cache_job(server, item)
             .await
             .map(|_| {
                 FoundryMaintenanceOutcome::Terminal(memcore::FoundryJobStatus::Completed, None)
             }),
-        memcore::FoundryJobKind::ForgetSweep => {
-            process_forget_sweep_job(server, item).map(|outcome| {
+        memcore::FoundryJobKind::ForgetSweep => item
+            .run_store_work(server, process_forget_sweep_job)
+            .await
+            .map(|outcome| {
                 FoundryMaintenanceOutcome::Terminal(
                     memcore::FoundryJobStatus::Completed,
                     Some(outcome.receipt()),
                 )
-            })
-        }
+            }),
         _ => Ok(FoundryMaintenanceOutcome::Terminal(
             memcore::FoundryJobStatus::Skipped,
             Some(unsupported_foundry_job_reason(&item.job.kind)),
@@ -89,11 +113,18 @@ async fn handle_foundry_maintenance_item(
     };
 
     if let Err(err) = &result {
-        if let Err(release_err) = with_foundry_store(server, item, |store| {
-            store
-                .release_event_claim(&event_hash, worker)
-                .map_err(|e| format!("Failed to release foundry job claim {}: {e}", item.job.id))
-        }) {
+        if let Err(release_err) = item
+            .run_store_work(server, move |server, item| {
+                with_foundry_store(server, item, |store| {
+                    store
+                        .release_event_claim(&event_hash, foundry_worker_name(&item.job.kind))
+                        .map_err(|e| {
+                            format!("Failed to release foundry job claim {}: {e}", item.job.id)
+                        })
+                })
+            })
+            .await
+        {
             tracing::warn!(
                 error = %release_err,
                 job_id = %item.job.id,
@@ -155,15 +186,20 @@ pub(crate) async fn run_foundry_maintenance_worker(
             Err(e) => Some(("failed", Some(e.clone()))),
         };
         if let Some((status_str, reason)) = terminal {
-            if let Err(err) = with_foundry_store(&server, &item, |store| {
-                memcore::update_foundry_job_status_with_reason(
-                    store.connection(),
-                    &item.job.id,
-                    status_str,
-                    reason.as_deref(),
-                )
-                .map_err(|e| format!("update foundry job status: {e}"))
-            }) {
+            if let Err(err) = item
+                .run_store_work(&server, move |server, item| {
+                    with_foundry_store(server, item, |store| {
+                        memcore::update_foundry_job_status_with_reason(
+                            store.connection(),
+                            &item.job.id,
+                            status_str,
+                            reason.as_deref(),
+                        )
+                        .map_err(|e| format!("update foundry job status: {e}"))
+                    })
+                })
+                .await
+            {
                 tracing::warn!(
                     error = %err,
                     job_id = %item.job.id,

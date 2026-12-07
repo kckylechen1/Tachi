@@ -86,6 +86,24 @@ pub(crate) async fn run_truth_maintenance_stage(
     server: &MemoryServer,
     app_home: &std::path::Path,
 ) -> DailyStageReport {
+    let server = server.clone();
+    let app_home = app_home.to_owned();
+    tokio::task::spawn_blocking(move || run_truth_maintenance(&server, &app_home))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "truth maintenance worker failed");
+            truth_maintenance_stage(
+                "failed",
+                format!("truth maintenance worker failed: {error}"),
+                0,
+                Vec::new(),
+                Vec::new(),
+                vec![json!({"outcome": "incomplete", "reason": "worker_join_failed", "error": error.to_string()})],
+            )
+        })
+}
+
+fn run_truth_maintenance(server: &MemoryServer, app_home: &std::path::Path) -> DailyStageReport {
     let (targets, round) = match BackgroundRound::load(&app_home.join("manifest.json"))
         .and_then(|round| Ok((super::health::targets_from_round(server, &round)?, round)))
     {

@@ -5,6 +5,25 @@ use memcore::{MemoryEntry, MemoryStore};
 use super::super::FoundryMaintenanceItem;
 use super::enqueue::foundry_job_label;
 
+impl FoundryMaintenanceItem {
+    /// A scheduled item's store access re-reads its manifest authorization.
+    /// Keep these synchronous phases off the executor while provider calls await normally.
+    pub(in crate::foundry_runtime_ops) async fn run_store_work<T: Send + 'static>(
+        &self,
+        server: &MemoryServer,
+        work: impl FnOnce(&MemoryServer, &Self) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        if self.background.is_none() {
+            return work(server, self);
+        }
+        let server = server.clone();
+        let item = self.clone();
+        tokio::task::spawn_blocking(move || work(&server, &item))
+            .await
+            .map_err(|error| format!("foundry background store task failed: {error}"))?
+    }
+}
+
 pub(crate) fn with_foundry_store<T>(
     server: &MemoryServer,
     item: &FoundryMaintenanceItem,

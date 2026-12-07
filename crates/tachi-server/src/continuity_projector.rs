@@ -3,13 +3,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::continuity_ops::{self, ContinuityEventTarget};
 use crate::server_methods::{BackgroundBinding, BackgroundRound};
 use crate::MemoryServer;
 
 pub(crate) struct ContinuityProjectionScheduler {
-    cancel_tx: tokio::sync::watch::Sender<()>,
+    cancel: CancellationToken,
     join: JoinHandle<()>,
 }
 
@@ -39,42 +40,49 @@ impl ContinuityProjectionScheduler {
         own_project: Option<PathBuf>,
         include_manifest: bool,
     ) -> Self {
-        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(());
+        let cancel = CancellationToken::new();
+        let shutdown = cancel.clone();
         let join = tokio::spawn(async move {
-            run_projection_pass(
-                &server,
-                &manifest_path,
-                &own_global,
-                own_project.as_deref(),
-                include_manifest,
-            );
-
-            let mut tick = tokio::time::interval(projection_interval());
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
+            let period = projection_interval();
+            while !shutdown.is_cancelled() {
+                let server = server.clone();
+                let manifest_path = manifest_path.clone();
+                let own_global = own_global.clone();
+                let own_project = own_project.clone();
+                let cancel_pass = shutdown.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    run_projection_pass(
+                        &server,
+                        &manifest_path,
+                        &own_global,
+                        own_project.as_deref(),
+                        include_manifest,
+                        &cancel_pass,
+                    );
+                })
+                .await
+                {
+                    tracing::warn!(target: "tachi::continuity_projector", %error, "continuity projection task failed");
+                }
                 tokio::select! {
-                    _ = cancel_rx.changed() => break,
-                    _ = tick.tick() => {
-                        run_projection_pass(
-                            &server,
-                            &manifest_path,
-                            &own_global,
-                            own_project.as_deref(),
-                            include_manifest,
-                        );
-                    }
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(period) => {}
                 }
             }
         });
 
-        Self { cancel_tx, join }
+        Self { cancel, join }
+    }
+
+    pub(crate) async fn shutdown(mut self) {
+        self.cancel.cancel();
+        let _ = (&mut self.join).await;
     }
 }
 
 impl Drop for ContinuityProjectionScheduler {
     fn drop(&mut self) {
-        let _ = self.cancel_tx.send(());
-        self.join.abort();
+        self.cancel.cancel();
     }
 }
 
@@ -101,7 +109,11 @@ fn run_projection_pass(
     own_global: &Path,
     own_project: Option<&Path>,
     include_manifest: bool,
+    cancel: &CancellationToken,
 ) {
+    if cancel.is_cancelled() {
+        return;
+    }
     let targets = match projection_targets(manifest_path, own_global, own_project, include_manifest)
     {
         Ok(targets) => targets,
@@ -111,6 +123,9 @@ fn run_projection_pass(
         }
     };
     for target in targets {
+        if cancel.is_cancelled() {
+            break;
+        }
         match continuity_ops::project_auto_continuity_events_for_target(
             server,
             ContinuityEventTarget::for_background(target),

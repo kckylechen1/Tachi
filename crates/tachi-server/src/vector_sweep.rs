@@ -110,17 +110,35 @@ fn collect_sweep_targets(
 async fn run_vector_sweep_once_for_server(
     manifest_path: &Path,
     server: &MemoryServer,
-    batch_per_db: usize,
+    batch_per_db: Option<usize>,
     skip_cache: bool,
     include_manifest: bool,
-) -> usize {
-    let targets = collect_sweep_targets(manifest_path, server, include_manifest);
-    run_vector_sweep_targets(targets, server.llm.as_ref(), batch_per_db, skip_cache).await
+) -> Result<(), tokio::task::JoinError> {
+    let manifest_path = manifest_path.to_owned();
+    let discovery_server = server.clone();
+    let targets = tokio::task::spawn_blocking(move || {
+        collect_sweep_targets(&manifest_path, &discovery_server, include_manifest)
+    })
+    .await?;
+
+    if let Some(batch) = batch_per_db {
+        run_vector_sweep_targets(targets, server.llm.as_ref(), batch, skip_cache).await;
+    } else {
+        record_disabled_sweep_state_with_routes(
+            targets,
+            sweep_interval_secs(),
+            skip_cache,
+            "TACHI_DISABLE_VECTOR_SWEEP",
+        )
+        .await;
+        tracing::info!("[vector-sweep] disabled via TACHI_DISABLE_VECTOR_SWEEP");
+    }
+    Ok(())
 }
 
 /// Background task: periodically embed missing vectors across manifest DBs.
 pub struct VectorSweepScheduler {
-    _cancel: tokio::sync::watch::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl VectorSweepScheduler {
@@ -136,59 +154,46 @@ impl VectorSweepScheduler {
     }
 
     fn start_inner(manifest_path: PathBuf, server: MemoryServer, include_manifest: bool) -> Self {
-        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(());
-
-        tokio::spawn(async move {
-            if sweep_disabled() {
-                let targets = collect_sweep_targets(&manifest_path, &server, include_manifest);
-                record_disabled_sweep_state_with_routes(
-                    targets,
-                    sweep_interval_secs(),
-                    skip_recall_cache(),
-                    "TACHI_DISABLE_VECTOR_SWEEP",
-                )
-                .await;
-                tracing::info!("[vector-sweep] disabled via TACHI_DISABLE_VECTOR_SWEEP");
-                return;
-            }
-
-            let batch = sweep_batch_per_db();
+        let task = tokio::spawn(async move {
+            let batch = (!sweep_disabled()).then(sweep_batch_per_db);
             let skip_cache = skip_recall_cache();
-
-            // Run once immediately so startup does not wait a full interval.
-            run_vector_sweep_once_for_server(
-                &manifest_path,
-                &server,
-                batch,
-                skip_cache,
-                include_manifest,
-            )
-            .await;
-
             let mut tick = interval(Duration::from_secs(sweep_interval_secs()));
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            // Consume the immediate first tick so startup does not run two
-            // back-to-back sweeps while early HTTP requests arrive.
-            tick.tick().await;
-
+            let mut initial = true;
             loop {
-                tokio::select! {
-                    _ = cancel_rx.changed() => break,
-                    _ = tick.tick() => {
-                        run_vector_sweep_once_for_server(
-                            &manifest_path,
-                            &server,
-                            batch,
-                            skip_cache,
-                            include_manifest,
-                        )
-                        .await;
-                    }
+                tick.tick().await;
+                match run_vector_sweep_once_for_server(
+                    &manifest_path,
+                    &server,
+                    batch,
+                    skip_cache,
+                    include_manifest,
+                )
+                .await
+                {
+                    Ok(()) if batch.is_none() => break,
+                    Ok(()) => {}
+                    Err(error) => tracing::warn!(%error, "vector sweep discovery task failed"),
+                }
+                if initial {
+                    // A slow initial pass still leaves one full period before the next sweep.
+                    tick.reset();
+                    initial = false;
                 }
             }
         });
+        Self { task }
+    }
 
-        Self { _cancel: cancel_tx }
+    pub(crate) async fn shutdown(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for VectorSweepScheduler {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -802,8 +807,15 @@ mod tests {
         let sweep_manifest = manifest_path.clone();
         let sweep_task = tokio::spawn(async move {
             for _ in 0..10 {
-                run_vector_sweep_once_for_server(&sweep_manifest, &sweep_server, 16, true, false)
-                    .await;
+                run_vector_sweep_once_for_server(
+                    &sweep_manifest,
+                    &sweep_server,
+                    Some(16),
+                    true,
+                    false,
+                )
+                .await
+                .expect("sweep discovery task");
             }
         });
 

@@ -25,28 +25,34 @@ pub(in crate::foundry_runtime_ops::recall_cache) async fn search_rows_for_recall
                 }
             }
         }
-        return super::super::maintenance::with_foundry_store_read(server, item, |store| {
-            let opts = params.to_search_options(store.vec_available);
-            let mut rows = store
-                .search(&params.query, Some(opts))
-                .map_err(|e| format!("Search failed in foundry DB: {e}"))?;
-            crate::memory_search_ops::checkpoint_freshness::annotate_search_results(
-                store, &params, &mut rows,
-            )?;
-            let mut slim_rows: Vec<serde_json::Value> = rows
-                .into_iter()
-                .map(|row| {
-                    let mut slim =
-                        slim_search_result(&row, item.target_db, params.include_metadata);
-                    if let Some(reason) = embed_degraded.as_deref() {
-                        crate::memory_search_ops::attach_lexical_only_marker(&mut slim, reason);
-                    }
-                    slim
+        return item
+            .run_store_work(server, move |server, item| {
+                super::super::maintenance::with_foundry_store_read(server, item, |store| {
+                    let opts = params.to_search_options(store.vec_available);
+                    let mut rows = store
+                        .search(&params.query, Some(opts))
+                        .map_err(|e| format!("Search failed in foundry DB: {e}"))?;
+                    crate::memory_search_ops::checkpoint_freshness::annotate_search_results(
+                        store, &params, &mut rows,
+                    )?;
+                    let mut slim_rows: Vec<serde_json::Value> = rows
+                        .into_iter()
+                        .map(|row| {
+                            let mut slim =
+                                slim_search_result(&row, item.target_db, params.include_metadata);
+                            if let Some(reason) = embed_degraded.as_deref() {
+                                crate::memory_search_ops::attach_lexical_only_marker(
+                                    &mut slim, reason,
+                                );
+                            }
+                            slim
+                        })
+                        .collect();
+                    apply_aggregate_evidence_budget(&mut slim_rows);
+                    Ok(slim_rows)
                 })
-                .collect();
-            apply_aggregate_evidence_budget(&mut slim_rows);
-            Ok(slim_rows)
-        });
+            })
+            .await;
     }
 
     search_memory_rows(server, params, false).await

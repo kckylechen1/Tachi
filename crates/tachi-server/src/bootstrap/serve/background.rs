@@ -451,6 +451,47 @@ pub(super) fn report_pipeline_and_spawn_daily_distill(
     app_home: &std::path::Path,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
+    let gate = daily_distill_scheduler_gate(server);
+    spawn_daily_distill(server, app_home, shutdown, gate)
+}
+
+pub(super) fn spawn_daemon_daily_distill(
+    server: &MemoryServer,
+    app_home: &Path,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let server = server.clone();
+    let app_home = app_home.to_owned();
+    tokio::spawn(async move {
+        while !shutdown.is_cancelled() {
+            let gate_server = server.clone();
+            match tokio::task::spawn_blocking(move || daily_distill_scheduler_gate(&gate_server))
+                .await
+            {
+                Ok(gate) => {
+                    if !shutdown.is_cancelled() {
+                        let _ = spawn_daily_distill(&server, &app_home, shutdown, gate).await;
+                    }
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "daily distill gate discovery failed");
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(configured_distill_interval_secs())) => {}
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_daily_distill(
+    server: &MemoryServer,
+    app_home: &Path,
+    shutdown: CancellationToken,
+    gate: DailyDistillGate,
+) -> tokio::task::JoinHandle<()> {
     if server.pipeline_enabled {
         eprintln!("Pipeline workers: ENABLED (external)");
     } else {
@@ -461,7 +502,7 @@ pub(super) fn report_pipeline_and_spawn_daily_distill(
     // both branches log through the tracing sink so `tachi.log` records the
     // decision deterministically — the old silent no-spawn cost six days of
     // zero distillation on the global-only owner daemon.
-    let (bound_project, named_projects) = match daily_distill_scheduler_gate(server) {
+    let (bound_project, named_projects) = match gate {
         DailyDistillGate::Enabled {
             bound_project,
             named_projects,
@@ -1253,7 +1294,7 @@ mod tests {
         );
 
         let shutdown = CancellationToken::new();
-        let mut handle = report_pipeline_and_spawn_daily_distill(&server, home, shutdown.clone());
+        let mut handle = spawn_daemon_daily_distill(&server, home, shutdown.clone());
         assert!(
             tokio::time::timeout(Duration::from_millis(250), &mut handle)
                 .await
@@ -1278,7 +1319,7 @@ mod tests {
         let server = server_with_home(home);
 
         let shutdown = CancellationToken::new();
-        let handle = report_pipeline_and_spawn_daily_distill(&server, home, shutdown);
+        let handle = spawn_daemon_daily_distill(&server, home, shutdown);
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .expect("disabled distill handle should complete immediately")

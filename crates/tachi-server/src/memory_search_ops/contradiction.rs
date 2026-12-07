@@ -393,9 +393,10 @@ pub(crate) async fn apply_auto_contradiction_detection_with_binding(
         return Ok(0);
     }
 
-    let load_action = |store: &mut MemoryStore| {
+    let entry_id = entry_id.to_owned();
+    let load_action = move |store: &mut MemoryStore| {
         let Some(entry) = store
-            .get(entry_id)
+            .get(&entry_id)
             .map_err(|e| format!("load contradiction entry: {e}"))?
         else {
             return Ok(None);
@@ -419,7 +420,11 @@ pub(crate) async fn apply_auto_contradiction_detection_with_binding(
     };
 
     let Some((entry, expected_entry, candidates)) = (if let Some(binding) = background {
-        binding.with_store(server, true, load_action)
+        let server = server.clone();
+        let binding = binding.clone();
+        tokio::task::spawn_blocking(move || binding.with_store(&server, true, load_action))
+            .await
+            .map_err(|error| format!("background contradiction discovery worker failed: {error}"))?
     } else if let Some(project_name) = named_project {
         server.with_named_project_store_read(project_name, load_action)
     } else if let Some(db_path) = db_path {
@@ -456,6 +461,25 @@ pub(crate) async fn apply_auto_contradiction_detection_with_binding(
         return Ok(0);
     }
 
+    if let Some(binding) = background {
+        let server = server.clone();
+        let binding = binding.clone();
+        return tokio::task::spawn_blocking(move || {
+            persist_confirmed_contradiction_batch(
+                &server,
+                &entry,
+                &expected_entry,
+                &confirmed,
+                target_db,
+                None,
+                None,
+                Some(&binding),
+            )
+        })
+        .await
+        .map_err(|error| format!("background contradiction persistence worker failed: {error}"))?;
+    }
+
     persist_confirmed_contradiction_batch(
         server,
         &entry,
@@ -464,7 +488,7 @@ pub(crate) async fn apply_auto_contradiction_detection_with_binding(
         target_db,
         named_project,
         db_path,
-        background,
+        None,
     )
 }
 

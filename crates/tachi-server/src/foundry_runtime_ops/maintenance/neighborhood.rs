@@ -13,7 +13,7 @@ use crate::server_state::MemoryServer;
 use serde_json::json;
 use tachi_foundry::infer_memory_insight;
 
-pub(super) async fn process_memory_neighborhood_job(
+pub(super) fn process_memory_neighborhood_job(
     server: &MemoryServer,
     item: &FoundryMaintenanceItem,
 ) -> Result<usize, String> {

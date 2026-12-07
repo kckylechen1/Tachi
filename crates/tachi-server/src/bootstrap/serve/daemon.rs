@@ -26,6 +26,7 @@ pub(super) async fn serve_http_daemon(
     project_db_path: Option<PathBuf>,
     port: u16,
     _daemon_lock: &crate::daemon_lock::DaemonLock,
+    release: tokio::sync::oneshot::Sender<()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The process was marked as a daemon (`TACHI_DAEMON`) before this runtime
     // was built, in `tokio_main`; it is not changed while workers exist.
@@ -47,123 +48,7 @@ pub(super) async fn serve_http_daemon(
     // controller epochs are observed as orphaned, never relaunched or adopted.
     crate::managed_run_epoch::record_startup_reconciliation(&server);
 
-    // PR-4 multi-DB scheduler: periodically scan ~/.tachi/manifest.json
-    // and run a per-DB safety-net poll against foundry_jobs. Re-injects
-    // pending jobs into the existing foundry_tx mpsc channel for
-    // routable scopes (own global/project + named projects), counts
-    // orphans for unroutable manifest entries (dark DBs).
-    let manifest_path = app_home.join("manifest.json");
-    let manifest_background = daemon_uses_manifest_background(&app_home, &global_db_path);
-    let scheduler = if manifest_background {
-        crate::foundry_scheduler::FoundryScheduler::start(
-            manifest_path.clone(),
-            server.foundry_tx_clone(),
-            server.global_db_path_buf(),
-            server.project_db_path_buf(),
-        )
-    } else {
-        crate::foundry_scheduler::FoundryScheduler::start_own_dbs(
-            manifest_path.clone(),
-            server.foundry_tx_clone(),
-            server.global_db_path_buf(),
-            server.project_db_path_buf(),
-        )
-    };
-    if manifest_background {
-        eprintln!(
-            "[daemon] foundry scheduler started (manifest={})",
-            manifest_path.display()
-        );
-    } else {
-        eprintln!("[daemon] foundry scheduler scoped to daemon DBs only");
-    }
-    // Hold scheduler for the whole daemon lifetime; Drop cancels
-    // the manifest watcher + per-DB workers.
-    let _scheduler = scheduler;
-
-    let _vector_sweep = if manifest_background {
-        let scheduler =
-            crate::vector_sweep::VectorSweepScheduler::start(manifest_path.clone(), server.clone());
-        eprintln!(
-            "[daemon] vector sweep scheduled (manifest={})",
-            manifest_path.display()
-        );
-        scheduler
-    } else {
-        let scheduler = crate::vector_sweep::VectorSweepScheduler::start_own_dbs(
-            manifest_path.clone(),
-            server.clone(),
-        );
-        eprintln!("[daemon] vector sweep scoped to daemon DBs only");
-        scheduler
-    };
-
-    let _continuity_projection = if manifest_background {
-        let scheduler = crate::continuity_projector::ContinuityProjectionScheduler::start(
-            manifest_path.clone(),
-            server.clone(),
-            global_db_path.clone(),
-            project_db_path.clone(),
-        );
-        eprintln!(
-            "[daemon] continuity projection scheduled (manifest={})",
-            manifest_path.display()
-        );
-        scheduler
-    } else {
-        let scheduler = crate::continuity_projector::ContinuityProjectionScheduler::start_own_dbs(
-            manifest_path.clone(),
-            server.clone(),
-            global_db_path.clone(),
-            project_db_path.clone(),
-        );
-        eprintln!("[daemon] continuity projection scoped to daemon DBs only");
-        scheduler
-    };
-
-    use tokio_util::sync::CancellationToken;
-
-    let ct = CancellationToken::new();
-
-    if manifest_background {
-        let daily_server = server.clone();
-        spawn_background_loop(
-            "daily_pipeline",
-            ct.clone(),
-            LOOP_RESTART_PAUSE,
-            move || {
-                let daily_server = daily_server.clone();
-                Box::pin(async move {
-                    loop {
-                        let next_run = crate::daily_pipeline::next_daily_run_time();
-                        tokio::time::sleep_until(next_run).await;
-                        let app_home = daily_server.tachi_home_dir();
-                        let global_db_path = daily_server.global_db_path_buf();
-                        if let Err(e) =
-                            crate::status_ops::status_health::refresh_provider_probe_cache(
-                                &app_home,
-                                &global_db_path,
-                            )
-                            .await
-                        {
-                            eprintln!(
-                                "[daily_pipeline] provider key probe cache refresh skipped: {e}"
-                            );
-                        }
-                        match crate::daily_pipeline::run_daily_pipeline(&daily_server).await {
-                            Ok(report) => {
-                                eprintln!("[daily-pipeline] completed: {}", report.summary())
-                            }
-                            Err(e) => eprintln!("[daily-pipeline] failed: {e}"),
-                        }
-                    }
-                })
-            },
-        );
-        eprintln!("[daemon] daily pipeline scheduled for 04:00 Asia/Shanghai");
-    } else {
-        eprintln!("[daemon] daily pipeline disabled for scoped daemon");
-    }
+    let ct = tokio_util::sync::CancellationToken::new();
 
     // Discovery pid path + its owner-scoped RAII cleanup guard, computed/armed
     // only after the scoped daemon lock above was acquired, but BEFORE the
@@ -420,6 +305,7 @@ pub(super) async fn serve_http_daemon(
         mcp_ct.clone(),
         SHUTDOWN_DRAIN_TIMEOUT,
         signal,
+        release,
     )
     .await
     {
@@ -467,6 +353,167 @@ pub(super) async fn serve_http_daemon(
     // a redundant no-op removal.
     pid_guard.disarm();
     Ok(())
+}
+
+/// Own the maintenance workers from HTTP readiness through daemon shutdown.
+pub(super) async fn run_daemon_background(
+    released: tokio::sync::oneshot::Receiver<()>,
+    server: &MemoryServer,
+    app_home: &Path,
+    global_db_path: &Path,
+    hygiene: &StartupHygiene,
+    ct: tokio_util::sync::CancellationToken,
+) {
+    if released.await.is_err() || ct.is_cancelled() {
+        return;
+    }
+    // PR-4 multi-DB scheduler: periodically scan ~/.tachi/manifest.json
+    // and run a per-DB safety-net poll against foundry_jobs. Re-injects
+    // pending jobs into the existing foundry_tx mpsc channel for
+    // routable scopes (own global/project + named projects), counts
+    // orphans for unroutable manifest entries (dark DBs).
+    let manifest_path = app_home.join("manifest.json");
+    let manifest_background = loop {
+        let home = app_home.to_owned();
+        let global = global_db_path.to_owned();
+        match tokio::task::spawn_blocking(move || daemon_uses_manifest_background(&home, &global))
+            .await
+        {
+            Ok(scope) => break scope,
+            Err(error) => {
+                tracing::warn!(%error, "daemon maintenance scope discovery failed");
+                tokio::select! {
+                    _ = ct.cancelled() => return,
+                    _ = tokio::time::sleep(crate::foundry_scheduler::MANIFEST_REFRESH_INTERVAL) => {}
+                }
+            }
+        }
+    };
+    if ct.is_cancelled() {
+        return;
+    }
+    let scheduler = if manifest_background {
+        crate::foundry_scheduler::FoundryScheduler::start(
+            manifest_path.clone(),
+            server.foundry_tx_clone(),
+            server.global_db_path_buf(),
+            server.project_db_path_buf(),
+        )
+    } else {
+        crate::foundry_scheduler::FoundryScheduler::start_own_dbs(
+            manifest_path.clone(),
+            server.foundry_tx_clone(),
+            server.global_db_path_buf(),
+            server.project_db_path_buf(),
+        )
+    };
+    if manifest_background {
+        eprintln!(
+            "[daemon] foundry scheduler started (manifest={})",
+            manifest_path.display()
+        );
+    } else {
+        eprintln!("[daemon] foundry scheduler scoped to daemon DBs only");
+    }
+
+    let vector_sweep = if manifest_background {
+        let scheduler =
+            crate::vector_sweep::VectorSweepScheduler::start(manifest_path.clone(), server.clone());
+        eprintln!(
+            "[daemon] vector sweep scheduled (manifest={})",
+            manifest_path.display()
+        );
+        scheduler
+    } else {
+        let scheduler = crate::vector_sweep::VectorSweepScheduler::start_own_dbs(
+            manifest_path.clone(),
+            server.clone(),
+        );
+        eprintln!("[daemon] vector sweep scoped to daemon DBs only");
+        scheduler
+    };
+
+    let continuity_projection = if manifest_background {
+        let scheduler = crate::continuity_projector::ContinuityProjectionScheduler::start(
+            manifest_path.clone(),
+            server.clone(),
+            global_db_path.to_owned(),
+            hygiene.project_db_path.clone(),
+        );
+        eprintln!(
+            "[daemon] continuity projection scheduled (manifest={})",
+            manifest_path.display()
+        );
+        scheduler
+    } else {
+        let scheduler = crate::continuity_projector::ContinuityProjectionScheduler::start_own_dbs(
+            manifest_path.clone(),
+            server.clone(),
+            global_db_path.to_owned(),
+            hygiene.project_db_path.clone(),
+        );
+        eprintln!("[daemon] continuity projection scoped to daemon DBs only");
+        scheduler
+    };
+
+    let mut handles = Vec::from(hygiene.spawn_wal_and_gc(server, manifest_background, &ct));
+    handles.push(spawn_daemon_daily_distill(server, app_home, ct.clone()));
+
+    if manifest_background {
+        let daily_server = server.clone();
+        let daily_shutdown = ct.clone();
+        let daily = spawn_background_loop(
+            "daily_pipeline",
+            ct.clone(),
+            LOOP_RESTART_PAUSE,
+            move || {
+                let daily_server = daily_server.clone();
+                let daily_shutdown = daily_shutdown.clone();
+                Box::pin(async move {
+                    let _ = daily_shutdown
+                        .run_until_cancelled(run_daily_pipeline_loop(daily_server))
+                        .await;
+                })
+            },
+        );
+        handles.push(daily);
+        eprintln!("[daemon] daily pipeline scheduled for 04:00 Asia/Shanghai");
+    } else {
+        eprintln!("[daemon] daily pipeline disabled for scoped daemon");
+    }
+
+    ct.cancelled().await;
+    tokio::join!(
+        scheduler.shutdown_and_drain(),
+        vector_sweep.shutdown(),
+        continuity_projection.shutdown(),
+    );
+    for handle in handles {
+        let _ = handle.await;
+    }
+}
+
+async fn run_daily_pipeline_loop(daily_server: MemoryServer) {
+    loop {
+        let next_run = crate::daily_pipeline::next_daily_run_time();
+        tokio::time::sleep_until(next_run).await;
+        let app_home = daily_server.tachi_home_dir();
+        let global_db_path = daily_server.global_db_path_buf();
+        if let Err(e) = crate::status_ops::status_health::refresh_provider_probe_cache(
+            &app_home,
+            &global_db_path,
+        )
+        .await
+        {
+            eprintln!("[daily_pipeline] provider key probe cache refresh skipped: {e}");
+        }
+        match crate::daily_pipeline::run_daily_pipeline(&daily_server).await {
+            Ok(report) => {
+                eprintln!("[daily-pipeline] completed: {}", report.summary())
+            }
+            Err(e) => eprintln!("[daily-pipeline] failed: {e}"),
+        }
+    }
 }
 
 fn spawn_voyage_prewarm(
@@ -764,6 +811,7 @@ async fn serve_until_shutdown<S: std::future::Future<Output = &'static str>>(
     mcp_ct: tokio_util::sync::CancellationToken,
     drain_timeout: std::time::Duration,
     shutdown: S,
+    release: tokio::sync::oneshot::Sender<()>,
 ) -> Served {
     let graceful = ct.clone();
     // `axum::serve(..)` and `with_graceful_shutdown` build an `IntoFuture`;
@@ -775,9 +823,21 @@ async fn serve_until_shutdown<S: std::future::Future<Output = &'static str>>(
     };
     tokio::pin!(serve);
     tokio::pin!(shutdown);
+    // Only the accepting phase can release maintenance. If shutdown wins the
+    // select, polling the same serve future to drain must never trigger startup.
+    let mut release = Some(release);
+    let accepting = std::future::poll_fn(|cx| {
+        let result = std::future::Future::poll(serve.as_mut(), cx);
+        if result.is_pending() {
+            if let Some(release) = release.take() {
+                let _ = release.send(());
+            }
+        }
+        result
+    });
     let signal;
     tokio::select! {
-        result = &mut serve => {
+        result = accepting => {
             mcp_ct.cancel();
             return Served::ByItself(result);
         }
@@ -811,7 +871,7 @@ fn spawn_background_loop(
     shutdown: tokio_util::sync::CancellationToken,
     restart_pause: std::time::Duration,
     start: impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + 'static,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut pause = restart_pause;
         loop {
@@ -850,7 +910,7 @@ fn spawn_background_loop(
             }
             pause = pause.saturating_mul(2).min(LOOP_RESTART_PAUSE_MAX);
         }
-    });
+    })
 }
 
 /// Fail-loud serve contract. `result` is the output of `axum::serve(..).await`;
@@ -1077,6 +1137,7 @@ mod tests {
                 let _ = signalled.await;
                 "SIGTERM"
             },
+            tokio::sync::oneshot::channel().0,
         ));
         let response = tokio::spawn(async move { get(&url).await });
         // The request is being handled before the signal arrives.
@@ -1147,6 +1208,7 @@ mod tests {
                 let _ = signalled.await;
                 "SIGINT"
             },
+            tokio::sync::oneshot::channel().0,
         ));
         let response = tokio::spawn(async move { get(&url).await });
         started.notified().await;
@@ -1206,6 +1268,7 @@ mod tests {
                 let _ = signalled.await;
                 "SIGTERM"
             },
+            tokio::sync::oneshot::channel().0,
         ));
 
         let client = reqwest::Client::builder()
@@ -1844,6 +1907,88 @@ mod tests {
         assert_eq!(last, WatchdogVerdict::Exit(2));
     }
 
+    #[test]
+    fn health_responds_while_initial_manifest_discovery_is_blocked() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::mpsc;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path();
+            let global = home.join("global").join(memcore::MEMORY_DB_FILENAME);
+            std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+            let server =
+                MemoryServer::new_with_home_for_test(global.clone(), None, home.to_owned())
+                    .unwrap();
+            let hygiene = StartupHygiene {
+                gc_enabled: false,
+                gc_initial_delay_secs: 0,
+                gc_interval_secs: 3600,
+                project_db_path: None,
+                explicit_project_db: false,
+            };
+            let (entered, scanning) = mpsc::channel();
+            let (unblock, blocked) = mpsc::channel::<()>();
+            let (finished, scan_finished) = mpsc::channel();
+            let _hook = crate::foundry_scheduler::FoundryScheduler::observe_next_discovery_for_test(
+                home.join("manifest.json"),
+                move || {
+                    let _ = entered.send(());
+                    let _ = blocked.recv();
+                    let _ = finished.send(());
+                },
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let client = std::thread::spawn(move || {
+                // Dropping the sole sender also releases the worker on panic.
+                let _unblock_on_exit = unblock;
+                let _stop_on_exit = stop;
+                let timeout = Duration::from_secs(10);
+                scanning
+                    .recv_timeout(timeout)
+                    .expect("initial manifest discovery entered without an HTTP request");
+                let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout).unwrap();
+                stream.set_read_timeout(Some(timeout)).unwrap();
+                stream.set_write_timeout(Some(timeout)).unwrap();
+                write!(
+                    stream,
+                    "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut status = String::new();
+                BufReader::new(stream).read_line(&mut status).unwrap();
+                assert_eq!(status.trim_end(), "HTTP/1.1 200 OK");
+                assert_eq!(scan_finished.try_recv(), Err(mpsc::TryRecvError::Empty));
+            });
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let mcp = tokio_util::sync::CancellationToken::new();
+            let (release, released) = tokio::sync::oneshot::channel();
+            let serving = serve_until_shutdown(
+                listener,
+                daemon_http_router(server.clone(), mcp.clone()),
+                shutdown.clone(),
+                mcp,
+                SHUTDOWN_DRAIN_TIMEOUT,
+                async {
+                    let _ = stopped.await;
+                    "test"
+                },
+                release,
+            );
+            let background =
+                run_daemon_background(released, &server, home, &global, &hygiene, shutdown);
+            let (served, ()) = tokio::join!(serving, background);
+            client.join().unwrap();
+            assert!(matches!(served, Served::Signalled { drained: true, .. }));
+        });
+    }
+
     // ---- #936 review follow-up: bind-failure discovery-pid cleanup -------
 
     #[tokio::test]
@@ -1875,7 +2020,13 @@ mod tests {
         let port = blocker.local_addr().expect("blocker addr").port();
 
         let owner = acquire_startup_daemon_lock(&app_home, &global_db).unwrap();
-        let result = serve_http_daemon(server, app_home, global_db, None, port, &owner).await;
+        let (release, mut released) = tokio::sync::oneshot::channel();
+        let result =
+            serve_http_daemon(server, app_home, global_db, None, port, &owner, release).await;
+        assert_eq!(
+            released.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
 
         assert!(
             result.is_err(),

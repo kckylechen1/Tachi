@@ -101,6 +101,17 @@ pub async fn run_daily_batch_distill_with_options(
 pub(crate) async fn run_background_batch_distill(
     server: &MemoryServer,
 ) -> Result<DistillBatchReport, String> {
+    // The pinned store also reloads manifest policy at the point of use,
+    // including after each asynchronous model call. Keep those checks and
+    // the writes they authorize together on the blocking worker.
+    let server = server.clone();
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(distill_background_targets(&server)))
+        .await
+        .map_err(|e| format!("daily distill worker failed: {e}"))?
+}
+
+async fn distill_background_targets(server: &MemoryServer) -> Result<DistillBatchReport, String> {
     let round = crate::server_methods::BackgroundRound::for_server(server)?;
     let mut report = DistillBatchReport::default();
     let mut targets = Vec::new();

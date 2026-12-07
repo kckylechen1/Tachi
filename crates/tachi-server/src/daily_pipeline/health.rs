@@ -16,7 +16,13 @@ pub(crate) async fn collect_health_stats(
     date: &str,
 ) -> Result<DailyStageReport, String> {
     let manifest_path = app_home.join("manifest.json");
-    let targets = load_manifest_targets(server, &manifest_path)?;
+    let targets = {
+        let server = server.clone();
+        let manifest_path = manifest_path.clone();
+        tokio::task::spawn_blocking(move || load_manifest_targets(&server, &manifest_path))
+            .await
+            .map_err(|e| format!("health target discovery worker failed: {e}"))??
+    };
     let databases = collect_database_stats_for_targets(targets, app_home).await?;
     let db_count = databases.len();
     let failed_count = databases.iter().filter(|db| db.error.is_some()).count();

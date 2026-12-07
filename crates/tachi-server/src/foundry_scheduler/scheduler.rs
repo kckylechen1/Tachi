@@ -9,7 +9,7 @@ use super::*;
 pub struct FoundryScheduler {
     workers: Arc<Mutex<BTreeMap<PathBuf, WorkerHandle>>>,
     cancel_root: tokio_util::sync::CancellationToken,
-    _manifest_task: tokio::task::JoinHandle<()>,
+    manifest_task: tokio::task::JoinHandle<()>,
 }
 
 impl FoundryScheduler {
@@ -56,42 +56,29 @@ impl FoundryScheduler {
         // Manifest-watcher task: reconciles the worker set against
         // disk every MANIFEST_REFRESH_INTERVAL.
         let manifest_workers = workers.clone();
-        let manifest_tx = foundry_tx.clone();
-        let manifest_global = own_global.clone();
-        let manifest_project = own_project.clone();
-        let manifest_path_owned = manifest_path.clone();
         let manifest_cancel = cancel_root.clone();
         let manifest_task = tokio::spawn(async move {
-            // Run an immediate reconcile before the first tick so workers
-            // come up at startup, not 60 s later.
-            reconcile_workers_with_scope(
-                &manifest_path_owned,
-                include_manifest,
-                &manifest_workers,
-                &manifest_tx,
-                &manifest_global,
-                manifest_project.as_deref(),
-                &manifest_cancel,
-            );
-
+            let reconcile = || {
+                reconcile_workers_with_scope(
+                    &manifest_path,
+                    include_manifest,
+                    &manifest_workers,
+                    &foundry_tx,
+                    &own_global,
+                    own_project.as_deref(),
+                    &manifest_cancel,
+                )
+            };
+            reconcile().await;
             let mut tick = interval(MANIFEST_REFRESH_INTERVAL);
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            // First .tick() returns immediately; consume it.
+            // First .tick() returns immediately; the initial discovery already ran.
             tick.tick().await;
             loop {
                 tokio::select! {
+                    biased;
                     _ = manifest_cancel.cancelled() => break,
-                    _ = tick.tick() => {
-                        reconcile_workers_with_scope(
-                            &manifest_path_owned,
-                            include_manifest,
-                            &manifest_workers,
-                            &manifest_tx,
-                            &manifest_global,
-                            manifest_project.as_deref(),
-                            &manifest_cancel,
-                        );
-                    }
+                    _ = tick.tick() => reconcile().await,
                 }
             }
         });
@@ -99,7 +86,7 @@ impl FoundryScheduler {
         Self {
             workers,
             cancel_root,
-            _manifest_task: manifest_task,
+            manifest_task,
         }
     }
 
@@ -111,6 +98,22 @@ impl FoundryScheduler {
             handle.cancel.cancel();
         }
     }
+
+    pub(crate) async fn shutdown_and_drain(mut self) {
+        self.shutdown();
+        self.manifest_task.abort();
+        let _ = (&mut self.manifest_task).await;
+        let workers = {
+            let mut map = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *map)
+        };
+        for handle in workers.values() {
+            handle.join.abort();
+        }
+        for handle in workers.into_values() {
+            let _ = handle.join.await;
+        }
+    }
 }
 
 impl Drop for FoundryScheduler {
@@ -119,7 +122,7 @@ impl Drop for FoundryScheduler {
     }
 }
 
-fn reconcile_workers_with_scope(
+async fn reconcile_workers_with_scope(
     manifest_path: &Path,
     include_manifest: bool,
     workers: &Arc<Mutex<BTreeMap<PathBuf, WorkerHandle>>>,
@@ -128,9 +131,26 @@ fn reconcile_workers_with_scope(
     own_project: Option<&Path>,
     cancel_root: &tokio_util::sync::CancellationToken,
 ) {
-    let by_path = worker_targets(manifest_path, include_manifest, own_global, own_project)
+    if cancel_root.is_cancelled() {
+        return;
+    }
+    let file = manifest_path.to_owned();
+    let global = own_global.to_owned();
+    let project = own_project.map(Path::to_owned);
+    let result = tokio::task::spawn_blocking(move || {
+        worker_targets(&file, include_manifest, &global, project.as_deref())
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    if cancel_root.is_cancelled() {
+        return;
+    }
+    let by_path = result
+        .map_err(|error| error.to_string())
+        .flatten()
         .unwrap_or_else(|error| {
             tracing::warn!(path = %manifest_path.display(), %error, "foundry target discovery failed");
+            // An incomplete scan cannot keep existing workers authorized.
             BTreeMap::new()
         });
     reconcile_worker_targets(workers, foundry_tx, by_path, cancel_root);
@@ -142,6 +162,13 @@ fn worker_targets(
     own_global: &Path,
     own_project: Option<&Path>,
 ) -> Result<BTreeMap<PathBuf, WorkerTarget>, Box<dyn std::error::Error>> {
+    #[cfg(test)]
+    {
+        let hook = DISCOVERY_HOOKS.lock().unwrap().remove(manifest_path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     let round = BackgroundRound::load(manifest_path)?;
     let configured = |path: &Path| match round.configured(path) {
         Ok(binding) => Some(binding),
@@ -217,6 +244,9 @@ fn reconcile_worker_targets(
     cancel_root: &tokio_util::sync::CancellationToken,
 ) {
     let mut map = workers.lock().unwrap_or_else(|e| e.into_inner());
+    if cancel_root.is_cancelled() {
+        return;
+    }
     map.retain(|path, handle| {
         if by_path.get(path) == Some(&handle.target) {
             return true;
@@ -244,6 +274,34 @@ fn reconcile_worker_targets(
                 join,
             },
         );
+    }
+}
+
+#[cfg(test)]
+type DiscoveryHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static DISCOVERY_HOOKS: Mutex<BTreeMap<PathBuf, DiscoveryHook>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+impl FoundryScheduler {
+    pub(crate) fn observe_next_discovery_for_test(
+        manifest_path: PathBuf,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> impl Drop {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DISCOVERY_HOOKS.lock().unwrap().remove(&self.0);
+            }
+        }
+
+        let previous = DISCOVERY_HOOKS
+            .lock()
+            .unwrap()
+            .insert(manifest_path.clone(), Box::new(hook));
+        assert!(previous.is_none(), "fixture already observes discovery");
+        Guard(manifest_path)
     }
 }
 
@@ -276,7 +334,7 @@ mod tests {
         let root = tokio_util::sync::CancellationToken::new();
         let reconcile =
             || reconcile_workers_with_scope(&file, true, &workers, &tx, &global, None, &root);
-        reconcile();
+        reconcile().await;
         let previous = workers.lock().unwrap()[&global].cancel.clone();
         let unlisted = workers.lock().unwrap()[&global].target.binding.clone();
         let mut manifest = Manifest::empty();
@@ -285,18 +343,27 @@ mod tests {
         manifest.dbs.push(entry);
         manifest.save(&file).unwrap();
         assert!(unlisted.recheck().is_err());
-        reconcile();
+        reconcile().await;
         assert!(previous.is_cancelled());
         let listed = workers.lock().unwrap()[&global].cancel.clone();
-        reconcile();
+        reconcile().await;
         assert!(!listed.is_cancelled());
 
         std::fs::write(&file, b"{").unwrap();
-        reconcile();
+        reconcile().await;
         assert!(listed.is_cancelled());
         assert!(workers.lock().unwrap().is_empty());
         manifest.save(&file).unwrap();
-        reconcile();
+        reconcile().await;
+        let restored = workers.lock().unwrap()[&global].cancel.clone();
+
+        let _hook = FoundryScheduler::observe_next_discovery_for_test(file.clone(), || {
+            panic!("simulate a failed blocking discovery task");
+        });
+        reconcile().await;
+        assert!(restored.is_cancelled());
+        assert!(workers.lock().unwrap().is_empty());
+        reconcile().await;
         assert!(workers.lock().unwrap().contains_key(&global));
         root.cancel();
     }
