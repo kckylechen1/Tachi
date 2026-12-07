@@ -1032,11 +1032,51 @@ fn lease_authorized_api_key_with_hook(
     effective_agent_id: Option<&str>,
     after_select: impl FnOnce(),
 ) -> Result<AuthorizedApiKeyLease, String> {
-    with_vault_key(server, |key| {
+    lease_api_key_in_store(
+        server,
+        false,
+        effective_agent_id,
+        |_| Ok(requested_name.to_owned()),
+        |_, _| {
+            after_select();
+            Ok(())
+        },
+    )
+}
+
+/// Resolve the account and check its revision under the same write lock as the lease.
+/// External callers cannot request a Vault name or cause a Keychain unlock.
+#[cfg(unix)]
+pub(crate) fn lease_inference_api_key(
+    server: &impl VaultCtx,
+    recipient: &str,
+    resolve_target: impl FnOnce(&MemoryStore) -> Result<String, String>,
+    audit: impl FnOnce(&MemoryStore, &memcore::vault::VaultEntry) -> Result<(), String>,
+) -> Result<crypto::ZeroizingString, String> {
+    let agent = resolve_vault_acl_agent_id(server, Some(recipient))?;
+    let selected = lease_api_key_in_store(server, true, agent.as_deref(), resolve_target, audit)?;
+    Ok(crypto::ZeroizingString::new(selected.value))
+}
+
+fn lease_api_key_in_store(
+    server: &impl VaultCtx,
+    require_unlocked: bool,
+    effective_agent_id: Option<&str>,
+    resolve_target: impl FnOnce(&MemoryStore) -> Result<String, String>,
+    after_select: impl FnOnce(&MemoryStore, &memcore::vault::VaultEntry) -> Result<(), String>,
+) -> Result<AuthorizedApiKeyLease, String> {
+    let run = |key: &[u8; 32], generation: Option<std::time::Instant>| {
         server.with_global_store(|store| {
             let transaction = store
-                .begin_vault_transaction()
+                .begin_vault_transaction_shared()
                 .map_err(|e| format!("Failed to begin API-key lease transaction: {e}"))?;
+            if let Some(expected)=generation {
+                if super::session::current_unlock(&mut server.vault_write())?!=expected {
+                    return Err("Vault session changed".into());
+                }
+            }
+            let target = resolve_target(store)?;
+            let requested_name = target.as_str();
             let entries = transaction
                 .vault_list_entries()
                 .map_err(|e| format!("Failed to list Vault entries: {e}"))?;
@@ -1192,7 +1232,7 @@ fn lease_authorized_api_key_with_hook(
                     "No usable API key available for '{requested_name}'. Vault may be locked, missing, restricted, or all keys are disabled/auth-failed/rate-limited."
                 )
             })?;
-            after_select();
+            after_select(store, &entry)?;
             ensure_agent_allowed(&entry, effective_agent_id).map_err(|e| e.to_string())?;
 
             if let Some(rotation) = rotation {
@@ -1217,6 +1257,13 @@ fn lease_authorized_api_key_with_hook(
             let access_count = access_count.ok_or_else(|| {
                 format!("Selected API key '{}' was not materialized", entry.name)
             })?;
+            // Lock and unlock do not acquire a store while holding this guard.
+            // Keep the session fence through the commit, after selection/ACL and
+            // before a credential or successful access/audit row can escape.
+            let mut session=generation.map(|_|server.vault_write());
+            if let (Some(expected),Some(vault))=(generation,session.as_mut()){
+                if super::session::current_unlock(vault)?!=expected {return Err("Vault session changed".into());}
+            }
             transaction
                 .commit()
                 .map_err(|e| format!("Failed to commit API-key lease transaction: {e}"))?;
@@ -1227,7 +1274,13 @@ fn lease_authorized_api_key_with_hook(
                 access_count,
             })
         })
-    })
+    };
+    if require_unlocked {
+        let (key, generation) = super::session::inference_key_snapshot(server)?;
+        run(key.bytes(), Some(generation))
+    } else {
+        with_vault_key(server, |key| run(key, None))
+    }
 }
 
 pub(super) fn lease_authorized_api_key(

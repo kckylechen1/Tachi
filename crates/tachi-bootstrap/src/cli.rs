@@ -32,6 +32,10 @@ pub struct Cli {
     #[arg(long)]
     pub daemon: bool,
 
+    /// Enable the owner-local ReiClaw inference socket (Unix daemons only).
+    #[arg(long, requires = "daemon")]
+    pub inference_broker: bool,
+
     /// Port for HTTP daemon (default: 6919)
     #[arg(long, default_value_t = 6919)]
     pub port: u16,

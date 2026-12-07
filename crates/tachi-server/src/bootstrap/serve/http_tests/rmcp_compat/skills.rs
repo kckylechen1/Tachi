@@ -92,8 +92,10 @@ fn bundled_skill_crosses_modern_and_legacy_http_without_project_binding() {
             assert_eq!(content["mimeType"], "text/markdown");
             assert_eq!(content["uri"], uri);
             assert_eq!(body, crate::server_instructions::SKILL_TEXT);
+            let normalized = body.replace("\r\n", "\n");
             let frontmatter: serde_json::Value = serde_json::from_str(
-                body.strip_prefix("---\n")
+                normalized
+                    .strip_prefix("---\n")
                     .unwrap()
                     .split_once("\n---\n")
                     .unwrap()

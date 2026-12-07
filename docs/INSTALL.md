@@ -110,6 +110,27 @@ If the command is not found, ensure Homebrew's bin directory is on your `PATH`:
 export PATH="/opt/homebrew/bin:$PATH"
 ```
 
+### Windows source-build smoke test (observational)
+
+On native x64 Windows, use the repository-pinned Rust MSVC toolchain, Visual
+Studio C++ Build Tools and the Windows SDK, Git for Windows (GNU patch 2.7+),
+CMake, GNU Make, and Python 3. In PowerShell, with those tools on PATH:
+
+```powershell
+$env:PATCH = Join-Path (Split-Path -Parent (Split-Path -Parent (Get-Command git.exe).Source)) 'usr/bin/patch.exe'
+cargo build -p tachi-server --locked --bin tachi
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+python scripts/dogfood_e2e.py --tachi ./target/debug/tachi.exe --only headerless_connector_learns_what_is_missing,save_get_and_miss
+```
+
+This runs only against the freshly built binary, a disposable local store, and
+an ephemeral loopback port. It checks MCP startup, connector readiness, and
+global memory save/read (project binding is not covered). The Windows CI server job retains its successful executable
+as a short-lived artifact, not a release. On the owner host, run the same
+Python command with the downloaded executable and verify the build SHA.
+Neither run installs a Windows service, enrolls a remote execution seat, or
+certifies worker start and cancellation.
+
 ### Daemon Service Operations (macOS)
 
 The installer-managed service is a user LaunchAgent, not a root daemon. To

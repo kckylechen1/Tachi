@@ -129,7 +129,7 @@ impl MemoryStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let report = apply_within(&tx, plan, declared_digest)?;
+        let report = apply_model_alias_plan_in_transaction(&tx, plan, declared_digest)?;
         tx.commit()?;
         Ok(report)
     }
@@ -142,7 +142,9 @@ fn refuse<T>(reason: AliasPlanRefusal, detail: impl Into<String>) -> Result<T, M
     })
 }
 
-fn apply_within(
+/// Apply the same verified alias plan inside an operator's catalog transaction.
+/// The caller commits deployment creation and the initial binding together.
+pub fn apply_model_alias_plan_in_transaction(
     tx: &Transaction<'_>,
     plan: &BoundAliasPlan,
     declared_digest: &str,

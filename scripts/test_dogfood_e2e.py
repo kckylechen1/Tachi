@@ -1,9 +1,11 @@
 """Regression checks for the dogfood release-comparison exit status."""
 import contextlib
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -17,6 +19,7 @@ class DogfoodComparisonTests(unittest.TestCase):
         argv = ["dogfood", "--tachi", sys.executable, "--baseline", sys.executable]
         with patch.object(sys, "argv", argv), \
              patch.object(dogfood, "SCENARIOS", selected), \
+             patch.object(dogfood, "WINDOWS_SMOKE", frozenset(scenarios)), \
              patch.object(dogfood, "run_binary", side_effect=[baseline, candidate]), \
              contextlib.redirect_stdout(io.StringIO()) as output:
             return dogfood.main(), output.getvalue()
@@ -103,6 +106,50 @@ class DogfoodComparisonTests(unittest.TestCase):
             run = dogfood.run_binary(Path(sys.executable), [private], keep=False)
         self.assertEqual(run.completed, ["private_only"])
         self.assertEqual([(c.name, c.status) for c in run.checks], [("private only ran", "PASS")])
+
+
+@unittest.skipUnless(os.name == "nt", "native Windows subprocess contract")
+class WindowsDaemonTests(unittest.TestCase):
+    def test_waits_for_own_discovery_and_stops_the_exact_child(self):
+        child_body = """
+import json, os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+
+home = Path(os.environ["TACHI_HOME"])
+assert Path(os.environ["USERPROFILE"]) == home.parent
+assert Path(os.environ["TEMP"]).parent == home.parent
+assert "VOYAGE_API_KEY" not in os.environ
+with HTTPServer(("127.0.0.1", 0), Health) as server:
+    port = server.server_port
+    url = f"http://127.0.0.1:{port}/mcp"
+    (home / "daemon-other.pid").write_text(json.dumps({"pid": os.getpid() + 1, "port": 1,
+                                                      "url": "http://127.0.0.1:1/mcp"}))
+    (home / "daemon-owned.pid").write_text(json.dumps({"pid": os.getpid(), "port": port, "url": url}))
+    server.serve_forever()
+"""
+        spawn = subprocess.Popen
+
+        def start_fixture(argv, **kwargs):
+            self.assertEqual(argv[3], "0")
+            return spawn([argv[0], "-c", child_body], **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"VOYAGE_API_KEY": "not-a-real-secret"}), \
+             patch.object(dogfood.subprocess, "Popen", side_effect=start_fixture):
+            daemon = dogfood.Daemon(Path(sys.executable), Path(tmp), 0)
+            try:
+                daemon.start()
+                self.assertGreater(daemon.port, 1)
+                self.assertIsNone(daemon.process.poll())
+            finally:
+                daemon.stop()
+            self.assertIsNotNone(daemon.process.poll())
 
 
 if __name__ == "__main__":

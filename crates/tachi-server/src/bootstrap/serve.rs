@@ -699,6 +699,7 @@ fn initialize_startup_context(cli: &Cli) -> Result<StartupContext, Box<dyn std::
     #[cfg(not(unix))]
     {
         // Refuse unsupported singleton ownership before tracing or cwd setup.
+        #[cfg(not(windows))]
         if matches!(command, Commands::Serve) {
             return Err(crate::daemon_lock::unsupported_daemon_lock_error().into());
         }
@@ -943,9 +944,7 @@ async fn migrate_legacy_global_db_if_needed(
     // A daemon already owns this guard before any database copy or open. A
     // non-daemon migration must take the same destination guard, otherwise a
     // CLI starting beside the daemon could overwrite its newly opened DB.
-    // HTTP daemon ownership is unsupported on non-Unix platforms; preserve
-    // their existing non-daemon migration behavior.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let _migration_lock = if daemon_lock.is_none() {
         Some(daemon::acquire_startup_daemon_lock(
             &ctx.app_home,
@@ -954,7 +953,7 @@ async fn migrate_legacy_global_db_if_needed(
     } else {
         None
     };
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = daemon_lock;
     // Recheck after ownership: the prior owner may have completed migration
     // between the first existence check and our acquisition.
@@ -1408,6 +1407,20 @@ async fn start_server_transport(
             .unwrap_or_else(|| tachi_hub::default_tool_profile().as_str())
     );
 
+    #[cfg(unix)]
+    let inference = if cli.inference_broker {
+        Some(super::broker_inference::start(
+            &ctx.app_home,
+            server.clone(),
+            background_shutdown.clone(),
+        )?)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    if cli.inference_broker {
+        return Err("The inference socket requires Unix.".into());
+    }
     let serve_result = serve_http_daemon(
         server,
         ctx.app_home.clone(),
@@ -1419,6 +1432,10 @@ async fn start_server_transport(
     .await;
 
     background_shutdown.cancel();
+    #[cfg(unix)]
+    if let Some(task) = inference {
+        task.await?;
+    }
     if !bg_handles.is_empty() {
         eprintln!(
             "[shutdown] waiting for {} background task(s) to finish...",
@@ -1483,6 +1500,7 @@ pub(super) fn tokio_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         ) {
             crate::wiki_ops::ensure_wiki_export_supported()?;
         }
+        #[cfg(not(windows))]
         if cli.daemon && matches!(cli.command.as_ref(), None | Some(Commands::Serve)) {
             return Err(crate::daemon_lock::unsupported_daemon_lock_error().into());
         }

@@ -7,9 +7,16 @@ pub(super) fn acquire_startup_daemon_lock(
     app_home: &Path,
     global_db_path: &Path,
 ) -> Result<crate::daemon_lock::DaemonLock, Box<dyn std::error::Error>> {
-    let path = crate::daemon_lock::scoped_daemon_lock_path(app_home, global_db_path);
-    crate::daemon_lock::DaemonLock::acquire(&path)
-        .map_err(|error| format!("tachi daemon singleton lock unavailable: {error}").into())
+    #[cfg(not(windows))]
+    let result = crate::daemon_lock::DaemonLock::acquire(
+        crate::daemon_lock::scoped_daemon_lock_path(app_home, global_db_path),
+    );
+    #[cfg(windows)]
+    let result = {
+        let _ = app_home;
+        crate::daemon_lock::DaemonLock::acquire_windows_startup(global_db_path)
+    };
+    result.map_err(|error| format!("tachi daemon singleton lock unavailable: {error}").into())
 }
 
 pub(super) async fn serve_http_daemon(

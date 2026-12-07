@@ -20,29 +20,40 @@ pub(crate) fn skill_server_instructions() -> String {
     )
 }
 
-pub(crate) fn skill_manifest() -> Value {
-    static MANIFEST: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+pub(crate) fn skill_manifest() -> Result<&'static Value, &'static str> {
+    static MANIFEST: std::sync::OnceLock<Result<Value, String>> = std::sync::OnceLock::new();
     MANIFEST
-        .get_or_init(|| {
-            // JSON is a YAML subset: pass every authored frontmatter field through.
-            let frontmatter = SKILL_TEXT
-                .strip_prefix("---\n")
-                .and_then(|text| text.split_once("\n---\n"))
-                .map(|(frontmatter, _)| frontmatter)
-                .expect("bundled skill has frontmatter");
+        .get_or_init(|| build_skill_manifest(SKILL_TEXT))
+        .as_ref()
+        .map_err(String::as_str)
+}
+
+fn build_skill_manifest(text: &str) -> Result<Value, String> {
+    let mut lines = text.lines();
+    if lines.next() != Some("---") {
+        return Err("missing opening frontmatter delimiter".into());
+    }
+
+    // Parse LF and CRLF alike, but describe the exact bytes served by resources/read.
+    let mut frontmatter = String::new();
+    for line in lines {
+        if line == "---" {
             let frontmatter: Value =
-                serde_json::from_str(frontmatter).expect("bundled skill uses JSON frontmatter");
-            json!({
+                serde_json::from_str(&frontmatter).map_err(|error| error.to_string())?;
+            return Ok(json!({
                 "uri": SKILL_URI,
                 "frontmatter": frontmatter,
                 "resources": [{
                     "uri": SKILL_URI,
-                    "digest": format!("sha256:{:x}", Sha256::digest(SKILL_TEXT.as_bytes())),
-                    "size": SKILL_TEXT.len()
+                    "digest": format!("sha256:{:x}", Sha256::digest(text.as_bytes())),
+                    "size": text.len()
                 }]
-            })
-        })
-        .clone()
+            }));
+        }
+        frontmatter.push_str(line);
+        frontmatter.push('\n');
+    }
+    Err("missing closing frontmatter delimiter".into())
 }
 
 pub(crate) fn skill_read_response(modern: bool) -> rmcp::model::ReadResourceResponse {
@@ -54,4 +65,31 @@ pub(crate) fn skill_read_response(modern: bool) -> rmcp::model::ReadResourceResp
         result.cache_scope = Some(rmcp::model::CacheScope::Public);
     }
     result.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_skill_manifest_keeps_crlf_resource_bytes() {
+        let lf = "---\n{\n  \"name\": \"tachi\"\n}\n---\nBody\n";
+        let crlf = lf.replace('\n', "\r\n");
+        let lf_manifest = build_skill_manifest(lf).unwrap();
+        let crlf_manifest = build_skill_manifest(&crlf).unwrap();
+
+        assert_eq!(crlf_manifest["frontmatter"], lf_manifest["frontmatter"]);
+        assert_eq!(crlf_manifest["resources"][0]["size"], json!(crlf.len()));
+        assert_eq!(
+            crlf_manifest["resources"][0]["digest"],
+            json!(format!("sha256:{:x}", Sha256::digest(crlf.as_bytes())))
+        );
+        assert_ne!(crlf_manifest["resources"], lf_manifest["resources"]);
+    }
+
+    #[test]
+    fn malformed_bundled_skill_returns_an_error() {
+        assert!(build_skill_manifest("---\r\n{broken}\r\n---\r\n").is_err());
+        assert!(build_skill_manifest("---\n{}\n").is_err());
+    }
 }

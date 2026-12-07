@@ -402,7 +402,9 @@ jobs:
       - name: Test nextest census contracts
         id: nextest_contracts
         if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' }}
-        run: python3 -m unittest scripts.test_candidate_identity scripts.test_nextest_census scripts.test_nextest_known_reds scripts.test_nextest_slow_diff
+        run: |
+          python3 -m unittest scripts.test_candidate_identity scripts.test_nextest_census scripts.test_nextest_known_reds scripts.test_nextest_slow_diff scripts.test_clippy_allow_metadata
+          python3 scripts/check_clippy_allow_metadata.py
 
       - name: Test release and migration script contracts
         id: release_script_contracts
@@ -593,7 +595,7 @@ jobs:
     # hidden, faked, or skipped. Not retroactive; Windows releases stay
     # prohibited until #1963 is fixed.
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -697,6 +699,27 @@ jobs:
           cargo test -p tachi-server --locked --lib
           doctor::tests::freelist_bloat_distinguishes_copies_and_deduplicates_aliases
           -- --exact
+
+      - name: Smoke-test the Windows CLI over loopback MCP
+        if: matrix.crate == 'tachi-server'
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python scripts/test_dogfood_e2e.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build -p tachi-server --locked --bin tachi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/dogfood_e2e.py --tachi ./target/debug/tachi.exe --only headerless_connector_learns_what_is_missing,save_get_and_miss,skill_host_lists_gets_and_loads_the_tachi_skill
+
+      - name: Retain the Windows smoke binary for owner-host verification
+        if: matrix.crate == 'tachi-server'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tachi-windows-smoke-${{ github.sha }}
+          path: target/debug/tachi.exe
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Verify unproven fixture owners are retained
         if: matrix.crate == 'memcore'

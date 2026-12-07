@@ -1,0 +1,30 @@
+{
+  "crates": {
+    "crates/tachi-server/src/lib.rs": [
+      "clippy::cloned_ref_to_slice_refs",
+      "clippy::cmp_owned",
+      "clippy::collapsible_if",
+      "clippy::derivable_impls",
+      "clippy::doc_overindented_list_items",
+      "clippy::field_reassign_with_default",
+      "clippy::if_same_then_else",
+      "clippy::io_other_error",
+      "clippy::manual_async_fn",
+      "clippy::manual_clamp",
+      "clippy::ptr_arg",
+      "clippy::redundant_closure",
+      "clippy::too_many_arguments",
+      "clippy::unnecessary_cast",
+      "clippy::unnecessary_sort_by",
+      "clippy::useless_conversion",
+      "clippy::useless_format"
+    ],
+    "crates/tachi-vault-tests/tests/vault_tests/env_injection/health_publication.rs": [
+      "clippy::await_holding_lock"
+    ],
+    "crates/tachi-vault-tests/tests/vault_tests/env_injection/lane_config_overlay.rs": [
+      "clippy::await_holding_lock"
+    ]
+  },
+  "version": 1
+}

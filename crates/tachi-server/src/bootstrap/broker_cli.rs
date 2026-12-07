@@ -28,7 +28,7 @@
 //!
 //! # What this module deliberately does not do
 //!
-//! - **It never writes a deployment.** Alias governance binds names to catalog
+//! - **Alias plan/apply never writes a deployment.** It binds names to catalog
 //!   rows; a governance path that could also mint the row it governs is not a
 //!   governance path. A lane with no imported row is an advisory, not a
 //!   proposal to import it.
@@ -240,6 +240,25 @@ pub(super) fn run_broker_command(
     action: BrokerAction,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match action {
+        #[cfg(unix)]
+        BrokerAction::EnrollResponses {
+            account_id,
+            model,
+            context_tokens,
+            prompt_micros_per_mtok,
+            completion_micros_per_mtok,
+        } => {
+            let mut store = open_cli_store(global_db_path)?;
+            super::broker_inference_catalog::provision(
+                &mut store,
+                &account_id,
+                &model,
+                context_tokens,
+                prompt_micros_per_mtok,
+                completion_micros_per_mtok,
+            )?;
+            println!("OpenAI Responses profile enrolled.");
+        }
         BrokerAction::Aliases { json } => {
             let store = open_cli_store_read_only(global_db_path)?;
             let rendered = render_alias_set(&store)?;

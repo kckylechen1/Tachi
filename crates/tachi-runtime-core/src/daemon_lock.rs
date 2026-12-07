@@ -16,7 +16,7 @@
 //! daemon's full runtime.
 
 use std::fs::File;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::fs::OpenOptions;
 use std::io::Read;
 #[cfg(unix)]
@@ -79,7 +79,11 @@ impl std::fmt::Display for DaemonLockError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DaemonLockError::AlreadyRunning { pid } => {
-                write!(f, "another tachi daemon is already running (pid {pid})")
+                if *pid > 0 {
+                    write!(f, "another tachi daemon is already running (pid {pid})")
+                } else {
+                    f.write_str("another tachi daemon is already running")
+                }
             }
             DaemonLockError::Io(e) => write!(f, "daemon lock io error: {e}"),
         }
@@ -168,6 +172,90 @@ impl DaemonLock {
         Self::acquire_file(file)
     }
 
+    /// Windows server startup locks a sidecar beside the global DB. Using a
+    /// filesystem name, not a hash of a path spelling, also serializes
+    /// case aliases and separate TACHI_HOME values on the same local store.
+    /// Offline maintenance retains its separate, fail-closed platform gates.
+    #[cfg(windows)]
+    pub fn acquire_windows_startup(db_path: &Path) -> Result<Self, DaemonLockError> {
+        use std::fs::TryLockError;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::path::{Component, Prefix};
+
+        fn local_disk_path(path: &Path) -> bool {
+            matches!(
+                path.components().next(),
+                Some(Component::Prefix(prefix))
+                    if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            )
+        }
+
+        const FILE_SHARE_READ_WRITE: u32 = 0x0000_0003;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        let absolute = std::path::absolute(db_path)?;
+        let unsupported = || {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Windows daemon requires a local drive-backed database path",
+            )
+        };
+        if !local_disk_path(&absolute) {
+            return Err(unsupported().into());
+        }
+
+        let parent = absolute.parent().ok_or_else(unsupported)?;
+        std::fs::create_dir_all(parent)?;
+        let parent = std::fs::canonicalize(parent)?;
+        if !local_disk_path(&parent) {
+            return Err(unsupported().into());
+        }
+        let db = match std::fs::canonicalize(&absolute) {
+            Ok(path) if local_disk_path(&path) => path,
+            Ok(_) => return Err(unsupported().into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling symlink is not a fresh ordinary database.
+                match std::fs::symlink_metadata(&absolute) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                    Ok(_) => return Err(unsupported().into()),
+                }
+                parent.join(absolute.file_name().ok_or_else(unsupported)?)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let leaf = db.file_name().ok_or_else(unsupported)?;
+        // Reject names where Win32 normalization or an alternate data stream
+        // could make SQLite's open identify a different name than our lock.
+        use std::os::windows::ffi::OsStrExt;
+        let units: Vec<_> = leaf.encode_wide().collect();
+        if units.contains(&u16::from(b':')) || matches!(units.last(), Some(0x20 | 0x2e)) {
+            return Err(unsupported().into());
+        }
+        let mut lock_name = leaf.to_os_string();
+        lock_name.push(".tachi-daemon.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            // Keep the sidecar stable until every contender closes its handle.
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(db.with_file_name(lock_name))?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(unsupported().into());
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file }),
+            // On Windows the lock can also block reads from other handles.
+            // PID diagnostics belong to the separate HTTP discovery receipt.
+            Err(TryLockError::WouldBlock) => Err(DaemonLockError::AlreadyRunning { pid: 0 }),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
     #[cfg(unix)]
     fn acquire_file(file: File) -> Result<Self, DaemonLockError> {
         // Try non-blocking exclusive lock.
@@ -202,10 +290,8 @@ impl DaemonLock {
 
 impl Drop for DaemonLock {
     fn drop(&mut self) {
-        #[cfg(not(unix))]
-        {
-            return;
-        }
+        #[cfg(windows)]
+        let _ = self.file.unlock();
         // Clear the record while this owner still holds flock, then release it.
         // Do not unlink the path: an already-open waiter must remain on this
         // inode, rather than lock an unlinked predecessor while a later
