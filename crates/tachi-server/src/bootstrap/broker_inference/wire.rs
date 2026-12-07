@@ -10,6 +10,27 @@ pub(super) struct Envelope {
     pub request: Request,
 }
 
+impl Envelope {
+    pub fn decode(bytes: &[u8]) -> Result<Request, &'static str> {
+        match serde_json::from_slice(bytes) {
+            Ok(Self { v: 1, request }) => Ok(request),
+            Err(error) if error.is_data() => {
+                // Only inspect rejected frames. The strict decoder still rejects duplicate
+                // keys and unknown fields before a request can reach admission or invoke.
+                if serde_json::from_slice::<Value>(bytes).is_ok_and(|frame| {
+                    frame["v"] == 1
+                        && matches!(frame["request"]["op"].as_str(), Some("admit" | "invoke"))
+                        && frame["request"]["call"].get("budget_micros").is_some()
+                }) {
+                    return Err("call_budget_retired");
+                }
+                Err("invalid_request")
+            }
+            _ => Err("invalid_request"),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
@@ -56,7 +77,6 @@ impl Scope {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Call {
-    pub budget_micros: u64,
     pub deadline_ms: u64,
     pub stream: bool,
     pub max_output_tokens: u32,
