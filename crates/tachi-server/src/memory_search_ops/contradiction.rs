@@ -289,6 +289,7 @@ fn persist_confirmed_contradiction_batch(
     target_db: DbScope,
     named_project: Option<&str>,
     db_path: Option<&PathBuf>,
+    background: Option<&crate::server_methods::BackgroundBinding>,
 ) -> Result<usize, String> {
     let persist_action = |store: &mut MemoryStore| {
         let mut committed = 0usize;
@@ -324,7 +325,9 @@ fn persist_confirmed_contradiction_batch(
         })
     };
 
-    let outcome = if let Some(project_name) = named_project {
+    let outcome = if let Some(binding) = background {
+        binding.with_store(server, false, persist_action)
+    } else if let Some(project_name) = named_project {
         server.with_named_project_store(project_name, persist_action)
     } else if let Some(db_path) = db_path {
         server.with_path_store(db_path, persist_action)
@@ -336,10 +339,12 @@ fn persist_confirmed_contradiction_batch(
     // erase an earlier commit, so cache invalidation is keyed to the explicit
     // committed count rather than the overall batch Result.
     if outcome.committed > 0 {
-        crate::memory_search_ops::invalidate_recall_cache_after_write(
-            server,
-            "contradiction_supersede",
-        );
+        let invalidate = if background.is_some() {
+            crate::memory_search_ops::invalidate_recall_cache_after_background_write
+        } else {
+            crate::memory_search_ops::invalidate_recall_cache_after_write
+        };
+        invalidate(server, "contradiction_supersede");
     }
 
     if outcome.stale_skipped > 0 {
@@ -364,6 +369,25 @@ pub(crate) async fn apply_auto_contradiction_detection(
     target_db: DbScope,
     named_project: Option<&str>,
     db_path: Option<&PathBuf>,
+) -> Result<usize, String> {
+    apply_auto_contradiction_detection_with_binding(
+        server,
+        entry_id,
+        target_db,
+        named_project,
+        db_path,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn apply_auto_contradiction_detection_with_binding(
+    server: &MemoryServer,
+    entry_id: &str,
+    target_db: DbScope,
+    named_project: Option<&str>,
+    db_path: Option<&PathBuf>,
+    background: Option<&crate::server_methods::BackgroundBinding>,
 ) -> Result<usize, String> {
     if !auto_contradictions_enabled() {
         return Ok(0);
@@ -394,7 +418,9 @@ pub(crate) async fn apply_auto_contradiction_detection(
         Ok(Some((entry, expected_entry, candidates)))
     };
 
-    let Some((entry, expected_entry, candidates)) = (if let Some(project_name) = named_project {
+    let Some((entry, expected_entry, candidates)) = (if let Some(binding) = background {
+        binding.with_store(server, true, load_action)
+    } else if let Some(project_name) = named_project {
         server.with_named_project_store_read(project_name, load_action)
     } else if let Some(db_path) = db_path {
         server.with_path_store_read(db_path, load_action)
@@ -438,6 +464,7 @@ pub(crate) async fn apply_auto_contradiction_detection(
         target_db,
         named_project,
         db_path,
+        background,
     )
 }
 
@@ -970,6 +997,7 @@ mod tests {
             &expected_entry,
             &confirmed,
             DbScope::Global,
+            None,
             None,
             None,
         )

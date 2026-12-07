@@ -1,4 +1,4 @@
-use crate::path_utils::{BackgroundPathError, BackgroundPaths, CheckedDb};
+use crate::path_utils::{BackgroundPathError, CheckedDb};
 use crate::server_state::MemoryServer;
 use memcore::MemoryStore;
 use std::path::Path;
@@ -67,29 +67,33 @@ pub(crate) fn load_manifest_targets(
     server: &MemoryServer,
     manifest_path: &std::path::Path,
 ) -> Result<Vec<ManifestDbTarget>, String> {
-    let paths = BackgroundPaths::new(&server.tachi_home_dir()).map_err(|e| e.to_string())?;
-    let manifest = match paths.configured_file(manifest_path) {
-        Ok(path) => crate::manifest::Manifest::load_or_empty(&path),
-        Err(BackgroundPathError::Missing(_)) => crate::manifest::Manifest::empty(),
-        Err(error) => return Err(error.to_string()),
-    };
+    let round = crate::server_methods::BackgroundRound::load(manifest_path)?;
+    targets_from_round(server, &round)
+}
+
+pub(super) fn targets_from_round(
+    server: &MemoryServer,
+    round: &crate::server_methods::BackgroundRound,
+) -> Result<Vec<ManifestDbTarget>, String> {
+    let paths = &round.paths;
     let mut targets = Vec::new();
-    for entry in manifest.dbs {
+    for entry in round.policy.entries()? {
         let path = Path::new(&entry.path);
-        let Some(db) = daily_target_db(path, paths.manifest_db(&entry)) else {
+        let Some(db) = daily_target_db(path, paths.manifest_db(entry)) else {
             continue;
         };
-        let name = manifest_db_name(&entry, path);
-        let label = manifest_db_label(&entry, path);
+        let name = manifest_db_name(entry, path);
+        let label = manifest_db_label(entry, path);
         targets.push(ManifestDbTarget {
+            source: super::types::DailySource::Manifest(entry.clone()),
             name,
             label,
             db,
             role: format!("{:?}", entry.role).to_ascii_lowercase(),
-            owner: entry.owner,
-            schema_kind: entry.schema_kind,
+            owner: entry.owner.clone(),
+            schema_kind: entry.schema_kind.clone(),
             allow_write: entry.allow_write,
-            last_classification: entry.last_classification,
+            last_classification: entry.last_classification.clone(),
         });
     }
 
@@ -112,6 +116,7 @@ pub(crate) fn load_manifest_targets(
                 name
             };
             targets.push(ManifestDbTarget {
+                source: super::types::DailySource::Configured(path.clone()),
                 name: name.to_string(),
                 label: label.to_string(),
                 db,

@@ -36,10 +36,18 @@ pub(crate) enum BackgroundPathError {
 }
 use BackgroundPathError as Error;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq)]
 pub(crate) struct CheckedDb {
     pub path: PathBuf,
     pub identity: String,
+    pub(crate) single_link: bool,
+}
+
+impl PartialEq for CheckedDb {
+    fn eq(&self, other: &Self) -> bool {
+        // Link count is current authorization evidence, not part of the binding.
+        self.path == other.path && self.identity == other.identity
+    }
 }
 
 impl CheckedDb {
@@ -172,7 +180,7 @@ impl BackgroundPaths {
         )
     }
 
-    fn with_home(app_home: &Path, home: PathBuf, tcc: bool) -> Result<Self, Error> {
+    pub(crate) fn with_home(app_home: &Path, home: PathBuf, tcc: bool) -> Result<Self, Error> {
         let app_home = absolute_configured_path(app_home)?;
         let mut guard = Self {
             physical_home: home.clone(),
@@ -210,8 +218,32 @@ impl BackgroundPaths {
         Ok(guard)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_probe(&mut self, probe: fn(&Path)) {
+        self.probe = Some(probe);
+    }
+
     pub(crate) fn app_home(&self) -> &Path {
         &self.physical_app_home
+    }
+
+    /// Recover a raw Plan-C name even when its DB leaf no longer exists
+    /// and the record spells the application home through a safe link.
+    pub(crate) fn recorded_project_name(&self, path: &Path) -> Option<String> {
+        if let Some(name) = super::named_project_from_path_in_home(path, &self.app_home)
+            .or_else(|| super::named_project_from_path_in_home(path, self.app_home()))
+        {
+            return Some(name);
+        }
+        if !memcore::is_memory_db_filename(path.file_name()?.to_str()?) {
+            return None;
+        }
+        let project = path.parent()?;
+        let projects = self.dir(project.parent()?).ok()?;
+        if projects != self.dir(&self.app_home().join("projects")).ok()? {
+            return None;
+        }
+        Some(project.file_name()?.to_str()?.to_owned())
     }
 
     fn check(&self, path: &Path, fixtures: bool) -> Result<(), Error> {
@@ -410,7 +442,8 @@ impl BackgroundPaths {
         follow_leaf: bool,
         fixtures: bool,
     ) -> Result<CheckedDb, Error> {
-        let path = self.regular(path, follow_leaf, fixtures)?;
+        let (path, identity, single_link) =
+            self.regular_db_identity(path, follow_leaf, fixtures)?;
         // SQLite derives these names from the physical filename. A redirected
         // sidecar could read or modify an unrelated database's transaction data.
         for suffix in ["-wal", "-shm", "-journal"] {
@@ -425,11 +458,39 @@ impl BackgroundPaths {
                 Err(e) => return Err(e),
             }
         }
+        Ok(CheckedDb {
+            path,
+            identity,
+            single_link,
+        })
+    }
+
+    /// Identify a candidate even when its sidecars would prevent opening it.
+    /// Callers must obtain a checked binding before opening the database.
+    pub(crate) fn inventory_identity(&self, path: &Path) -> Result<(PathBuf, String), Error> {
+        let (path, identity, _) = self.regular_db_identity(path, true, true)?;
+        Ok((path, identity))
+    }
+
+    fn regular_db_identity(
+        &self,
+        path: &Path,
+        follow_leaf: bool,
+        fixtures: bool,
+    ) -> Result<(PathBuf, String, bool), Error> {
+        let (path, metadata) = self.walk(path, follow_leaf, fixtures)?;
+        if !metadata.is_file() {
+            return Err(Error::FileType(path));
+        }
+        #[cfg(unix)]
+        let single_link = std::os::unix::fs::MetadataExt::nlink(&metadata) == 1;
+        #[cfg(not(unix))]
+        let single_link = false;
         self.probe(&path);
         let identity = memcore::store::open::stable_physical_db_identity_at_path(&path)
             .map_err(|e| Error::Io(path.clone(), e))?
             .ok_or_else(|| Error::Identity(path.clone()))?;
-        Ok(CheckedDb { path, identity })
+        Ok((path, identity, single_link))
     }
 
     pub(crate) fn recheck(&self, expected: &CheckedDb) -> Result<(), Error> {

@@ -41,9 +41,7 @@ pub(super) async fn process_memory_neighborhood_job(
 
         let neighbors = search_similar_capture_entries(
             server,
-            item.target_db,
-            item.named_project.as_deref(),
-            item.db_path.as_ref(),
+            item,
             &item.path_prefix,
             &vector,
             FOUNDRY_RELATED_LIMIT + 2,
@@ -90,6 +88,7 @@ pub(super) async fn process_memory_neighborhood_job(
                     item.target_db,
                     item.named_project.as_deref(),
                     item.db_path.as_ref(),
+                    item.background.as_ref(),
                     &merged,
                 )?;
                 let changed = with_foundry_store(server, item, |store| {
@@ -105,6 +104,7 @@ pub(super) async fn process_memory_neighborhood_job(
                     item.target_db,
                     item.named_project.clone(),
                     item.db_path.clone(),
+                    item.background.as_ref(),
                     &merged,
                     true,
                     item.job.target_agent_id.as_deref(),

@@ -320,7 +320,7 @@ pub(crate) fn persist_distill_memory(
         batch_run_id,
         backend,
         fallback_used,
-        project,
+        project.into(),
     )
 }
 
@@ -332,7 +332,7 @@ pub(crate) fn persist_distill_memory_with_receipt(
     batch_run_id: &str,
     backend: &str,
     fallback_used: bool,
-    project: Option<&str>,
+    project: super::DistillTarget<'_>,
 ) -> Result<String, String> {
     persist_distill_memory_with_optional_receipt(
         server,
@@ -354,7 +354,7 @@ fn persist_distill_memory_with_optional_receipt(
     batch_run_id: &str,
     backend: &str,
     fallback_used: bool,
-    project: Option<&str>,
+    project: super::DistillTarget<'_>,
 ) -> Result<String, String> {
     let agent_id = server
         .agent_runtime_read()
@@ -440,32 +440,18 @@ fn persist_distill_memory_with_optional_receipt(
     };
 
     let derived_id = format!("derived:{memory_id}");
-    let _inserted = match project {
-        Some(name) => server.with_named_project_store(name, |store| {
-            write_distill_entry(
-                store,
-                &entry,
-                &group.entries,
-                &group.path_prefix,
-                &group.coherence_key,
-                &source_memory_ids,
-                &derived_id,
-                batch_run_id,
-            )
-        }),
-        None => server.with_project_store(|store| {
-            write_distill_entry(
-                store,
-                &entry,
-                &group.entries,
-                &group.path_prefix,
-                &group.coherence_key,
-                &source_memory_ids,
-                &derived_id,
-                batch_run_id,
-            )
-        }),
-    }?;
+    project.with_store(server, false, |store| {
+        write_distill_entry(
+            store,
+            &entry,
+            &group.entries,
+            &group.path_prefix,
+            &group.coherence_key,
+            &source_memory_ids,
+            &derived_id,
+            batch_run_id,
+        )
+    })?;
 
     Ok(memory_id)
 }

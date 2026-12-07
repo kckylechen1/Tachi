@@ -18,22 +18,20 @@ pub(super) struct WorkerHandle {
 
 #[derive(Clone)]
 pub(super) struct WorkerTarget {
-    pub(super) app_home: PathBuf,
-    pub(super) db: CheckedDb,
+    pub(super) binding: BackgroundBinding,
     pub(super) label: String,
     pub(super) route: Route,
 }
 
 impl WorkerTarget {
-    /// Workers outlive discovery. Refresh the roots, identity and SQLite sidecars
-    /// on the blocking thread immediately before each open.
     pub(super) fn checked_open_path(&self) -> Result<&str, String> {
-        BackgroundPaths::new(&self.app_home)
-            .and_then(|paths| paths.recheck(&self.db))
-            .map_err(|error| format!("refusing {}: {error}", self.db.path.display()))?;
-        self.db
+        self.binding
+            .recheck()
+            .map_err(|error| format!("refusing {}: {error}", self.binding.db.path.display()))?;
+        self.binding
+            .db
             .path
             .to_str()
-            .ok_or_else(|| format!("non-UTF8 db path: {}", self.db.path.display()))
+            .ok_or_else(|| format!("non-UTF8 db path: {}", self.binding.db.path.display()))
     }
 }

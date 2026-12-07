@@ -42,34 +42,28 @@ fn scan_distill_inputs(
 
 /// Collect distill candidate groups for either the bound project DB
 /// (`project = None`) or a specific named-project DB (`project = Some(name)`).
-pub(crate) fn collect_candidate_groups(
+pub(crate) fn collect_candidate_groups<'a>(
     server: &MemoryServer,
-    project: Option<&str>,
+    project: impl Into<super::DistillTarget<'a>>,
 ) -> Result<Vec<CandidateGroup>, String> {
     let processed_scan_limit = resolve_processed_scan_limit() as i64;
     let candidate_scan_limit = resolve_candidate_scan_limit() as i64;
+    let project = project.into();
     let wiki_project = match project {
-        Some(name) => name.eq_ignore_ascii_case("wiki"),
-        None => is_wiki_project_db(server),
+        super::DistillTarget::Background(binding) => binding
+            .store_label()
+            .is_some_and(|s| s.eq_ignore_ascii_case("wiki")),
+        super::DistillTarget::Explicit(Some(name)) => name.eq_ignore_ascii_case("wiki"),
+        super::DistillTarget::Explicit(None) => is_wiki_project_db(server),
     };
-    let candidate_entries = match project {
-        Some(name) => server.with_named_project_store_read(name, |store| {
-            scan_distill_inputs(
-                store,
-                processed_scan_limit,
-                candidate_scan_limit,
-                wiki_project,
-            )
-        }),
-        None => server.with_project_store_read(|store| {
-            scan_distill_inputs(
-                store,
-                processed_scan_limit,
-                candidate_scan_limit,
-                wiki_project,
-            )
-        }),
-    }?;
+    let candidate_entries = project.with_store(server, true, |store| {
+        scan_distill_inputs(
+            store,
+            processed_scan_limit,
+            candidate_scan_limit,
+            wiki_project,
+        )
+    })?;
 
     if candidate_entries.is_empty() {
         return Ok(Vec::new());

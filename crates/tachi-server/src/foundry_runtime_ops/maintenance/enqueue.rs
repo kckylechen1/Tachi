@@ -98,6 +98,7 @@ pub(in crate::foundry_runtime_ops) fn enqueue_capture_maintenance_jobs(
     target_db: DbScope,
     named_project: Option<String>,
     db_path: Option<std::path::PathBuf>,
+    background: Option<&crate::server_methods::BackgroundBinding>,
     agent_id: &str,
     path_prefix: &str,
     memory_ids: &[String],
@@ -121,6 +122,7 @@ pub(in crate::foundry_runtime_ops) fn enqueue_capture_maintenance_jobs(
 
     for spec in &specs {
         server.enqueue_foundry_job(FoundryMaintenanceItem {
+            background: background.cloned(),
             job: spec.clone(),
             target_db,
             named_project: named_project.clone(),
@@ -204,7 +206,7 @@ pub(in crate::foundry_runtime_ops) fn capture_maintenance_specs(
     specs
 }
 
-pub(crate) fn enqueue_foundry_capture_maintenance(
+pub(crate) fn enqueue_foundry_capture_maintenance_with_binding(
     server: &MemoryServer,
     target_db: DbScope,
     named_project: Option<String>,
@@ -212,12 +214,14 @@ pub(crate) fn enqueue_foundry_capture_maintenance(
     agent_id: &str,
     path_prefix: &str,
     memory_ids: &[String],
+    background: Option<&crate::server_methods::BackgroundBinding>,
 ) -> Result<Vec<memcore::FoundryJobSpec>, String> {
     enqueue_capture_maintenance_jobs(
         server,
         target_db,
         named_project,
         db_path,
+        background,
         agent_id,
         path_prefix,
         memory_ids,

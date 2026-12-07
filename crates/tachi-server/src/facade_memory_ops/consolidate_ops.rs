@@ -368,7 +368,7 @@ pub(crate) fn merge_into_for_project(
     source_id: &str,
     target_id: &str,
 ) -> Result<Value, String> {
-    merge_into_for_project_with_expected(server, project, source_id, target_id, None)
+    merge_into_for_project_with_expected(server, project, None, source_id, target_id, None)
         .map(|result| result.response)
 }
 
@@ -380,6 +380,7 @@ pub(crate) struct Route1MergeResult {
 pub(crate) fn merge_into_for_project_with_expected(
     server: &MemoryServer,
     project: Option<&str>,
+    binding: Option<&crate::server_methods::BackgroundBinding>,
     source_id: &str,
     target_id: &str,
     expected: Option<memcore::store::immutable_supersession::SupersessionExpectedState>,
@@ -387,6 +388,7 @@ pub(crate) fn merge_into_for_project_with_expected(
     let result = apply_lifecycle_action(
         server,
         &minimal_params_for_project(project),
+        binding,
         "merge_into",
         source_id,
         Some(target_id),
@@ -479,6 +481,7 @@ struct LifecycleActionResult {
 fn apply_lifecycle_action(
     server: &MemoryServer,
     params: &TachiMemoryParams,
+    binding: Option<&crate::server_methods::BackgroundBinding>,
     action: &str,
     source_id: &str,
     target_id: Option<&str>,
@@ -534,7 +537,7 @@ fn apply_lifecycle_action(
             let target = target_id.ok_or_else(|| {
                 format!("{action} proposal requires target_id (canonical survivor)")
             })?;
-            with_memory_store(server, params, |store| {
+            let merge = |store: &mut memcore::MemoryStore| {
                 // Claim, survivor fold, and source archive share one physical
                 // transaction. A stale A -> B request after A -> C therefore
                 // cannot mutate B, and any later write failure rolls A's claim
@@ -635,7 +638,11 @@ fn apply_lifecycle_action(
                     }),
                     committed_target: Some(committed_target),
                 })
-            })
+            };
+            match binding {
+                Some(binding) => binding.with_store(server, false, merge),
+                None => with_memory_store(server, params, merge),
+            }
         }
         "archive" => with_memory_store(server, params, |store| {
             refuse_if_protected(store, source_id, "archive")?;
@@ -705,10 +712,12 @@ fn apply_lifecycle_action(
     // to global), so it must run here — after the closure returned. The
     // `other => Err(..)` arm `?`-bails before reaching this point, so an
     // unsupported action never invalidates.
-    let _ = crate::memory_search_ops::invalidate_recall_cache_after_write(
-        server,
-        "consolidate_lifecycle",
-    );
+    let invalidate = if binding.is_some() {
+        crate::memory_search_ops::invalidate_recall_cache_after_background_write
+    } else {
+        crate::memory_search_ops::invalidate_recall_cache_after_write
+    };
+    invalidate(server, "consolidate_lifecycle");
     Ok(result)
 }
 

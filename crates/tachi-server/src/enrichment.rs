@@ -1,6 +1,6 @@
 mod completion;
 mod input;
-use crate::foundry_runtime_ops::enqueue_foundry_capture_maintenance;
+use crate::foundry_runtime_ops::enqueue_foundry_capture_maintenance_with_binding;
 use crate::server_state::{DbScope, MemoryServer};
 use completion::admitted_enrichment_is_terminal;
 use input::embedding_input_for_item;
@@ -135,11 +135,30 @@ pub(crate) struct EnrichmentItem {
     pub(crate) target_db: DbScope,
     pub(crate) named_project: Option<String>,
     pub(crate) db_path: Option<PathBuf>,
+    pub(crate) background: Option<crate::server_methods::BackgroundBinding>,
     pub(crate) foundry_agent_id: Option<String>,
     pub(crate) foundry_path_prefix: Option<String>,
     pub(crate) revision: i64,
     pub(crate) admitted_intent: Option<AdmittedEnrichmentIntentV1>,
     admitted_lease: Option<Arc<AdmittedLeaseControl>>,
+}
+
+impl EnrichmentItem {
+    fn with_write_store<T>(
+        &self,
+        server: &MemoryServer,
+        action: impl FnOnce(&mut MemoryStore) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if let Some(binding) = &self.background {
+            binding.with_store(server, false, action)
+        } else if let Some(name) = &self.named_project {
+            server.with_named_project_store(name, action)
+        } else if let Some(path) = &self.db_path {
+            server.with_path_store(path, action)
+        } else {
+            server.with_store_for_scope(self.target_db, action)
+        }
+    }
 }
 
 /// Caller tags do not suppress extraction; see
@@ -285,6 +304,7 @@ pub(crate) fn build_enrichment_item(
         target_db,
         named_project,
         db_path,
+        background: None,
         foundry_agent_id,
         foundry_path_prefix,
         revision,
@@ -954,6 +974,7 @@ impl MemoryServer {
                 target_db,
                 named_project: named_project.clone(),
                 db_path: db_path.clone(),
+                background: None,
                 foundry_agent_id: None,
                 foundry_path_prefix: None,
                 revision: candidate.revision,
@@ -1017,7 +1038,17 @@ impl MemoryServer {
 
     /// Flush a batch: batch-embed all texts needing embedding, then update DB.
     pub(crate) async fn flush_enrichment_batch(&self, batch: &mut Vec<EnrichmentItem>) {
-        let items: Vec<EnrichmentItem> = std::mem::take(batch);
+        let mut items = std::mem::take(batch);
+        items.retain(|item| match item.background.as_ref().map(|b| b.recheck()) {
+            Some(Err(error)) => {
+                tracing::warn!(%error, entry_id = %item.id, "background enrichment binding refused");
+                false
+            }
+            _ => true,
+        });
+        if items.is_empty() {
+            return;
+        }
         let batch_size = items.len();
         tracing::info!("[enrichment-batcher] flushing batch of {batch_size} items");
 
@@ -1380,6 +1411,7 @@ impl MemoryServer {
         // stage was `skipped` with no other field write) never pays for a
         // DELETE against a table that could not possibly be stale.
         let mut any_field_write = false;
+        let mut foreground_write = false;
         for (i, item) in items.iter().enumerate() {
             if !active[i] || !self.admitted_enrichment_dispatch_is_active(item) {
                 continue;
@@ -1442,13 +1474,7 @@ impl MemoryServer {
                     Ok(updated)
                 };
 
-                let res = if let Some(ref project_name) = item.named_project {
-                    self.with_named_project_store(project_name, update_action)
-                } else if let Some(ref db_path) = item.db_path {
-                    self.with_path_store(db_path, update_action)
-                } else {
-                    self.with_store_for_scope(item.target_db, update_action)
-                };
+                let res = item.with_write_store(self, update_action);
 
                 match res {
                     Ok(true) => {
@@ -1456,6 +1482,7 @@ impl MemoryServer {
                         // entities) actually landed — searchable content
                         // changed, so this batch must invalidate below.
                         any_field_write = true;
+                        foreground_write |= item.background.is_none();
                         // Re-apply keyword status after field update: success path
                         // clears failure metadata, so keyword stage outcome must
                         // land after that write (including failed keyword stage
@@ -1472,14 +1499,16 @@ impl MemoryServer {
                                 let contradiction_db = item.target_db;
                                 let contradiction_project = item.named_project.clone();
                                 let contradiction_path = item.db_path.clone();
+                                let background = item.background.clone();
                                 tokio::spawn(async move {
                                     if let Err(err) =
-                                        crate::memory_search_ops::apply_auto_contradiction_detection(
+                                        crate::memory_search_ops::apply_auto_contradiction_detection_with_binding(
                                             &contradiction_server,
                                             &contradiction_id,
                                             contradiction_db,
                                             contradiction_project.as_deref(),
                                             contradiction_path.as_ref(),
+                                            background.as_ref(),
                                         )
                                         .await
                                     {
@@ -1504,7 +1533,7 @@ impl MemoryServer {
                                         .unwrap_or_else(|| "/".to_string()),
                                 };
 
-                                if let Err(err) = enqueue_foundry_capture_maintenance(
+                                if let Err(err) = enqueue_foundry_capture_maintenance_with_binding(
                                     self,
                                     item.target_db,
                                     item.named_project.clone(),
@@ -1512,6 +1541,7 @@ impl MemoryServer {
                                     &agent_id_owned,
                                     &path_prefix_owned,
                                     &[item.id.clone()],
+                                    item.background.as_ref(),
                                 ) {
                                     tracing::warn!(
                                         "[enrichment-batcher] failed to enqueue foundry maintenance for {}: {err}",
@@ -1555,13 +1585,7 @@ impl MemoryServer {
                     .mark_metadata_extraction_attempted(&item.id, item.revision)
                     .map_err(|e| format!("mark metadata extraction attempted: {e}"))
             };
-            let res = if let Some(ref project_name) = item.named_project {
-                self.with_named_project_store(project_name, mark)
-            } else if let Some(ref db_path) = item.db_path {
-                self.with_path_store(db_path, mark)
-            } else {
-                self.with_store_for_scope(item.target_db, mark)
-            };
+            let res = item.with_write_store(self, mark);
             if let Err(err) = res {
                 tracing::warn!("[enrichment-batcher] {err} for {}", item.id);
             }
@@ -1580,8 +1604,13 @@ impl MemoryServer {
         // Batch-granularity recall-cache bust (not per item — see the
         // comment at this loop's start). Shares the same choke point +
         // epoch bump as `save_memory`'s and `contradiction`'s invalidation.
-        if any_field_write {
+        if foreground_write {
             crate::memory_search_ops::invalidate_recall_cache_after_write(self, "enrichment_flush");
+        } else if any_field_write {
+            crate::memory_search_ops::invalidate_recall_cache_after_background_write(
+                self,
+                "enrichment_flush",
+            );
         }
 
         tracing::info!("[enrichment-batcher] batch of {batch_size} complete");
@@ -1602,13 +1631,7 @@ fn write_keyword_enrichment_status(server: &MemoryServer, item: &EnrichmentItem,
             .set_keyword_enrichment_status(&item.id, status)
             .map_err(|e| format!("set keyword enrichment status: {e}"))
     };
-    let res = if let Some(ref project_name) = item.named_project {
-        server.with_named_project_store(project_name, action)
-    } else if let Some(ref db_path) = item.db_path {
-        server.with_path_store(db_path, action)
-    } else {
-        server.with_store_for_scope(item.target_db, action)
-    };
+    let res = item.with_write_store(server, action);
     if let Err(err) = res {
         tracing::warn!(
             "[enrichment-batcher] failed to set keywords_status={status} for {}: {err}",
@@ -1650,13 +1673,7 @@ fn record_enrichment_failure(
             .record_enrichment_failure(&item.id, stage, error)
             .map_err(|e| format!("record enrichment failure: {e}"))
     };
-    let res = if let Some(ref project_name) = item.named_project {
-        server.with_named_project_store(project_name, action)
-    } else if let Some(ref db_path) = item.db_path {
-        server.with_path_store(db_path, action)
-    } else {
-        server.with_store_for_scope(item.target_db, action)
-    };
+    let res = item.with_write_store(server, action);
     if let Err(err) = res {
         tracing::warn!(
             "[enrichment-batcher] failed to record enrichment failure for {}: {err}",
@@ -1694,7 +1711,9 @@ fn derive_path_prefix(server: &MemoryServer, item: &EnrichmentItem) -> Option<St
             .get(&item.id)
             .map_err(|e| format!("derive path prefix get: {e}"))
     };
-    let entry = if let Some(name) = item.named_project.as_deref() {
+    let entry = if let Some(binding) = &item.background {
+        binding.with_store(server, true, lookup).ok()?
+    } else if let Some(name) = item.named_project.as_deref() {
         server.with_named_project_store_read(name, lookup).ok()?
     } else if let Some(db_path) = item.db_path.as_ref() {
         server.with_path_store_read(db_path, lookup).ok()?

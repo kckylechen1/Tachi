@@ -9,7 +9,7 @@ pub(in crate::foundry_runtime_ops::recall_cache) async fn search_rows_for_recall
     item: &FoundryMaintenanceItem,
     mut params: SearchMemoryParams,
 ) -> Result<Vec<serde_json::Value>, String> {
-    if let Some(db_path) = item.db_path.as_ref() {
+    if item.background.is_some() || item.db_path.is_some() {
         // #926: mirror the main search path — a failed query embedding falls
         // back to lexical-only and the rows carry the machine-readable marker.
         let mut embed_degraded: Option<String> = None;
@@ -25,11 +25,11 @@ pub(in crate::foundry_runtime_ops::recall_cache) async fn search_rows_for_recall
                 }
             }
         }
-        return server.with_path_store_read(db_path, |store| {
+        return super::super::maintenance::with_foundry_store_read(server, item, |store| {
             let opts = params.to_search_options(store.vec_available);
             let mut rows = store
                 .search(&params.query, Some(opts))
-                .map_err(|e| format!("Search failed in path DB {}: {e}", db_path.display()))?;
+                .map_err(|e| format!("Search failed in foundry DB: {e}"))?;
             crate::memory_search_ops::checkpoint_freshness::annotate_search_results(
                 store, &params, &mut rows,
             )?;

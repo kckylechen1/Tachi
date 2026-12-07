@@ -40,11 +40,12 @@ use crate::server_state::MemoryServer;
 /// Mutates `groups` in place (duplicate entries are removed, the newest
 /// survivor stays) and returns how many rows were merged away — the
 /// `consolidated` count for `DistillBatchReport`.
-pub(super) fn consolidate_duplicate_candidates(
+pub(super) fn consolidate_duplicate_candidates<'a>(
     server: &MemoryServer,
-    project: Option<&str>,
+    project: impl Into<super::DistillTarget<'a>>,
     groups: &mut [CandidateGroup],
-) -> usize {
+) -> Result<usize, String> {
+    let project = project.into();
     groups
         .iter_mut()
         .map(|group| consolidate_one_group(server, project, group))
@@ -53,9 +54,9 @@ pub(super) fn consolidate_duplicate_candidates(
 
 fn consolidate_one_group(
     server: &MemoryServer,
-    project: Option<&str>,
+    project: super::DistillTarget<'_>,
     group: &mut CandidateGroup,
-) -> usize {
+) -> Result<usize, String> {
     // Bucket entry indices by (path, exact text). This must stay byte-exact
     // — no `.trim()` or other normalization — because the spec and tests
     // promise byte-identical dedup only; two rows differing solely in
@@ -92,9 +93,14 @@ fn consolidate_one_group(
                 &source_entry,
                 Some(&survivor_entry),
             );
+            let (name, binding) = match project {
+                super::DistillTarget::Explicit(name) => (name, None),
+                super::DistillTarget::Background(binding) => (None, Some(binding)),
+            };
             match crate::facade_memory_ops::consolidate_ops::merge_into_for_project_with_expected(
                 server,
-                project,
+                name,
+                binding,
                 &source_id,
                 &survivor_id,
                 Some(expected),
@@ -115,6 +121,9 @@ fn consolidate_one_group(
                     group.entries[indices[0]] = survivor_entry.clone();
                     drop_indices.push(dup_idx);
                 }
+                Err(err) if matches!(project, super::DistillTarget::Background(_)) => {
+                    return Err(format!("merge_into {source_id} -> {survivor_id}: {err}"));
+                }
                 Err(err) => {
                     // Best-effort: leave the row in the pool rather than
                     // silently dropping evidence the merge couldn't apply.
@@ -129,14 +138,14 @@ fn consolidate_one_group(
     }
 
     if drop_indices.is_empty() {
-        return 0;
+        return Ok(0);
     }
     drop_indices.sort_unstable();
     drop_indices.dedup();
     for &idx in drop_indices.iter().rev() {
         group.entries.remove(idx);
     }
-    drop_indices.len()
+    Ok(drop_indices.len())
 }
 
 #[cfg(test)]
@@ -223,7 +232,7 @@ mod tests {
         }];
 
         assert_eq!(
-            consolidate_duplicate_candidates(&server, None, &mut groups),
+            consolidate_duplicate_candidates(&server, None, &mut groups).unwrap(),
             0
         );
         assert_eq!(groups[0].entries.len(), 2);
@@ -312,7 +321,7 @@ mod tests {
             entries: selected_entries,
         }];
 
-        let consolidated = consolidate_duplicate_candidates(&server, None, &mut groups);
+        let consolidated = consolidate_duplicate_candidates(&server, None, &mut groups).unwrap();
         assert_eq!(
             consolidated, 2,
             "3 byte-identical rows should merge away 2, leaving 1 survivor"
@@ -437,7 +446,7 @@ mod tests {
             entries: selected_entries,
         }];
 
-        let consolidated = consolidate_duplicate_candidates(&server, None, &mut groups);
+        let consolidated = consolidate_duplicate_candidates(&server, None, &mut groups).unwrap();
         assert_eq!(
             consolidated, 2,
             "the no-op first fold must not stale the later metadata-adding fold"
@@ -534,7 +543,7 @@ mod tests {
             entries,
         }];
 
-        let consolidated = consolidate_duplicate_candidates(&server, None, &mut groups);
+        let consolidated = consolidate_duplicate_candidates(&server, None, &mut groups).unwrap();
         assert_eq!(consolidated, 0);
         assert_eq!(groups[0].entries.len(), 2);
     }
@@ -573,7 +582,7 @@ mod tests {
             entries,
         }];
 
-        let consolidated = consolidate_duplicate_candidates(&server, None, &mut groups);
+        let consolidated = consolidate_duplicate_candidates(&server, None, &mut groups).unwrap();
         assert_eq!(
             consolidated, 0,
             "\"x\" and \"x \" must not be treated as byte-identical duplicates"
@@ -634,7 +643,7 @@ mod tests {
             entries,
         }];
 
-        let consolidated = consolidate_duplicate_candidates(&server, None, &mut groups);
+        let consolidated = consolidate_duplicate_candidates(&server, None, &mut groups).unwrap();
         assert_eq!(
             consolidated, 0,
             "stale expected source/target state must refuse the route-1 merge"

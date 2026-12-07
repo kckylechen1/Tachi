@@ -261,8 +261,14 @@ fn vector_sweep_state_table_exists(conn: &rusqlite::Connection) -> bool {
 /// across pool checkouts, provider awaits, and state writes.
 #[derive(Clone)]
 pub(crate) enum SweepStoreRoute {
-    ServerGlobal(crate::MemoryServer, crate::path_utils::CheckedDb),
-    ServerPath(crate::MemoryServer, crate::path_utils::CheckedDb),
+    ServerGlobal(
+        crate::MemoryServer,
+        crate::server_methods::BackgroundBinding,
+    ),
+    ServerPath(
+        crate::MemoryServer,
+        crate::server_methods::BackgroundBinding,
+    ),
     #[cfg(test)]
     DirectPath(PathBuf),
 }
@@ -281,9 +287,8 @@ impl SweepStoreRoute {
     ) -> Result<T, String> {
         let route = self.clone();
         tokio::task::spawn_blocking(move || {
-            let (server, db, global) = match &route {
-                Self::ServerGlobal(server, db) => (server, db, true),
-                Self::ServerPath(server, db) => (server, db, false),
+            let (server, binding) = match &route {
+                Self::ServerGlobal(server, db) | Self::ServerPath(server, db) => (server, db),
                 #[cfg(test)]
                 Self::DirectPath(path) => {
                     let db_str = path
@@ -294,19 +299,9 @@ impl SweepStoreRoute {
                     return f(&mut store);
                 }
             };
-            server
-                .recheck_background_store(db, global)
-                .map_err(|e| format!("vector sweep refused {}: {e}", db.path.display()))?;
-            let checked = |store: &mut MemoryStore| {
-                db.verify_handle(store)?;
-                f(store)
-            };
-            match (global, access) {
-                (true, SweepAccess::Read) => server.with_global_store_read(checked),
-                (true, SweepAccess::Write) => server.with_global_store(checked),
-                (false, SweepAccess::Read) => server.with_path_store_read(&db.path, checked),
-                (false, SweepAccess::Write) => server.with_path_store(&db.path, checked),
-            }
+            binding
+                .with_store(server, matches!(access, SweepAccess::Read), f)
+                .map_err(|e| format!("vector sweep refused {}: {e}", binding.db.path.display()))
         })
         .await
         .unwrap_or_else(|e| Err(format!("vector sweep join error: {e}")))

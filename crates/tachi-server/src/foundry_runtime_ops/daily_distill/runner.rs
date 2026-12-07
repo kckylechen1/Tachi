@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 
 use serde_json::json;
 
@@ -16,8 +16,9 @@ use super::parser::parse_distill_response;
 use super::persist::persist_distill_memory_with_receipt;
 use super::prompt::{build_batch_prompt, build_batch_user_payload, DISTILL_DAILY_SYSTEM_PROMPT};
 use super::types::{CandidateGroup, DistillBatchReport, GroupPayload, SourceManifestEntry};
+use super::DistillTarget;
 
-/// Entry point invoked by the bootstrap scheduler.
+/// Run the explicit daily distill command with its default consolidation policy.
 ///
 /// Distills the daemon's bound project DB **and** every other named-project DB
 /// in the manifest, so their `derived_items` populate too — previously only the
@@ -54,8 +55,8 @@ pub async fn run_daily_batch_distill_with_options(
         report.projects_scanned += 1;
         distill_one_project(
             server,
-            None,
-            derive_project_label(server),
+            DistillTarget::Explicit(None),
+            derive_project_label(server.project_db_path_buf().as_deref()),
             run_consolidate,
             &mut report,
         )
@@ -64,7 +65,9 @@ pub async fn run_daily_batch_distill_with_options(
 
     // 2. Every other named-project DB in the manifest.
     let home_dir = server.tachi_home_dir();
-    for name in crate::path_utils::list_named_projects_for_background_in_home(&home_dir) {
+    for (name, current_leaf) in
+        crate::path_utils::list_named_projects_for_distill_cli_in_home(&home_dir)
+    {
         if name.eq_ignore_ascii_case("wiki") {
             continue; // wiki has its own curation path
         }
@@ -74,20 +77,14 @@ pub async fn run_daily_batch_distill_with_options(
         {
             continue; // already handled as the bound project above
         }
-        let named_db = home_dir
-            .join("projects")
-            .join(&name)
-            .join("tachi-memory.db");
-        if let Ok(canon) = std::fs::canonicalize(&named_db) {
-            if !seen_canonical_dbs.insert(canon) {
-                continue; // physical DB already scanned via bound or alias project
-            }
+        if current_leaf.is_some_and(|path| !seen_canonical_dbs.insert(path)) {
+            continue;
         }
         report.projects_scanned += 1;
         // Best-effort per project: a failure on one must not abort the rest.
         distill_one_project(
             server,
-            Some(&name),
+            DistillTarget::Explicit(Some(&name)),
             name.clone(),
             run_consolidate,
             &mut report,
@@ -101,12 +98,55 @@ pub async fn run_daily_batch_distill_with_options(
     Ok(report)
 }
 
-/// Run the distill batch against one target DB: the bound project when
-/// `project` is `None`, otherwise the named project. Errors are recorded in
-/// `report.errors` rather than propagated so one project cannot abort the run.
+pub(crate) async fn run_background_batch_distill(
+    server: &MemoryServer,
+) -> Result<DistillBatchReport, String> {
+    let round = crate::server_methods::BackgroundRound::for_server(server)?;
+    let mut report = DistillBatchReport::default();
+    let mut targets = Vec::new();
+    if let Some(path) = server.project_db_path_buf() {
+        let selected = round.configured(&path).and_then(|mut binding| {
+            round.reverse_named(&mut binding)?;
+            Ok(binding)
+        });
+        targets.push((derive_project_label(Some(&path)), selected));
+    }
+    for name in crate::path_utils::background_named_project_names(&round.paths) {
+        if name.eq_ignore_ascii_case("wiki") {
+            continue;
+        }
+        match round.named(&name) {
+            Ok(Some(binding)) => targets.push((name, Ok(binding))),
+            Ok(None) => (),
+            Err(error) => report.errors.push(format!("{name}: {error}")),
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (label, result) in targets {
+        match result {
+            Ok(binding) if seen.insert(binding.db.identity.clone()) => {
+                report.projects_scanned += 1;
+                distill_one_project(
+                    server,
+                    DistillTarget::Background(&binding),
+                    label,
+                    true,
+                    &mut report,
+                )
+                .await;
+            }
+            Ok(_) => (),
+            Err(error) => report.errors.push(format!("{label}: {error}")),
+        }
+    }
+    let _ = server.llm_recorder.cleanup_expired();
+    Ok(report)
+}
+
+/// Record per-store failures so an independent project can still run.
 async fn distill_one_project(
     server: &MemoryServer,
-    project: Option<&str>,
+    project: DistillTarget<'_>,
     project_label: String,
     run_consolidate: bool,
     report: &mut DistillBatchReport,
@@ -125,7 +165,15 @@ async fn distill_one_project(
     }
 
     if run_consolidate {
-        report.consolidated += consolidate_duplicate_candidates(server, project, &mut candidates);
+        match consolidate_duplicate_candidates(server, project, &mut candidates) {
+            Ok(count) => report.consolidated += count,
+            Err(error) => {
+                report
+                    .errors
+                    .push(format!("consolidate [{project_label}]: {error}"));
+                return;
+            }
+        }
     }
 
     let batch_run_id = format!(
@@ -147,7 +195,7 @@ async fn distill_one_project(
 
     let batches = plan_daily_distill_batches(candidates, batch_size);
     for (chunk_idx, chunk) in batches.iter().enumerate() {
-        match backend {
+        let result = match backend {
             DistillBackend::ClaudeCli => {
                 process_claude_batch(
                     server,
@@ -159,7 +207,7 @@ async fn distill_one_project(
                     &mut manifest,
                     project,
                 )
-                .await;
+                .await
             }
             DistillBackend::RawApi => {
                 process_api_batch(
@@ -171,8 +219,14 @@ async fn distill_one_project(
                     &batch_run_id,
                     project,
                 )
-                .await;
+                .await
             }
+        };
+        if let Err(error) = result {
+            report
+                .errors
+                .push(format!("distill [{project_label}]: {error}"));
+            break;
         }
     }
 
@@ -209,8 +263,9 @@ async fn process_claude_batch(
     batch_run_id: &str,
     report: &mut DistillBatchReport,
     manifest: &mut Vec<SourceManifestEntry>,
-    project: Option<&str>,
-) {
+    project: DistillTarget<'_>,
+) -> Result<(), String> {
+    project.recheck()?;
     report.batches_dispatched += 1;
     let label = format!("distill-{}-b{}", project_label, chunk_idx);
     let call_result = match build_batch_prompt(chunk) {
@@ -223,7 +278,7 @@ async fn process_claude_batch(
                 "claude batch {chunk_idx}: llm_output_truncated; rejecting incomplete output"
             ));
             for group in chunk {
-                fallback_one_group(server, group, batch_run_id, report, manifest, project).await;
+                fallback_one_group(server, group, batch_run_id, report, manifest, project).await?;
             }
         }
         Ok(outcome) => match parse_distill_response(&outcome.text) {
@@ -240,7 +295,7 @@ async fn process_claude_batch(
                     manifest,
                     project,
                 )
-                .await;
+                .await?;
             }
             Err(err) => {
                 report
@@ -248,7 +303,7 @@ async fn process_claude_batch(
                     .push(format!("parse claude batch {chunk_idx}: {err}"));
                 for group in chunk {
                     fallback_one_group(server, group, batch_run_id, report, manifest, project)
-                        .await;
+                        .await?;
                 }
             }
         },
@@ -257,27 +312,30 @@ async fn process_claude_batch(
                 .errors
                 .push(format!("claude batch {chunk_idx}: {err}"));
             for group in chunk {
-                fallback_one_group(server, group, batch_run_id, report, manifest, project).await;
+                fallback_one_group(server, group, batch_run_id, report, manifest, project).await?;
             }
         }
     }
+    Ok(())
 }
 
-pub(crate) async fn process_api_batch(
+pub(crate) async fn process_api_batch<'a>(
     server: &MemoryServer,
     chunk: &[CandidateGroup],
     chunk_idx: usize,
     report: &mut DistillBatchReport,
     manifest: &mut Vec<SourceManifestEntry>,
     batch_run_id: &str,
-    project: Option<&str>,
-) {
+    project: impl Into<DistillTarget<'a>>,
+) -> Result<(), String> {
+    let project = project.into();
     let mut pending: Vec<(&[CandidateGroup], usize)> = vec![(chunk, 0)];
     let max_depth = 8;
     while let Some((batch, depth)) = pending.pop() {
         if batch.is_empty() {
             continue;
         }
+        project.recheck()?;
         report.batches_dispatched += 1;
         match call_api_batch_distill(&server.llm, batch).await {
             Ok(raw) if raw.invocation.completion_status() == CompletionStatusV1::Truncated => {
@@ -287,7 +345,7 @@ pub(crate) async fn process_api_batch(
                 ));
                 for group in batch {
                     fallback_one_group(server, group, batch_run_id, report, manifest, project)
-                        .await;
+                        .await?;
                 }
             }
             Ok(raw) => match parse_distill_response(&raw.value) {
@@ -304,7 +362,7 @@ pub(crate) async fn process_api_batch(
                         manifest,
                         project,
                     )
-                    .await;
+                    .await?;
                 }
                 Err(err) if batch.len() > 1 && depth < max_depth => {
                     report.errors.push(format!(
@@ -321,7 +379,7 @@ pub(crate) async fn process_api_batch(
                         .push(format!("parse api batch {chunk_idx}: {err}"));
                     for group in batch {
                         fallback_one_group(server, group, batch_run_id, report, manifest, project)
-                            .await;
+                            .await?;
                     }
                 }
             },
@@ -338,11 +396,12 @@ pub(crate) async fn process_api_batch(
                 report.errors.push(format!("api batch {chunk_idx}: {err}"));
                 for group in batch {
                     fallback_one_group(server, group, batch_run_id, report, manifest, project)
-                        .await;
+                        .await?;
                 }
             }
         }
     }
+    Ok(())
 }
 
 async fn apply_parsed_groups(
@@ -355,8 +414,8 @@ async fn apply_parsed_groups(
     fallback_used: bool,
     report: &mut DistillBatchReport,
     manifest: &mut Vec<SourceManifestEntry>,
-    project: Option<&str>,
-) {
+    project: DistillTarget<'_>,
+) -> Result<(), String> {
     let backend_label = backend.as_str();
     for group in chunk {
         let item = per_group.get(&group.group_id);
@@ -389,9 +448,10 @@ async fn apply_parsed_groups(
                         });
                     }
                     Err(err) => {
-                        report
-                            .errors
-                            .push(format!("persist {}: {err}", group.group_id));
+                        project.record_store_error(
+                            report,
+                            format!("persist {}: {err}", group.group_id),
+                        )?;
                     }
                 }
             }
@@ -414,10 +474,11 @@ async fn apply_parsed_groups(
                 });
             }
             None => {
-                fallback_one_group(server, group, batch_run_id, report, manifest, project).await;
+                fallback_one_group(server, group, batch_run_id, report, manifest, project).await?;
             }
         }
     }
+    Ok(())
 }
 
 /// Run the daily distill batch through the API recorder. The run-directory
@@ -471,8 +532,9 @@ async fn fallback_one_group(
     batch_run_id: &str,
     report: &mut DistillBatchReport,
     manifest: &mut Vec<SourceManifestEntry>,
-    project: Option<&str>,
-) {
+    project: DistillTarget<'_>,
+) -> Result<(), String> {
+    project.recheck()?;
     match fallback_distill_with_receipt(&server.llm, group).await {
         Ok(generated) => {
             match persist_distill_memory_with_receipt(
@@ -500,9 +562,10 @@ async fn fallback_one_group(
                     });
                 }
                 Err(err) => {
-                    report
-                        .errors
-                        .push(format!("persist fallback {}: {err}", group.group_id));
+                    project.record_store_error(
+                        report,
+                        format!("persist fallback {}: {err}", group.group_id),
+                    )?;
                 }
             }
         }
@@ -523,6 +586,7 @@ async fn fallback_one_group(
             });
         }
     }
+    Ok(())
 }
 
 async fn fallback_distill_with_receipt(
@@ -565,16 +629,13 @@ async fn fallback_distill_with_receipt(
     })
 }
 
-fn derive_project_label(server: &MemoryServer) -> String {
-    server
-        .project_db_path_buf()
-        .and_then(|p: PathBuf| {
-            p.parent()
-                .and_then(|parent| parent.file_name())
-                .and_then(|os| os.to_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "project".to_string())
+fn derive_project_label(db_path: Option<&Path>) -> String {
+    db_path
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or("project")
+        .to_owned()
 }
 
 #[cfg(test)]

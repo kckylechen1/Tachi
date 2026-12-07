@@ -142,60 +142,56 @@ fn worker_targets(
     own_global: &Path,
     own_project: Option<&Path>,
 ) -> Result<BTreeMap<PathBuf, WorkerTarget>, Box<dyn std::error::Error>> {
-    let manifest_path = crate::path_utils::absolute_configured_path(manifest_path)?;
-    let app_home = manifest_path
-        .parent()
-        .ok_or("manifest path has no parent")?;
-    let paths = BackgroundPaths::new(app_home)?;
-    let configured_db = |path: &Path| -> Option<CheckedDb> {
-        match paths.configured_db(path) {
-            Ok(db) => Some(db),
-            Err(error) => {
-                tracing::debug!(path = %path.display(), %error, "foundry skipped configured DB");
-                None
-            }
+    let round = BackgroundRound::load(manifest_path)?;
+    let configured = |path: &Path| match round.configured(path) {
+        Ok(binding) => Some(binding),
+        Err(error) => {
+            tracing::debug!(path = %path.display(), %error, "foundry skipped configured DB");
+            None
         }
     };
-    let global = configured_db(own_global);
-    let project = own_project.and_then(configured_db);
+    let global = configured(own_global);
+    let project = own_project.and_then(configured);
     let mut by_path = BTreeMap::new();
-    let mut insert = |db: CheckedDb, label: String, route: Route| {
+    let mut insert = |mut binding: BackgroundBinding, label: String, route: Route| {
+        binding.global_pool = matches!(route, Route::Global);
         by_path.insert(
-            db.path.clone(),
+            binding.db.path.clone(),
             WorkerTarget {
-                app_home: app_home.to_owned(),
-                db,
+                binding,
                 label,
                 route,
             },
         );
     };
     if include_manifest {
-        let manifest = Manifest::load(&paths.file(&manifest_path)?)?;
-        for entry in &manifest.dbs {
-            let db = match paths.manifest_db(entry) {
-                Ok(db) => db,
-                Err(error) => {
-                    tracing::debug!(path = %entry.path, %error, "foundry skipped manifest DB");
-                    continue;
+        for entry in round.policy.entries()? {
+            let resolved = round.manifest(entry).and_then(|mut binding| {
+                let route = classify_route_in_home(
+                    entry,
+                    &mut binding,
+                    global.as_ref(),
+                    project.as_ref(),
+                    &round,
+                )?;
+                Ok((binding, route))
+            });
+            match resolved {
+                Ok((binding, route)) => {
+                    let label = manifest_label_for(&binding.db.path, &entry.scope_hint);
+                    insert(binding, label, route);
                 }
-            };
-            let label = manifest_label_for(&db.path, &entry.scope_hint);
-            let route = classify_route_in_home(
-                entry,
-                &db.path,
-                global.as_ref().map(|db| db.path.as_path()),
-                project.as_ref().map(|db| db.path.as_path()),
-                app_home,
-            );
-            insert(db, label, route);
+                Err(error) => {
+                    tracing::debug!(path = %entry.path, %error, "foundry skipped manifest DB")
+                }
+            }
         }
     } else {
-        if let Some(db) = global {
-            insert(db, "global".to_owned(), Route::Global);
+        if let Some(binding) = global {
+            insert(binding, "global".into(), Route::Global);
         }
-        if let Some(db) = project {
-            insert(db, "project".to_owned(), Route::Project);
+        if let Some(binding) = project {
+            insert(binding, "project".into(), Route::Project);
         }
     }
     Ok(by_path)
@@ -211,7 +207,7 @@ fn reconcile_worker_targets(
     map.retain(|path, handle| {
         if by_path
             .get(path)
-            .is_some_and(|target| target.db.identity == handle.identity)
+            .is_some_and(|target| target.binding.db.identity == handle.identity)
         {
             return true;
         }
@@ -226,7 +222,7 @@ fn reconcile_worker_targets(
         let cancel = cancel_root.child_token();
         let task_cancel = cancel.clone();
         let task_tx = foundry_tx.clone();
-        let identity = target.db.identity.clone();
+        let identity = target.binding.db.identity.clone();
         let join = tokio::spawn(async move {
             run_db_worker(target, task_tx, task_cancel).await;
         });

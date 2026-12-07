@@ -11,22 +11,10 @@ impl MemoryServer {
             path_prefix: item.path_prefix.clone(),
             memory_ids: item.memory_ids.clone(),
         };
-        let persist_result = if let Some(ref db_path) = item.db_path {
-            self.with_path_store(db_path, |store| {
-                memcore::insert_foundry_job(store.connection(), &persisted)
-                    .map_err(|e| format!("persist foundry job: {e}"))
-            })
-        } else if let Some(ref project_name) = item.named_project {
-            self.with_named_project_store(project_name, |store| {
-                memcore::insert_foundry_job(store.connection(), &persisted)
-                    .map_err(|e| format!("persist foundry job: {e}"))
-            })
-        } else {
-            self.with_store_for_scope(item.target_db, |store| {
-                memcore::insert_foundry_job(store.connection(), &persisted)
-                    .map_err(|e| format!("persist foundry job: {e}"))
-            })
-        };
+        let persist_result = crate::foundry_runtime_ops::with_foundry_store(self, &item, |store| {
+            memcore::insert_foundry_job(store.connection(), &persisted)
+                .map_err(|e| format!("persist foundry job: {e}"))
+        });
         if persist_result? == memcore::InsertFoundryJobResult::Existing {
             return Ok(());
         }

@@ -7,7 +7,7 @@ mod types;
 
 use crate::server_state::MemoryServer;
 
-use health::{collect_health_stats, load_manifest_targets};
+use health::collect_health_stats;
 use maintenance::run_truth_maintenance_stage;
 use routing::collect_routing_stats;
 use schedule::shanghai_today;
@@ -15,7 +15,7 @@ use schedule::shanghai_today;
 #[cfg(test)]
 use health::collect_database_stats_for_targets;
 #[cfg(test)]
-use maintenance::resolve_truth_maintenance_route_for_paths_in_home;
+use maintenance::resolve_truth_maintenance_route;
 pub(crate) use report::validated_latest_daily_report;
 pub(crate) use schedule::next_daily_run_time;
 pub(crate) use types::{

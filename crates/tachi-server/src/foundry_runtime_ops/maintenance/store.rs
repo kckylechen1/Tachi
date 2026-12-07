@@ -5,12 +5,14 @@ use memcore::{MemoryEntry, MemoryStore};
 use super::super::FoundryMaintenanceItem;
 use super::enqueue::foundry_job_label;
 
-pub(in crate::foundry_runtime_ops) fn with_foundry_store<T>(
+pub(crate) fn with_foundry_store<T>(
     server: &MemoryServer,
     item: &FoundryMaintenanceItem,
     f: impl FnOnce(&mut MemoryStore) -> Result<T, String>,
 ) -> Result<T, String> {
-    if let Some(ref db_path) = item.db_path {
+    if let Some(binding) = &item.background {
+        binding.with_store(server, false, f)
+    } else if let Some(ref db_path) = item.db_path {
         server.with_path_store(db_path, f)
     } else if let Some(project_name) = item.named_project.as_deref() {
         server.with_named_project_store(project_name, f)
@@ -24,7 +26,9 @@ pub(in crate::foundry_runtime_ops) fn with_foundry_store_read<T>(
     item: &FoundryMaintenanceItem,
     f: impl FnOnce(&mut MemoryStore) -> Result<T, String>,
 ) -> Result<T, String> {
-    if let Some(ref db_path) = item.db_path {
+    if let Some(binding) = &item.background {
+        binding.with_store(server, true, f)
+    } else if let Some(ref db_path) = item.db_path {
         server.with_path_store_read(db_path, f)
     } else if let Some(project_name) = item.named_project.as_deref() {
         server.with_named_project_store_read(project_name, f)

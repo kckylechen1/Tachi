@@ -40,7 +40,14 @@ pub(crate) struct DailyHealthPayload {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) enum DailySource {
+    Configured(PathBuf),
+    Manifest(crate::manifest::DbEntry),
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ManifestDbTarget {
+    pub(crate) source: DailySource,
     pub(crate) name: String,
     pub(crate) label: String,
     pub(crate) db: DailyTargetDb,
@@ -79,11 +86,10 @@ impl DailyTargetDb {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct TruthMaintenanceRoute {
     pub(crate) target_db: DbScope,
-    pub(crate) named_project: Option<String>,
-    pub(crate) db_path: Option<PathBuf>,
+    pub(crate) binding: crate::server_methods::BackgroundBinding,
 }
 
 #[derive(Debug, Clone, Serialize)]

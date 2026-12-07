@@ -200,6 +200,64 @@ fn persisted_daily_metadata(server: &crate::MemoryServer) -> Vec<serde_json::Val
 }
 
 #[tokio::test]
+async fn scheduled_distill_skips_denied_store_before_consolidation() {
+    let (server, _) = crate::tests::make_server_with_project_fixture("denied-distill");
+    let home = server.tachi_home_dir();
+    crate::tests::create_named_project_db(&home, "available-distill");
+    let source_ids = (0..3)
+        .map(|i| format!("denied-duplicate-{i}"))
+        .collect::<Vec<_>>();
+    server
+        .with_project_store(|store| {
+            for id in &source_ids {
+                let mut entry = candidate_entry(1);
+                entry.id.clone_from(id);
+                store
+                    .insert_if_absent(&entry)
+                    .map_err(|err| err.to_string())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let groups = collect_candidate_groups(&server, None).unwrap();
+    assert!(groups.iter().any(|group| source_ids
+        .iter()
+        .all(|id| { group.entries.iter().any(|entry| &entry.id == id) })));
+
+    let path = home.join("manifest.json");
+    let mut policy = crate::manifest::Manifest::load(&path).unwrap();
+    policy
+        .dbs
+        .iter_mut()
+        .find(|entry| entry.scope_hint == "project:denied-distill")
+        .expect("fixture manifest records bound store")
+        .allow_write = false;
+    policy.save(&path).unwrap();
+
+    let report = run_background_batch_distill(&server).await.unwrap();
+    assert_eq!(report.projects_scanned, 1, "{report:?}");
+    assert_eq!(report.batches_dispatched, 0);
+    assert_eq!(report.consolidated, 0);
+    assert!(
+        report.errors.iter().any(|err| err.contains("denied")),
+        "{report:?}"
+    );
+    server
+        .with_project_store_read(|store| {
+            for id in &source_ids {
+                assert_eq!(
+                    store
+                        .supersession_target(id)
+                        .map_err(|err| err.to_string())?,
+                    Some(None)
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
 async fn daily_batch_copies_one_invocation_receipt_to_every_group_first_write() {
     let provider = MockDailyProvider::start(vec![r#"[
             {"group_id":"receipt-a","summary":"A","text":"batch output A","keywords":["batch"]},
@@ -226,7 +284,8 @@ async fn daily_batch_copies_one_invocation_receipt_to_every_group_first_write() 
         "receipt-batch",
         None,
     )
-    .await;
+    .await
+    .expect("explicit batch records per-group errors");
 
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     assert_eq!(report.groups_distilled, 2);
@@ -282,7 +341,8 @@ async fn daily_parse_failure_uses_a_fresh_receipt_for_each_group_fallback() {
         "receipt-fallback",
         None,
     )
-    .await;
+    .await
+    .expect("explicit batch records per-group errors");
 
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
@@ -356,7 +416,8 @@ async fn daily_budgeted_batches_persist_only_submitted_sources_with_their_receip
             "budgeted-batch",
             None,
         )
-        .await;
+        .await
+        .expect("explicit batch records per-group errors");
         server
             .with_project_store_read(|store| {
                 for group in batch {
@@ -466,7 +527,8 @@ async fn daily_unrepresentable_group_refuses_model_calls_and_keeps_sources_activ
         "oversized",
         None,
     )
-    .await;
+    .await
+    .expect("explicit batch records per-group errors");
     assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     assert_eq!(report.groups_skipped, 1);
     assert!(persisted_daily_metadata(&server).is_empty());

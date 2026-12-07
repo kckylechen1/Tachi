@@ -12,6 +12,7 @@ fn manifest_target(home: &Path, role: &str, path: PathBuf) -> ManifestDbTarget {
         .db(&path)
         .expect("fixture DB");
     ManifestDbTarget {
+        source: types::DailySource::Configured(path),
         name: "target".to_string(),
         label: "target".to_string(),
         db: types::DailyTargetDb::Checked(db),
@@ -48,7 +49,6 @@ async fn collect_database_stats_for_targets_preserves_manifest_order() {
 #[test]
 fn truth_maintenance_routes_external_project_target_by_path() {
     let tmp = crate::test_support::non_skipped_fixture_tempdir("daily-pipeline-");
-    let global = tmp.path().join("global").join("memory.db");
     let current_project = tmp
         .path()
         .join("workspace")
@@ -58,17 +58,14 @@ fn truth_maintenance_routes_external_project_target_by_path() {
     let external = tmp.path().join("agent").join("memory.db");
     let target = manifest_target(tmp.path(), "agent", external.clone());
 
-    let route = resolve_truth_maintenance_route_for_paths_in_home(
-        tmp.path(),
-        &global,
-        Some(&current_project),
-        &target,
-    );
+    let round =
+        crate::server_methods::BackgroundRound::load(&tmp.path().join("manifest.json")).unwrap();
+    let route = resolve_truth_maintenance_route(&round, &target).unwrap();
 
     assert_eq!(route.target_db, DbScope::Project);
-    assert_eq!(route.named_project, None);
+    assert_eq!(route.binding.store_label(), None);
     assert_eq!(
-        route.db_path.as_deref(),
+        Some(route.binding.db.path.as_path()),
         Some(external.canonicalize().unwrap().as_path())
     );
 }
@@ -76,7 +73,6 @@ fn truth_maintenance_routes_external_project_target_by_path() {
 #[test]
 fn truth_maintenance_routes_external_global_target_as_global_path() {
     let tmp = crate::test_support::non_skipped_fixture_tempdir("daily-pipeline-");
-    let global = tmp.path().join("global").join("memory.db");
     let current_project = tmp
         .path()
         .join("workspace")
@@ -86,17 +82,14 @@ fn truth_maintenance_routes_external_global_target_as_global_path() {
     let external_global = tmp.path().join("archive").join("global-memory.db");
     let target = manifest_target(tmp.path(), "global", external_global.clone());
 
-    let route = resolve_truth_maintenance_route_for_paths_in_home(
-        tmp.path(),
-        &global,
-        Some(&current_project),
-        &target,
-    );
+    let round =
+        crate::server_methods::BackgroundRound::load(&tmp.path().join("manifest.json")).unwrap();
+    let route = resolve_truth_maintenance_route(&round, &target).unwrap();
 
     assert_eq!(route.target_db, DbScope::Global);
-    assert_eq!(route.named_project, None);
+    assert_eq!(route.binding.store_label(), None);
     assert_eq!(
-        route.db_path.as_deref(),
+        Some(route.binding.db.path.as_path()),
         Some(external_global.canonicalize().unwrap().as_path())
     );
 }
@@ -105,26 +98,34 @@ fn truth_maintenance_routes_external_global_target_as_global_path() {
 fn truth_maintenance_routes_plan_c_project_by_name() {
     let tmp = crate::test_support::non_skipped_fixture_tempdir("daily-pipeline-");
 
-    let global = tmp.path().join("global").join("memory.db");
     let current_project = tmp
         .path()
         .join("workspace")
         .join(".tachi")
         .join("memory.db");
     crate::test_support::assert_repo_local_db_fixture_not_skipped(&current_project);
-    let named = tmp.path().join("projects").join("sigil").join("memory.db");
-    let target = manifest_target(tmp.path(), "project", named);
+    let named = tmp
+        .path()
+        .join("projects")
+        .join("sigil")
+        .join(memcore::MEMORY_DB_FILENAME);
+    let target = manifest_target(tmp.path(), "project", named.clone());
+    std::fs::remove_file(&named).unwrap();
+    drop(memcore::MemoryStore::open_with_label(named.to_str().unwrap(), "sigil").unwrap());
+    let mut target = target;
+    let db = crate::path_utils::BackgroundPaths::new(tmp.path())
+        .unwrap()
+        .db(&named)
+        .unwrap();
+    target.db = types::DailyTargetDb::Checked(db);
 
-    let route = resolve_truth_maintenance_route_for_paths_in_home(
-        tmp.path(),
-        &global,
-        Some(&current_project),
-        &target,
-    );
+    let round =
+        crate::server_methods::BackgroundRound::load(&tmp.path().join("manifest.json")).unwrap();
+    let route = resolve_truth_maintenance_route(&round, &target).unwrap();
 
     assert_eq!(route.target_db, DbScope::Project);
-    assert_eq!(route.named_project.as_deref(), Some("sigil"));
-    assert_eq!(route.db_path, None);
+    assert_eq!(route.binding.store_label(), Some("sigil"));
+    assert_eq!(route.binding.db.path, named.canonicalize().unwrap());
 }
 
 #[tokio::test]

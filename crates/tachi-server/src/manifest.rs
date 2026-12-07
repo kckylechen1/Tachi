@@ -30,12 +30,14 @@
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+mod background;
 mod gc;
 mod model;
 mod render;
 mod schema;
 mod sweep;
 
+pub(crate) use background::BackgroundPolicy;
 pub use gc::gc_manifest;
 pub use model::{DbEntry, DbRole, Manifest};
 pub use render::render_manifest;

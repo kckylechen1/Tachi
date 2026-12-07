@@ -222,6 +222,7 @@ pub(crate) async fn handle_compact_session_memory(
             target_db,
             named_project.as_deref(),
             db_path.as_ref(),
+            None,
             entry,
         )?;
         if embeddings.is_none() {
@@ -230,6 +231,7 @@ pub(crate) async fn handle_compact_session_memory(
                 target_db,
                 named_project.clone(),
                 db_path.clone(),
+                None,
                 entry,
                 false,
                 Some(&params.agent_id),
@@ -253,6 +255,7 @@ pub(crate) async fn handle_compact_session_memory(
             target_db,
             named_project.clone(),
             db_path.clone(),
+            None,
             &params.agent_id,
             &base_path,
             &saved_ids,

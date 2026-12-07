@@ -48,52 +48,6 @@ pub(super) fn spawn_wal_checkpoint(
     })
 }
 
-/// Reap expired `hard_state` rows (e.g. capture-manifest staging TTLs, see
-/// `memcore::db::reap_expired_state`) on one store. Best-effort like the
-/// checkpoint/optimize calls above it, but unlike them a reap failure must
-/// never be swallowed silently: it is always logged (even when it reaps
-/// nothing worth reporting, the checkpoint/optimize calls stay silent on
-/// success — a reap failure is not allowed the same silence).
-fn reap_expired_hard_state(
-    ckpt_server: &MemoryServer,
-    label: &str,
-    now_rfc3339: &str,
-    run: impl FnOnce(&MemoryServer, &str) -> Result<usize, String>,
-) {
-    match run(ckpt_server, now_rfc3339) {
-        Ok(removed) => {
-            if removed > 0 {
-                eprintln!("[state-reap] {label}: reaped {removed} expired hard_state row(s)");
-            }
-        }
-        Err(e) => eprintln!("[state-reap] {label} reap failed: {e}"),
-    }
-}
-
-/// Idempotent TTL backfill (#1342 follow-up) for `hard_state` namespaces that
-/// historically wrote rows with no `expires_at` at all. Runs on one store,
-/// right alongside the reap step above and on the same "quiet moment"
-/// cadence. Like the reap step, a failure here is always logged (never
-/// swallowed): `[state-ttl-backfill] ... failed` is always visible, even
-/// though the backfill itself, like the reap, is best-effort.
-fn backfill_hard_state_ttl(
-    ckpt_server: &MemoryServer,
-    label: &str,
-    run: impl FnOnce(&MemoryServer) -> Result<usize, String>,
-) {
-    match run(ckpt_server) {
-        Ok(backfilled) => {
-            if backfilled > 0 {
-                eprintln!(
-                    "[state-ttl-backfill] {label}: stamped expires_at on {backfilled} \
-                     pre-existing hard_state row(s)"
-                );
-            }
-        }
-        Err(e) => eprintln!("[state-ttl-backfill] {label} backfill failed: {e}"),
-    }
-}
-
 /// The seven-namespace state-lifecycle-hygiene pass (#1342 follow-up): every
 /// `hard_state` namespace that historically wrote rows with no `expires_at`
 /// field gets backfilled here, once per store scope, idempotently (a row
@@ -163,79 +117,99 @@ fn backfill_hard_state_ttls(store: &memcore::MemoryStore) -> Result<usize, Strin
     Ok(total)
 }
 
-fn run_wal_checkpoint(ckpt_server: &MemoryServer, maintain_named_projects: bool) {
-    let now_rfc3339 = memcore::time_compat::millis_z(jiff::Timestamp::now());
-    if let Err(e) = ckpt_server.with_global_store(|store| {
-        store
-            .checkpoint_wal_truncate_if_idle()
-            .map_err(|e| e.to_string())
-    }) {
-        eprintln!("[wal] global checkpoint skipped: {e}");
-    }
-    if let Err(e) =
-        ckpt_server.with_global_store(|store| store.run_optimize().map_err(|e| e.to_string()))
-    {
-        eprintln!("[optimize] global optimize skipped: {e}");
-    }
-    reap_expired_hard_state(ckpt_server, "global", &now_rfc3339, |server, now| {
-        server.with_global_store(|store| store.reap_expired_state(now).map_err(|e| e.to_string()))
+/// Register only a verified live handle. Even a partially failed visit owns
+/// this identity for the rest of the tick.
+fn visit_maintenance_stores(
+    server: &MemoryServer,
+    named: bool,
+    mut visit: impl FnMut(&mut MemoryStore, &str, bool) -> Result<(), String>,
+) -> bool {
+    let round = match crate::server_methods::BackgroundRound::for_server(server) {
+        Ok(round) => round,
+        Err(error) => {
+            eprintln!("[maintenance] background policy unavailable: {error}");
+            return false;
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut checked_visit =
+        |store: &mut MemoryStore, db: &crate::path_utils::CheckedDb, label: &str, global| {
+            db.verify_handle(store)?;
+            let identity = store
+                .opened_physical_db_identity()
+                .ok_or("missing open store identity")?;
+            if seen.insert(identity.to_owned()) {
+                visit(store, label, global)?;
+            }
+            Ok(())
+        };
+    let global = server.with_global_store(|store| {
+        let bound = round.configured(&server.global_db_path_buf())?;
+        checked_visit(store, &bound.db, "global", true)
     });
-    backfill_hard_state_ttl(ckpt_server, "global", |server| {
-        server.with_global_store(|store| backfill_hard_state_ttls(store))
-    });
-    if ckpt_server.has_project_db() {
-        if let Err(e) = ckpt_server.with_project_store(|store| {
-            store
-                .checkpoint_wal_truncate_if_idle()
-                .map_err(|e| e.to_string())
+    if let Err(error) = &global {
+        eprintln!("[maintenance] global: {error}");
+    }
+    if server.has_project_db() {
+        if let Err(error) = server.db.with_project_store_at_path(|path, store| {
+            let bound = round.configured(path)?;
+            checked_visit(store, &bound.db, "project", false)
         }) {
-            eprintln!("[wal] project checkpoint skipped: {e}");
-        }
-        if let Err(e) =
-            ckpt_server.with_project_store(|store| store.run_optimize().map_err(|e| e.to_string()))
-        {
-            eprintln!("[optimize] project optimize skipped: {e}");
-        }
-        reap_expired_hard_state(ckpt_server, "project", &now_rfc3339, |server, now| {
-            server.with_project_store(|store| {
-                store.reap_expired_state(now).map_err(|e| e.to_string())
-            })
-        });
-        backfill_hard_state_ttl(ckpt_server, "project", |server| {
-            server.with_project_store(|store| backfill_hard_state_ttls(store))
-        });
-    }
-    if maintain_named_projects {
-        for name in crate::path_utils::list_named_projects_for_background_in_home(
-            &ckpt_server.tachi_home_dir(),
-        ) {
-            if let Err(e) = ckpt_server.with_named_project_store(&name, |store| {
-                store
-                    .checkpoint_wal_truncate_if_idle()
-                    .map_err(|e| e.to_string())
-            }) {
-                eprintln!("[wal] named-project '{name}' checkpoint skipped: {e}");
-            }
-            if let Err(e) = ckpt_server.with_named_project_store(&name, |store| {
-                store.run_optimize().map_err(|e| e.to_string())
-            }) {
-                eprintln!("[optimize] named-project '{name}' optimize skipped: {e}");
-            }
-            reap_expired_hard_state(
-                ckpt_server,
-                &format!("named-project '{name}'"),
-                &now_rfc3339,
-                |server, now| {
-                    server.with_named_project_store(&name, |store| {
-                        store.reap_expired_state(now).map_err(|e| e.to_string())
-                    })
-                },
-            );
-            backfill_hard_state_ttl(ckpt_server, &format!("named-project '{name}'"), |server| {
-                server.with_named_project_store(&name, |store| backfill_hard_state_ttls(store))
-            });
+            eprintln!("[maintenance] project: {error}");
         }
     }
+    if named {
+        for name in crate::path_utils::background_named_project_names(&round.paths) {
+            let result = (|| {
+                let Some(bound) = round.named(&name)? else {
+                    return Ok(());
+                };
+                if seen.contains(&bound.db.identity) {
+                    return Ok(());
+                }
+                bound.with_verified_store(server, false, |store| {
+                    let identity = store
+                        .opened_physical_db_identity()
+                        .ok_or("missing open store identity")?;
+                    if seen.insert(identity.to_owned()) {
+                        visit(store, &format!("named-project '{name}'"), false)?;
+                    }
+                    Ok(())
+                })
+            })();
+            if let Err(error) = result {
+                eprintln!("[maintenance] named project '{name}': {error}");
+            }
+        }
+    }
+    global.is_ok()
+}
+
+fn run_wal_checkpoint(server: &MemoryServer, maintain_named_projects: bool) {
+    let now = memcore::time_compat::millis_z(jiff::Timestamp::now());
+    visit_maintenance_stores(server, maintain_named_projects, |store, label, _| {
+        if let Err(error) = store.checkpoint_wal_truncate_if_idle() {
+            eprintln!("[wal] {label} checkpoint skipped: {error}");
+        }
+        if let Err(error) = store.run_optimize() {
+            eprintln!("[optimize] {label} optimize skipped: {error}");
+        }
+        match store.reap_expired_state(&now) {
+            Ok(n) if n > 0 => {
+                eprintln!("[state-reap] {label}: reaped {n} expired hard_state row(s)")
+            }
+            Err(error) => eprintln!("[state-reap] {label} reap failed: {error}"),
+            _ => (),
+        }
+        match backfill_hard_state_ttls(store) {
+            Ok(n) if n > 0 => {
+                eprintln!("[state-ttl-backfill] {label}: stamped expires_at on {n} row(s)")
+            }
+            Err(error) => eprintln!("[state-ttl-backfill] {label} backfill failed: {error}"),
+            _ => (),
+        }
+        Ok(())
+    });
 }
 
 pub(super) fn spawn_background_gc(
@@ -318,58 +292,77 @@ fn gc_project_store(store: &mut MemoryStore, label: &str) -> Result<serde_json::
 }
 
 fn run_background_gc(gc_server: &MemoryServer, maintain_named_projects: bool) {
+    run_background_gc_observed(gc_server, maintain_named_projects, |_| {});
+}
+
+fn run_background_gc_observed(
+    gc_server: &MemoryServer,
+    maintain_named_projects: bool,
+    mut observe: impl FnMut(&MemoryStore),
+) {
     eprintln!("[gc] Running scheduled garbage collection...");
-    match gc_server.with_global_store(|store: &mut MemoryStore| {
-        let mut gc = store
-            .gc_tables(&memcore::GcConfig::default())
-            .map_err(|e| format!("{e}"))?;
-        let kanban_deleted = gc_expired_kanban_cards(store, DEFAULT_KANBAN_GC_MAX_AGE_DAYS)?;
-        let foundry_deleted = memcore::gc_foundry_jobs(store.connection(), 30).unwrap_or(0);
-        let claims_gc =
-            memcore::gc_session_claims(store.connection(), jiff::Timestamp::now(), 7, 30)
-                .unwrap_or_default();
-        let admissions_deleted = memcore::gc_identity_admissions(
-            store.connection(),
-            store.store_profile(),
-            jiff::Timestamp::now(),
-            30,
-        )
-        .unwrap_or(0);
-        if let Some(object) = gc.as_object_mut() {
-            object.insert("kanban_cards_pruned".into(), json!(kanban_deleted));
-            object.insert("foundry_jobs_pruned".into(), json!(foundry_deleted));
-            object.insert(
-                "session_claims_orphaned".into(),
-                json!(claims_gc.active_orphaned),
-            );
-            object.insert(
-                "session_claims_pruned".into(),
-                json!(claims_gc.released_pruned),
-            );
-            object.insert(
-                "identity_admissions_pruned".into(),
-                json!(admissions_deleted),
-            );
-        }
-        let stale_days: u32 = std::env::var("MEMORY_GC_STALE_DAYS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(90);
-        match store.archive_stale_memories(stale_days) {
-            Ok(archived) => {
-                if archived > 0 {
-                    eprintln!("[gc] Archived {} stale memories", archived);
-                }
-                if let Some(object) = gc.as_object_mut() {
-                    object.insert("memories_archived".into(), json!(archived));
-                }
+    let global_ok = visit_maintenance_stores(
+        gc_server,
+        maintain_named_projects,
+        |store, label, global| {
+            if !global {
+                observe(store);
+                let result = gc_project_store(store, label)?;
+                eprintln!("[gc] {label}: {result}");
+                return Ok(());
             }
-            Err(e) => eprintln!("[gc] archive_stale_memories error: {}", e),
-        }
-        Ok(gc)
-    }) {
-        Ok(result) => eprintln!("[gc] Global DB: {}", result),
-        Err(e) => eprintln!("[gc] Global DB error: {}", e),
+            let mut gc = store
+                .gc_tables(&memcore::GcConfig::default())
+                .map_err(|e| format!("{e}"))?;
+            let kanban_deleted = gc_expired_kanban_cards(store, DEFAULT_KANBAN_GC_MAX_AGE_DAYS)?;
+            let foundry_deleted = memcore::gc_foundry_jobs(store.connection(), 30).unwrap_or(0);
+            let claims_gc =
+                memcore::gc_session_claims(store.connection(), jiff::Timestamp::now(), 7, 30)
+                    .unwrap_or_default();
+            let admissions_deleted = memcore::gc_identity_admissions(
+                store.connection(),
+                store.store_profile(),
+                jiff::Timestamp::now(),
+                30,
+            )
+            .unwrap_or(0);
+            if let Some(object) = gc.as_object_mut() {
+                object.insert("kanban_cards_pruned".into(), json!(kanban_deleted));
+                object.insert("foundry_jobs_pruned".into(), json!(foundry_deleted));
+                object.insert(
+                    "session_claims_orphaned".into(),
+                    json!(claims_gc.active_orphaned),
+                );
+                object.insert(
+                    "session_claims_pruned".into(),
+                    json!(claims_gc.released_pruned),
+                );
+                object.insert(
+                    "identity_admissions_pruned".into(),
+                    json!(admissions_deleted),
+                );
+            }
+            let stale_days: u32 = std::env::var("MEMORY_GC_STALE_DAYS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(90);
+            match store.archive_stale_memories(stale_days) {
+                Ok(archived) => {
+                    if archived > 0 {
+                        eprintln!("[gc] Archived {} stale memories", archived);
+                    }
+                    if let Some(object) = gc.as_object_mut() {
+                        object.insert("memories_archived".into(), json!(archived));
+                    }
+                }
+                Err(e) => eprintln!("[gc] archive_stale_memories error: {}", e),
+            }
+            eprintln!("[gc] Global DB: {gc}");
+            Ok(())
+        },
+    );
+    if !global_ok {
+        return;
     }
     match crate::dispatch_ops::release_retained_staff_worktrees_for_server(gc_server) {
         Ok(report) if !report.released.is_empty() || !report.kept.is_empty() => {
@@ -377,41 +370,6 @@ fn run_background_gc(gc_server: &MemoryServer, maintain_named_projects: bool) {
         }
         Ok(_) => {}
         Err(e) => eprintln!("[gc] Staff worktree release error: {e}"),
-    }
-    let bound_project_canon = gc_server
-        .project_db_path_buf()
-        .and_then(|path| std::fs::canonicalize(path).ok());
-    if gc_server.has_project_db() {
-        match gc_server
-            .with_project_store(|store: &mut MemoryStore| gc_project_store(store, "project"))
-        {
-            Ok(result) => eprintln!("[gc] Project DB: {}", result),
-            Err(e) => eprintln!("[gc] Project DB error: {}", e),
-        }
-    }
-    if maintain_named_projects {
-        let tachi_home = gc_server.tachi_home_dir();
-        for name in crate::path_utils::list_named_projects_for_background_in_home(&tachi_home) {
-            if let Some(bound_canon) = bound_project_canon.as_ref() {
-                if let Ok(Some(alias_path)) =
-                    crate::path_utils::plan_c_existing_named_alias_db_in_home(&tachi_home, &name)
-                {
-                    if std::fs::canonicalize(alias_path)
-                        .map(|canon| &canon == bound_canon)
-                        .unwrap_or(false)
-                    {
-                        continue;
-                    }
-                }
-            }
-            let label = format!("named-project '{name}'");
-            match gc_server.with_named_project_store(&name, |store: &mut MemoryStore| {
-                gc_project_store(store, &label)
-            }) {
-                Ok(result) => eprintln!("[gc] Named project '{name}': {}", result),
-                Err(e) => eprintln!("[gc] Named project '{name}' error: {}", e),
-            }
-        }
     }
 }
 
@@ -552,7 +510,7 @@ pub(super) fn report_pipeline_and_spawn_daily_distill(
                 let server = server.clone();
                 let marker = marker.to_path_buf();
                 async move {
-                    match crate::foundry_runtime_ops::run_daily_batch_distill(&server).await {
+                    match crate::foundry_runtime_ops::run_background_batch_distill(&server).await {
                         Ok(report) => {
                             eprintln!(
                                 "[distill] daily batch: dispatched={} distilled={} skipped={} fallback={} errors={}",
@@ -1098,6 +1056,122 @@ mod tests {
             0,
             "named-project GC must prune expired foundry_jobs when maintain_named_projects=true"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_gc_respects_deny_by_store_identity() {
+        let tmp = crate::test_support::non_skipped_fixture_tempdir("gc-identity-");
+        let home = tmp.path();
+        let server = server_with_home(home);
+        let denied = crate::tests::create_named_project_db(home, "denied");
+        let unlisted = crate::tests::create_named_project_db(home, "unlisted");
+        let denied_link = home.join("other-library.db");
+        std::fs::hard_link(&denied, &denied_link).unwrap();
+        let entry = serde_json::json!({"path":denied_link, "role":"project", "owner":"tachi", "schema_kind":"tachi", "vec_enabled":false, "allow_write":false, "last_doctor_at":"", "last_classification":"healthy", "scope_hint":"project:other-name"});
+        let manifest = home.join("manifest.json");
+        std::fs::write(
+            &manifest,
+            serde_json::json!({"schema_version":1,"generated_at":"","dbs":[entry]}).to_string(),
+        )
+        .unwrap();
+        let seed = |path: &std::path::Path| {
+            let store = MemoryStore::open(path.to_str().unwrap()).unwrap();
+            store.connection().execute("INSERT OR REPLACE INTO foundry_jobs (id,kind,lane,status,memory_ids,metadata,created_at,updated_at) VALUES ('expired','thesis_compaction','default','completed','[]','{}','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z')", []).unwrap();
+            store
+                .set_state(
+                    "capture_manifest",
+                    "expired",
+                    r#"{"expires_at":"2000-01-01T00:00:00Z"}"#,
+                )
+                .unwrap();
+        };
+        let remains = |path: &std::path::Path| {
+            let store = MemoryStore::open_read_only(path.to_str().unwrap()).unwrap();
+            let job: bool = store
+                .connection()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM foundry_jobs WHERE id='expired')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (
+                job,
+                store
+                    .get_state_kv("capture_manifest", "expired")
+                    .unwrap()
+                    .is_some(),
+            )
+        };
+        seed(&denied);
+        seed(&unlisted);
+        run_wal_checkpoint(&server, true);
+        run_background_gc(&server, true);
+        assert_eq!(remains(&denied), (true, true));
+        assert_eq!(remains(&unlisted), (false, false));
+        assert!(!server
+            .db
+            .attached_project_dbs
+            .read()
+            .unwrap()
+            .contains_key(&denied.canonicalize().unwrap()));
+
+        seed(&unlisted);
+        std::fs::write(&manifest, b"{").unwrap();
+        run_wal_checkpoint(&server, true);
+        run_background_gc(&server, true);
+        assert_eq!(remains(&denied), (true, true));
+        assert_eq!(remains(&unlisted), (true, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_tick_visits_each_open_store_once_across_plan_c_generations() {
+        let tmp = crate::test_support::non_skipped_fixture_tempdir("gc-generations-");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let server = server_with_home(&home);
+        let root = tmp.path().join("Repository");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join(".git/config"),
+            "[core]\nrepositoryformatversion = 0\n",
+        )
+        .unwrap();
+        let real = root.join(".tachi").join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        let old = crate::path_utils::plan_c_previous_dir_name_from_root(&root).unwrap();
+        let current = crate::path_utils::plan_c_dir_name_from_root(&root).unwrap();
+        let legacy = crate::path_utils::plan_c_legacy_dir_name_from_root(&root).unwrap();
+        assert_ne!(old, current);
+        drop(MemoryStore::open_with_label(real.to_str().unwrap(), &old).unwrap());
+        let other = crate::tests::create_named_project_db(&home, "independent");
+        for name in [&legacy, &old, &current] {
+            let dir = home.join("projects").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(&real, dir.join(memcore::MEMORY_DB_FILENAME)).unwrap();
+        }
+        let round = crate::server_methods::BackgroundRound::for_server(&server).unwrap();
+        for name in [&legacy, &old, &current] {
+            assert_eq!(
+                round.named(name).unwrap().unwrap().store_label(),
+                Some(old.as_str())
+            );
+        }
+        server.db.activate_project_db(other.clone()).unwrap();
+        let mut visits = Vec::new();
+        run_background_gc_observed(&server, true, |s| {
+            visits.push(s.opened_physical_db_identity().unwrap().to_owned())
+        });
+        let mut expected = [real, other].map(|p| {
+            memcore::store::open::stable_physical_db_identity_at_path(&p)
+                .unwrap()
+                .unwrap()
+        });
+        visits.sort();
+        expected.sort();
+        assert_eq!(visits, expected);
     }
 
     #[cfg(unix)]

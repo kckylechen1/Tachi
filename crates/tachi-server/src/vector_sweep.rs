@@ -5,8 +5,7 @@ use std::time::Duration;
 
 use tokio::time::{interval, MissedTickBehavior};
 
-use crate::manifest::Manifest;
-use crate::path_utils::{BackgroundPaths, CheckedDb};
+use crate::server_methods::{BackgroundBinding, BackgroundRound};
 use crate::vector_backfill::{self, SweepStoreRoute, VectorSweepStateUpdate};
 use crate::MemoryServer;
 use tachi_llm::LlmClient;
@@ -45,50 +44,29 @@ fn sweep_disabled() -> bool {
 }
 
 fn collect_sweep_paths_inner(
-    guard: &BackgroundPaths,
-    manifest_path: Option<&Path>,
+    round: &BackgroundRound,
+    include_manifest: bool,
     global_db: &Path,
     project_db: Option<&Path>,
-) -> Vec<(CheckedDb, bool)> {
+) -> Vec<(BackgroundBinding, bool)> {
     let mut paths = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut push = |db: CheckedDb, is_global| {
-        if seen.insert(db.identity.clone()) {
-            paths.push((db, is_global));
+    let mut push = |result: Result<BackgroundBinding, String>, is_global| match result {
+        Ok(binding) => {
+            if seen.insert(binding.db.identity.clone()) {
+                paths.push((binding, is_global));
+            }
         }
+        Err(error) => tracing::warn!(%error, "vector sweep refused DB"),
     };
-
-    for (path, is_global) in
-        std::iter::once((global_db, true)).chain(project_db.map(|path| (path, false)))
-    {
-        match guard.configured_db(path) {
-            Ok(db) => push(db, is_global),
-            Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "vector sweep refused configured DB")
-            }
-        }
+    push(round.configured(global_db), true);
+    if let Some(path) = project_db {
+        push(round.configured(path), false);
     }
-
-    if let Some(path) = manifest_path {
-        let manifest = guard
-            .configured_file(path)
-            .map_err(|e| e.to_string())
-            .and_then(|checked| Manifest::load(&checked).map_err(|e| e.to_string()));
-        match manifest {
-            Ok(manifest) => {
-                for entry in manifest.dbs {
-                    if entry.allow_write && entry.schema_kind == "tachi" {
-                        match guard.manifest_db(&entry) {
-                            Ok(db) => push(db, false),
-                            Err(error) => {
-                                tracing::warn!(path = %entry.path, %error, "vector sweep refused manifest DB")
-                            }
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::debug!(path = %path.display(), %error, "vector sweep manifest unavailable")
+    if include_manifest {
+        for entry in round.policy.entries().unwrap_or_default() {
+            if entry.allow_write && entry.schema_kind == "tachi" {
+                push(round.manifest(entry), false);
             }
         }
     }
@@ -100,22 +78,23 @@ fn collect_sweep_targets(
     server: &MemoryServer,
     include_manifest: bool,
 ) -> Vec<(PathBuf, SweepStoreRoute)> {
-    let guard = match BackgroundPaths::new(&server.tachi_home_dir()) {
-        Ok(guard) => guard,
+    let round = match BackgroundRound::load(manifest_path) {
+        Ok(round) => round,
         Err(error) => {
-            tracing::warn!(%error, "vector sweep cannot resolve background roots");
+            tracing::warn!(%error, "vector sweep cannot resolve background policy");
             return Vec::new();
         }
     };
     collect_sweep_paths_inner(
-        &guard,
-        include_manifest.then_some(manifest_path),
+        &round,
+        include_manifest,
         &server.global_db_path_buf(),
         server.project_db_path_buf().as_deref(),
     )
     .into_iter()
-    .map(|(db, is_global)| {
-        let path = db.path.clone();
+    .map(|(mut db, is_global)| {
+        let path = db.db.path.clone();
+        db.global_pool = is_global;
         // Keep the selected project pinned across provider awaits and hot switches.
         let route = if is_global {
             SweepStoreRoute::ServerGlobal(server.clone(), db)
@@ -435,10 +414,15 @@ mod tests {
         project: Option<&Path>,
     ) -> Vec<PathBuf> {
         let home = manifest.unwrap_or(global).parent().unwrap();
-        let guard = BackgroundPaths::new(home).unwrap();
-        collect_sweep_paths_inner(&guard, manifest, global, project)
+        let round = BackgroundRound::load(
+            &manifest
+                .map(Path::to_owned)
+                .unwrap_or_else(|| home.join("manifest.json")),
+        )
+        .unwrap();
+        collect_sweep_paths_inner(&round, manifest.is_some(), global, project)
             .into_iter()
-            .map(|(db, _)| db.path)
+            .map(|(binding, _)| binding.db.path)
             .collect()
     }
 
@@ -480,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_sweep_paths_includes_global_and_manifest_entries() {
+    fn collect_sweep_paths_enforces_denial_on_configured_global() {
         let tmp = TempDir::new().unwrap();
         let global = tmp.path().join("global.db");
         fs::write(&global, b"").unwrap();
@@ -527,8 +511,8 @@ mod tests {
         .unwrap();
 
         let paths = collect_sweep_paths(Some(&manifest_path), &global, None);
-        assert_eq!(paths.len(), 2);
-        assert!(paths.iter().any(|p| p.ends_with("global.db")));
+        assert_eq!(paths.len(), 1);
+        assert!(!paths.iter().any(|p| p.ends_with("global.db")));
         assert!(paths.iter().any(|p| p.ends_with("project.db")));
     }
 
@@ -1009,6 +993,43 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn disabled_sweep_refuses_revocation_after_discovery() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let global = home.join("global/tachi-memory.db");
+        fs::create_dir_all(global.parent().unwrap()).unwrap();
+        let server = MemoryServer::new_with_home_for_test(global.clone(), None, home.clone())
+            .expect("isolated global store");
+        let manifest = home.join("manifest.json");
+        let (_, route) = collect_sweep_targets(&manifest, &server, false)
+            .pop()
+            .expect("initially unlisted global target");
+        let alias = home.join("denied.db");
+        fs::hard_link(&global, &alias).unwrap();
+        fs::write(
+            manifest,
+            json!({
+                "schema_version": 1, "generated_at": "", "dbs": [{
+                    "path": alias, "role": "unknown", "owner": "test", "schema_kind": "unknown",
+                    "vec_enabled": false, "allow_write": false, "last_doctor_at": "",
+                    "last_classification": "", "scope_hint": ""
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let update = build_disabled_sweep_state_update(60, true, "test");
+        let err = vector_backfill::record_vector_sweep_state_with_route(&route, update)
+            .await
+            .expect_err("new denial applies to the already discovered route");
+        assert!(err.contains("writes denied"), "{err}");
+        assert!(vector_backfill::read_vector_sweep_state_for_status(&global)
+            .unwrap()
+            .is_none());
     }
 
     #[cfg(unix)]

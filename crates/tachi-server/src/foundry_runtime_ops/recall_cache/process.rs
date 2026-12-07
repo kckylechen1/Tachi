@@ -227,6 +227,7 @@ pub(in crate::foundry_runtime_ops) async fn process_recall_rerank_cache_job(
             item.target_db,
             item.named_project.as_deref(),
             item.db_path.as_ref(),
+            item.background.as_ref(),
             &cache_entry,
         )?;
         // PR #2 / Q4: intentionally NOT calling queue_capture_enrichment.

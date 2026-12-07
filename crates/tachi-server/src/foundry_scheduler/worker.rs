@@ -12,7 +12,7 @@ pub(super) async fn run_db_worker(
     // Stagger startup by a small jitter derived from the path so 30+
     // workers don't all tick at the same wall-clock instant. The jitter
     // is bounded to half the poll interval.
-    let jitter_secs = (path_hash(&target.db.path) % POLL_INTERVAL.as_secs()) as u64;
+    let jitter_secs = (path_hash(&target.binding.db.path) % POLL_INTERVAL.as_secs()) as u64;
     tokio::time::sleep(Duration::from_secs(jitter_secs)).await;
 
     let mut tick = interval_at(Instant::now(), POLL_INTERVAL);
@@ -78,19 +78,9 @@ impl InjectionLedger {
     }
 }
 
-/// Open one scheduler-poll store.
-///
-/// The scheduler's `label` is manifest display text (`manifest_label_for`:
-/// the `scope_hint`, or `parent/file` when absent) — inventory naming, never
-/// a resolved store identity. Confering it write-opened live project DBs with
-/// `project:<name>` role stamps that the bare named-project claims then
-/// refused (`StoreRoleConflict`). Open unlabelled instead — the same ruling
-/// as `tachi migrate --apply` (#1761): the store's own stamp answers, an
-/// unstamped DB stays unstamped, and only a door that actually resolved the
-/// role (the named-project doors) confers identity.
-///
-/// This is the full, write-capable open (process-wide startup lock, schema
-/// init). The poll takes it only when [`probe_poll_store`] reports work.
+/// Full polls can update retry state but never confer a role stamp. The named
+/// resolver validates existing roles before this open; queued maintenance
+/// carries its verified label into each subsequent store operation.
 fn open_poll_store(path_str: &str) -> Result<MemoryStore, memcore::MemoryError> {
     MemoryStore::open_with_label(path_str, memcore::path_router::UNKNOWN_DB_LABEL)
 }
@@ -102,15 +92,19 @@ fn open_poll_store(path_str: &str) -> Result<MemoryStore, memcore::MemoryError> 
 /// physical-identity check, and enforces the schema-version gate, the schema
 /// integrity check and the trigger inventory. Its handle is
 /// `SQLITE_OPEN_READ_ONLY`, so it never creates, migrates or stamps a DB, and
-/// it takes no startup lock. It is unlabelled for the same reason as
-/// [`open_poll_store`]: it resolves the store's own stamp and confers none.
+/// it takes no startup lock. A named binding supplies its verified role label.
 fn probe_poll_store(
     db: &CheckedDb,
+    label: Option<&str>,
     running_before: &str,
     now: jiff::Timestamp,
 ) -> Result<FoundryPendingProbe, String> {
     let path = db.path.to_str().ok_or("non-UTF8 foundry DB path")?;
-    let store = MemoryStore::open_read_only(path).map_err(|e| e.to_string())?;
+    let store = MemoryStore::open_read_only_with_label(
+        path,
+        label.unwrap_or(memcore::path_router::UNKNOWN_DB_LABEL),
+    )
+    .map_err(|e| e.to_string())?;
     db.verify_handle(&store)?;
     probe_pending_foundry_jobs(store.connection(), running_before, now).map_err(|e| e.to_string())
 }
@@ -164,8 +158,13 @@ pub(super) async fn run_one_poll(
     let probe_cutoff = running_cutoff.clone();
     let probe = tokio::task::spawn_blocking(move || {
         let path = probe_target.checked_open_path()?;
-        probe_poll_store(&probe_target.db, &probe_cutoff, now)
-            .map_err(|error| format!("probe {path}: {error}"))
+        probe_poll_store(
+            &probe_target.binding.db,
+            probe_target.binding.store_label(),
+            &probe_cutoff,
+            now,
+        )
+        .map_err(|error| format!("probe {path}: {error}"))
     })
     .await
     .unwrap_or_else(|e| Err(format!("poll join error: {e}")));
@@ -224,8 +223,7 @@ pub(super) async fn run_one_poll(
                 }
                 let target_db = match route {
                     Route::Global => DbScope::Global,
-                    Route::Project => DbScope::Project,
-                    Route::NamedProject(_) => DbScope::Project, // existing routing path uses named_project for the actual store open
+                    Route::Project | Route::NamedProject(_) => DbScope::Project,
                     Route::Path => DbScope::Global,
                     Route::Orphan(_) => unreachable!(),
                 };
@@ -238,11 +236,8 @@ pub(super) async fn run_one_poll(
                     job: job.spec,
                     target_db,
                     named_project,
-                    db_path: if matches!(route, Route::Path) {
-                        Some(target.db.path.clone())
-                    } else {
-                        None
-                    },
+                    db_path: Some(target.binding.db.path.clone()),
+                    background: Some(target.binding.clone()),
                     path_prefix: job.path_prefix,
                     memory_ids: job.memory_ids,
                     counted_queue_slot: false,
@@ -286,7 +281,7 @@ async fn load_pending_full(
     tokio::task::spawn_blocking(move || -> Result<PollRead, String> {
         let path = target.checked_open_path()?;
         let store = open_poll_store(path).map_err(|e| format!("open {path}: {e}"))?;
-        target.db.verify_handle(&store)?;
+        target.binding.db.verify_handle(&store)?;
         let at = Instant::now();
         let batch = load_pending_foundry_jobs_batch(
             store.connection(),
@@ -307,6 +302,7 @@ async fn load_pending_full(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path_utils::BackgroundPaths;
     use rusqlite::OptionalExtension;
 
     fn marker_path(db: &Path) -> PathBuf {
@@ -389,8 +385,10 @@ mod tests {
             let db = empty_store(tmp.path(), "poll.db");
             let (tx, rx) = mpsc::channel(capacity);
             let target = WorkerTarget {
-                app_home: tmp.path().to_owned(),
-                db: BackgroundPaths::new(tmp.path()).unwrap().db(&db).unwrap(),
+                binding: BackgroundRound::load(&tmp.path().join("manifest.json"))
+                    .unwrap()
+                    .configured(&db)
+                    .unwrap(),
                 label: "test".into(),
                 route: Route::Global,
             };
@@ -480,6 +478,7 @@ mod tests {
 
         let probe = probe_poll_store(
             &BackgroundPaths::new(tmp.path()).unwrap().db(&db).unwrap(),
+            None,
             &running_cutoff(),
             jiff::Timestamp::now(),
         )
@@ -512,6 +511,7 @@ mod tests {
 
         probe_poll_store(
             &BackgroundPaths::new(tmp.path()).unwrap().db(&db).unwrap(),
+            None,
             &running_cutoff(),
             jiff::Timestamp::now(),
         )
@@ -530,9 +530,13 @@ mod tests {
         let missing = rig.db.clone();
         std::fs::remove_file(&missing).expect("remove discovered fixture");
 
-        assert!(
-            probe_poll_store(&rig.target.db, &running_cutoff(), jiff::Timestamp::now()).is_err()
-        );
+        assert!(probe_poll_store(
+            &rig.target.binding.db,
+            None,
+            &running_cutoff(),
+            jiff::Timestamp::now()
+        )
+        .is_err());
         assert!(!missing.exists(), "the probe must not create the DB");
 
         assert_eq!(rig.poll().await, PollOutcome::Error);
@@ -545,8 +549,8 @@ mod tests {
         let rig = PollRig::new(REINJECT_WINDOW);
         insert_job(&rig.db, "retry", "failed", 3600, "{}");
         let sandbox = rig
-            .target
-            .app_home
+            ._tmp
+            .path()
             .join("runs/poke_20261207T103055Z_deadbeef/sandbox");
         std::fs::create_dir_all(&sandbox).unwrap();
         let sidecar = rig.db.with_extension("db-journal");
@@ -559,6 +563,82 @@ mod tests {
         assert!(!marker_path(&rig.db).exists());
         std::fs::remove_file(sidecar).unwrap();
         assert_eq!(status_of(&rig.db, "retry"), "failed");
+    }
+
+    #[tokio::test]
+    async fn foundry_retry_sweep_rechecks_write_policy_before_full_open() {
+        let rig = PollRig::new(REINJECT_WINDOW);
+        insert_job(&rig.db, "retry", "failed", 3600, "{}");
+        let probe = probe_poll_store(
+            &rig.target.binding.db,
+            None,
+            &running_cutoff(),
+            jiff::Timestamp::now(),
+        )
+        .unwrap();
+        assert!(probe.retry_sweep_due);
+
+        let mut record = super::super::tests::entry(DbRole::Agent, "agent");
+        record.path = rig.db.display().to_string();
+        record.allow_write = false;
+        let mut policy = crate::manifest::Manifest::empty();
+        policy.dbs.push(record);
+        policy.save(&rig._tmp.path().join("manifest.json")).unwrap();
+
+        let result = load_pending_full(&rig.target, running_cutoff(), 1, &rig.ledger).await;
+        assert!(result.is_err());
+        assert!(
+            !marker_path(&rig.db).exists(),
+            "denial must precede the full open"
+        );
+        assert_eq!(status_of(&rig.db, "retry"), "failed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_foundry_queue_refuses_name_rebound_after_enqueue() {
+        let mut rig = PollRig::new(REINJECT_WINDOW);
+        let home = rig._tmp.path();
+        let alias = home
+            .join("projects/tasks")
+            .join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&rig.db, &alias).unwrap();
+        let replacement = empty_store(home, "replacement.db");
+        insert_job(&rig.db, "queued", "queued", 0, "{}");
+        insert_job(&replacement, "queued", "queued", 0, "{}");
+        let server = crate::MemoryServer::new_isolated_with_home_for_test(
+            home.join("global.db"),
+            None,
+            home.to_owned(),
+        )
+        .unwrap();
+        rig.target.binding = BackgroundRound::load(&home.join("manifest.json"))
+            .unwrap()
+            .named("tasks")
+            .unwrap()
+            .unwrap();
+        rig.target.route = Route::NamedProject("tasks".into());
+        assert_eq!(rig.poll().await, PollOutcome::FullOpen);
+        let item = rig.rx.try_recv().expect("scheduler queued original job");
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+        let result = crate::foundry_runtime_ops::with_foundry_store(&server, &item, |store| {
+            store
+                .connection()
+                .execute(
+                    "UPDATE foundry_jobs SET status='running' WHERE id='queued'",
+                    [],
+                )
+                .map_err(|e| e.to_string())
+        });
+        assert!(result.is_err(), "rebound source admitted a write");
+        assert_eq!(status_of(&replacement, "queued"), "queued");
+        assert_eq!(status_of(&rig.db, "queued"), "queued");
+        assert!(
+            !marker_path(&replacement).exists(),
+            "refusal must precede write-open"
+        );
     }
 
     /// An empty queue is answered by the probe alone: no full open, so no

@@ -42,8 +42,9 @@ use memcore::{
 use tachi_foundry::FoundryRoute as Route;
 
 use crate::foundry_runtime_ops::FoundryMaintenanceItem;
-use crate::manifest::{DbRole, Manifest};
-use crate::path_utils::{BackgroundPaths, CheckedDb};
+use crate::manifest::DbRole;
+use crate::path_utils::CheckedDb;
+use crate::server_methods::{BackgroundBinding, BackgroundRound};
 use crate::DbScope;
 
 mod routing;
@@ -60,9 +61,8 @@ use worker::run_db_worker;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
-    fn entry(role: DbRole, scope_hint: &str) -> crate::manifest::DbEntry {
+    pub(super) fn entry(role: DbRole, scope_hint: &str) -> crate::manifest::DbEntry {
         crate::manifest::DbEntry {
             path: "/tmp/sched-test/memory.db".to_string(),
             role,
@@ -78,122 +78,105 @@ mod tests {
         }
     }
 
+    fn classify_fixture(
+        entry: crate::manifest::DbEntry,
+        target: &str,
+        own: Option<DbScope>,
+    ) -> Route {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join(target);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection
+            .execute_batch("CREATE TABLE fixture(id INTEGER)")
+            .unwrap();
+        let round = BackgroundRound::load(&home.path().join("manifest.json")).unwrap();
+        let mut binding = round.configured(&db).unwrap();
+        let own_binding = binding.clone();
+        classify_route_in_home(
+            &entry,
+            &mut binding,
+            (own == Some(DbScope::Global)).then_some(&own_binding),
+            (own == Some(DbScope::Project)).then_some(&own_binding),
+            &round,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn classify_route_routes_own_global() {
-        let global = PathBuf::from("/tmp/sched-test/global.db");
-        let r = classify_route_in_home(
-            &entry(DbRole::Global, "global"),
-            &global,
-            Some(&global),
-            None,
-            Path::new("/tmp/sched-tachi-home"),
-        );
-        assert!(matches!(r, Route::Global));
+        assert!(matches!(
+            classify_fixture(
+                entry(DbRole::Global, "global"),
+                "global.db",
+                Some(DbScope::Global)
+            ),
+            Route::Global
+        ));
     }
 
     #[test]
     fn classify_route_routes_own_project() {
-        let global = PathBuf::from("/tmp/sched-test/global.db");
-        let project = PathBuf::from("/tmp/sched-test/proj.db");
-        let r = classify_route_in_home(
-            &entry(DbRole::Project, "project"),
-            &project,
-            Some(&global),
-            Some(&project),
-            Path::new("/tmp/sched-tachi-home"),
-        );
-        assert!(matches!(r, Route::Project));
+        assert!(matches!(
+            classify_fixture(
+                entry(DbRole::Project, "project"),
+                "project.db",
+                Some(DbScope::Project)
+            ),
+            Route::Project
+        ));
     }
 
     #[test]
     fn classify_route_recognizes_named_project() {
-        let global = PathBuf::from("/tmp/sched-test/global.db");
-        let np = PathBuf::from("/tmp/sched-tachi-home/projects/sigil/memory.db");
-        let r = classify_route_in_home(
-            &entry(DbRole::Project, ""),
-            &np,
-            Some(&global),
-            None,
-            Path::new("/tmp/sched-tachi-home"),
+        let db = format!("projects/sigil/{}", memcore::LEGACY_MEMORY_DB_FILENAME);
+        assert!(
+            matches!(classify_fixture(entry(DbRole::Project,""),&db,None), Route::NamedProject(n) if n == "sigil")
         );
-        match r {
-            Route::NamedProject(n) => assert_eq!(n, "sigil"),
-            other => panic!("expected NamedProject(sigil), got {other:?}"),
-        }
     }
 
+    #[cfg(unix)]
     #[test]
     fn classify_route_recognizes_plan_c_symlink_target() {
-        let _guard = crate::utils::global_test_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let tmp = tempfile::tempdir().expect("tmp");
-        let saved = std::env::var_os("TACHI_HOME");
+        let tmp = tempfile::tempdir().unwrap();
         let tachi_home = tmp.path().join("home");
-        std::env::set_var("TACHI_HOME", &tachi_home);
-
         let repo = tmp.path().join("Quant Analyzer");
-        let local_db = repo.join(".tachi/memory.db");
-        std::fs::create_dir_all(local_db.parent().unwrap()).expect("local parent");
-        std::fs::write(&local_db, b"").expect("local db placeholder");
-        crate::path_utils::ensure_plan_c_symlink(&local_db, &repo);
-
-        let global = tmp.path().join("global/memory.db");
-        let r = classify_route_in_home(
-            &entry(DbRole::Project, "project:Quant_Analyzer"),
-            &local_db,
-            Some(&global),
-            None,
-            &tachi_home,
-        );
-        // The alias dir name now carries a stable-hash suffix; the route must
-        // carry that exact name (so resolve_named_project_db_path can find the
-        // hashed alias dir). It still starts with the sanitized basename.
+        let local_db = repo.join(".sigil").join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(local_db.parent().unwrap()).unwrap();
+        drop(MemoryStore::open(local_db.to_str().unwrap()).unwrap());
+        crate::path_utils::ensure_plan_c_symlink_in_home(&local_db, &repo, &tachi_home);
+        let manifest_path = tachi_home.join("manifest.json");
+        let mut record = entry(DbRole::Project, "project:Quant_Analyzer");
+        record.path = local_db.display().to_string();
+        let mut manifest = crate::manifest::Manifest::empty();
+        manifest.dbs.push(record.clone());
+        manifest.save(&manifest_path).unwrap();
+        let round = BackgroundRound::load(&manifest_path).unwrap();
+        let mut binding = round.manifest(&record).unwrap();
+        let route = classify_route_in_home(&record, &mut binding, None, None, &round).unwrap();
         let expected = crate::path_utils::plan_c_dir_name_from_root(&repo).expect("name");
         assert!(expected.starts_with("Quant_Analyzer-"), "{expected}");
-        match r {
+        match route {
             Route::NamedProject(n) => assert_eq!(n, expected),
             other => panic!("expected NamedProject({expected}), got {other:?}"),
-        }
-
-        if let Some(v) = saved {
-            std::env::set_var("TACHI_HOME", v);
-        } else {
-            std::env::remove_var("TACHI_HOME");
         }
     }
 
     #[test]
     fn classify_route_path_for_agent_db() {
-        let global = PathBuf::from("/tmp/sched-test/global.db");
-        let agent = PathBuf::from("/home/u/.tachi/agents/main/memory.db");
-        let r = classify_route_in_home(
-            &entry(DbRole::Agent, "agent"),
-            &agent,
-            Some(&global),
-            None,
-            Path::new("/tmp/sched-tachi-home"),
-        );
-        assert!(matches!(r, Route::Path));
+        assert!(matches!(
+            classify_fixture(entry(DbRole::Agent, "agent"), "agent/library.db", None),
+            Route::Path
+        ));
     }
 
     #[test]
     fn classify_route_orphan_default_reason_when_no_hint() {
-        let global = PathBuf::from("/tmp/sched-test/global.db");
-        let weird = PathBuf::from("/somewhere/else/x.db");
-        let mut e = entry(DbRole::Unknown, "");
-        e.allow_write = false;
-        let r = classify_route_in_home(
-            &e,
-            &weird,
-            Some(&global),
-            None,
-            Path::new("/tmp/sched-tachi-home"),
+        let mut entry = entry(DbRole::Unknown, "");
+        entry.allow_write = false;
+        assert!(
+            matches!(classify_fixture(entry,"unscoped.db",None), Route::Orphan(reason) if reason == "unscoped")
         );
-        match r {
-            Route::Orphan(reason) => assert_eq!(reason, "unscoped"),
-            other => panic!("expected Orphan(unscoped), got {other:?}"),
-        }
     }
 
     #[test]

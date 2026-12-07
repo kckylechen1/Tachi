@@ -1822,6 +1822,14 @@ impl DbRuntime {
         &self,
         f: impl FnOnce(&mut MemoryStore) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.with_project_store_at_path(|_, store| f(store))
+    }
+
+    /// The address and writer are taken from the same guarded project state.
+    pub fn with_project_store_at_path<T>(
+        &self,
+        f: impl FnOnce(&Path, &mut MemoryStore) -> Result<T, String>,
+    ) -> Result<T, String> {
         let guard = self.project_db.read().unwrap_or_else(|e| e.into_inner());
         let state = guard
             .as_ref()
@@ -1836,7 +1844,7 @@ impl DbRuntime {
         let mut store = lock_or_recover(&state.store, "project_store");
         let store_wait = store_wait_started.elapsed();
         _hold_warn.arm(gate_wait, store_wait);
-        f(&mut store)
+        f(&state.db_path, &mut store)
     }
 
     pub fn with_project_store_read<T>(
@@ -2812,6 +2820,28 @@ mod tests {
             // default is the honest stand-in for a host that injected nothing.
             kernel_policy: KernelPolicy::default(),
         }
+    }
+
+    #[test]
+    fn guarded_project_callback_observes_current_path_and_handle() {
+        let tmp = unique_temp_dir("guarded-callback");
+        let runtime = test_runtime(tmp.join("global.db"));
+        for name in ["first", "second"] {
+            let path = tmp.join(name).join("tachi-memory.db");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            drop(MemoryStore::open(path.to_str().unwrap()).unwrap());
+            runtime.activate_project_db(path.clone()).unwrap();
+            runtime
+                .with_project_store_at_path(|current, store| {
+                    assert_eq!(current, path);
+                    store
+                        .verify_opened_physical_db_identity(current)
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap();
+        }
+        drop(runtime);
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[cfg(unix)]
