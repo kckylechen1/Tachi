@@ -8,6 +8,7 @@ use crate::tool_params::TachiEventParams;
 use crate::MemoryServer;
 use memory_server_runtime::query_limit;
 
+use super::promotion::{promotion_gate, promotion_slug};
 use super::storage::{
     add_memory_edge, get_projection_memory, is_projection_retired, read_events,
     resolve_projection_write_target, upsert_projection_memory, ProjectionWriteOutcome,
@@ -599,84 +600,13 @@ fn projection_promotion_reason(entry: &MemoryEntry) -> Option<&'static str> {
     None
 }
 
-fn promotion_slug(entry: &MemoryEntry) -> String {
-    let raw = entry
-        .metadata
-        .get("projection_key")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(entry.id.as_str());
-    let mut out = String::new();
-    let mut previous_sep = false;
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            previous_sep = false;
-        } else if !previous_sep && !out.is_empty() {
-            out.push('-');
-            previous_sep = true;
-        }
-        if out.len() >= 72 {
-            break;
-        }
-    }
-    let out = out.trim_matches('-').to_string();
-    if out.is_empty() {
-        entry.id.clone()
-    } else {
-        out
-    }
-}
-
-fn non_empty_array_at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Vec<Value>> {
-    let mut cursor = value;
-    for key in path {
-        cursor = cursor.get(*key)?;
-    }
-    cursor.as_array().filter(|items| !items.is_empty())
-}
-
-fn bool_at(value: &Value, path: &[&str]) -> bool {
-    let mut cursor = value;
-    for key in path {
-        let Some(next) = cursor.get(*key) else {
-            return false;
-        };
-        cursor = next;
-    }
-    cursor.as_bool().unwrap_or(false)
-}
-
-fn promotion_gate(entry: &MemoryEntry) -> Value {
-    let external_validation =
-        non_empty_array_at(&entry.metadata, &["timeline", "external_validations"]).is_some()
-            || non_empty_array_at(&entry.metadata, &["external_validations"]).is_some()
-            || bool_at(&entry.metadata, &["promotion_gate", "external_validation"]);
-    let cold_seat_review = bool_at(&entry.metadata, &["promotion_gate", "cold_seat_review"])
-        || bool_at(&entry.metadata, &["cold_seat", "reviewed"])
-        || non_empty_array_at(&entry.metadata, &["cold_seat", "checks"]).is_some();
-    let final_ready = external_validation && cold_seat_review;
-    let mut missing = Vec::new();
-    if !external_validation {
-        missing.push("external_validation");
-    }
-    if !cold_seat_review {
-        missing.push("cold_seat_review");
-    }
-    json!({
-        "final_ready": final_ready,
-        "review_required": !final_ready,
-        "external_validation": external_validation,
-        "cold_seat_review": cold_seat_review,
-        "missing": missing,
-        "rule": "final promotion requires external validation and cold-seat review",
-    })
-}
-
 fn maturity_review_artifacts(entry: &MemoryEntry, reason: &str) -> Value {
     let slug = promotion_slug(entry);
     let pattern_ref = crate::continuity_ops::pattern_ref_json(entry);
-    let gate = promotion_gate(entry);
+    let gate = promotion_gate(
+        entry,
+        "final promotion requires external validation and cold-seat review",
+    );
     // #1690 C2: the `skill_candidate` review artifact (tool "tachi_skill",
     // action "from_pattern") advertised a fan-out that slice C deleted — it
     // must not be projected. wiki_draft / agent_profile_proposal stay.

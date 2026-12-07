@@ -50,11 +50,11 @@ fn array_value_from_payload_or_metadata(payload: &Value, metadata: &Value, keys:
     }
 }
 
-fn merge_array_values(existing: Option<&Value>, incoming: Value) -> Value {
-    let mut items = existing
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+fn merge_array_values(existing: Option<Value>, incoming: Value) -> Value {
+    let mut items = match existing {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    };
     match incoming {
         Value::Array(incoming_items) => {
             for item in incoming_items {
@@ -146,24 +146,19 @@ fn validate_lexicon(lexicon: Option<&Value>) -> Vec<String> {
 }
 
 pub(super) fn timeline_projection_metadata(
-    existing: Option<&MemoryEntry>,
+    existing: Option<Value>,
     event: &TachiEventRecord,
     payload: &Value,
 ) -> Value {
-    let payload_metadata = payload
-        .get("metadata")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let existing_timeline = existing
-        .and_then(|entry| entry.metadata.get("timeline"))
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let mut timeline = existing_timeline.clone();
+    let payload_metadata = payload.get("metadata").unwrap_or(&Value::Null);
+    let mut timeline = match existing {
+        Some(Value::Object(timeline)) => timeline,
+        _ => Map::new(),
+    };
 
     let append_array = |timeline: &mut Map<String, Value>, key: &str, keys: &[&str]| {
-        let incoming = array_value_from_payload_or_metadata(payload, &payload_metadata, keys);
-        let merged = merge_array_values(existing_timeline.get(key), incoming);
+        let incoming = array_value_from_payload_or_metadata(payload, payload_metadata, keys);
+        let merged = merge_array_values(timeline.get_mut(key).map(Value::take), incoming);
         timeline.insert(key.to_string(), merged);
     };
 
@@ -193,13 +188,13 @@ pub(super) fn timeline_projection_metadata(
     insert_if_some(
         &mut timeline,
         "valid_from",
-        string_from_payload_or_metadata(payload, &payload_metadata, &["valid_from"])
+        string_from_payload_or_metadata(payload, payload_metadata, &["valid_from"])
             .or_else(|| Some(event.created_at.clone())),
     );
     insert_if_some(
         &mut timeline,
         "valid_until",
-        string_from_payload_or_metadata(payload, &payload_metadata, &["valid_until"]),
+        string_from_payload_or_metadata(payload, payload_metadata, &["valid_until"]),
     );
     timeline.insert("latest_event_id".to_string(), json!(event.id));
     timeline.insert("latest_event_type".to_string(), json!(event.event_type));
@@ -210,27 +205,22 @@ pub(super) fn timeline_projection_metadata(
 }
 
 pub(super) fn bonding_projection_metadata(
-    existing: Option<&MemoryEntry>,
+    existing: Option<Value>,
     event: &TachiEventRecord,
     payload: &Value,
     hit: i64,
     hit_delta: i64,
 ) -> Value {
-    let payload_metadata = payload
-        .get("metadata")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let existing_lexicon = existing
-        .and_then(|entry| entry.metadata.get("lexicon"))
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let mut lexicon = existing_lexicon.clone();
+    let payload_metadata = payload.get("metadata").unwrap_or(&Value::Null);
+    let mut lexicon = match existing {
+        Some(Value::Object(lexicon)) => lexicon,
+        _ => Map::new(),
+    };
 
     insert_if_some(
         &mut lexicon,
         "origin_session",
-        string_from_payload_or_metadata(payload, &payload_metadata, &["origin_session"])
+        string_from_payload_or_metadata(payload, payload_metadata, &["origin_session"])
             .or_else(|| Some(event.session_id.clone())),
     );
     insert_if_some(
@@ -238,14 +228,14 @@ pub(super) fn bonding_projection_metadata(
         "origin_context",
         string_from_payload_or_metadata(
             payload,
-            &payload_metadata,
+            payload_metadata,
             &["origin_context", "origin", "source_context"],
         ),
     );
     insert_if_some(
         &mut lexicon,
         "meaning",
-        string_from_payload_or_metadata(payload, &payload_metadata, &["meaning", "definition"])
+        string_from_payload_or_metadata(payload, payload_metadata, &["meaning", "definition"])
             .or_else(|| string_value(payload, &["summary", "title"]).map(str::to_string)),
     );
 
@@ -263,15 +253,15 @@ pub(super) fn bonding_projection_metadata(
             &["inappropriate_contexts", "avoid_when", "countercontexts"][..],
         ),
     ] {
-        let incoming = array_value_from_payload_or_metadata(payload, &payload_metadata, keys);
-        let merged = merge_array_values(existing_lexicon.get(field), incoming);
+        let incoming = array_value_from_payload_or_metadata(payload, payload_metadata, keys);
+        let merged = merge_array_values(lexicon.get_mut(field).map(Value::take), incoming);
         lexicon.insert(field.to_string(), merged);
     }
 
     lexicon.insert("callback_hits".to_string(), json!(hit));
     if let Some(last_successful_use) = string_from_payload_or_metadata(
         payload,
-        &payload_metadata,
+        payload_metadata,
         &["last_successful_use", "last_success_at"],
     ) {
         lexicon.insert(
@@ -395,29 +385,23 @@ fn known_affect_markers(text: &str) -> Vec<String> {
 }
 
 pub(super) fn affect_projection_metadata(event: &TachiEventRecord, payload: &Value) -> Value {
-    let payload_metadata = payload
-        .get("metadata")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let payload_metadata = payload.get("metadata").unwrap_or(&Value::Null);
     let text = string_from_payload_or_metadata(
         payload,
-        &payload_metadata,
+        payload_metadata,
         &["text", "content", "summary", "state", "message"],
     )
     .unwrap_or_default();
     let input_chars =
-        number_from_payload_or_metadata(payload, &payload_metadata, &["input_chars", "input_len"]);
-    let output_chars = number_from_payload_or_metadata(
-        payload,
-        &payload_metadata,
-        &["output_chars", "output_len"],
-    );
+        number_from_payload_or_metadata(payload, payload_metadata, &["input_chars", "input_len"]);
+    let output_chars =
+        number_from_payload_or_metadata(payload, payload_metadata, &["output_chars", "output_len"]);
     let io_ratio = match (input_chars, output_chars) {
         (Some(input), Some(output)) if input > 0.0 => Some(output / input),
         _ => None,
     };
     let mut markers =
-        array_strings_from_payload_or_metadata(payload, &payload_metadata, &["markers", "signals"]);
+        array_strings_from_payload_or_metadata(payload, payload_metadata, &["markers", "signals"]);
     for marker in known_affect_markers(&text) {
         if !markers.contains(&marker) {
             markers.push(marker);
