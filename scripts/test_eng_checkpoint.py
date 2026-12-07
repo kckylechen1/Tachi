@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import urllib.request
 import signal
@@ -21,6 +20,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts.eng_checkpoint import (
     DEFAULT_SCOPE,
@@ -179,6 +179,44 @@ class EngCheckpointPureTests(unittest.TestCase):
         rows = [{"id": "x", "path": other.path, "text": build_body(other), "db": "global"}]
         self.assertEqual(plan_action([], spec), ("save", None, None))
         self.assertEqual(plan_action(rows, spec), ("save", None, None))
+
+    def test_daemon_start_waits_for_its_discovery_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = EngCheckpointGlobalScopeIntegrationTests(
+                "test_explicit_project_with_global_scope_stays_project"
+            )
+            fixture.tmp = Path(tmp)
+            fixture.tachi_home = fixture.tmp / "tachi-home"
+            fixture.tachi_home.mkdir()
+            fixture.global_db = fixture.tachi_home / "global" / "tachi-memory.db"
+            fixture.bin = "/unused/tachi"
+            fixture.env = {}
+            daemon = mock.Mock(pid=12345)
+            daemon.poll.return_value = None
+            url = "http://127.0.0.1:46919/mcp"
+            receipt_path = fixture.tachi_home / "daemon-test.pid"
+            receipt = {"pid": daemon.pid + 1, "port": 46919, "url": url}
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+            def launch(*_args, **kwargs):
+                kwargs["stdout"].write("Tachi daemon listening on http://127.0.0.1:46919\n")
+                kwargs["stdout"].flush()
+                return daemon
+
+            def publish(_delay):
+                receipt["pid"] = daemon.pid
+                receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+            try:
+                with (
+                    mock.patch.object(subprocess, "Popen", side_effect=launch),
+                    mock.patch.object(time, "sleep", side_effect=publish) as wait,
+                ):
+                    fixture.start_daemon()
+                self.assertTrue(wait.called, "listening is not discoverability")
+                self.assertEqual(fixture.daemon_url, url)
+            finally:
+                fixture.doCleanups()
 
 
 def _tachi_bin() -> str | None:
@@ -351,17 +389,26 @@ class EngCheckpointGlobalScopeIntegrationTests(unittest.TestCase):
                 daemon.wait()
 
         self.addCleanup(stop)
-        deadline = time.time() + 60
-        while time.time() < deadline:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
             if daemon.poll() is not None:
                 self.fail(f"daemon exited early: {log_path.read_text()}")
-            m = re.search(r"listening on (http://127\.0\.0\.1:\d+)", log_path.read_text())
-            if m:
-                self.daemon_url = m.group(1) + "/mcp"
-                self.daemon_project_db = project_db
-                return
+            # CLI discovery needs the receipt, which is published after the listening log.
+            for pid_path in self.tachi_home.glob("daemon-*.pid"):
+                try:
+                    receipt = json.loads(pid_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(receipt, dict) or receipt.get("pid") != daemon.pid:
+                    continue
+                port = receipt.get("port")
+                if (type(port) is int and 1 <= port <= 65535
+                        and receipt.get("url") == f"http://127.0.0.1:{port}/mcp"):
+                    self.daemon_url = receipt["url"]
+                    self.daemon_project_db = project_db
+                    return
             time.sleep(0.25)
-        self.fail(f"daemon never started listening: {log_path.read_text()}")
+        self.fail(f"daemon never published its discovery receipt: {log_path.read_text()}")
 
     def assert_direct_remember_scope(
         self,
