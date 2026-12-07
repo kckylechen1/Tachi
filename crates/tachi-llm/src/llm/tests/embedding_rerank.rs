@@ -541,7 +541,7 @@ async fn rerank_fixture_response(
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(clippy::await_holding_lock)] // reason=serializes provider-env tests with the crate test lock held across awaits; expires=2027-06-07; owner=kckylechen1
 async fn rerank_rejects_empty_provider_results() {
     let _guard = crate::test_support::global_test_lock().lock();
     let docs = ["first".to_string(), "second".to_string()];
@@ -558,7 +558,7 @@ async fn rerank_rejects_empty_provider_results() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(clippy::await_holding_lock)] // reason=serializes provider-env tests with the crate test lock held across awaits; expires=2027-06-07; owner=kckylechen1
 async fn rerank_rejects_filtered_index_that_aliases_an_original_document() {
     let _guard = crate::test_support::global_test_lock().lock();
     let docs = ["first".to_string(), " ".to_string(), "third".to_string()];
@@ -578,7 +578,7 @@ async fn rerank_rejects_filtered_index_that_aliases_an_original_document() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(clippy::await_holding_lock)] // reason=serializes provider-env tests with the crate test lock held across awaits; expires=2027-06-07; owner=kckylechen1
 async fn rerank_keeps_valid_partial_results_and_tied_scores() {
     let _guard = crate::test_support::global_test_lock().lock();
     let docs = ["first", " ", "third", "fourth"].map(str::to_string);
