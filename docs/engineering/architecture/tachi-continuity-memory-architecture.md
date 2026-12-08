@@ -306,7 +306,7 @@ Guardrails: `tone_and_reminder_only`; no execution, scoring, portfolio, or fact-
 
 ### 2.4 Affect — delivery tone only
 
-Affect projections (`/user/affect/*`) estimate tone, urgency, or reminder intensity. They are explicitly denied scoring, execution, portfolio, and fact-mutation effects. Affect is what the model sounds like; bonding is what the model can assume the user already knows.
+Affect projections (`/user/affect/*`) preserve caller-provided tone, urgency, or reminder observations. The host model interprets the current conversation; Tachi does not infer emotional markers from keywords or language switches from mixed-language text. They are explicitly denied scoring, execution, portfolio, and fact-mutation effects. Affect is what the model sounds like; bonding is what the model can assume the user already knows.
 
 ### 2.5 Over-fit brake and cold seat
 
@@ -513,7 +513,7 @@ Pattern matures (hit_rate / confidence threshold + external validation + cold-se
 - Timeline projections carry typed metadata and a validated `TimelineEntry` schema marker for discoveries, decisions, open threads, evolution, causal edges, external validations, and validity fields. Explicit causal edges with existing memory-id endpoints are persisted into `memory_edges`; natural-language-only edges are skipped rather than creating orphans.
 - Bonding projections carry SharedLexicon-shaped metadata and a validated `SharedLexicon` schema marker for origin, meaning, shorthand triggers, appropriate/inappropriate contexts, callback hits, and last successful use.
 - Context responses expose a local read-only `a2a` evidence bundle that includes share policy, cold-seat constraints, poll-subscription metadata, pattern refs, bonding refs, timeline open threads, and compact event refs without raw payloads. `tachi_event action=a2a` returns the same evidence bundle without context feedback writes.
-- Affect projections carry explicit guardrails plus local rule-based signals for language switches, known markers, input/output length, and IO ratio.
+- Affect projections carry explicit guardrails and caller-provided markers, language-switch observations, and input/output lengths. IO ratio is computed only from the supplied lengths. Missing language observations are `null`; existing stored projections and raw source events remain readable.
 - `tachi_event action=label_eval` provides a label-quality harness.
 - A held-out label-eval smoke fixture covers `session.outcome` vs `session.outcome.review` matching before `challenge_rate` is used as an over-fit signal.
 - the crate-internal save path supports explicit `emit_continuity=true`, appending a `memory.saved` event with path/category-derived projection hints.
@@ -548,7 +548,7 @@ remain supported.
 6. **Pattern evidence is append-only but downstream interpretation remains partial**: `tachi_task(action="complete")` can consume `pattern:<id>` evidence refs when it has a real flow id (closure-time `hit` evidence was retired by the 2026-10-22 `gh_ops` removal). Missing flow identity produces a typed skip. `tachi_search scope="patterns"` and `tachi_event action=context` are read-only. These internal receipts do not project or change counters. The explicit legacy feedback action can still emit counter-mutating `hit` / `miss` / `stale` signals. Ordinary briefing/context use still does not automatically decide hit/miss without downstream outcome evidence.
 7. **Timeline graph is partially wired**: timeline projections expose a typed `metadata.timeline` / `timeline[]` read-model slice with a `TimelineEntry` schema marker, and explicit causal edges with existing memory-id endpoints persist to `memory_edges`. Natural-language causal edges, typed `JudgmentEvolution`, and automatic endpoint resolution are still missing.
 8. **Bonding privacy migration is unbuilt**: current `/user/patterns/bonding/*` projections are not physically partitioned by `(user trust domain, agent_identity_id)`, and current local A2A bundles expose bonding refs. Migrate to the private relationship partition, bind identity, exclude all bonding refs/content from A2A/workers/cold seats, and add migration/leakage goldens. The current `SharedLexicon` shape also lacks a standalone Rust domain type.
-9. **Rule-based affect detector is first-slice**: affect projections extract language switch, known markers, IO ratio, and length signals, but response-latency-like signals are not yet available without host timing input.
+9. **Keyword-based affect inference is retired**: projections retain explicit caller observations and tone-only guardrails. New text does not manufacture markers or language-switch observations; no data migration rewrites existing projection records.
 10. **Session lifecycle contract is packaged as a read model**: `host_lifecycle` now documents startup preload, in-session buffer, feedback, session-end capture, and profile refresh. Per-host adapters still need to consume that contract consistently.
 
 ---

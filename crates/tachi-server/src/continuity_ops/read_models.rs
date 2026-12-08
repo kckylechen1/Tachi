@@ -316,19 +316,6 @@ pub(super) fn timeline_context_json(entry: &MemoryEntry) -> Value {
     })
 }
 
-fn contains_cjk(value: &str) -> bool {
-    value.chars().any(|ch| {
-        matches!(
-            ch as u32,
-            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
-        )
-    })
-}
-
-fn contains_ascii_word(value: &str) -> bool {
-    value.chars().any(|ch| ch.is_ascii_alphabetic())
-}
-
 fn number_from_payload_or_metadata(
     payload: &Value,
     metadata: &Value,
@@ -359,39 +346,8 @@ fn array_strings_from_payload_or_metadata(
     }
 }
 
-fn known_affect_markers(text: &str) -> Vec<String> {
-    let lower = text.to_ascii_lowercase();
-    let mut markers = Vec::new();
-    for (needle, marker) in [
-        ("fomo", "fomo"),
-        ("panic", "panic"),
-        ("urgent", "urgency"),
-        ("hurry", "urgency"),
-        ("stuck", "stuck"),
-        ("blocked", "blocked"),
-        ("焦虑", "anxiety"),
-        ("急", "urgency"),
-        ("卡住", "stuck"),
-        ("崩", "failure-pressure"),
-    ] {
-        if lower.contains(needle) || text.contains(needle) {
-            let marker = marker.to_string();
-            if !markers.contains(&marker) {
-                markers.push(marker);
-            }
-        }
-    }
-    markers
-}
-
 pub(super) fn affect_projection_metadata(event: &TachiEventRecord, payload: &Value) -> Value {
     let payload_metadata = payload.get("metadata").unwrap_or(&Value::Null);
-    let text = string_from_payload_or_metadata(
-        payload,
-        payload_metadata,
-        &["text", "content", "summary", "state", "message"],
-    )
-    .unwrap_or_default();
     let input_chars =
         number_from_payload_or_metadata(payload, payload_metadata, &["input_chars", "input_len"]);
     let output_chars =
@@ -400,18 +356,12 @@ pub(super) fn affect_projection_metadata(event: &TachiEventRecord, payload: &Val
         (Some(input), Some(output)) if input > 0.0 => Some(output / input),
         _ => None,
     };
-    let mut markers =
+    let markers =
         array_strings_from_payload_or_metadata(payload, payload_metadata, &["markers", "signals"]);
-    for marker in known_affect_markers(&text) {
-        if !markers.contains(&marker) {
-            markers.push(marker);
-        }
-    }
     let language_switch = payload
         .get("language_switch")
         .or_else(|| payload_metadata.get("language_switch"))
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| contains_cjk(&text) && contains_ascii_word(&text));
+        .and_then(Value::as_bool);
 
     json!({
         "schema": schema_marker("AffectSignal", Vec::new()),
