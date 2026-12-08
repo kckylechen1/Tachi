@@ -236,14 +236,7 @@ pub(super) fn build_selected_sops(intent: &str) -> Vec<Value> {
         )],
     };
 
-    // #1690 C3 slice A: the hub-scored `recommend_skills_light` augmentation is
-    // retired with the "second model brain". The static intent→SOP map above
-    // already routes every briefed intent to its native skills (sourced from
-    // the static native skill registry in `skill_policy`); a scored
-    // hub-recommendation loop added nothing honest on top of it, so the
-    // `source: "hub_recommendation"` rows are gone. `recommended_skills` in the
-    // brief output is now the static projection
-    // `copilot_ops::support::native_skill_suggestions`.
+    // Managed Staff still uses these static SOP overlays.
     sops
 }
 

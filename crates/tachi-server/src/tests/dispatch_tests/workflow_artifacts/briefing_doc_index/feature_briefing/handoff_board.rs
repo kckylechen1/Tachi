@@ -256,35 +256,14 @@ async fn tachi_task_briefing_returns_feature_scoped_handoff_board() {
         briefing["doc_index"]["authority_order"][0],
         json!("project_work_record")
     );
-    assert!(briefing["route_recommendation"]["recommended_profile"]
-        .as_str()
-        .is_some_and(|profile| !profile.is_empty()));
-    assert!(briefing["relevant_profiles"]
-        .as_array()
-        .is_some_and(|profiles| {
-            profiles.iter().any(|profile| {
-                profile["profile"] == briefing["route_recommendation"]["recommended_profile"]
-            })
-        }));
     assert_eq!(
-        briefing["suggested_handoff"]["mechanism"],
-        json!("harness_native_subagent"),
-        "feature briefing should preserve the host harness's worker lifecycle: {briefing:#}"
-    );
-    assert_eq!(
-        briefing["suggested_handoff"]["context"]["issue_ref"],
+        briefing["scope"]["issue_ref"],
         json!("kckylechen1/tachi#194")
     );
-    assert_eq!(
-        briefing["suggested_handoff"]["context"]["flow_id"],
-        json!(flow_id)
-    );
-    assert!(briefing["suggested_handoff"]["context"]["advisory_profile"]
-        .as_str()
-        .is_some_and(|profile| !profile.is_empty()));
+    assert_eq!(briefing["scope"]["flow_id"], json!(flow_id));
     assert!(
         briefing.get("suggested_dispatch").is_none(),
-        "advisory routing must not be converted into a Tachi dispatch call: {briefing:#}"
+        "briefing must not dispatch a worker: {briefing:#}"
     );
     assert!(
         briefing["memory_fragments"]

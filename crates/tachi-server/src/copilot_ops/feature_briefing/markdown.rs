@@ -53,25 +53,10 @@ pub(super) fn format_feature_briefing_markdown(value: &Value) -> String {
             .and_then(Value::as_array),
         "No matching board tasks.",
     ));
-    let mut guide_rows = Vec::new();
-    if let Some(hits) = value.get("guide_hits").and_then(Value::as_array) {
-        guide_rows.extend(hits.iter().cloned());
-    }
-    if let Some(sops) = value
-        .get("guide_sop")
-        .and_then(|guide| guide.get("selected_sops"))
-        .and_then(Value::as_array)
-    {
-        guide_rows.extend(sops.iter().cloned());
-    }
     out.push(section(
         "Guide / SOP",
-        if guide_rows.is_empty() {
-            None
-        } else {
-            Some(&guide_rows)
-        },
-        "No SOP selected.",
+        value.get("guide_hits").and_then(Value::as_array),
+        "No applicable guides.",
     ));
     out.push(section(
         "Feedback Rules",
@@ -80,12 +65,6 @@ pub(super) fn format_feature_briefing_markdown(value: &Value) -> String {
             .and_then(|rules| rules.get("rules"))
             .and_then(Value::as_array),
         "No applicable feedback rules.",
-    ));
-    out.push(markdown_dispatch_recommendation(value));
-    out.push(section(
-        "Relevant Skills / Profiles",
-        value.get("relevant_profiles").and_then(Value::as_array),
-        "No dispatch profiles ranked.",
     ));
     if let Some(warning) = value.get("wiki_warning").and_then(Value::as_str) {
         if !warning.is_empty() {
@@ -217,49 +196,6 @@ pub(super) fn markdown_presence_section(value: &Value) -> String {
         }
     }
     out.join("\n")
-}
-
-pub(super) fn markdown_dispatch_recommendation(value: &Value) -> String {
-    let mut out = vec!["\n## Native Subagent Handoff".to_string()];
-    let recommendation = value.get("route_recommendation").unwrap_or(&Value::Null);
-    let suggested = value.get("suggested_handoff").unwrap_or(&Value::Null);
-    let Some(profile) = recommendation
-        .get("recommended_profile")
-        .and_then(Value::as_str)
-    else {
-        out.push("- No advisory profile recommendation available.".to_string());
-        return out.join("\n");
-    };
-    let agent = recommendation
-        .get("recommended_agent")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let risk = recommendation
-        .get("risk")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    out.push(format!(
-        "- Profile: `{profile}` via `{agent}` (risk={risk})"
-    ));
-    if let Some(reason) = recommendation.get("reason").and_then(Value::as_array) {
-        let reason = reason
-            .iter()
-            .take(3)
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>();
-        if !reason.is_empty() {
-            out.push(format!("- Why: {}", reason.join("; ")));
-        }
-    }
-    if let Some(context) = suggested.get("context") {
-        out.push(format!("- Handoff context: `{}`", compact_json(context)));
-    }
-    out.push("- Use the host harness's native subagent; this recommendation does not authorize Tachi worker dispatch.".to_string());
-    out.join("\n")
-}
-
-pub(super) fn compact_json(value: &Value) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string())
 }
 
 pub(super) fn markdown_section(title: &str, rows: Option<&Vec<Value>>, empty: &str) -> String {

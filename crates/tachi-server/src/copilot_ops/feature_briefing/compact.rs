@@ -108,30 +108,6 @@ fn json_bytes(value: &impl serde::Serialize) -> usize {
 }
 
 fn finish_compact_budget(response: &mut Value) {
-    if json_bytes(response) > COMPACT_TARGET_BYTES {
-        let mut omitted = 0;
-        if let Some(profiles) = response
-            .get_mut("relevant_profiles")
-            .and_then(Value::as_array_mut)
-        {
-            for profile in profiles {
-                if let Some(profile) = profile.as_object_mut() {
-                    if let Some(count) = profile
-                        .get("reason")
-                        .and_then(Value::as_array)
-                        .filter(|reasons| reasons.iter().all(Value::is_string))
-                        .map(Vec::len)
-                    {
-                        profile.remove("reason");
-                        omitted += count;
-                    }
-                }
-            }
-        }
-        if omitted > 0 {
-            response["compact_detail"]["dispatch_reason_rows_omitted"] = json!(omitted);
-        }
-    }
     // Everything left outside expansion metadata is protected from further
     // clipping, including consumed A2A bodies, errors, identity and live claims.
     let protected = response
@@ -374,7 +350,6 @@ mod tests {
             "eval_evidence": [], "wiki_hits": [],
             "board_state": {"tasks": [{"summary": long, "dispatch_id": long, "state": long, "error": long}]},
             "a2a_responses": [{"body": long, "envelope_id": long, "identity_assurance": long}],
-            "route_recommendation": {"error": long, "hard_gates": [long], "evidence_required": long},
             "feedback_rules": {"rules": [{"summary": long, "prompt_patch": long}]},
             "doc_index": {"groups": []},
         });
@@ -400,7 +375,7 @@ mod tests {
             response["memory_fragments"][0]["truncated_fields"]["excerpt"]["preview_chars"],
             EXCERPT_CHARS
         );
-        for section in ["a2a_responses", "route_recommendation", "feedback_rules"] {
+        for section in ["a2a_responses", "feedback_rules"] {
             assert_eq!(response[section], before[section]);
         }
         for field in ["dispatch_id", "state", "error"] {
@@ -468,7 +443,7 @@ mod structure_tests {
     }
 
     #[test]
-    fn compact_budget_folds_history_and_dispatch_prose_but_preserves_delivery() {
+    fn compact_budget_folds_history_but_preserves_delivery() {
         let historical = json!({"kind":"client","state":"stale","is_self":false,
             "reported_work":{"summary":"past work"},
             "assignments":[{"source":"session_report","summary":"past work"}],
@@ -483,8 +458,6 @@ mod structure_tests {
             "staff":{"items":items,"total_count":31,"stale_count":30,
                 "foldable_inactive_count":30,"count":31,"overflow":0,
                 "self":{"agent_identity_id":"actor-self"},"claim_error":"read failed"},
-            "route_recommendation":{"recommendation_id":"route-1","hard_gates":["must-review"],"error":"route diagnostic"},
-            "relevant_profiles":[{"profile":"review","agent":"codex","reason":["historical ranking evidence ".repeat(1000)]}],
         });
         compact_feature_previews(&mut value);
         compact_feature_structure(&mut value);
@@ -493,9 +466,6 @@ mod structure_tests {
         assert_eq!(value["staff"]["stale_count"], 30);
         assert_eq!(value["staff"]["omitted_inactive_rows"], 30);
         assert_eq!(value["staff"]["claim_error"], "read failed");
-        assert_eq!(value["route_recommendation"]["error"], "route diagnostic");
-        assert_eq!(value["relevant_profiles"][0]["profile"], "review");
-        assert_eq!(value["compact_detail"]["dispatch_reason_rows_omitted"], 1);
         assert!(json_bytes(&value) <= COMPACT_TARGET_BYTES);
         assert_eq!(
             value["compact_detail"]["budget"]["json_bytes"],

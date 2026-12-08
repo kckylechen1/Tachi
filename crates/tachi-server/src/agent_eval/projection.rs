@@ -5,13 +5,6 @@
 //! mirror precedent). Every response on this path carries `evidence_source` so
 //! a consumer can tell which evidence base answered it.
 //!
-//! **PR4 (design D6 phase 2) ended the parallel run**: the dispatch-profile
-//! `recommend` path now sources its evidence from this same ledger pipeline
-//! ([`resolve_route_evidence`]) instead of `/eval` memory entries, with an
-//! explicit `policy_version` bump on that surface. Both surfaces therefore
-//! read ONE evidence resolver — a second copy of the window/hard-gate/
-//! usability logic is exactly how the two answers would drift apart.
-//!
 //! This module owns only what needs the outside world:
 //! - the hard-gate candidate set, taken from the EXISTING risk classifier
 //!   (`admission/required/blocked`) so pruning happens before any scoring;
@@ -41,16 +34,9 @@ use crate::tool_params::RouteProjectionParams;
 
 use self::rules::{ProjectionRow, TerminalCheck};
 
-/// One resolved ledger-evidence read: the rows, the hard-gate candidate set,
-/// the projection outcome, and every provenance fact a response has to
-/// declare.
-///
-/// Shared by `route_projection` and (since tachi#1675 PR4) the dispatch-profile
-/// `recommend` path, so the two surfaces cannot disagree about what the ledger
-/// says.
+/// Resolved ledger outcome, candidate gates, and provenance for route projection.
 pub(crate) struct LedgerRouteEvidence {
     pub(crate) gates: EligibleCandidates,
-    pub(crate) rows: Vec<ProjectionRow>,
     pub(crate) outcome: rules::ProjectionOutcome,
     pub(crate) now: String,
     pub(crate) since: String,
@@ -62,67 +48,14 @@ pub(crate) struct LedgerRouteEvidence {
     /// The LIVE route-policy revision, read in the SAME store checkout as the
     /// rows. Reported, never applied to a row.
     pub(crate) live_policy_source_revision: String,
-    /// The raw route-policy state rows the live revision was hashed from —
-    /// handed back so a caller that also needs the rule loadout builds it from
-    /// the SAME snapshot rather than opening a second, later read (the
-    /// tachi#1675 BUG-8 discipline).
-    pub(crate) route_policy_rows: Vec<memcore::db::StateRow>,
     pub(crate) policy_revisions: memcore::PolicyRevisionCensus,
     pub(crate) evidence_spans_other_revisions: bool,
+    // Tests inspect the same model map passed to the projection rules.
+    #[cfg(test)]
     pub(crate) current_models: std::collections::BTreeMap<String, String>,
 }
 
 impl LedgerRouteEvidence {
-    /// The usable (on-policy) rows, as the row shape the deterministic
-    /// candidate scorer consumes.
-    ///
-    /// Usability is decided by [`rules::classify_row`] — the SAME function the
-    /// projection scores with, not a second, looser reading of the rule. The
-    /// two fields are a lossy but non-inventive projection of a ledger row:
-    /// `completed` is the machine-resolved terminal outcome, and
-    /// `verification_present` is true because a usable row carries a
-    /// structured rubric from a `structural_cross_vendor` adjudication — a
-    /// strictly stronger verification fact than the `/eval` entry's
-    /// self-reported flag it replaces.
-    pub(crate) fn usable_route_eval_rows(&self) -> Vec<tachi_dispatch::RouteEvalRow> {
-        let task_type = self.query_task_type();
-        self.rows
-            .iter()
-            .filter(|row: &&ProjectionRow| {
-                matches!(
-                    rules::classify_row(
-                        row,
-                        &self.gates.eligible,
-                        &self.since,
-                        None,
-                        task_type.as_deref(),
-                        &self.current_models,
-                    ),
-                    rules::RowDisposition::Usable
-                )
-            })
-            .map(|row| tachi_dispatch::RouteEvalRow {
-                profile: row.observation.profile.clone(),
-                completed: row
-                    .observation
-                    .terminal_outcome
-                    .as_deref()
-                    .is_some_and(|outcome| {
-                        matches!(
-                            outcome.trim().to_ascii_lowercase().as_str(),
-                            "completed" | "success" | "succeeded"
-                        )
-                    }),
-                verification_present: true,
-            })
-            .collect()
-    }
-
-    fn query_task_type(&self) -> Option<String> {
-        self.gates.task_type.clone()
-    }
-
-    /// The provenance block both surfaces publish, under the same key names.
     pub(crate) fn policy_provenance_json(&self) -> Value {
         json!({
             "live_policy_source_revision": self.live_policy_source_revision,
@@ -203,8 +136,8 @@ pub(crate) fn resolve_route_evidence(
     // The staff seat configuration decides which model an OpenCode native seat
     // runs. When it cannot be trusted (ownership or mode, unparsable content,
     // an unknown seat) those seats must not fall back to their built-in model:
-    // the projection would score, and a recommendation could then name, a
-    // model the operator replaced. They leave the eligible set with the reason
+    // the projection would score a model the operator replaced.
+    // Those seats leave the eligible set with the reason
     // recorded; every other seat is unaffected.
     let staff_config = match tachi_dispatch::load_staff_config(&server.tachi_home_dir()) {
         Ok(config) => Some(config),
@@ -259,7 +192,6 @@ pub(crate) fn resolve_route_evidence(
 
     Ok(LedgerRouteEvidence {
         gates,
-        rows,
         outcome,
         now,
         since,
@@ -267,9 +199,9 @@ pub(crate) fn resolve_route_evidence(
         row_limit,
         rows_truncated,
         live_policy_source_revision,
-        route_policy_rows,
         policy_revisions,
         evidence_spans_other_revisions,
+        #[cfg(test)]
         current_models,
     })
 }

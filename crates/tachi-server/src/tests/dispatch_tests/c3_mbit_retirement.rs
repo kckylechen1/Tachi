@@ -5,15 +5,7 @@ use crate::tool_params::{TachiAgentsParams, TachiSkillParams};
 use rmcp::handler::server::wrapper::Parameters;
 use serde_json::{json, Value};
 
-/// #1690 slice B discriminator: the retired MBIT/card-personality surface must
-/// be absent from every dispatch-adjacent response surface — the dispatch
-/// receipt (default and verbose), `tachi_skill(action='loadout')`, `recommend`,
-/// and the `tachi_agents` profiles projection — and from the prompt overlay.
-///
-/// Asserting KEY ABSENCE on the parsed JSON (not merely non-null) makes each
-/// of these RED on the pre-slice-B tree, where `mbit_card` is present on all
-/// four response surfaces and `render_dispatch_profile_overlay` emits
-/// `mbit_card_evolution` lines.
+/// Dispatch receipts must not carry retired personality fields.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn c3_dispatch_receipts_carry_no_mbit_card_or_dispatch_profile() {
@@ -80,28 +72,6 @@ async fn c3_loadout_is_typed_rejected() {
     assert!(
         result.contains("Invalid action") && result.contains("'discover' or 'run'"),
         "loadout rejection must name the surviving set, got: {result}"
-    );
-}
-
-#[tokio::test]
-async fn c3_recommend_response_carries_no_mbit_card() {
-    let server = make_server();
-    let raw = crate::dispatch_profile::handle_dispatch_recommendation(
-        &server,
-        "fix a bug in the parser",
-        None,
-        50,
-        &[],
-    )
-    .expect("recommendation succeeds");
-    let payload: Value = serde_json::from_str(&raw).expect("recommendation JSON");
-    assert!(
-        payload.get("mbit_card").is_none(),
-        "recommend response must not carry mbit_card: {payload}"
-    );
-    assert!(
-        payload.get("recommended_profile").is_some(),
-        "the recommendation seam itself stays: {payload}"
     );
 }
 
@@ -269,22 +239,6 @@ async fn c3_legacy_add_weak_against_overlay_is_inert() {
     } else {
         assert!(profiles.is_empty(), "{agents}");
     }
-
-    // Recommend scoring: the seeded weakness must not reach the scored
-    // reasons of a review_request route (pre-repair it fires
-    // `weak_against_signal:review_request`).
-    let raw_recommend = crate::dispatch_profile::handle_dispatch_recommendation(
-        &server,
-        "review a dispatch policy change",
-        None,
-        50,
-        &[],
-    )
-    .expect("recommendation succeeds");
-    assert!(
-        !raw_recommend.contains("weak_against_signal:review_request"),
-        "legacy add_weak_against must not reach recommend scoring: {raw_recommend}"
-    );
 
     // Historical-artifact clause: the row is NOT deleted — it stays readable
     // via raw state_kv inspection for audit.

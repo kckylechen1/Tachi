@@ -467,7 +467,7 @@ pub(crate) fn format_agent_status(
     title: &str,
     fields: &[(&str, String)],
     rows: Option<&Value>,
-    synthesis: Option<&str>,
+    answer: Option<&str>,
 ) -> String {
     let mut out = vec![format!("## {title}")];
     for (key, value) in fields {
@@ -523,27 +523,11 @@ pub(crate) fn format_agent_status(
             }
         }
     }
-    if let Some(synthesis) = synthesis.filter(|s| !s.trim().is_empty()) {
-        out.push("\n### Synthesis".to_string());
-        out.push(compact_text_line(synthesis, 600));
+    if let Some(answer) = answer.filter(|s| !s.trim().is_empty()) {
+        out.push("\n### Runtime binding".to_string());
+        out.push(compact_text_line(answer, 600));
     }
     out.join("\n")
-}
-
-pub(crate) fn synthesis_markdown_text(value: &Value) -> Option<String> {
-    value
-        .get("answer")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            value.get("error").and_then(Value::as_str).map(|err| {
-                let status = value
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("failed");
-                format!("{status}: {err}")
-            })
-        })
 }
 
 pub(crate) fn evidence_rows(value: &Value) -> Vec<&Value> {
@@ -666,7 +650,7 @@ fn has_declared_conflict(row: &Value) -> bool {
         .is_some_and(|ids| !ids.is_empty())
 }
 
-pub(crate) fn build_thinking_scaffold(mode: &str, query: &str, evidence: &Value) -> Value {
+pub(crate) fn build_evidence_summary(mode: &str, query: &str, evidence: &Value) -> Value {
     let mut rows = evidence_rows(evidence);
     rows.sort_by(|a, b| {
         evidence_score(b)
@@ -698,10 +682,10 @@ pub(crate) fn build_thinking_scaffold(mode: &str, query: &str, evidence: &Value)
         gaps.push("No evidence rows were retrieved.".to_string());
     }
     if top_score < 0.35 && evidence_count > 0 {
-        gaps.push("Top evidence relevance is weak; treat conclusions as tentative.".to_string());
+        gaps.push("Top evidence relevance is weak.".to_string());
     }
     if has_conflict {
-        gaps.push("Retrieved evidence declares unresolved conflicts; inspect the referenced observations before choosing a conclusion.".to_string());
+        gaps.push("Retrieved evidence declares unresolved conflicts.".to_string());
     }
     if evidence_count > 0 {
         gaps.push("Retrieved evidence preserves historical observations; current fact verification was not performed.".to_string());
@@ -713,27 +697,6 @@ pub(crate) fn build_thinking_scaffold(mode: &str, query: &str, evidence: &Value)
             gaps.push("One or more evidence rows have no observation time.".to_string());
         }
     }
-    if query.trim().len() < 8 {
-        gaps.push("Query is short; refine it with topic, path, or error context.".to_string());
-    }
-
-    let next_steps = if mode == "consolidate" {
-        vec![
-            "Group candidates by topic/path before deciding canonical memories.",
-            "Prefer archive/supersede actions over deletion unless data is clearly junk.",
-        ]
-    } else if evidence_count == 0 {
-        vec![
-            "Search again with a more specific query or path_prefix.",
-            "If this should be known, save a checkpoint before relying on recall.",
-        ]
-    } else {
-        vec![
-            "Answer only from key_evidence unless LLM synthesis is explicitly enabled.",
-            "Call out uncertainty when gaps is non-empty.",
-        ]
-    };
-
     json!({
         "mode": mode,
         "query": query,
@@ -744,7 +707,6 @@ pub(crate) fn build_thinking_scaffold(mode: &str, query: &str, evidence: &Value)
         "top_relevance": top_score,
         "key_evidence": key_evidence,
         "gaps": gaps,
-        "next_steps": next_steps,
     })
 }
 
@@ -1014,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_scaffold_summarizes_key_evidence() {
+    fn evidence_summary_summarizes_key_evidence() {
         let evidence = json!([
             {
                 "id": "low",
@@ -1032,7 +994,7 @@ mod tests {
             }
         ]);
 
-        let thinking = build_thinking_scaffold("ask", "what happened", &evidence);
+        let thinking = build_evidence_summary("ask", "what happened", &evidence);
 
         assert_eq!(thinking["confidence"], json!("high"));
         assert_eq!(thinking["evidence_count"], json!(2));
@@ -1043,8 +1005,8 @@ mod tests {
     }
 
     #[test]
-    fn thinking_scaffold_marks_missing_evidence() {
-        let thinking = build_thinking_scaffold("ask", "why", &json!([]));
+    fn evidence_summary_marks_missing_evidence() {
+        let thinking = build_evidence_summary("ask", "why", &json!([]));
 
         assert_eq!(thinking["confidence"], json!("none"));
         assert_eq!(thinking["evidence_count"], json!(0));
@@ -1056,8 +1018,8 @@ mod tests {
     }
 
     #[test]
-    fn thinking_scaffold_keeps_history_time_and_does_not_claim_current_verification() {
-        let thinking = build_thinking_scaffold(
+    fn evidence_summary_keeps_history_time_and_does_not_claim_current_verification() {
+        let thinking = build_evidence_summary(
             "ask",
             "what was last known versus now?",
             &json!([{
@@ -1104,8 +1066,8 @@ mod tests {
     }
 
     #[test]
-    fn thinking_scaffold_marks_missing_observation_time_without_inventing_one() {
-        let thinking = build_thinking_scaffold(
+    fn evidence_summary_marks_missing_observation_time_without_inventing_one() {
+        let thinking = build_evidence_summary(
             "ask",
             "what was observed?",
             &json!([{"id": "unknown-time", "relevance": 0.9}]),
@@ -1144,7 +1106,7 @@ fn more_weak_rows_cannot_manufacture_high_confidence() {
     let rows = json!((0..12)
         .map(|n| json!({"id": n, "relevance": 0.1}))
         .collect::<Vec<_>>());
-    let scaffold = build_thinking_scaffold("ask", "a sufficiently specific question", &rows);
+    let scaffold = build_evidence_summary("ask", "a sufficiently specific question", &rows);
     assert_eq!(scaffold["confidence"], "low");
     assert_eq!(scaffold["current_fact_status"], "not_verified_current");
 }
@@ -1153,7 +1115,7 @@ fn more_weak_rows_cannot_manufacture_high_confidence() {
 fn high_relevance_does_not_resolve_a_declared_conflict() {
     let rows = json!([{"id": "observation", "relevance": 0.99, "revision": 3,
         "conflicts_with": ["other-observation"]}]);
-    let scaffold = build_thinking_scaffold("ask", "a sufficiently specific question", &rows);
+    let scaffold = build_evidence_summary("ask", "a sufficiently specific question", &rows);
     assert_eq!(scaffold["confidence"], "low");
     assert_eq!(scaffold["key_evidence"][0]["revision"], 3);
     assert_eq!(

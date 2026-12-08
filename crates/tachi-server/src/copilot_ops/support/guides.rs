@@ -5,14 +5,9 @@ pub(in crate::copilot_ops) fn feature_guide_hits(
     params: &TachiTaskParams,
     query: &str,
     current_stage: &str,
-    route_recommendation: &Value,
     limit: usize,
 ) -> Vec<Value> {
-    let profile = params.profile.as_deref().or_else(|| {
-        route_recommendation
-            .get("recommended_profile")
-            .and_then(Value::as_str)
-    });
+    let profile = params.profile.as_deref();
     let stage = params.stage.as_deref().unwrap_or(current_stage);
     let task_type = params.task_type.as_deref();
     let applicability_context = GuideApplicabilityContext {
@@ -429,7 +424,6 @@ mod tests {
             &params,
             "PendingGuideLifecycleNeedle",
             "implementation",
-            &json!({}),
             10,
         );
         let ids = hits
@@ -472,7 +466,6 @@ mod tests {
             &params,
             "StrictGuideProjectNeedle",
             "implementation",
-            &json!({}),
             10,
         );
         assert!(
@@ -660,7 +653,6 @@ mod tests {
             &params,
             "CrossRepoApplicabilityNeedle",
             "implementation",
-            &json!({}),
             10,
         );
         assert!(
@@ -698,7 +690,6 @@ mod tests {
             &params,
             "LegacyGlobalGuideNeedle",
             "implementation",
-            &json!({}),
             10,
         );
         assert!(

@@ -140,7 +140,7 @@ Examples:
 
 - `recall_context`
 - `capture_session`
-- `compact_context`
+- `compact_session_memory` (persist a host-compacted artifact)
 - host lifecycle hooks (`before_session`, `before_prompt`, `after_tool`,
   `after_compact`, `before_stop`, `after_session`)
 
@@ -264,7 +264,7 @@ Tachi now expresses exposure through additive bundles instead of mutually exclus
 - live memory-write profile/bundle +
 - `recall_context`
 - `capture_session`
-- `compact_context`
+- `compact_session_memory` (persist a host-compacted artifact)
 - evolution queue / review / projection helpers
 - `hub_call` and the upstream Hub MCP proxy are retired; configure third-party MCP directly in the host
 

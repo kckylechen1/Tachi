@@ -341,9 +341,7 @@ enum ModelCallDisposition {
     PersistedModelInvocation,
     RecorderRunDirectory,
     RecorderRunDirectoryWithTypedReceipt,
-    ReadinessResponseOnly,
     RecallCacheEphemeral,
-    FoundryRecallPersistenceDisabled,
     ProviderProbeOnly,
     BackgroundEnrichment,
     ContradictionSupersedeFollowup,
@@ -359,9 +357,7 @@ impl ModelCallDisposition {
             Self::RecorderRunDirectoryWithTypedReceipt => {
                 "recorder_run_directory_with_typed_receipt"
             }
-            Self::ReadinessResponseOnly => "readiness_response_only",
             Self::RecallCacheEphemeral => "recall_cache_ephemeral",
-            Self::FoundryRecallPersistenceDisabled => "foundry_recall_persistence_disabled",
             Self::ProviderProbeOnly => "provider_probe_only",
             Self::BackgroundEnrichment => "background_enrichment",
             Self::ContradictionSupersedeFollowup => "contradiction_supersede_followup",
@@ -590,16 +586,6 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             Owned1523,
         ),
         record(
-            "readiness_synthesize_answer_reasoning_receipt",
-            "facade_memory_ops/readiness_ops.rs",
-            "synthesize_answer",
-            CallReasoningLlmWithReceipt,
-            1,
-            "readiness response-only synthesis",
-            ReadinessResponseOnly,
-            Transient,
-        ),
-        record(
             "daily_distill_claude_batch_recorder_receipt",
             "foundry_runtime_ops/daily_distill/runner.rs",
             "call_claude_batch",
@@ -648,16 +634,6 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             "capture session durable drafts",
             PersistedModelInvocation,
             Covered1522,
-        ),
-        record(
-            "foundry_recall_compaction_extract",
-            "foundry_runtime_ops/recall.rs",
-            "run_compaction_model",
-            CallExtractLlm,
-            1,
-            "foundry recall persistence disabled",
-            FoundryRecallPersistenceDisabled,
-            Transient,
         ),
         record(
             "recall_cache_query_extract",

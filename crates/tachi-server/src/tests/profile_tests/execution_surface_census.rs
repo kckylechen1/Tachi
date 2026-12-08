@@ -437,8 +437,9 @@ fn live_execution_surface_matches_fixture_and_provisional_budgets() {
         // Native router after retirement of generic MCP call, version aliases,
         // the Hub upstream-MCP proxy surfaces, `tachi_tune`, Research, and the fold of
         // `tachi_wiki_search`/`tachi_wiki_write`/`tachi_browse` into
-        // `tachi_wiki` actions plus `extract_facts` into `tachi_memory`.
-        json!(47),
+        // `tachi_wiki` actions plus `extract_facts` into `tachi_memory`, and
+        // retirement of transient `compact_context`/`compact_rollup`.
+        json!(45),
     );
     let properties = task.input_schema["properties"]
         .as_object()

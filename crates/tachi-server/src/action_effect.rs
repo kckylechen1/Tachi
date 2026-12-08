@@ -120,7 +120,6 @@ pub(crate) const CACHE_INVALIDATING_TOOLS: &[&str] = &[
     "hub_export_skills",
     "capture_session",
     "archive_memory",
-    "compact_rollup",
     "compact_session_memory",
     "sync_memories",
     "hub_feedback",

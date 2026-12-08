@@ -1,5 +1,5 @@
 use super::*;
-use crate::skill_policy::{CODING_ARCHITECTURE_DECISION, SUPERPOWER_WRITING_PLANS};
+use tachi_dispatch::{CODING_ARCHITECTURE_DECISION, SUPERPOWER_WRITING_PLANS};
 
 use crate::test_support::NativeAdapterFixture;
 

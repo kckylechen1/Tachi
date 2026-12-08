@@ -96,12 +96,3 @@ pub(super) fn build_stable_foundry_memory_id(
         uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, seed.as_bytes())
     )
 }
-
-pub(super) fn estimate_token_count(text: &str) -> usize {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        0
-    } else {
-        trimmed.chars().count().div_ceil(4)
-    }
-}

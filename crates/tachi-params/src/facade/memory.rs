@@ -467,13 +467,13 @@ pub struct TachiMemoryParams {
     #[serde(default)]
     #[schemars(description = "[search|ask|briefing] Include synthetic/test rows. Defaults false.")]
     pub include_test: bool,
+    /// Legacy wire input: ask rejects true; other actions ignore it.
     #[serde(default)]
-    #[schemars(
-        description = "[action=ask|consolidate] Call the configured LLM to synthesize from evidence."
-    )]
+    #[schemars(skip)]
     pub synthesize: bool,
+    /// Legacy wire input, ignored by memory actions.
     #[serde(default)]
-    #[schemars(description = "[action=ask|consolidate] Optional model override for synthesis.")]
+    #[schemars(skip)]
     pub model: Option<String>,
     #[serde(default)]
     #[schemars(

@@ -4,11 +4,11 @@ use super::handlers::{
     extract_bracket_self_evolution_notes, matches_agent_tag, resolve_capture_target,
 };
 use super::maintenance::memory_claim_signature;
-use super::recall::{parse_compact_context_response, parse_session_capture_response};
+use super::recall::parse_session_capture_response;
 use super::{FOUNDRY_DISTILL_SOURCE, FOUNDRY_RELATED_LIMIT};
 use crate::manifest::{DbEntry, DbRole, Manifest};
 use crate::server_state::DbScope;
-use crate::tool_params::{CaptureSessionParams, CompactRollupParams, Message};
+use crate::tool_params::{CaptureSessionParams, Message};
 use memcore::MemoryEntry;
 use serde_json::json;
 use tachi_foundry::{collect_coherent_distill_buckets, infer_memory_insight, plan_distill_edges};
