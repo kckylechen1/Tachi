@@ -449,7 +449,7 @@ tachi_search scope=patterns      → explicit read-only /user/patterns recall
 tachi_wiki(action="write", include_patterns=true) → wiki metadata.pattern_refs[]
 tachi_skill action=discover|run  → static reviewed skill surface only (pattern-to-skill generation was deleted by #1690 C3; no skill candidate is ever minted from a pattern)
 tachi_event action=promote       → wiki draft + agent-profile proposal review artifacts (the disabled skill-candidate artifact is retired by #1690 C3)
-tachi_domain_adapter lorebook_import → repo lorebook shape → world_book events
+application-owned lorebook conversion → tachi_event emit → world_book events
 tachi_event action=context       → read-only local context bundle; caller session text is not evidence admission
 tachi_event action=a2a           → read-only A2A evidence bundle without context feedback writes
 ```
@@ -465,13 +465,13 @@ review artifact → human-approved Agent MD/profile write
 
 Adapter boundary:
 
-`tachi_domain_adapter` belongs to the generic core only when it converts an external
-repo shape into the neutral continuity ledger. The first implemented action,
-`lorebook_import`, maps RomanBath/SillyTavern lorebook entries into `tachi_event`
-`world_book` candidates and optional projection. Domain business logic such as
-finance tickers, trading lesson paths, or Quant-specific defaults should live in a
-Quant adapter pack/fork that emits the same neutral events or normal memory writes;
-it should not be exposed by the generic agent surface.
+The `tachi_domain_adapter` facade and its `lorebook_import` / `worldbook_import`
+actions are retired. Applications own conversions from RomanBath/SillyTavern or
+other domain formats and may submit neutral `tachi_event` events for explicit
+projection. The generic `world_book` kind, `/lorebook` storage and context reads
+remain; existing event IDs, projections and provenance are not rewritten.
+Domain business logic such as finance tickers, trading lesson paths, or
+Quant-specific defaults belongs in the consuming application.
 
 Generic Tachi therefore ships an empty routing configuration by default. Products
 such as HyperTachi must opt in through their own `routing.json` or adapter pack

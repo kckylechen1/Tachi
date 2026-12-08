@@ -218,61 +218,6 @@ pub struct TachiEventParams {
     pub dry_run: bool,
 }
 
-/// Domain-specific adapter facade for repo-derived memory shapes.
-///
-/// This surface keeps fork/domain conventions out of the generic save/search
-/// structs while still letting Tachi own the canonical event/projection behavior.
-#[derive(Debug, Clone, Deserialize, serde::Serialize, JsonSchema)]
-pub struct TachiDomainAdapterParams {
-    #[schemars(description = "Action: lorebook_import.")]
-    pub action: String,
-
-    #[serde(default)]
-    #[schemars(description = "Named project DB for imported events/projections.")]
-    pub project: Option<String>,
-
-    /// #1114 (codex round-1 B1): see `TachiEventParams::project_explicit` —
-    /// same signal, same wire key. Without this field, `domain_adapter_ops`
-    /// had to re-derive "was `project` a caller decision" from
-    /// `project.is_some()` alone, which is exactly the F2-class bug: a
-    /// transport-injected session default (stamped
-    /// `__tachi_project_explicit: false` by
-    /// `session_identity::enforce_session_project`, since
-    /// `tachi_domain_adapter` IS in `project_defaults_to_bound_project`'s
-    /// allowlist) was silently discarded on deserialization and
-    /// re-inferred as `true`, bypassing the two `TachiEventParams` calls'
-    /// write-affinity scrutiny entirely.
-    #[serde(default, rename = "__tachi_project_explicit")]
-    #[schemars(skip)]
-    pub project_explicit: bool,
-
-    #[serde(default)]
-    #[schemars(description = "Domain label for imported events/projections.")]
-    pub domain: Option<String>,
-
-    #[serde(default)]
-    #[schemars(description = "Actor/agent label for event imports.")]
-    pub actor: Option<String>,
-
-    #[serde(default)]
-    pub session_id: Option<String>,
-
-    #[serde(default)]
-    #[schemars(description = "Character/card name for lorebook imports.")]
-    pub character: Option<String>,
-
-    #[serde(default)]
-    #[schemars(description = "Lorebook entries, using RomanBath/SillyTavern field names.")]
-    pub entries: Vec<serde_json::Value>,
-
-    #[serde(default)]
-    #[schemars(description = "Project lorebook events after import. Defaults false.")]
-    pub project_events: bool,
-
-    #[serde(default)]
-    pub dry_run: bool,
-}
-
 mod dispatch;
 pub use dispatch::{
     AdjudicationParams, CompletionPredicate, DispatchMcpAccessParams, ExecutionGrant,
@@ -363,48 +308,6 @@ pub struct TachiWikiParams {
     /// Maximum pattern references to attach.
     #[serde(default)]
     pub pattern_top_k: Option<usize>,
-}
-
-// ─── Facade: component governance read model (Issue #796) ────────────────────
-
-fn tachi_component_action_schema(gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    string_enum_schema(
-        action_inventory::TACHI_COMPONENT_ACTIONS,
-        "Component governance action.",
-        gen,
-    )
-}
-
-#[derive(Debug, Clone, Deserialize, serde::Serialize, JsonSchema)]
-pub struct TachiComponentParams {
-    /// Action: "list" (compact records), "show" (full record + relation edges), "check" (read-only downstream classifier, Issue #797), or "plan" (read-only cutover checklist, Issue #798).
-    #[schemars(schema_with = "tachi_component_action_schema")]
-    pub action: String,
-    /// Response shape: default JSON for agent automation; pass "markdown" for human-readable text.
-    #[serde(default)]
-    pub format: Option<String>,
-    /// Required for action="show" and action="plan" (--from): the component_id (e.g. "tachi-memory-kernel").
-    #[serde(default)]
-    pub component_id: Option<String>,
-    /// Optional filter for action="list": one of kernel, runtime_adapter, workflow_bridge, frontend_app_shell.
-    #[serde(default)]
-    pub component_type: Option<String>,
-    /// Include archived/stale records in list/show output. Defaults to false.
-    #[serde(default)]
-    pub include_archived: Option<bool>,
-    /// Cap on the number of records returned by action="list".
-    #[serde(default)]
-    pub limit: Option<usize>,
-    /// Named project library under ~/.tachi/projects/<name>/tachi-memory.db. Component records are global;
-    /// this only scopes read-forward behavior, mirroring other read-only facade tools.
-    #[serde(default)]
-    pub project: Option<String>,
-    /// action="check": filesystem path to classify. action="plan" (--to): target checkout path, consumer component_id, or owner_repo.
-    #[serde(default)]
-    #[schemars(
-        description = "For action='check': repo checkout path. For action='plan': --to target (path, component_id, or owner_repo)."
-    )]
-    pub repo: Option<String>,
 }
 
 // ─── Facade: skill (discover / run) ─────────────────────────────────────────

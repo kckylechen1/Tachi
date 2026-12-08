@@ -59,10 +59,6 @@ impl SimilarityCorpus {
         }
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.docs.len()
-    }
-
     /// Cosine similarity of document `left` against every later document,
     /// reported through `visit(right_index, similarity)` in ascending order.
     pub(super) fn for_each_later_pair(&mut self, left: usize, mut visit: impl FnMut(usize, f64)) {
@@ -195,7 +191,7 @@ mod tests {
             .iter()
             .map(|text| ContradictionSignals::new(text))
             .collect();
-        assert_eq!(corpus.len(), texts.len());
+        assert_eq!(corpus.docs.len(), texts.len());
         let mut visited = 0;
         for left in 0..texts.len() {
             let mut expected_right = left + 1;

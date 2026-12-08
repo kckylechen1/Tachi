@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn wiki_lint_reports_memory_health_and_skill_quality_guards() {
+async fn wiki_lint_reports_memory_health() {
     let server = make_server();
     let old_ts = memcore::time_compat::rfc3339_compat(
         jiff::Timestamp::now() - jiff::SignedDuration::from_secs(120 * 86_400),
@@ -201,139 +201,11 @@ async fn wiki_lint_reports_memory_health_and_skill_quality_guards() {
                     query_diversity: 0,
                     tier: "raw".to_string(),
                 },
-                MemoryEntry {
-                    id: "skill-snapshot-a".to_string(),
-                    path: "/skills/coding/merge-a/distilled/20260406T000000".to_string(),
-                    summary: "merge a".to_string(),
-                    text: "Follow SOP: inspect logs, isolate failure, add regression test."
-                        .to_string(),
-                    importance: 0.9,
-                    timestamp: memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-                    valid_from: String::new(),
-                    valid_until: None,
-                    category: "decision".to_string(),
-                    topic: "merge_a".to_string(),
-                    keywords: vec![],
-                    persons: vec![],
-                    entities: vec!["skill:merge-a".to_string()],
-                    location: String::new(),
-                    source: "test".to_string(),
-                    scope: "global".to_string(),
-                    archived: false,
-                    access_count: 0,
-                    scored_count: 0,
-                    last_access: None,
-                    last_use_at: None,
-                    revision: 1,
-                    metadata: json!({}),
-                    vector: None,
-                    retention_policy: Some("permanent".to_string()),
-                    domain: Some("coding".to_string()),
-                    recall_count: 0,
-                    query_diversity: 0,
-                    tier: "raw".to_string(),
-                },
-                MemoryEntry {
-                    id: "skill-snapshot-b".to_string(),
-                    path: "/skills/coding/merge-b/distilled/20260406T000100".to_string(),
-                    summary: "merge b".to_string(),
-                    text: "Follow SOP: inspect logs, isolate failure, add regression test."
-                        .to_string(),
-                    importance: 0.9,
-                    timestamp: memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-                    valid_from: String::new(),
-                    valid_until: None,
-                    category: "decision".to_string(),
-                    topic: "merge_b".to_string(),
-                    keywords: vec![],
-                    persons: vec![],
-                    entities: vec!["skill:merge-b".to_string()],
-                    location: String::new(),
-                    source: "test".to_string(),
-                    scope: "global".to_string(),
-                    archived: false,
-                    access_count: 0,
-                    scored_count: 0,
-                    last_access: None,
-                    last_use_at: None,
-                    revision: 1,
-                    metadata: json!({}),
-                    vector: None,
-                    retention_policy: Some("permanent".to_string()),
-                    domain: Some("coding".to_string()),
-                    recall_count: 0,
-                    query_diversity: 0,
-                    tier: "raw".to_string(),
-                },
             ];
             for entry in entries {
                 store.upsert(&entry).map_err(|e| e.to_string())?;
             }
 
-            let skill_a = HubCapability {
-                id: "skill:merge-a".to_string(),
-                cap_type: "skill".to_string(),
-                name: "merge-a".to_string(),
-                version: 1,
-                description: "merge skill a".to_string(),
-                definition: json!({
-                    "content": "Follow SOP: inspect logs, isolate failure, add regression test.",
-                    "prompt": "Follow SOP: inspect logs, isolate failure, add regression test.",
-                    "policy": {"visibility": "listed"},
-                    "skill_path": "/skills/coding/merge-a"
-                })
-                .to_string(),
-                enabled: true,
-                review_status: "approved".to_string(),
-                health_status: "healthy".to_string(),
-                last_error: None,
-                last_success_at: None,
-                last_failure_at: None,
-                fail_streak: 0,
-                active_version: None,
-                exposure_mode: "direct".to_string(),
-                uses: 3,
-                successes: 3,
-                failures: 0,
-                avg_rating: 0.2,
-                last_used: Some(memcore::time_compat::rfc3339_compat(
-                    jiff::Timestamp::now() - jiff::SignedDuration::from_secs(40 * 86_400),
-                )),
-                created_at: memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-                updated_at: memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-            };
-            let skill_b = HubCapability {
-                id: "skill:merge-b".to_string(),
-                cap_type: "skill".to_string(),
-                name: "merge-b".to_string(),
-                version: 1,
-                description: "merge skill b".to_string(),
-                definition: json!({
-                    "content": "Follow SOP: inspect logs, isolate failure, add regression test.",
-                    "prompt": "Follow SOP: inspect logs, isolate failure, add regression test.",
-                    "policy": {"visibility": "listed"},
-                    "skill_path": "/skills/coding/merge-b"
-                })
-                .to_string(),
-                enabled: true,
-                review_status: "approved".to_string(),
-                health_status: "healthy".to_string(),
-                last_error: None,
-                last_success_at: None,
-                last_failure_at: None,
-                fail_streak: 0,
-                active_version: None,
-                exposure_mode: "direct".to_string(),
-                uses: 5,
-                successes: 5,
-                failures: 0,
-                avg_rating: 4.5,
-                last_used: Some(memcore::time_compat::rfc3339_compat(jiff::Timestamp::now())),
-                created_at: memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-                updated_at: memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-            };
-            store.hub_register(&skill_a).map_err(|e| e.to_string())?;
-            store.hub_register(&skill_b).map_err(|e| e.to_string())?;
             Ok(())
         })
         .expect("seed wiki lint fixtures");
@@ -353,21 +225,12 @@ async fn wiki_lint_reports_memory_health_and_skill_quality_guards() {
             stale_days: 90,
             missing_edge_threshold: 0.6,
             contradiction_threshold: 0.6,
-            include_skill_quality: true,
             persist_stale: false,
             project: None,
         }))
         .await
         .expect("wiki_lint should succeed");
     let json: Value = serde_json::from_str(&response).expect("wiki_lint json");
-    assert_eq!(json["skill_quality"]["global"]["pairwise_cap"], json!(500));
-    assert!(json["skill_quality"]["global"]["pairwise_evaluated_skills"]
-        .as_u64()
-        .is_some_and(|count| count >= 2));
-    assert_eq!(
-        json["skill_quality"]["global"]["pairwise_skipped_skills"],
-        json!(0)
-    );
     assert!(
         json["orphans"]
             .as_array()
@@ -410,33 +273,6 @@ async fn wiki_lint_reports_memory_health_and_skill_quality_guards() {
             .iter()
             .any(|v| { v["left_id"] == "wiki-duplicate-a" && v["right_id"] == "wiki-duplicate-b" }),
         "expected duplicate finding"
-    );
-
-    let archived = server
-        .with_global_store_read(|store| store.hub_get("skill:merge-a").map_err(|e| e.to_string()))
-        .expect("load archived skill")
-        .expect("archived skill should exist");
-    let archived_def: Value =
-        serde_json::from_str(&archived.definition).expect("archived skill def json");
-    assert_eq!(archived_def["quality_guard"]["status"], "archived");
-    assert_eq!(archived_def["policy"]["visibility"], "hidden");
-    assert!(
-        archived_def["quality_guard"]["merge_hints"]
-            .as_array()
-            .map(|arr| !arr.is_empty())
-            .unwrap_or(false),
-        "expected merge hints on archived skill"
-    );
-    let related_edges = server
-        .with_global_store_read(|store| {
-            store
-                .get_edges("skill-snapshot-a", "both", Some("merge_hint"))
-                .map_err(|e| e.to_string())
-        })
-        .expect("load related skill edges");
-    assert!(
-        !related_edges.is_empty(),
-        "expected skill graph merge_hint edge from quality guard"
     );
 }
 
@@ -497,7 +333,6 @@ async fn wiki_lint_explicit_named_store_is_strict_and_reports_store_identity() {
             stale_days: 90,
             missing_edge_threshold: 0.85,
             contradiction_threshold: 0.85,
-            include_skill_quality: false,
             persist_stale: false,
             project: Some("named-lint".to_string()),
         }))
@@ -557,7 +392,6 @@ async fn wiki_lint_ignores_operation_log_rows() {
             stale_days: 90,
             missing_edge_threshold: 0.6,
             contradiction_threshold: 0.6,
-            include_skill_quality: false,
             persist_stale: false,
             project: None,
         }))
@@ -642,7 +476,6 @@ async fn wiki_lint_stale_check_ignores_retention_policy_for_contradicted_permane
             stale_days: 90,
             missing_edge_threshold: 0.6,
             contradiction_threshold: 0.6,
-            include_skill_quality: false,
             persist_stale: false,
             project: None,
         }))
@@ -789,7 +622,6 @@ async fn wiki_lint_persist_stale_makes_contradicted_entry_retrieval_excluded() {
             stale_days: 90,
             missing_edge_threshold: 0.6,
             contradiction_threshold: 0.6,
-            include_skill_quality: false,
             persist_stale: true,
             project: None,
         }))
@@ -927,7 +759,6 @@ async fn wiki_lint_migration_audit_never_applies_edges_across_store_identity() {
             stale_days: 90,
             missing_edge_threshold: 0.85,
             contradiction_threshold: 0.85,
-            include_skill_quality: false,
             persist_stale: true,
             project: None,
         }))
@@ -978,7 +809,6 @@ async fn wiki_lint_migration_audit_never_applies_edges_across_store_identity() {
             stale_days: 90,
             missing_edge_threshold: similarity,
             contradiction_threshold: similarity,
-            include_skill_quality: false,
             persist_stale: false,
             project: None,
         }))
@@ -1023,7 +853,6 @@ async fn wiki_lint_rejects_unknown_check_names() {
             stale_days: 90,
             missing_edge_threshold: 0.85,
             contradiction_threshold: 0.85,
-            include_skill_quality: false,
             persist_stale: false,
             project: None,
         }))
@@ -1053,7 +882,6 @@ async fn wiki_lint_clamps_path_prefix_to_the_knowledge_artifact_roots() {
         stale_days: 90,
         missing_edge_threshold: 0.85,
         contradiction_threshold: 0.85,
-        include_skill_quality: false,
         persist_stale: false,
         project: None,
     };
@@ -1108,7 +936,6 @@ async fn wiki_lint_still_sees_pending_review_drafts() {
             stale_days: 90,
             missing_edge_threshold: 0.6,
             contradiction_threshold: 0.6,
-            include_skill_quality: false,
             persist_stale: false,
             project: None,
         }))
@@ -1126,53 +953,5 @@ async fn wiki_lint_still_sees_pending_review_drafts() {
         "non-regression: wiki_lint's MigrationAudit path must still see pending_review \
          drafts (SQL user_facing_wiki_sql_where is deliberately not lifecycle-gated \
          by this leaf): {orphan_ids:?}"
-    );
-}
-
-#[test]
-fn skill_quality_refresh_does_not_mutate_retired_tombstone() {
-    let server = make_server();
-    let mut retired = crate::tests::make_skill_capability(
-        crate::builtins::RETIRED_TRAJECTORY_DISTILLER_ID,
-        "trajectory-distiller",
-        "Historical trajectory writer excluded from quality evolution",
-        "listed",
-    );
-    retired.definition = json!({
-        "content": "A substantial historical trajectory distillation workflow that quality guards would otherwise annotate.",
-        "skill_path": "/skills/general/trajectory-distiller",
-        "policy": {"visibility": "listed"}
-    })
-    .to_string();
-    server
-        .with_global_store(|store| {
-            store
-                .hub_register(&retired)
-                .map_err(|error| error.to_string())
-        })
-        .expect("inject retired quality tombstone");
-    let before = server
-        .with_global_store_read(|store| {
-            store
-                .hub_get(crate::builtins::RETIRED_TRAJECTORY_DISTILLER_ID)
-                .map_err(|error| error.to_string())
-        })
-        .expect("load retired row before quality refresh");
-    let before = serde_json::to_string(&before).expect("serialize pre-refresh state");
-
-    crate::wiki_ops::refresh_skill_quality_guards(&server)
-        .expect("quality refresh should skip retired rows");
-
-    let after = server
-        .with_global_store_read(|store| {
-            store
-                .hub_get(crate::builtins::RETIRED_TRAJECTORY_DISTILLER_ID)
-                .map_err(|error| error.to_string())
-        })
-        .expect("load retired row after quality refresh");
-    let after = serde_json::to_string(&after).expect("serialize post-refresh state");
-    assert_eq!(
-        after, before,
-        "quality refresh must not mutate the tombstone"
     );
 }

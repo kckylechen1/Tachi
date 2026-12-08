@@ -96,7 +96,6 @@ pub(crate) use daily_distill::run_daily_batch_distill_with_options;
 pub(crate) use daily_distill::{run_background_batch_distill, run_daily_batch_distill};
 pub(crate) use handlers::{
     handle_capture_session, handle_compact_session_memory, handle_recall_context,
-    handle_section_build,
 };
 pub(crate) use maintenance::{
     enqueue_foundry_capture_maintenance_with_binding, run_foundry_maintenance_worker,

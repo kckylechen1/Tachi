@@ -92,8 +92,8 @@ impl MemoryStore {
     }
 
     /// Typed, caller-scoped write door for the #772 component-governance
-    /// grandfathered relations. Only `component_governance_ops` seeding should
-    /// call this; the closed [`ComponentGovernanceRelation`] enum is the
+    /// grandfathered relations, retained for storage compatibility after the
+    /// registry retirement. The closed [`ComponentGovernanceRelation`] enum is the
     /// authoritative relation (and the caller-scoping mechanism).
     pub fn add_component_governance_edge(
         &self,

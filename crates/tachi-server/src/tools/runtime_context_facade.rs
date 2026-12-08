@@ -3,11 +3,8 @@ use rmcp::{tool, tool_router};
 
 use crate::foundry_runtime_ops::{
     handle_capture_session, handle_compact_session_memory, handle_recall_context,
-    handle_section_build,
 };
-use crate::tool_params::{
-    CaptureSessionParams, CompactSessionMemoryParams, RecallContextParams, SectionBuildParams,
-};
+use crate::tool_params::{CaptureSessionParams, CompactSessionMemoryParams, RecallContextParams};
 use crate::MemoryServer;
 
 #[tool_router(router = runtime_context_tool_router, vis = "pub(crate)")]
@@ -44,16 +41,6 @@ impl MemoryServer {
             return Ok(body);
         }
         handle_capture_session(self, params).await
-    }
-
-    #[tool(
-        description = "Render a structured context section with explicit layer and cache-boundary markers. Useful for host runtimes assembling static/session/live prompt sections."
-    )]
-    pub(crate) async fn section_build(
-        &self,
-        Parameters(params): Parameters<SectionBuildParams>,
-    ) -> Result<String, String> {
-        handle_section_build(self, params).await
     }
 
     #[tool(

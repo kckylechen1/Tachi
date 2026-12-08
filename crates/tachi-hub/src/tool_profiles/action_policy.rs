@@ -783,8 +783,8 @@ mod tests {
         ));
     }
 
-    /// Retained no-action compatibility routes are no longer on the Worker
-    /// allow-list. The action gate must not make a hidden route callable.
+    /// Hidden and retired no-action routes are outside the Worker allow-list.
+    /// The action gate must not make either kind callable.
     #[test]
     fn f919_delegate_no_action_compatibility_tools_stay_denied() {
         let profile = Some(ToolProfile::delegate());

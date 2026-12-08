@@ -2,9 +2,9 @@
   "schema_version": 1,
   "issue": 1317,
   "observation": {
-    "date": "2026-12-07",
-    "revision": "host-owned-reasoning-retirement",
-    "scope": "Retire compact_context and compact_rollup tools (admin 47 -> 45). Hide unused legacy synthesize/model memory inputs from discovery (52 -> 50 fields); serde compatibility remains and ask rejects synthesize=true. Other tool/action inventories and profile ceilings are unchanged. Exact memory caps decrease with the surface. The live census test verifies all counts and bytes."
+    "date": "2026-12-08",
+    "revision": "retire-derived-governance",
+    "scope": "Owner-approved retirement of tachi_component, section_build, dlq_retry, hub_quick_add, tachi_tools and tachi_domain_adapter (admin/native 45 -> 39). Remove the Skill-quality lint option. Standard, coordinate and delegate inventories and schemas are unchanged. Profile ceilings and exact surface budgets are unchanged. Counts and bytes are measured by the live census test."
   },
   "provisional_budgets": {
     "adjudication": "Owner approved exact native-evaluation integration increments on 2026-09-23: standard gains only the five-action tachi_agent_eval facade (six tools total); admin and operate retain their routes with the additive payload schema. Caps equal observed bytes, with no extra headroom. Coordinate and delegate are unchanged. 2026-11-03 (#2206): coordinator adjudication under user-authorized functional scope covers workspace-first/global fallback recall, canonical content/storage selectors with legacy scope compatibility, and native HTTP attachment capability projection. Only the memory surface and operate aggregate byte caps are re-anchored to the measured e63309aa surface; all other caps and tool/action inventories remain unchanged, with zero added headroom. 2026-11-04 (#2207): owner explicitly approved one session_id property and exact measured growth for conversation self-reporting; +401 schema bytes per Task surface, no added headroom.",
@@ -55,15 +55,6 @@
   },
   "observed": {
     "canonical_action_inventories": {
-      "tachi_component": {
-        "action_count": 4,
-        "actions": [
-          "check",
-          "list",
-          "plan",
-          "show"
-        ]
-      },
       "tachi_event": {
         "action_count": 8,
         "actions": [
@@ -156,21 +147,19 @@
     },
     "profiles": {
       "admin": {
-        "total_input_schema_bytes": 102438,
-        "total_tool_definition_bytes": 120811,
-        "visible_tool_count": 45,
+        "total_input_schema_bytes": 96944,
+        "total_tool_definition_bytes": 112823,
+        "visible_tool_count": 39,
         "visible_tools": [
           "archive_memory",
           "capture_session",
           "compact_session_memory",
           "dlq_list",
-          "dlq_retry",
           "get_pipeline_status",
           "hub_discover",
           "hub_export_skills",
           "hub_feedback",
           "hub_get",
-          "hub_quick_add",
           "hub_register",
           "hub_review",
           "hub_set_enabled",
@@ -181,15 +170,12 @@
           "peer_query",
           "recall_context",
           "runtime_info",
-          "section_build",
           "sync_memories",
           "tachi_a2a",
           "tachi_agent_eval",
           "tachi_agents",
           "tachi_audit_log",
-          "tachi_component",
           "tachi_delivery",
-          "tachi_domain_adapter",
           "tachi_event",
           "tachi_init_project_db",
           "tachi_memory",
@@ -199,7 +185,6 @@
           "tachi_staff",
           "tachi_status",
           "tachi_task",
-          "tachi_tools",
           "tachi_verify",
           "tachi_wiki",
           "tachi_wiki_ingest",
@@ -246,19 +231,17 @@
       }
     },
     "registered_native_tools": {
-      "tool_count": 45,
+      "tool_count": 39,
       "tools": [
         "archive_memory",
         "capture_session",
         "compact_session_memory",
         "dlq_list",
-        "dlq_retry",
         "get_pipeline_status",
         "hub_discover",
         "hub_export_skills",
         "hub_feedback",
         "hub_get",
-        "hub_quick_add",
         "hub_register",
         "hub_review",
         "hub_set_enabled",
@@ -269,15 +252,12 @@
         "peer_query",
         "recall_context",
         "runtime_info",
-        "section_build",
         "sync_memories",
         "tachi_a2a",
         "tachi_agent_eval",
         "tachi_agents",
         "tachi_audit_log",
-        "tachi_component",
         "tachi_delivery",
-        "tachi_domain_adapter",
         "tachi_event",
         "tachi_init_project_db",
         "tachi_memory",
@@ -287,7 +267,6 @@
         "tachi_staff",
         "tachi_status",
         "tachi_task",
-        "tachi_tools",
         "tachi_verify",
         "tachi_wiki",
         "tachi_wiki_ingest",

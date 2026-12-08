@@ -62,29 +62,6 @@ impl MemoryServer {
     }
 
     #[tool(
-        description = "List the native Tachi tools visible to the current profile. Use before calling unfamiliar tools instead of guessing tool names."
-    )]
-    pub(crate) async fn tachi_tools(&self) -> Result<String, String> {
-        let tools = self.native_tool_visibility();
-        let visible_tools = tools
-            .iter()
-            .filter(|(_, _, visible)| *visible)
-            .collect::<Vec<_>>();
-        let rows = visible_tools
-            .iter()
-            .map(|(name, description, _)| format!("- `{name}` — {description}"))
-            .collect::<Vec<_>>();
-        Ok(format!(
-            "## Tachi tools\nprofile: `{}`\ncount: {}\n\n{}\n\nUse exact names from this list; unknown tool names are treated as not connected/unsupported by some MCP hosts.",
-            self.active_tool_profile()
-                .map(|p| p.as_str())
-                .unwrap_or_else(|| tachi_hub::default_tool_profile().as_str()),
-            visible_tools.len(),
-            rows.join("\n")
-        ))
-    }
-
-    #[tool(
         description = "Archive a memory entry (soft-delete, set archived=1). Entry is hidden from default searches but can be retrieved with include_archived=true."
     )]
     pub(crate) async fn archive_memory(

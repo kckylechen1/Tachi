@@ -153,14 +153,6 @@ pub(crate) async fn handle_hub_register(
                 );
             }
         }
-        // audit G1: a skill's content changed; refresh its scope's quality
-        // guards in the background (coalesced) rather than on this path.
-        // Requested after this handler's own tool registration so a
-        // background re-registration cannot be overwritten by it.
-        server.request_skill_quality_refresh(
-            target_db,
-            crate::wiki_ops::SkillQualityRefreshReason::ContentChanged,
-        );
     }
 
     serde_json::to_string(&serde_json::Value::Object(resp)).map_err(|e| format!("serialize: {e}"))

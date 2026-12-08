@@ -4,7 +4,7 @@ use crate::tool_params::{
     GetMemoryParams, TachiSaveParams, TachiSearchParams, TachiWikiIngestParams, TachiWikiParams,
     WikiBrowseParams, WikiLintParams, WikiSearchParams, WikiWriteParams,
 };
-use memcore::{HubCapability, MemoryEntry, MemoryStore};
+use memcore::{MemoryEntry, MemoryStore};
 use rmcp::handler::server::wrapper::Parameters;
 use serde_json::{json, Value};
 

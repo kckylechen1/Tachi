@@ -105,27 +105,32 @@ async fn standard_profile_exposes_agent_intents_not_execution_internals() {
         tachi_hub::parse_tool_profile("standard").expect("standard profile should parse"),
     ));
 
-    let tools = server
-        .tachi_tools()
-        .await
-        .expect("tool discovery should work");
+    let visible = crate::server_handler::project_tool_definitions(
+        server.tool_router.list_all(),
+        server.active_tool_profile(),
+        crate::server_handler::current_exposed_tool_patterns().as_deref(),
+    );
+    let tools = visible
+        .iter()
+        .map(|tool| tool.name.as_ref())
+        .collect::<Vec<_>>();
 
-    assert!(tools.contains("`tachi_memory`"));
-    assert!(tools.contains("`tachi_task`"));
-    assert!(tools.contains("`tachi_staff`"));
-    assert!(!tools.contains("`tachi_gh`"));
-    assert!(tools.contains("`tachi_a2a`"));
-    assert!(!tools.contains("`tachi_event`"));
-    assert!(tools.contains("`tachi_agent_eval`"));
-    assert!(tools.contains("`vault_connections`"));
-    assert!(!tools.contains("`tachi_verify`"));
-    assert!(!tools.contains("`tachi_tools`"));
-    assert!(!tools.contains("`tachi_status`"));
-    assert!(!tools.contains("`tachi_web_search`"));
-    assert!(!tools.contains("`tachi_wiki`"));
-    assert!(!tools.contains("`tachi_skill`"));
-    assert!(!tools.contains("`vault_status`"));
-    assert!(!tools.contains("`tachi_orchestrator`"));
+    assert!(tools.contains(&"tachi_memory"));
+    assert!(tools.contains(&"tachi_task"));
+    assert!(tools.contains(&"tachi_staff"));
+    assert!(!tools.contains(&"tachi_gh"));
+    assert!(tools.contains(&"tachi_a2a"));
+    assert!(!tools.contains(&"tachi_event"));
+    assert!(tools.contains(&"tachi_agent_eval"));
+    assert!(tools.contains(&"vault_connections"));
+    assert!(!tools.contains(&"tachi_verify"));
+    assert!(!tools.contains(&"tachi_tools"));
+    assert!(!tools.contains(&"tachi_status"));
+    assert!(!tools.contains(&"tachi_web_search"));
+    assert!(!tools.contains(&"tachi_wiki"));
+    assert!(!tools.contains(&"tachi_skill"));
+    assert!(!tools.contains(&"vault_status"));
+    assert!(!tools.contains(&"tachi_orchestrator"));
 
     let standard = tachi_hub::ToolProfile::standard();
     for action in [
@@ -196,15 +201,20 @@ async fn coordinate_profile_is_confined_to_product_facades() {
         tachi_hub::parse_tool_profile("coordinate").expect("coordinate profile should parse"),
     ));
 
-    let tools = server
-        .tachi_tools()
-        .await
-        .expect("tool discovery should work");
+    let visible = crate::server_handler::project_tool_definitions(
+        server.tool_router.list_all(),
+        server.active_tool_profile(),
+        crate::server_handler::current_exposed_tool_patterns().as_deref(),
+    );
+    let tools = visible
+        .iter()
+        .map(|tool| tool.name.as_ref())
+        .collect::<Vec<_>>();
 
-    assert!(tools.contains("`tachi_staff`"));
-    assert!(!tools.contains("`tachi_agent_eval`"));
-    assert!(!tools.contains("`tachi_verify`"));
-    assert!(!tools.contains("`tachi_orchestrator`"));
+    assert!(tools.contains(&"tachi_staff"));
+    assert!(!tools.contains(&"tachi_agent_eval"));
+    assert!(!tools.contains(&"tachi_verify"));
+    assert!(!tools.contains(&"tachi_orchestrator"));
 }
 
 /// #1935: Worker discovery matches Lead, while action policy still prevents a
@@ -216,12 +226,17 @@ async fn delegate_profile_exposes_staff_status_but_denies_recursive_staffing() {
         tachi_hub::parse_tool_profile("delegate").expect("delegate profile should parse"),
     ));
 
-    let tools = server
-        .tachi_tools()
-        .await
-        .expect("tool discovery should work");
+    let visible = crate::server_handler::project_tool_definitions(
+        server.tool_router.list_all(),
+        server.active_tool_profile(),
+        crate::server_handler::current_exposed_tool_patterns().as_deref(),
+    );
+    let tools = visible
+        .iter()
+        .map(|tool| tool.name.as_ref())
+        .collect::<Vec<_>>();
 
-    assert!(tools.contains("`tachi_staff`"));
+    assert!(tools.contains(&"tachi_staff"));
 
     for action in ["start", "cancel"] {
         let mut args = serde_json::Map::new();

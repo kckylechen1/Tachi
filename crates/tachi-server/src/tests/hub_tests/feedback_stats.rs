@@ -1,16 +1,29 @@
 use super::*;
 
 #[tokio::test]
-async fn hub_feedback_records_success_and_rating() {
+async fn hub_feedback_records_outcomes_without_rewriting_historical_policy() {
     let server = make_server();
 
-    // Register a supported skill capability first
-    let cap = crate::tests::make_skill_capability(
+    // A hidden, explicitly disabled historical skill may still receive feedback.
+    let mut cap = crate::tests::make_skill_capability(
         "skill:feedback-test",
         "feedback-test",
         "test feedback capability",
-        "approved",
+        "hidden",
     );
+    cap.enabled = false;
+    cap.active_version = Some("v7".to_string());
+    cap.avg_rating = 0.2;
+    cap.last_used = Some("2020-01-01T00:00:00Z".to_string());
+    let mut definition: Value = serde_json::from_str(&cap.definition).unwrap();
+    definition["quality_guard"] = json!({
+        "status": "archived",
+        "pagerank": 0.25,
+        "merge_hints": [{"skill_id": "skill:historical-peer"}],
+        "archived_at": "2020-02-01T00:00:00Z"
+    });
+    definition["security_scan"] = json!({"blocked": true, "risk": "high"});
+    cap.definition = definition.to_string();
 
     server
         .with_global_store(|store| {
@@ -46,6 +59,18 @@ async fn hub_feedback_records_success_and_rating() {
 
     let fail_json: Value = serde_json::from_str(&feedback_fail).unwrap();
     assert!(fail_json["recorded"].as_bool().unwrap());
+
+    let stored = server
+        .with_global_store_read(|store| store.hub_get(&cap.id).map_err(|e| e.to_string()))
+        .expect("read feedback state")
+        .expect("historical skill remains readable");
+    assert_eq!((stored.uses, stored.successes, stored.failures), (2, 1, 1));
+    assert_eq!(stored.avg_rating, 4.5);
+    assert_ne!(stored.last_used, cap.last_used);
+    assert_eq!(stored.definition, cap.definition);
+    assert_eq!(stored.enabled, cap.enabled);
+    assert_eq!(stored.review_status, cap.review_status);
+    assert_eq!(stored.active_version, cap.active_version);
 }
 
 #[tokio::test]

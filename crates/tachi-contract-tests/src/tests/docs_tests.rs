@@ -1,4 +1,3 @@
-mod component_governance;
 mod external_staffing_contract;
 mod hypermem_gate;
 mod kernel_surface;

@@ -210,7 +210,7 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                                   "X-Tachi-Internal-Proxy-Token": info["internal_proxy_token"]})
             ok, lint, raw = owner.call(
                 "wiki_lint", path_prefix=prefix, checks=["duplicates"], limit=25,
-                include_skill_quality=False, persist_stale=False,
+                persist_stale=False,
             )
             pairs = lint.get("duplicates") if isinstance(lint, dict) else None
             ctx.require("owner HTTP lint returns duplicate pairs", ok and isinstance(pairs, list), raw)
@@ -222,9 +222,9 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
             ctx.check("lint preserves ordered pairs and the strict duplicate boundary",
                       actual == expected and all(pair.get("similarity") == expected_similarity for pair in pairs),
                       pairs)
-            ctx.check("lint skips stale persistence and skill refresh",
-                      lint.get("stale_persisted") is False and lint.get("skill_quality") == {"skipped": True},
-                      {"stale_persisted": lint.get("stale_persisted"), "skill_quality": lint.get("skill_quality")})
+            ctx.check("lint skips stale persistence",
+                      lint.get("stale_persisted") is False,
+                      {"stale_persisted": lint.get("stale_persisted")})
             ok, alerts, raw = session.call("tachi_memory", action="alerts", format="json")
             counts = find_key(alerts, "wiki_counts")
             ctx.check("ordinary HTTP alerts see the same controlled duplicate pairs",

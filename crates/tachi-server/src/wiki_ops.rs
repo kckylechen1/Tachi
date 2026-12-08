@@ -11,14 +11,13 @@ use crate::tool_params::{
     WikiLifecycleV1, WikiLintParams, WikiReadPlan, WikiSearchParams, LOGICAL_SHARED_WIKI_PROJECT,
 };
 use crate::utils::sanitize_safe_path_name;
-use memcore::{scorer::local_pagerank, HubCapability, MemoryEntry, MemoryStore};
+use memcore::{MemoryEntry, MemoryStore};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration as StdDuration;
-use tachi_hub::{capability_callable, should_expose_skill_tool};
 use tokio::net::lookup_host;
 
 const WIKI_LOG_MAX_BYTES: usize = 256 * 1024;
@@ -39,7 +38,6 @@ mod references;
 mod review;
 mod search;
 mod similarity;
-mod skill_quality;
 mod store;
 
 #[cfg(test)]
@@ -87,11 +85,6 @@ pub(crate) use self::search::{
 };
 #[cfg(test)]
 pub(crate) use self::search::{collect_wiki_read_value, handle_wiki_read};
-#[cfg(test)]
-pub(crate) use self::skill_quality::refresh_skill_quality_scope_interleaved_for_test;
-pub(crate) use self::skill_quality::{
-    refresh_skill_quality_guards, SkillQualityRefreshQueue, SkillQualityRefreshReason,
-};
 pub(crate) use self::store::{
     knowledge_store_in_plan, list_wiki_entries_for_plan, read_knowledge_entry_for_plan,
 };

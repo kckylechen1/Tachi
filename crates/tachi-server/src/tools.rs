@@ -29,7 +29,6 @@ mod a2a_facade;
 // Fold-contract and retired-surface tripwire tests share this registry.
 #[cfg(test)]
 pub(crate) mod alias_manifest;
-mod component_facade;
 mod continuity_facade;
 mod delivery_facade;
 mod dispatch_complete_defaults;
@@ -70,7 +69,6 @@ impl MemoryServer {
     pub(crate) fn native_tool_router() -> rmcp::handler::server::tool::ToolRouter<Self> {
         Self::a2a_tool_router()
             + Self::continuity_tool_router()
-            + Self::component_tool_router()
             + Self::delivery_tool_router()
             + Self::dispatch_tool_router()
             + Self::handoff_tool_router()

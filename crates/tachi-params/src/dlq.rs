@@ -12,9 +12,3 @@ pub struct DlqListParams {
     #[serde(default)]
     pub limit: Option<usize>,
 }
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct DlqRetryParams {
-    /// ID of the dead letter entry to retry
-    pub dead_letter_id: String,
-}

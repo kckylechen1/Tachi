@@ -14,10 +14,6 @@ fn default_wiki_stale_days() -> u32 {
     90
 }
 
-fn default_include_skill_quality() -> bool {
-    false
-}
-
 fn default_wiki_write_importance() -> f64 {
     0.85
 }
@@ -119,10 +115,6 @@ pub struct WikiLintParams {
     /// Similarity threshold for contradiction candidates
     #[serde(default = "default_contradiction_threshold")]
     pub contradiction_threshold: f64,
-
-    /// When false, skip expensive skill-quality guard refresh (briefing uses this).
-    #[serde(default = "default_include_skill_quality")]
-    pub include_skill_quality: bool,
 
     /// Persist semantic-staleness findings as `lifecycle=stale`. Defaults off;
     /// only an explicit lint call may turn this read path into a writer.

@@ -7,8 +7,7 @@ use crate::memory_search_ops::recall_simulate::{
     build_recall_simulation_report, RecallSimulationParams,
 };
 use crate::tool_params::{
-    InitProjectDbParams, TachiDomainAdapterParams, TachiEventParams, TachiMemoryParams,
-    TachiSearchParams, TachiTaskParams,
+    InitProjectDbParams, TachiEventParams, TachiMemoryParams, TachiSearchParams, TachiTaskParams,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use serde_json::{json, Value};
@@ -193,7 +192,6 @@ async fn retired_memory_claim_release_are_rejected_without_mutating_workclaim_ro
 
 mod briefing;
 mod cli_daemon;
-mod domain_adapter;
 mod event;
 mod memory_actions;
 mod memory_search;

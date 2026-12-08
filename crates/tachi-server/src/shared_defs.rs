@@ -9,7 +9,6 @@ pub(super) const DLQ_TTL_SECS: u64 = 3600;
 pub(super) struct DeadLetter {
     pub(super) id: String,
     pub(super) tool_name: String,
-    pub(super) arguments: Option<serde_json::Map<String, serde_json::Value>>,
     pub(super) error: String,
     pub(super) error_category: String,
     pub(super) timestamp: String,
@@ -912,7 +911,6 @@ mod dlq_tests {
         DeadLetter {
             id: id.to_string(),
             tool_name: "test_tool".to_string(),
-            arguments: None,
             error: "boom".to_string(),
             error_category: "internal".to_string(),
             timestamp,

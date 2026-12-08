@@ -12,8 +12,8 @@ use std::path::PathBuf;
 /// immediately, skipping the manifest agent-DB pin check entirely: an
 /// agent with a manifest pin, captured through a bound session that omitted
 /// `project=`, silently bypassed its own pin. `project_explicit` (threaded
-/// from the caller's own params, same field/marker `TachiEventParams`/
-/// `TachiDomainAdapterParams` already carry) now gates the immediate
+/// from the caller's own params, same field/marker `TachiEventParams`
+/// already carries) now gates the immediate
 /// -return branch — a genuine caller `project=` still wins outright (it's a
 /// deliberate placement decision, same posture as the write-affinity gate's
 /// own `explicit_project_override`); a transport default falls through to

@@ -519,7 +519,6 @@ pub(crate) fn project_defaults_to_bound_project(tool_name: &str, args: &JsonObje
             | "tachi_search"
             | "tachi_save"
             | "tachi_event"
-            | "tachi_domain_adapter"
             | "tachi_task"
             | "tachi_verify"
             | "tachi_wiki"

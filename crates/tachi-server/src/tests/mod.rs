@@ -2369,7 +2369,7 @@ fn make_skill_capability(
 
 mod claims_tests;
 mod dispatch_tests;
-mod dlq_retry_tests;
+mod dlq_capture_tests;
 mod docs_tests;
 mod facade_tests;
 mod fold_contract;

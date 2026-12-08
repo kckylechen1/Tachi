@@ -94,7 +94,6 @@ impl ActionEffectMetadata {
 /// Tools whose results can be cached (read-only, no side effects). Ported
 /// verbatim from the pre-#1098 `server_state::cache::CACHEABLE_TOOLS`.
 pub(crate) const CACHEABLE_TOOLS: &[&str] = &[
-    "section_build",
     "list_memories",
     "memory_stats",
     "hub_discover",
@@ -103,7 +102,6 @@ pub(crate) const CACHEABLE_TOOLS: &[&str] = &[
     "get_pipeline_status",
     // Facade tools (read-only)
     "tachi_search",
-    "tachi_component",
 ];
 
 /// Tools that invalidate the cache (write operations). Ported verbatim from
@@ -114,7 +112,6 @@ pub(crate) const CACHEABLE_TOOLS: &[&str] = &[
 pub(crate) const CACHE_INVALIDATING_TOOLS: &[&str] = &[
     "ingest_event",
     "hub_register",
-    "hub_quick_add",
     "hub_review",
     "hub_set_enabled",
     "hub_export_skills",
@@ -133,7 +130,6 @@ pub(crate) const CACHE_INVALIDATING_TOOLS: &[&str] = &[
     "tachi_wiki_ingest",
     // Facade tools (write / mixed)
     "tachi_memory",
-    "tachi_domain_adapter",
     "tachi_task",
     "tachi_wiki",
     "tachi_skill",
@@ -174,7 +170,6 @@ const STANDALONE_UNSAFE_ROUTES: &[&str] = &[
 /// separate from `CACHEABLE_TOOLS`: a cached operation may still write access
 /// telemetry (`search_memory`), and therefore may not be replay-safe.
 const STANDALONE_REPLAY_SAFE_ROUTES: &[&str] = &[
-    "section_build",
     "list_memories",
     "memory_stats",
     "hub_discover",
@@ -248,7 +243,6 @@ pub(crate) fn facade_action_effect(
             &[],
             &["start", "cancel", "continue", "finish"],
         ),
-        "tachi_component" => (&["list", "show", "check", "plan"], &[], &[]),
         // Preserve the existing conservative treatment of these facades while
         // making the set exhaustive. Unknown actions receive no metadata.
         "tachi_skill" => (&["discover"], &[], &["run"]),
@@ -484,7 +478,6 @@ mod tests {
         for tool in [
             "tachi_skill",
             "tachi_verify",
-            "tachi_domain_adapter",
             "tachi_orchestrator",
             "tachi_sandbox",
         ] {
@@ -520,7 +513,6 @@ mod tests {
             ("tachi_staff", "status"),
             ("tachi_staff", "result"),
             ("tachi_staff", "roster"),
-            ("tachi_component", "list"),
         ] {
             assert!(
                 !dlq_unsafe(tool, Some(action)),

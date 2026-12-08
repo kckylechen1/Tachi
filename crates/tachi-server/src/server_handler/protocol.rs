@@ -604,7 +604,6 @@ impl ServerHandler for MemoryServer {
                     let dl = DeadLetter {
                         id: uuid::Uuid::new_v4().to_string(),
                         tool_name: tool_name_owned.clone(),
-                        arguments: tool_args_for_dlq.clone(),
                         error: error_str.clone(),
                         error_category: category,
                         timestamp: memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),

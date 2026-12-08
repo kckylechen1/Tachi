@@ -59,22 +59,6 @@ impl MemoryServer {
     }
 
     #[tool(
-        description = "Domain adapter facade for repo-derived continuity shapes. Actions: lorebook_import (import RomanBath/SillyTavern lorebook entries into tachi_event world_book projections). Keeps repo conventions out of generic memory core."
-    )]
-    pub(crate) async fn tachi_domain_adapter(
-        &self,
-        Parameters(params): Parameters<TachiDomainAdapterParams>,
-    ) -> Result<String, String> {
-        if let Some(body) =
-            crate::cli_client::maybe_forward_server_write(self, "tachi_domain_adapter", &params)
-                .await?
-        {
-            return Ok(body);
-        }
-        crate::domain_adapter_ops::handle_tachi_domain_adapter(self, params).await
-    }
-
-    #[tool(
         description = "Unified search across wiki and memory. Use scope to target 'wiki', 'memory', or 'all' (default)."
     )]
     pub(crate) async fn tachi_search(

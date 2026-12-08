@@ -22,7 +22,7 @@ Layer order, lowest to highest:
 | Work Control | `task_lifecycle` `dispatch_ops` `dispatch_profile` `complete_ops` `claims_ops` `verify_ops` `delivery_ops` `kanban` `gh_read` `copilot_ops` `orchestrator_ops` |
 | Staffing | `staffing_ops` `exec_env_ops` `exec_env_postflight` `managed_run_control` `managed_run_epoch` `host_spawn_bridge` `executor_offload` `sandbox_ops` `verified_admission` `build_broker` |
 | A2A | `a2a_ops` `remote_a2a` `peer_ops` `mcp_peer` `agent_registry` |
-| infra | `vault_ops` `vault_crypto` `provider_config` `hub_ops` `builtins` `skill_policy` `skill_source_resolver` `agent_markdown` `component_governance_ops` `domain_adapter_ops` `wiki_ops` `foundry_runtime_ops` `foundry_scheduler` `pipeline_ops` `daily_pipeline` `agent_eval` |
+| infra | `vault_ops` `vault_crypto` `provider_config` `hub_ops` `builtins` `skill_policy` `skill_source_resolver` `agent_markdown` `wiki_ops` `foundry_runtime_ops` `foundry_scheduler` `pipeline_ops` `daily_pipeline` `agent_eval` |
 | admin | `status_ops` `repair` `doctor` `cli_client` |
 | shell | `server_state` `server_handler` `mcp_tasks` `server_methods` `tools` `bootstrap` `facade_memory_ops` `facade_save_ops` `facade_search_ops` |
 
