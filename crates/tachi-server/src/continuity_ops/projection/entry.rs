@@ -123,10 +123,6 @@ fn nested_payload(event: &TachiEventRecord) -> &Value {
     event.payload.get("candidate").unwrap_or(&event.payload)
 }
 
-fn nested_metadata(value: &Value) -> Value {
-    value.get("metadata").cloned().unwrap_or_else(|| json!({}))
-}
-
 fn string_value<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|key| value.get(*key).and_then(Value::as_str))
@@ -136,7 +132,7 @@ fn string_value<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
 
 pub(super) fn projection_key(event: &TachiEventRecord, projection: ProjectionKind) -> String {
     let payload = nested_payload(event);
-    let metadata = nested_metadata(payload);
+    let metadata = payload.get("metadata").unwrap_or(&Value::Null);
     let explicit = string_value(
         payload,
         &[
@@ -155,7 +151,7 @@ pub(super) fn projection_key(event: &TachiEventRecord, projection: ProjectionKin
     )
     .or_else(|| {
         string_value(
-            &metadata,
+            metadata,
             &[
                 "projection_key",
                 "pattern_key",
@@ -400,9 +396,12 @@ fn projection_metadata(
     } else {
         counter_delta(&event.event_type, projection)
     };
-    let seen = counter_i64(&Value::Object(metadata.clone()), "seen") + seen_delta;
-    let hit = counter_i64(&Value::Object(metadata.clone()), "hit") + hit_delta;
-    let miss = counter_i64(&Value::Object(metadata.clone()), "miss") + miss_delta;
+    let previous_metadata = existing
+        .map(|entry| &entry.metadata)
+        .unwrap_or(&Value::Null);
+    let seen = counter_i64(previous_metadata, "seen") + seen_delta;
+    let hit = counter_i64(previous_metadata, "hit") + hit_delta;
+    let miss = counter_i64(previous_metadata, "miss") + miss_delta;
     let feedback = hit + miss;
     let confidence = if feedback > 0 {
         Some(hit as f64 / feedback as f64)
@@ -441,16 +440,22 @@ fn projection_metadata(
         }),
     );
     if projection == ProjectionKind::Timeline {
-        metadata.insert(
-            "timeline".to_string(),
-            timeline_projection_metadata(existing, event, payload),
+        let timeline = timeline_projection_metadata(
+            metadata.get_mut("timeline").map(Value::take),
+            event,
+            payload,
         );
+        metadata.insert("timeline".to_string(), timeline);
     }
     if projection == ProjectionKind::Bonding {
-        metadata.insert(
-            "lexicon".to_string(),
-            bonding_projection_metadata(existing, event, payload, hit, hit_delta),
+        let lexicon = bonding_projection_metadata(
+            metadata.get_mut("lexicon").map(Value::take),
+            event,
+            payload,
+            hit,
+            hit_delta,
         );
+        metadata.insert("lexicon".to_string(), lexicon);
     }
     if projection == ProjectionKind::Affect {
         let affect = affect_projection_metadata(event, payload);

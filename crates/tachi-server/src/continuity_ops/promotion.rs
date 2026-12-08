@@ -68,7 +68,7 @@ fn resolve_pattern(
         .ok_or_else(|| format!("no active pattern matched '{pattern_ref}'"))
 }
 
-fn promotion_slug(entry: &MemoryEntry) -> String {
+pub(super) fn promotion_slug(entry: &MemoryEntry) -> String {
     let raw = entry
         .metadata
         .get("projection_key")
@@ -136,7 +136,7 @@ fn bool_at(value: &Value, path: &[&str]) -> bool {
     cursor.as_bool().unwrap_or(false)
 }
 
-fn promotion_gate(entry: &MemoryEntry) -> Value {
+pub(super) fn promotion_gate(entry: &MemoryEntry, rule: &str) -> Value {
     let external_validation =
         non_empty_array_at(&entry.metadata, &["timeline", "external_validations"]).is_some()
             || non_empty_array_at(&entry.metadata, &["external_validations"]).is_some()
@@ -158,7 +158,7 @@ fn promotion_gate(entry: &MemoryEntry) -> Value {
         "external_validation": external_validation,
         "cold_seat_review": cold_seat_review,
         "missing": missing,
-        "rule": "final promotion requires external validation and cold-seat review; review artifacts may still be created before final approval",
+        "rule": rule,
     })
 }
 
@@ -299,7 +299,10 @@ pub(crate) async fn promote_pattern_review_artifacts(
         ));
     }
     let reason = reason.unwrap_or("forced_review");
-    let gate = promotion_gate(&pattern);
+    let gate = promotion_gate(
+        &pattern,
+        "final promotion requires external validation and cold-seat review; review artifacts may still be created before final approval",
+    );
     let slug = promotion_slug(&pattern);
     let wiki_enabled = !payload_bool(params.payload.as_ref(), "skip_wiki_draft");
     let profile_enabled = !payload_bool(params.payload.as_ref(), "skip_agent_profile_proposal");
