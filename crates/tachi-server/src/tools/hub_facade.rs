@@ -3,8 +3,8 @@ use rmcp::{tool, tool_router};
 
 use crate::hub_ops::{
     handle_export_skills, handle_hub_discover, handle_hub_feedback, handle_hub_get,
-    handle_hub_quick_add, handle_hub_register, handle_hub_review, handle_hub_set_enabled,
-    handle_hub_stats, handle_tachi_audit_log,
+    handle_hub_register, handle_hub_review, handle_hub_set_enabled, handle_hub_stats,
+    handle_tachi_audit_log,
 };
 use crate::tool_params::*;
 use crate::MemoryServer;
@@ -43,16 +43,6 @@ impl MemoryServer {
         Parameters(params): Parameters<HubRegisterParams>,
     ) -> Result<String, String> {
         handle_hub_register(self, params).await
-    }
-
-    #[tool(
-        description = "Composite: hub_register followed by an optional hub_review approve+enable."
-    )]
-    pub(crate) async fn hub_quick_add(
-        &self,
-        Parameters(params): Parameters<HubQuickAddParams>,
-    ) -> Result<String, String> {
-        handle_hub_quick_add(self, params).await
     }
 
     #[tool(

@@ -630,10 +630,11 @@ not a model-facing Memory action and is not hidden inside `save`.
 
 ### Neural Foundry (Context Lifecycle & Evolution)
 
-`recall_context`, `capture_session`, `section_build`, `compact_session_memory`
+`recall_context`, `capture_session`, `compact_session_memory`
 
 Session compaction belongs to the host harness. The former `compact_context` and
 `compact_rollup` tools are retired; `compact_session_memory` still persists host-produced artifacts.
+The stateless `section_build` formatter is also retired; hosts assemble their own prompt sections.
 
 ### Capability Hub
 
@@ -641,6 +642,14 @@ Hub retains only `skill` and `plugin` capabilities, managed through supported
 `tachi hub` commands. The upstream MCP proxy, connection pool and OAuth login
 are retired; configure third-party MCP servers directly in the host. Historical
 Hub database rows and migrations remain readable for on-disk compatibility.
+
+`hub_quick_add` is retired; registration and explicit review remain separate
+through `hub_register` and `hub_review`. Skill feedback and usage history remain,
+while derived PageRank, merge hints, and rating/idle-driven hiding are retired.
+Existing visibility, security scans, review decisions and historical metadata
+are preserved; no skill is automatically re-enabled or unhidden. `wiki_lint`
+checks Wiki data only; it no longer advertises or runs Skill-quality checks
+or emits a `skill_quality` result.
 
 Skill definitions remain available for review, versioning and export. Static
 workflow documents must explicitly declare `"execution": "document"` and provide
@@ -747,7 +756,7 @@ cleanup remains available. See [credential adapters and cleanup](engineering/arc
 
 #### DLQ and dispatch safety
 
-- **`dlq_list` / `dlq_retry`**: DLQ replay skips mutating tools by default. Only idempotent read/search-style failures are safe to retry automatically.
+- **`dlq_list`**: retains failure records for diagnosis. Generic `dlq_retry` replay is retired. Hosts inspect the failure and action-effect recovery guidance before issuing an explicit tool call; typed background-job recovery is unchanged.
 - **Bare dispatch dedupe**: repeated identical `tachi_staff(action='start')` requests without a `flow_id` coalesce via fingerprint locks under `~/.tachi/runs/.dispatch-dedupe/`.
 - **Crash recovery**: restarting the daemon reconciles orphaned dispatch runs left by abrupt process exit.
 
@@ -785,7 +794,17 @@ commands for management and the ordinary Memory facade for retrieval.
 
 ### Utilities
 
-`sync_memories`, `tachi_init_project_db`, `tachi_audit_log`, `dlq_list`, `dlq_retry`, `get_pipeline_status`
+`sync_memories`, `tachi_init_project_db`, `tachi_audit_log`, `dlq_list`, `get_pipeline_status`
+
+Use the host tool inventory or MCP `tools/list` for discovery; the `tachi_tools`
+alias is retired. The fixture-driven `tachi_component` registry, startup seeding,
+and briefing/status sections are retired. Existing `/components/v0/` rows and
+typed relations remain readable; executable dependency and security checks remain.
+
+The `tachi_domain_adapter` lorebook importer (including `worldbook_import`) is
+retired. Applications own their input conversion and can submit neutral events
+through `tachi_event`. Existing `world_book` events, projections, IDs and context
+reads remain unchanged.
 
 Default `tachi doctor` is the canonical read-only diagnostic owner. It does not
 write the manifest, database, sidecars, cache, or daily markers; `--fix` and

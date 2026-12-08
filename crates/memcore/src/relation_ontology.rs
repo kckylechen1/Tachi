@@ -10,21 +10,17 @@
 //! emission path that used to be its only producer, so by the end of this
 //! branch nothing in-tree writes it anymore.
 //!
-//! One extra grandfather, **caller-scoped** (Sol post-adjudication rework):
-//! `component_governance_ops` (tachi#772, #796/#815) seeds `owns` /
-//! `consumes` / `backflow_candidate` / `blocked_by` edges on every server
-//! boot (`seed_component_records`, idempotent). #772 is explicitly gated out
-//! of the #773 S1 scope ("component registry 行将来走同一 anchor 惯例,
-//! S1 落地前不动" — v3 design comment) and is not migrated by this branch.
+//! The retired component registry seeded `owns` / `consumes` /
+//! `backflow_candidate` / `blocked_by` edges. Existing rows and the typed
+//! storage compatibility API remain; the server no longer seeds these records.
 //!
 //! Critically, the grandfathering is **not** an unconditional relation-name
 //! allowance: the generic write path
 //! ([`is_legal_new_relation`] / [`validate_relation_for_write`], reached by
 //! every dynamic string caller — continuity projection, the NAPI `add_edge`
-//! surface, etc.) **rejects** all four. Only `component_governance_ops`, via
-//! the typed [`crate::db::add_component_governance_edge`] door that takes the
-//! closed [`ComponentGovernanceRelation`] enum (never a string), may seed
-//! them. This shuts the laundering paths (projection forwarding a dynamic
+//! surface, etc.) **rejects** all four. The retained storage compatibility
+//! API [`crate::db::add_component_governance_edge`] takes the closed
+//! [`ComponentGovernanceRelation`] enum (never a dynamic string). This shuts the laundering paths (projection forwarding a dynamic
 //! `relation="owns"`, NAPI whitewashing `"blocked_by"`) that a name-only
 //! allow-list left open. Growing the set past four requires an explicit
 //! #772/S2 ontology adjudication, tripwired below.

@@ -30,7 +30,7 @@ fn store_db_label(store_ref: &StoreRef) -> &'static str {
 
 // ─── Wiki Lint ──────────────────────────────────────────────────────────────
 
-/// Count-only wiki hygiene for agent alerts/briefing — never runs skill-quality guards.
+/// Count-only Wiki hygiene for agent alerts/briefing.
 pub(crate) async fn wiki_hygiene_counts(
     server: &MemoryServer,
 ) -> Result<serde_json::Value, String> {
@@ -47,7 +47,6 @@ pub(crate) async fn wiki_hygiene_counts(
             stale_days: 90,
             missing_edge_threshold: 0.72,
             contradiction_threshold: 0.75,
-            include_skill_quality: false,
             // Hot path (every briefing/alerts call) — never a surprise
             // writer. See `WikiLintParams::persist_stale` doc.
             persist_stale: false,
@@ -353,11 +352,6 @@ pub(crate) async fn handle_wiki_lint(
         }
     }
 
-    let skill_quality = if params.include_skill_quality {
-        refresh_skill_quality_guards(server)?
-    } else {
-        json!({ "skipped": true })
-    };
     append_wiki_log(
         server,
         "lint",
@@ -375,7 +369,6 @@ pub(crate) async fn handle_wiki_lint(
         "missing_edge_hints": missing_edge_hints,
         "dirty_data": dirty_data,
         "duplicates": duplicates,
-        "skill_quality": skill_quality,
         "stale_persisted": params.persist_stale,
         "stale_persist_errors": stale_persist_errors,
     }))

@@ -122,46 +122,6 @@ fn run_status_snapshot_test_hook(app_home: &Path) {
     }
 }
 
-#[cfg(test)]
-fn status_governance_test_hooks(
-) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, StatusSnapshotTestHook>> {
-    static HOOKS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, StatusSnapshotTestHook>>,
-    > = std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-/// Test-only seam for the GOVERNANCE phase of the shared status core (status
-/// surface and health digest): runs once,
-/// inside the blocking-pool closure, right before the governance store read
-/// — used to prove the async executor stays responsive while governance
-/// SQLite runs (a hook that blocks here deadlocks an executor-resident
-/// governance read on a current-thread runtime).
-#[cfg(test)]
-pub(crate) fn install_status_governance_test_hook(
-    app_home: PathBuf,
-    hook: impl FnOnce() + Send + 'static,
-) {
-    let mut hooks = status_governance_test_hooks()
-        .lock()
-        .expect("status governance test hook lock");
-    assert!(
-        hooks.insert(app_home, Box::new(hook)).is_none(),
-        "status governance test hook already installed for app home"
-    );
-}
-
-#[cfg(test)]
-fn run_status_governance_test_hook(app_home: &Path) {
-    let hook = status_governance_test_hooks()
-        .lock()
-        .expect("status governance test hook lock")
-        .remove(app_home);
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
 /// Every blocking read the agent status surface and the typed health digest
 /// share, produced by one blocking core ([`collect_status_core_blocking`]).
 /// Holding the route observation here keeps the single-probe invariant: the
@@ -172,7 +132,6 @@ struct StatusCore {
     route: DaemonRouteObservation,
     daemon_state: serde_json::Value,
     recall_eval: serde_json::Value,
-    component_governance: serde_json::Value,
     /// Uncapped; each surface applies [`AGENT_STATUS_WARNING_CAP`] itself.
     warnings: Vec<String>,
 }
@@ -180,9 +139,8 @@ struct StatusCore {
 /// Blocking core shared by [`collect_agent_health_digest`] and
 /// `handle_tachi_status_detail`: the SQLite/filesystem snapshot, the daemon
 /// route liveness probe (pid file + `kill(0)`), the recall-eval status file,
-/// the governance store read and git subprocesses, and the shared warning
-/// assembly (manifest load + `read_dir(projects)`). Must only run on the
-/// blocking pool, never the async executor.
+/// and the shared warning assembly (manifest load + `read_dir(projects)`).
+/// Must only run on the blocking pool, never the async executor.
 fn collect_status_core_blocking(
     app_home: &Path,
     global_db_path: &Path,
@@ -192,28 +150,18 @@ fn collect_status_core_blocking(
     #[cfg(test)]
     run_status_snapshot_test_hook(app_home);
     let snapshot = collect_snapshot(app_home, global_db_path, project_db_path, Some(&server.llm));
-    #[cfg(test)]
-    run_status_governance_test_hook(app_home);
     // One route observation feeds the whole response (daemon projection +
     // stdio-adapter warning) — no second liveness probe.
     let route = observe_daemon_route(app_home, Some(&snapshot.daemon));
     let daemon_state = daemon_state_json(&snapshot.daemon);
     let recall_eval = crate::status_ops::recall_eval::read_recall_eval_status(app_home);
-    let component_governance = workspace_component_governance(server);
-    let warnings = agent_status_warning_lines(
-        app_home,
-        &snapshot,
-        &daemon_state,
-        &recall_eval,
-        &component_governance,
-        &route,
-    );
+    let warnings =
+        agent_status_warning_lines(app_home, &snapshot, &daemon_state, &recall_eval, &route);
     StatusCore {
         snapshot,
         route,
         daemon_state,
         recall_eval,
-        component_governance,
         warnings,
     }
 }
@@ -260,38 +208,17 @@ fn daemon_state_json(daemon: &DaemonStatus) -> serde_json::Value {
     }
 }
 
-/// Component governance context for the active workspace (#799) — registry
-/// only, never presented as memory-derived current truth. Shared by the
-/// status response embed and the warning assembly below.
-fn workspace_component_governance(server: &crate::MemoryServer) -> serde_json::Value {
-    let named_project = crate::memory_search_ops::resolve_workspace_named_project();
-    crate::component_governance_ops::component_governance_context(
-        server,
-        named_project.as_deref(),
-        None,
-    )
-    .unwrap_or_else(|e| {
-        json!({
-            "status": "error",
-            "matches": [],
-            "note": format!("component governance unavailable: {e}"),
-        })
-    })
-}
-
 /// Warning assembly shared by the agent status surface and the typed health
 /// digest: everything `handle_tachi_status_detail` reports as warnings, in
-/// the same order, derived from the same snapshot. `recall_eval` and
-/// `component_governance` are passed in because the status response also
-/// embeds those values themselves. `route` is the SAME liveness observation
-/// the caller's runtime block rendered — one probe per response, so the
+/// the same order, derived from the same snapshot. `recall_eval` is passed
+/// in because the status response also embeds that value. `route` is the SAME
+/// liveness observation the caller's runtime block rendered — one probe per response, so the
 /// stdio-adapter warning cannot drift from the reported daemon flags.
 fn agent_status_warning_lines(
     app_home: &Path,
     snapshot: &StatusSnapshot,
     daemon_state: &serde_json::Value,
     recall_eval: &serde_json::Value,
-    component_governance: &serde_json::Value,
     route: &DaemonRouteObservation,
 ) -> Vec<String> {
     let mut warnings = build_status_warnings(snapshot, daemon_state);
@@ -332,13 +259,6 @@ fn agent_status_warning_lines(
         );
     }
 
-    for line in
-        crate::component_governance_ops::component_governance_warning_lines(component_governance)
-    {
-        if !warnings.iter().any(|w| w == &line) {
-            warnings.push(line);
-        }
-    }
     warnings
 }
 
@@ -689,7 +609,6 @@ async fn handle_tachi_status_detail(
         route,
         daemon_state,
         recall_eval,
-        component_governance,
         warnings,
     } = core;
 
@@ -903,8 +822,7 @@ async fn handle_tachi_status_detail(
     // warning list — the stdio-adapter warning and the reported daemon flags
     // share a single liveness probe (pre-patch parity: the warning used to
     // read the same runtime JSON it was embedded in). `warnings` is the same
-    // snapshot-derived list the typed health digest reports, and
-    // `component_governance` is the active-workspace registry context (#799).
+    // snapshot-derived list the typed health digest reports.
     let runtime = render_runtime_observability(server, &route, full);
 
     if full {
@@ -934,7 +852,6 @@ async fn handle_tachi_status_detail(
                 "provider_auth_failures": auth_failures,
                 "latest_failed_jobs": failed_jobs,
             },
-            "component_governance": component_governance,
             "warnings": warnings,
             "recall_eval": recall_eval,
             "daily_pipeline": snapshot.last_daily_report,
@@ -1012,7 +929,6 @@ async fn handle_tachi_status_detail(
             },
             "provider_probe_cache": snapshot.provider_probe_cache,
             "doctor_hint": status_health::doctor_hint(&server.tachi_home_dir()),
-            "component_governance": component_governance,
         });
         if total_outcome_events > 0 {
             response

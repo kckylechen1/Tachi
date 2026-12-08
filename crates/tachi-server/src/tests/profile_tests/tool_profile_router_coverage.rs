@@ -81,12 +81,17 @@ const WRITE_ROUTE_NAMES: &[&str] = &[
     "compact_session_memory",
     "ingest_event",
     "sync_memories",
-    "tachi_domain_adapter",
     "tachi_memory",
     "tachi_verify",
 ];
 
 const RETIRED_NATIVE_ALIASES: &[&str] = &[
+    "tachi_component",
+    "section_build",
+    "dlq_retry",
+    "hub_quick_add",
+    "tachi_tools",
+    "tachi_domain_adapter",
     "compact_context",
     "compact_rollup",
     // Hub upstream MCP proxy, virtual capabilities, and web search are retired.

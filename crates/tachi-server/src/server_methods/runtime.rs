@@ -634,28 +634,6 @@ impl MemoryServer {
         self.agent_runtime_read().session_client.clone()
     }
 
-    pub(crate) fn native_tool_visibility(&self) -> Vec<(String, String, bool)> {
-        let env_patterns = crate::server_handler::current_exposed_tool_patterns();
-        let profile = self.active_tool_profile();
-        let mut tools = self
-            .tool_router
-            .list_all()
-            .into_iter()
-            .map(|tool| {
-                let name = tool.name.as_ref().to_string();
-                let description = tool
-                    .description
-                    .as_ref()
-                    .map(|text| crate::utils::compact_text_line(text.as_ref(), 96))
-                    .unwrap_or_default();
-                let visible = tachi_hub::tool_visible(&name, profile, env_patterns.as_deref());
-                (name, description, visible)
-            })
-            .collect::<Vec<_>>();
-        tools.sort_by(|a, b| a.0.cmp(&b.0));
-        tools
-    }
-
     /// Observe the caller and stamp the last MCP activity; called centrally from
     /// `ServerHandler::call_tool` on every tool invocation (including calls a
     /// stdio child forwards to this daemon).

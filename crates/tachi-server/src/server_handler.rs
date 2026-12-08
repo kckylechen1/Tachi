@@ -193,8 +193,6 @@ fn annotate_tool(tool: &mut rmcp::model::Tool) {
         name,
         "runtime_info"
             | "tachi_status"
-            | "tachi_tools"
-            | "tachi_component"
             // peer_query is structurally read-only (PeerPublicationRead,
             // query_only connection — #1016 S1); the hint must say so.
             | "peer_query"
@@ -217,7 +215,7 @@ fn annotate_tool(tool: &mut rmcp::model::Tool) {
             // gate instead of this tool-level allowlist.
             | "tachi_sandbox"
     );
-    let idempotent = matches!(name, "runtime_info" | "tachi_status" | "tachi_tools");
+    let idempotent = matches!(name, "runtime_info" | "tachi_status");
     let open_world = name == "hub_discover";
 
     let existing = tool.annotations.take().unwrap_or_default();

@@ -21,18 +21,6 @@ fn default_capture_min_chars() -> usize {
     24
 }
 
-fn default_section_layer() -> String {
-    "session".to_string()
-}
-
-fn default_section_kind() -> String {
-    "context".to_string()
-}
-
-fn default_section_cache_boundary() -> String {
-    "session".to_string()
-}
-
 fn default_compact_session_scope() -> String {
     "project".to_string()
 }
@@ -207,41 +195,4 @@ pub struct CompactSessionMemoryParams {
     /// If true, queue Foundry maintenance jobs after persistence
     #[serde(default = "default_true")]
     pub queue_maintenance: bool,
-}
-
-// ─── Section Build ──────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct SectionBuildParams {
-    /// Logical section layer: static | session | live | other
-    #[serde(default = "default_section_layer")]
-    pub layer: String,
-
-    /// Section kind: memory_recall | compact_rollup | capability_bundle | profile | other
-    #[serde(default = "default_section_kind")]
-    pub kind: String,
-
-    /// Optional human-readable section title
-    #[serde(default)]
-    pub title: Option<String>,
-
-    /// Optional primary body content
-    #[serde(default)]
-    pub content: Option<String>,
-
-    /// Optional bullet items to append below the body
-    #[serde(default)]
-    pub items: Vec<String>,
-
-    /// Optional cache boundary marker for host runtimes
-    #[serde(default = "default_section_cache_boundary")]
-    pub cache_boundary: String,
-
-    /// Optional source refs or ids associated with the section
-    #[serde(default)]
-    pub source_refs: Vec<String>,
-
-    /// Optional maximum token budget for the rendered block
-    #[serde(default)]
-    pub target_tokens: Option<usize>,
 }

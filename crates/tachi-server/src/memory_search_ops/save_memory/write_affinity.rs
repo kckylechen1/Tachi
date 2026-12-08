@@ -89,8 +89,8 @@
 //!   this doc already warns about for the blanket-hook approach. Left
 //!   unmodified; flagged for the next holder of this doc rather than
 //!   silently dropped from the enumeration.
-//! - **Other direct memory-row writers**: `component_governance_ops/mod.rs`,
-//!   `copilot_ops/support/skills.rs`, `memory_search_ops/eval_capture.rs`,
+//! - **Other direct memory-row writers**: `copilot_ops/support/skills.rs`,
+//!   `memory_search_ops/eval_capture.rs`,
 //!   `wiki_ops/ingest.rs`, `wiki_ops/log.rs`.
 //!
 //! Why the remaining paths above still don't close via `with_store_for_scope`:

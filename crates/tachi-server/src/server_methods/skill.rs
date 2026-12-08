@@ -1,6 +1,5 @@
 use crate::hub_ops::read_registered_skill_document;
 use crate::server_state::MemoryServer;
-use crate::shared_defs::dlq_replay_is_explicitly_safe;
 use crate::utils::lock_or_recover;
 use memcore::HubCapability;
 use serde_json::Value;
@@ -62,45 +61,5 @@ impl MemoryServer {
             .map_err(|e| rmcp::ErrorData::internal_error(e, None))?;
         document["tool_name"] = Value::String(tool_name.to_string());
         make_text_tool_result(&document)
-    }
-
-    pub(crate) async fn retry_dispatch(
-        &self,
-        tool_name: &str,
-        arguments: Option<serde_json::Map<String, serde_json::Value>>,
-    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
-        if !dlq_replay_is_explicitly_safe(tool_name, arguments.as_ref()) {
-            return Err(rmcp::ErrorData::invalid_params(
-                format!(
-                    "Tool '{}' cannot be retried via DLQ because no explicit typed action-effect classification authorizes safe replay",
-                    tool_name
-                ),
-                None,
-            ));
-        }
-
-        if lock_or_recover(&self.tool_discovery.skill_tools, "skill_tools").contains_key(tool_name)
-        {
-            let args_obj = arguments.map(|m| m.into_iter().collect::<rmcp::model::JsonObject>());
-            return self.call_skill_tool(tool_name, args_obj).await;
-        }
-
-        if self.tool_router.has_route(tool_name) {
-            return Err(rmcp::ErrorData::invalid_params(
-                format!(
-                    "Tool '{}' cannot be retried via DLQ because it is native or non-idempotent; retry the MCP call explicitly",
-                    tool_name
-                ),
-                None,
-            ));
-        }
-
-        Err(rmcp::ErrorData::invalid_params(
-            format!(
-                "Native tool '{}' cannot be retried via DLQ — retry the MCP call directly",
-                tool_name
-            ),
-            None,
-        ))
     }
 }

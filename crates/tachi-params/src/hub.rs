@@ -53,36 +53,6 @@ pub struct HubRegisterParams {
     pub scope: String,
 }
 
-/// PR6: composite "register + (optional) auto-approve" params.
-///
-/// `auto_approve = true` requests a follow-up `hub_review` step for a
-/// registration that came back disabled; registrations that are already
-/// enabled at register time (skills, plugins) report "already_enabled".
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct HubQuickAddParams {
-    /// Unique capability ID, e.g. "skill:code-review"
-    pub id: String,
-    /// Type: "skill" | "plugin"
-    pub cap_type: String,
-    /// Human-readable name
-    pub name: String,
-    /// Short description
-    #[serde(default)]
-    pub description: String,
-    /// JSON string of capability definition (prompt template, manifest, config)
-    #[serde(default)]
-    pub definition: String,
-    /// Version number
-    #[serde(default = "default_hub_version")]
-    pub version: u32,
-    /// Target database scope: "global" or "project" (default)
-    #[serde(default = "default_scope")]
-    pub scope: String,
-    /// Request immediate approve+enable after register.
-    #[serde(default)]
-    pub auto_approve: bool,
-}
-
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct HubDiscoverParams {
     /// Optional search query (searches name + description)

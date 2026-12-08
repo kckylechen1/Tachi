@@ -20,8 +20,11 @@
 > **Implements / anchors:** #770, #771, #790–#794, #833, #847, #1195.  
 > **Companion docs:** [`kernel-surface-v1.md`](./kernel-surface-v1.md),  
 > [`hypermem-compatibility-gate.md`](./hypermem-compatibility-gate.md),  
-> [`host-adapter-lifecycle-v1.md`](./host-adapter-lifecycle-v1.md),  
-> [`component-governance-v0.fixture.json`](./component-governance-v0.fixture.json).
+> [`host-adapter-lifecycle-v1.md`](./host-adapter-lifecycle-v1.md).
+> **2026-12-08 retirement:** the fixture-driven component registry and
+> `tachi_component` tool are retired. The historical plan below remains a
+> record of the experiment; current cutovers use source, dependency and
+> compatibility checks. Persisted component rows and relations are unchanged.
 
 ## 1. Why this page exists
 

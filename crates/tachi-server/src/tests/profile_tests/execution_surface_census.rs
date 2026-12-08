@@ -438,8 +438,10 @@ fn live_execution_surface_matches_fixture_and_provisional_budgets() {
         // the Hub upstream-MCP proxy surfaces, `tachi_tune`, Research, and the fold of
         // `tachi_wiki_search`/`tachi_wiki_write`/`tachi_browse` into
         // `tachi_wiki` actions plus `extract_facts` into `tachi_memory`, and
-        // retirement of transient `compact_context`/`compact_rollup`.
-        json!(45),
+        // retirement of transient compaction, component governance, section
+        // formatting, generic DLQ replay, quick-add, custom discovery and
+        // the application-specific lorebook importer.
+        json!(39),
     );
     let properties = task.input_schema["properties"]
         .as_object()

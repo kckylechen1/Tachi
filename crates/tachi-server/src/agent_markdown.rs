@@ -134,7 +134,6 @@ mod tests {
             &serde_json::json!([]),
             &kanban,
             &checkpoints,
-            &serde_json::json!({"matches": []}),
             &serde_json::json!({}),
             false,
         );
@@ -182,7 +181,6 @@ mod tests {
         let health = serde_json::json!({"health_score": 95, "warnings": [], "wiki": {}});
         let kanban = serde_json::json!({"tasks": []});
 
-        let empty_gov = serde_json::json!({"matches": []});
         let compact = format_briefing(
             "q",
             None,
@@ -192,7 +190,6 @@ mod tests {
             &serde_json::json!([]),
             &kanban,
             &serde_json::json!(checkpoints),
-            &empty_gov,
             &serde_json::json!({}),
             true,
         );
@@ -205,7 +202,6 @@ mod tests {
             &serde_json::json!([]),
             &kanban,
             &serde_json::json!(checkpoints),
-            &empty_gov,
             &serde_json::json!({}),
             false,
         );
@@ -286,7 +282,6 @@ mod tests {
             &serde_json::json!(verification),
             &kanban,
             &empty,
-            &serde_json::json!({"matches": []}),
             &serde_json::json!({}),
             true,
         );
@@ -327,7 +322,6 @@ mod tests {
             &empty,
             &kanban,
             &empty,
-            &serde_json::json!({"matches": []}),
             &serde_json::json!({}),
             true,
         );

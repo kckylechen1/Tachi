@@ -8,15 +8,23 @@ async fn ordinary_profiles_can_discover_connections_but_cannot_read_secrets_or_e
     ] {
         let server = make_server();
         server.set_tool_profile(Some(profile));
-        let tools = server.tachi_tools().await.unwrap();
-        assert!(tools.contains("`vault_connections`"));
+        let visible = crate::server_handler::project_tool_definitions(
+            server.tool_router.list_all(),
+            server.active_tool_profile(),
+            crate::server_handler::current_exposed_tool_patterns().as_deref(),
+        );
+        let tools = visible
+            .iter()
+            .map(|tool| tool.name.as_ref())
+            .collect::<Vec<_>>();
+        assert!(tools.contains(&"vault_connections"));
         for raw in [
-            "`vault_get`",
-            "`vault_list`",
-            "`vault_lease_api_key`",
-            "`vault_unlock`",
+            "vault_get",
+            "vault_list",
+            "vault_lease_api_key",
+            "vault_unlock",
         ] {
-            assert!(!tools.contains(raw));
+            assert!(!tools.contains(&raw));
         }
         let listed = call_tool_on_server(
             server.clone(),

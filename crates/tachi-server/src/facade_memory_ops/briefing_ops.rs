@@ -636,42 +636,6 @@ async fn handle_memory_briefing_inner(
         })
         .unwrap_or_default();
 
-    // Component governance for the active workspace (#799): registry-only,
-    // never presented as memory-derived current truth. The registry read is
-    // blocking SQLite and the repo classification spawns git subprocesses, so
-    // it runs on Tokio's blocking pool, not the async executor (audit G10).
-    // The server clone is Arc-backed and shares the same stores.
-    let governance_server = server.clone();
-    let governance_project = named_project.clone();
-    let component_governance = tokio::task::spawn_blocking(move || {
-        crate::component_governance_ops::component_governance_context(
-            &governance_server,
-            governance_project.as_deref(),
-            None,
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .and_then(|result| result)
-    .unwrap_or_else(|e| {
-        json!({
-            "status": "error",
-            "matches": [],
-            "note": format!("component governance context unavailable: {e}"),
-        })
-    });
-    // Fold governance warnings into health so compact status remains glanceable.
-    if let Some(health_warnings) = health_summary
-        .get_mut("warnings")
-        .and_then(Value::as_array_mut)
-    {
-        for line in crate::component_governance_ops::component_governance_warning_lines(
-            &component_governance,
-        ) {
-            push_warning_capped(health_warnings, &line, 8);
-        }
-    }
-
     let binding =
         crate::memory_search_ops::library_binding_receipt(server, params.project.as_deref());
     // Surface binding warnings inside health so compact agents cannot miss them.
@@ -727,13 +691,6 @@ async fn handle_memory_briefing_inner(
                 );
             }
             insert_non_empty_compact_section(&mut response, "recent_checkpoints", checkpoints);
-            if component_governance
-                .get("matches")
-                .and_then(Value::as_array)
-                .is_some_and(|m| !m.is_empty())
-            {
-                response.insert("component_governance".to_string(), component_governance);
-            }
             response.insert("compact".to_string(), json!(true));
             return json_string(&Value::Object(response));
         }
@@ -755,7 +712,6 @@ async fn handle_memory_briefing_inner(
                 "warnings": presence_warnings,
             },
             "recent_checkpoints": checkpoints,
-            "component_governance": component_governance,
             "layer_authority": {
                 "docs_specs": "highest; use tachi_task(action='brief') for feature-scoped canonical docs/specs",
                 "guide_sop": "high; procedural workflow guidance",
@@ -763,7 +719,6 @@ async fn handle_memory_briefing_inner(
                 "memory": "low-medium; fragmented decisions/checkpoints/evidence",
                 "eval_verification": "evidence; supports routing/review but does not override docs/specs",
                 "kanban": "workflow state; current task board and dispatch ledger",
-                "component_governance": "governance registry; stale/unknown are not memory truth"
             },
             "compact": compact,
             "limits": {
@@ -793,7 +748,6 @@ async fn handle_memory_briefing_inner(
         &verification,
         &board,
         &checkpoints,
-        &component_governance,
         &presence_for_markdown,
         compact,
     );
