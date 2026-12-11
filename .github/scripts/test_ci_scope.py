@@ -39,7 +39,6 @@ FULL_SCOPE_PATHS = (
     '.github/acceptance-plan.json', '.github/workflows/ci.yml', '.config/nextest.toml',
     'crates/tachi-server/src/lib.rs',
     'docs/engineering/architecture/kernel-surface-v1.fixture.json',
-    'docs/current-state.agent.yaml',
     *sorted(RUST_OR_GOVERNANCE_LOCKED_DOCS),
 )
 
