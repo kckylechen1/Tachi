@@ -645,7 +645,7 @@ mod rotation_probe_custody {
 
     impl VoyagePeer {
         fn spawn(after_first_request: Option<Box<dyn FnOnce() + Send + 'static>>) -> Self {
-            use std::io::{Read, Write};
+            use std::io::{BufReader, Write};
             use std::sync::atomic::{AtomicBool, Ordering};
 
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind peer");
@@ -668,18 +668,15 @@ mod rotation_probe_custody {
                         }
                         Err(_) => break,
                     };
-                    // The client sends its whole request and then waits for a
-                    // response, so a short read timeout marks the end of it.
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                    let mut request = Vec::new();
-                    let mut buffer = [0u8; 2048];
-                    while let Ok(read) = stream.read(&mut buffer) {
-                        if read == 0 {
-                            break;
-                        }
-                        request.extend_from_slice(&buffer[..read]);
-                    }
-                    let request = String::from_utf8_lossy(&request);
+                    // macOS can inherit O_NONBLOCK from the listener. A read
+                    // error before the request arrives must never produce a 200.
+                    stream.set_nonblocking(false).expect("blocking peer stream");
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .expect("peer read timeout");
+                    let Some(request) = Self::read_request(BufReader::new(&stream)) else {
+                        continue;
+                    };
                     let bearer = request
                         .lines()
                         .find_map(|line| {
@@ -724,6 +721,28 @@ mod rotation_probe_custody {
             }
         }
 
+        // Voyage sends a fixed-length JSON POST. Drain exactly its body before
+        // recording the headers or running the first-request hook.
+        fn read_request(mut reader: impl std::io::BufRead) -> Option<String> {
+            let mut headers = String::new();
+            loop {
+                let start = headers.len();
+                if reader.read_line(&mut headers).ok()? == 0 {
+                    return None;
+                }
+                if &headers[start..] == "\r\n" {
+                    break;
+                }
+            }
+            let (_, value) = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))?;
+            let length = value.trim().parse::<u64>().ok()?;
+            let mut body = std::io::Read::take(reader, length);
+            (std::io::copy(&mut body, &mut std::io::sink()).ok()? == length).then_some(headers)
+        }
+
         fn bearers(&self) -> Vec<String> {
             self.bearers.lock().unwrap().clone()
         }
@@ -736,6 +755,23 @@ mod rotation_probe_custody {
                 let _ = thread.join();
             }
         }
+    }
+
+    #[test]
+    fn voyage_peer_does_not_acknowledge_a_truncated_request() {
+        use std::io::{Read, Write};
+
+        let peer = VoyagePeer::spawn(None);
+        let mut client =
+            std::net::TcpStream::connect(peer.url.strip_prefix("http://").unwrap()).unwrap();
+        client
+            .write_all(b"POST /embeddings HTTP/1.1\r\nAuthorization: Bearer partial\r\nContent-Length: 2\r\n\r\n{")
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(response.is_empty());
+        assert!(peer.bearers().is_empty());
     }
 
     const PROBE_MEMBER: &str = "VOYAGE_API_KEY_1";
