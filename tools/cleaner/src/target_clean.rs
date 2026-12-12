@@ -4,7 +4,7 @@ use crate::wt_clean::OutputFormat;
 
 #[derive(Debug)]
 pub struct TargetCleanOptions {
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
     pub force: bool,
     pub output: OutputFormat,
 }
@@ -24,13 +24,15 @@ struct TargetCleanReport {
 #[derive(Debug, serde::Serialize)]
 struct TargetCleanCandidate {
     path: String,
+    #[serde(skip)]
+    fs_path: PathBuf,
     kind: &'static str,
     exists: bool,
     bytes: u64,
 }
 
 pub fn run_target_clean(options: TargetCleanOptions) -> Result<(), String> {
-    let mut report = plan_target_clean(&options.path, !options.force);
+    let mut report = plan_target_clean(options.path.as_deref(), !options.force);
     if options.force && report.errors.is_empty() {
         execute_target_clean(&mut report);
     }
@@ -43,10 +45,10 @@ pub fn run_target_clean(options: TargetCleanOptions) -> Result<(), String> {
     }
 }
 
-fn plan_target_clean(path: &Path, dry_run: bool) -> TargetCleanReport {
+fn plan_target_clean(path: Option<&Path>, dry_run: bool) -> TargetCleanReport {
     let mut report = TargetCleanReport {
         action: "target-clean",
-        path: path.display().to_string(),
+        path: path.unwrap_or(Path::new(".")).display().to_string(),
         target_dir: None,
         dry_run,
         removed: Vec::new(),
@@ -55,28 +57,56 @@ fn plan_target_clean(path: &Path, dry_run: bool) -> TargetCleanReport {
         errors: Vec::new(),
     };
 
-    let target_dir = resolve_target_dir(path);
-    let Ok(target_dir) = target_dir else {
-        report.errors.push(target_dir.unwrap_err());
-        return report;
+    let (target_dir, preview_only) = match resolve_target_dir(path) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            report.errors.push(error);
+            return report;
+        }
     };
+    match std::fs::metadata(&target_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            report.warnings.push(format!(
+                "{} does not exist; nothing to clean",
+                target_dir.display()
+            ));
+            return report;
+        }
+        Ok(_) => {
+            report
+                .errors
+                .push(format!("{} is not a directory", target_dir.display()));
+            return report;
+        }
+        Err(err) => {
+            report
+                .errors
+                .push(format!("cannot inspect {}: {err}", target_dir.display()));
+            return report;
+        }
+    }
     report.target_dir = Some(target_dir.display().to_string());
+    if preview_only {
+        let message =
+            "configured, shared or linked Cargo target is report-only; --force is refused";
+        if !dry_run {
+            report.errors.push(message.into());
+            return report;
+        }
+        report.warnings.push(message.into());
+    }
 
-    let release_dir = target_dir.join("release");
-    let candidates = [
-        (target_dir.join("debug"), "debug"),
-        (release_dir.join("deps"), "release-deps"),
-        (release_dir.join("build"), "release-build"),
-        (release_dir.join("incremental"), "release-incremental"),
-        (release_dir.join("examples"), "release-examples"),
-        (release_dir.join(".fingerprint"), "release-fingerprint"),
-    ];
-
-    for (path, kind) in candidates {
+    for (path, kind) in target_artifacts(&target_dir) {
         let exists = path.exists();
         report.candidates.push(TargetCleanCandidate {
-            bytes: if exists { dir_size(&path) } else { 0 },
+            bytes: if exists {
+                crate::observed_bytes(&path)
+            } else {
+                0
+            },
             path: path.display().to_string(),
+            fs_path: path,
             kind,
             exists,
         });
@@ -96,7 +126,7 @@ fn execute_target_clean(report: &mut TargetCleanReport) {
         if !candidate.exists {
             continue;
         }
-        let path = Path::new(&candidate.path);
+        let path = &candidate.fs_path;
         match std::fs::remove_dir_all(path) {
             Ok(()) => report.removed.push(candidate.path.clone()),
             Err(err) => report
@@ -109,41 +139,84 @@ fn execute_target_clean(report: &mut TargetCleanReport) {
     }
 }
 
-fn resolve_target_dir(path: &Path) -> Result<PathBuf, String> {
-    let canonical =
-        std::fs::canonicalize(path).map_err(|err| format!("cannot canonicalize path: {err}"))?;
-    if canonical.file_name().is_some_and(|name| name == "target") {
-        return Ok(canonical);
-    }
-    let target = canonical.join("target");
-    if target.is_dir() {
-        Ok(target)
-    } else {
-        Err(format!(
-            "target directory not found under {}",
-            canonical.display()
-        ))
-    }
+fn target_artifacts(target_dir: &Path) -> [(PathBuf, &'static str); 6] {
+    let release_dir = target_dir.join("release");
+    [
+        (target_dir.join("debug"), "debug"),
+        (release_dir.join("deps"), "release-deps"),
+        (release_dir.join("build"), "release-build"),
+        (release_dir.join("incremental"), "release-incremental"),
+        (release_dir.join("examples"), "release-examples"),
+        (release_dir.join(".fingerprint"), "release-fingerprint"),
+    ]
 }
 
-fn dir_size(path: &Path) -> u64 {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if metadata.is_file() {
-        return metadata.len();
-    }
-    if !metadata.is_dir() {
-        return 0;
+/// Only the existing local target route authorizes removal. Discovery via
+/// Cargo or a shared worktree setting adds visibility, never deletion scope.
+fn resolve_target_dir(path: Option<&Path>) -> Result<(PathBuf, bool), String> {
+    fn absolute(path: &Path) -> Result<PathBuf, String> {
+        std::path::absolute(path).map_err(|e| format!("cannot resolve {}: {e}", path.display()))
     }
 
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
+    fn same_dir(a: &Path, b: &Path) -> bool {
+        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    }
+
+    let cargo = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|value| !value.is_empty())
+        .map(|value| absolute(Path::new(&value)))
+        .transpose()?;
+    let shared = crate::wt_open::default_shared_cargo_target_dir();
+    // Strip trailing separators before inspecting the final component. On
+    // Unix, lstat("target/") dereferences a link that lstat("target") sees.
+    let requested: PathBuf = absolute(path.unwrap_or(Path::new(".")))?
+        .components()
+        .collect();
+    if let (None, Some(dir)) = (path, &cargo) {
+        return Ok((dir.clone(), true));
+    }
+    let configured = [cargo.as_ref(), shared.as_ref().ok()];
+    if configured
+        .into_iter()
+        .flatten()
+        .any(|dir| same_dir(&requested, dir))
+        || (requested.ends_with("target") && requested.is_symlink())
+    {
+        return Ok((requested, true));
+    }
+
+    let root = requested
+        .canonicalize()
+        .map_err(|err| format!("cannot canonicalize path: {err}"))?;
+    if !root.is_dir() {
+        return Err(format!("{} is not a directory", root.display()));
+    }
+    let local = if root.file_name().is_some_and(|name| name == "target") {
+        root
+    } else {
+        root.join("target")
     };
-    entries
-        .filter_map(Result::ok)
-        .map(|entry| dir_size(&entry.path()))
-        .sum()
+    if path.is_none()
+        && !local
+            .try_exists()
+            .map_err(|err| format!("cannot inspect {}: {err}", local.display()))?
+    {
+        return Ok((shared?, true));
+    }
+    // Removal is recursive. Reject the whole plan before touching any
+    // sibling if a configured cache contains or lies inside a removal tree.
+    let artifacts = target_artifacts(&local);
+    let overlaps = |dir: &Path| {
+        artifacts
+            .iter()
+            .any(|(path, _)| path.starts_with(dir) || dir.starts_with(path))
+    };
+    let protected = configured
+        .into_iter()
+        .flatten()
+        .any(|dir| overlaps(dir) || dir.canonicalize().is_ok_and(|real| overlaps(&real)));
+    let preview_only = protected || local.is_symlink() || local.join("release").is_symlink();
+    Ok((local, preview_only))
 }
 
 fn emit_report(report: &TargetCleanReport, output: OutputFormat) -> Result<(), String> {
@@ -195,7 +268,7 @@ mod tests {
         std::fs::write(release.join("deps/libtachi.rlib"), "dep").unwrap();
         std::fs::write(root.join("target/debug/tachi"), "debug-binary").unwrap();
 
-        let mut report = plan_target_clean(&root, true);
+        let mut report = plan_target_clean(Some(&root), true);
         assert!(report.errors.is_empty());
         assert_eq!(
             report
@@ -222,7 +295,7 @@ mod tests {
         let target = root.join("target");
         std::fs::create_dir_all(target.join("debug")).unwrap();
 
-        let report = plan_target_clean(&target, true);
+        let report = plan_target_clean(Some(&target), true);
 
         assert!(report.errors.is_empty());
         assert_eq!(

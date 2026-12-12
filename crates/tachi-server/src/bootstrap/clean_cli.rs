@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use tachi_bootstrap::cli::{CleanAction, WorktreeAction};
 
 use tachi_clean::sweep::SweepOptions;
@@ -473,7 +472,7 @@ fn run_clean_command_sync(action: CleanAction) -> Result<(), String> {
             dry_run: _,
             json,
         } => tachi_clean::target_clean::run_target_clean(TargetCleanOptions {
-            path: path.unwrap_or_else(|| PathBuf::from(".")),
+            path,
             force,
             output: output_format(json),
         }),
@@ -529,11 +528,13 @@ fn run_clean_command_sync(action: CleanAction) -> Result<(), String> {
         ),
         CleanAction::Tachi {
             home,
+            inventory,
             force,
             dry_run: _,
             json,
         } => tachi_clean::tachi_clean::run_tachi_clean(TachiCleanOptions {
             home,
+            inventory,
             force,
             output: output_format(json),
         }),
@@ -606,6 +607,7 @@ fn run_orphan_reap_cli(opts: ReapOptions, output: OutputFormat) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// `tachi clean orphans --force` is refused at the first gate, before this
     /// function opens the ledger, stats a directory, or reads the process table.
