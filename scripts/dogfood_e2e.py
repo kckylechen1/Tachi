@@ -3579,12 +3579,13 @@ def run_binary(tachi: Path, chosen: list[Scenario], keep: bool) -> Run:
             except (OSError, subprocess.TimeoutExpired) as error:
                 run.checks.append(Check("harness", "daemon stop", "FAIL", str(error)))
         timing["daemon-stop"] = time.monotonic() - mark
-        phases = " ".join(f"{k}={v:.2f}s" for k, v in timing.items())
-        print(f"[timing] phases: {phases} total={time.monotonic() - t_func:.2f}s", flush=True)
         if keep:
             run.checks.append(Check("harness", "temp dir kept", "NOTE", str(root)))
         else:
             shutil.rmtree(root, ignore_errors=True)
+    # A timeout may close stdout before signalling us. Finish cleanup first.
+    phases = " ".join(f"{k}={v:.2f}s" for k, v in timing.items())
+    print(f"[timing] phases: {phases} total={time.monotonic() - t_func:.2f}s", flush=True)
     return run
 
 
@@ -3661,4 +3662,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if os.name == "posix":
+        # Unwind scenario and harness finally blocks for detached daemon groups.
+        def terminate(signum, frame):
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, terminate)
     sys.exit(main())
