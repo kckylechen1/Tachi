@@ -1,6 +1,6 @@
 use crate::server_state::{DbScope, MemoryServer};
 use memcore::{MemoryEntry, MemoryStore};
-use serde_json::json;
+use serde_json::{json, Value};
 
 pub(super) const DLQ_MAX_ENTRIES: usize = 200;
 pub(super) const DLQ_TTL_SECS: u64 = 3600;
@@ -493,6 +493,55 @@ pub(super) fn slim_search_result(
         );
     }
     serde_json::Value::Object(obj)
+}
+
+/// Preserve the first usable channel in caller order. Only typed `ref`
+/// strings can replace legacy links. Capture pointers stay in `source_refs`.
+pub(super) fn evidence_references<'a>(
+    normalized: Option<&'a Value>,
+    metadata: &'a Value,
+) -> impl Iterator<Item = &'a str> {
+    [
+        (normalized, false),
+        (metadata.get("evidence_refs_v1"), true),
+        (metadata.get("source_refs"), false),
+    ]
+    .into_iter()
+    .find_map(|(channel, typed)| {
+        let mut links = channel?
+            .as_array()?
+            .iter()
+            .filter_map(move |item| {
+                let link = if typed { item.get("ref")? } else { item };
+                link.as_str().filter(|text| !text.trim().is_empty())
+            })
+            .peekable();
+        links.peek()?;
+        Some(links)
+    })
+    .into_iter()
+    .flatten()
+}
+
+/// Never abbreviate a link into a different target. The full provenance
+/// remains available on the same record via get.
+pub(super) fn add_compact_references<'a>(
+    out: &mut serde_json::Map<String, Value>,
+    links: impl Iterator<Item = &'a str>,
+) {
+    let mut remaining = 1024;
+    let mut references = Vec::new();
+    for link in links {
+        if references.len() == 8 || link.len() > remaining {
+            out.insert("references_truncated".into(), json!(true));
+            break;
+        }
+        remaining -= link.len();
+        references.push(link);
+    }
+    if !references.is_empty() {
+        out.insert("references".into(), json!(references));
+    }
 }
 
 /// Keep provenance navigable on compact recall surfaces without exposing an

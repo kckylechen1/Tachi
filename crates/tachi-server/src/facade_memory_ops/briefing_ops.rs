@@ -338,6 +338,13 @@ async fn handle_memory_briefing_inner(
     };
     let mut normalized_params = params.clone();
     normalized_params.project = normalized_project;
+    if let Some(request) = normalized_params
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("handoff"))
+    {
+        return super::handoff::read(server, &normalized_params, request);
+    }
     let knowledge_request = super::knowledge_context::Request::parse(&normalized_params)?;
     if knowledge_request.is_some() {
         // A selection prefix is independent of retained knowledge. Root means
