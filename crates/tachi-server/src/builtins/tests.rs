@@ -337,3 +337,56 @@ fn reseeding_changed_builtin_definition_preserves_operational_ranking_state() {
     assert_eq!(updated.avg_rating, 4.25);
     assert_eq!(updated.last_used.as_deref(), Some("2026-07-15T12:00:00Z"));
 }
+
+#[test]
+fn reseeding_repairs_trajectory_retirement_once_and_preserves_its_timestamp() {
+    use super::RETIRED_TRAJECTORY_DISTILLER_ID as ID;
+
+    let _lock = crate::utils::global_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let server = crate::tests::make_server();
+    let load = || {
+        server
+            .with_global_store_read(|store| store.hub_get(ID).map_err(|e| e.to_string()))
+            .expect("load trajectory builtin")
+    };
+    assert!(
+        load().is_none(),
+        "fresh startup must not create a tombstone"
+    );
+
+    let mut legacy = super::helpers::make_skill_capability(
+        ID,
+        "trajectory-distiller",
+        "Legacy builtin",
+        serde_json::json!({}),
+    )
+    .unwrap();
+    for (enabled, status) in [(true, "approved"), (true, "rejected"), (false, "pending")] {
+        legacy.enabled = enabled;
+        legacy.review_status = status.to_string();
+        server
+            .with_global_store(|store| store.hub_register(&legacy).map_err(|e| e.to_string()))
+            .expect("install legacy or partially retired builtin");
+        super::seed_builtin_capabilities(&server).expect("retire trajectory builtin");
+        let retired = load().expect("preserve audit tombstone");
+        assert!(!retired.enabled);
+        assert_eq!(retired.review_status, "rejected");
+    }
+
+    let historical = "2020-01-01T00:00:00Z";
+    server
+        .with_global_store(|store| {
+            store
+                .connection()
+                .execute(
+                    "UPDATE hub_capabilities SET updated_at = ?1 WHERE id = ?2",
+                    [historical, ID],
+                )
+                .map_err(|e| e.to_string())
+        })
+        .expect("backdate retirement");
+    super::seed_builtin_capabilities(&server).expect("reseed retired builtin");
+    assert_eq!(load().expect("retain tombstone").updated_at, historical);
+}
