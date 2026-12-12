@@ -3,6 +3,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,6 +16,80 @@ URL = "http://127.0.0.1:6919/mcp"
 
 
 class SetupAgentMcpTests(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name).resolve()
+        env = patch.dict(os.environ, {"HOME": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def preview(self, workspace, *args):
+        return subprocess.run(
+            [sys.executable, str(Path(setup.__file__).resolve()), "--url", URL, *args],
+            cwd=workspace, capture_output=True, text=True, check=True,
+        )
+
+    def test_preview_reports_both_possible_antigravity_conflicts_without_writes(self):
+        workspace = self.home / "repo"
+        workspace.mkdir()
+        local = workspace / ".agents/mcp_config.json"
+        users = [self.home / ".gemini" / name / "mcp_config.json"
+                 for name in ("config", "antigravity")]
+        original = json.dumps({"mcpServers": {"tachi": {
+            "serverUrl": URL, "headers": {"Authorization": "SENSITIVE_TEST_MARKER"}}}})
+        for user in users:
+            user.parent.mkdir(parents=True)
+            user.write_text(original)
+        planned = self.preview(workspace)
+        self.assertFalse(local.exists())
+        self.assertEqual(planned.stderr.count("possible shadowing (planned)"), 2)
+        local.parent.mkdir()
+        entry = setup.build_entry("antigravity", url=URL, workspace=workspace)
+        local.write_text(json.dumps({"mcpServers": {"tachi": entry}}))
+        checked = self.preview(workspace, "--agent", "antigravity")
+        self.assertIn("already configured", checked.stdout)
+        self.assertIn(str(local), checked.stderr)
+        self.assertEqual(checked.stderr.count("possible shadowing (current)"), 2)
+        for user in users:
+            self.assertIn(str(user), checked.stderr)
+            self.assertEqual(user.read_text(), original)
+        self.assertNotIn("SENSITIVE_TEST_MARKER", checked.stderr + planned.stderr)
+        self.assertFalse(list(self.home.rglob("*.bak.*")))
+
+        users[0].unlink()
+        skipped = self.preview(workspace, "--agent", "antigravity", "--config-scope", "user")
+        self.assertIn(str(users[1]), skipped.stderr)
+        self.assertIn("possible shadowing", skipped.stderr)
+        self.assertFalse(users[0].exists())
+
+    def test_cursor_placeholder_visible_from_both_scopes_before_replacement(self):
+        workspace = self.home / "repo"
+        workspace.mkdir()
+        user = self.home / ".cursor/mcp.json"
+        user.parent.mkdir()
+        original = json.dumps({"mcpServers": {"tachi": {
+            "url": URL, "headers": {"X-Tachi-Workspace-Root": "${workspaceFolder}/SENSITIVE_TEST_MARKER"}}}})
+        user.write_text(original)
+        for scope in ("project", "user"):
+            result = self.preview(workspace, "--agent", "cursor", "--config-scope", scope)
+            self.assertIn(str(user), result.stderr)
+            self.assertIn("unexpanded x-tachi-workspace-root", result.stderr)
+            self.assertIn("absolute path", result.stderr)
+            self.assertNotIn("SENSITIVE_TEST_MARKER", result.stderr)
+            self.assertEqual(user.read_text(), original)
+
+    def test_explicit_global_project_and_unrelated_servers_are_not_unscoped(self):
+        workspace = self.home / "repo"
+        workspace.mkdir()
+        user = self.home / ".gemini/config/mcp_config.json"
+        user.parent.mkdir(parents=True)
+        user.write_text(json.dumps({"mcpServers": {
+            "tachi": {"serverUrl": URL, "headers": {"X-Tachi-Project": "named"}},
+            "other": {"serverUrl": URL},
+        }}))
+        self.assertEqual(self.preview(workspace, "--agent", "antigravity").stderr, "")
+
     def run_setup(self, *args):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):

@@ -318,17 +318,38 @@ impl MemoryServer {
         tool_name: &str,
         arguments: &mut Option<rmcp::model::JsonObject>,
     ) -> Result<Option<Self>, rmcp::ErrorData> {
-        if self.session_project().is_some() || !self.has_admitted_agent_identity() {
+        if self.session_project().is_some() {
             return Ok(None);
         }
-        let invalid = |message| rmcp::ErrorData::invalid_params(message, None);
-        let global_scope = match arguments.as_ref() {
-            Some(args) => crate::session_identity::requested_global_scope(tool_name, args)?,
-            None => false,
-        };
         let Some(args) = arguments.as_mut() else {
             return Ok(None);
         };
+        let invalid = |message| rmcp::ErrorData::invalid_params(message, None);
+        if !self.has_admitted_agent_identity() {
+            // Unbound recall may name an existing library by directory. Keep
+            // the explicit selector and never confer a request binding.
+            if tool_name != "tachi_memory"
+                || self.has_project_db()
+                || !matches!(
+                    args.get("action").and_then(serde_json::Value::as_str),
+                    Some("search" | "ask" | "briefing")
+                )
+            {
+                return Ok(None);
+            }
+            if let Some(path) = args
+                .get("project")
+                .and_then(serde_json::Value::as_str)
+                .filter(|path| std::path::Path::new(path).is_absolute())
+            {
+                let project = self
+                    .resolve_existing_workspace_project(path)
+                    .map_err(invalid)?;
+                args.insert("project".into(), serde_json::Value::String(project));
+            }
+            return Ok(None);
+        }
+        let global_scope = crate::session_identity::requested_global_scope(tool_name, args)?;
 
         if tool_name == "tachi_staff" {
             let Some(action) = args.get("action").and_then(serde_json::Value::as_str) else {

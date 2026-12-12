@@ -140,6 +140,29 @@ pub(crate) fn library_binding_receipt(
     })
 }
 
+/// Match the primary library actually selected by WorkspaceRecallPlan. A cwd
+/// alias in the diagnostic receipt alone does not make it a search source.
+/// Briefing passes the resolved name that it supplied to the memory search.
+pub(crate) fn project_recall_missing(
+    server: &MemoryServer,
+    selected_project: Option<&str>,
+    read_library: Option<crate::tool_params::ReadLibrary>,
+) -> bool {
+    read_library != Some(crate::tool_params::ReadLibrary::Global)
+        && selected_project.is_none()
+        && server.session_project().is_none()
+        && !server.has_project_db()
+}
+
+pub(crate) const PROJECT_RECALL_WARNING: &str =
+    "Workspace project memory was not searched. Retry tachi_memory with project=<registered name or absolute workspace directory>.";
+
+/// Execution may have completed successfully even when coverage is partial.
+pub(crate) fn mark_partial_recall(response: &mut serde_json::Map<String, Value>) {
+    response.insert("recall_status".into(), json!("partial"));
+    response.insert("coverage_warning".into(), json!(PROJECT_RECALL_WARNING));
+}
+
 /// True when the binding receipt carries the single_db+workspace warning.
 #[cfg(test)]
 pub(crate) fn receipt_has_single_db_workspace_warning(receipt: &Value) -> bool {

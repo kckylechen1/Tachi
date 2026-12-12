@@ -128,7 +128,20 @@ fn format_tachi_search_output(
 ) -> String {
     let binding =
         crate::memory_search_ops::library_binding_receipt(server, params.project.as_deref());
-    let binding_md = crate::memory_search_ops::format_binding_markdown(&binding);
+    let mut binding_md = crate::memory_search_ops::format_binding_markdown(&binding);
+    if crate::memory_search_ops::project_recall_missing(
+        server,
+        params.project.as_deref(),
+        params.read_library,
+    ) {
+        binding_md.insert_str(
+            0,
+            &format!(
+                "recall_status: partial — {}\n",
+                crate::memory_search_ops::PROJECT_RECALL_WARNING
+            ),
+        );
+    }
     let mut output = agent_markdown::format_search_sections(&params.query, &sections);
     // #898 / #900 follow-up: surface binding on standalone tachi_search markdown
     // so agents not using tachi_memory still see single_db_mode warnings.
