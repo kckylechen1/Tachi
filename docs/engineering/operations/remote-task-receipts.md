@@ -453,6 +453,34 @@ parameters from the file. The comparison does not pin a future submission,
 authenticate a project or sender, or establish that a particular run occurred.
 Only use `--expect` with these two offline project commands.
 
+### Require a match when submitting a new project job
+
+An input or checkout can change after an offline comparison. If you have
+authority to start a new job, add `--require-declaration FILE` to that
+submission. Choose the project, Hub, node profile, job and input locally.
+Use a fresh state path. The following command starts work on a match.
+
+```sh
+python3 scripts/tachi_edge.py --project-root "$project" --hub "$hub" \
+  --node "$registry/pilot.json" --state "$work/checked" \
+  --job gzip --input "$project/artifact.bin" \
+  --require-declaration "$work/expected.json" --park
+```
+
+The controller reads the declaration once. An invalid file or an initial
+mismatch exits 2 before state creation or Hub contact. The controller checks
+the local snapshot, source, checkout and enabled grant before contacting the
+Hub and again before claiming work. The manifest must match the facts already
+checked. The file supplies no execution parameters or authority. Independently
+verify the project, Hub and SSH destination. The declaration omits all three.
+
+These checks cannot make local files and a Hub claim change atomically. A late
+failure can leave private state or an outstanding claim. Inspect the original
+job before taking further action. Use `--resume` on the original state for
+normal recovery and `--reconcile --expect FILE` to compare recorded evidence
+offline. Omit `--require-declaration` for both, for `--prepare` and for private
+Hub drills. Matching the same declaration again does not prevent a second job.
+
 ### Transfer and recovery
 
 `hash-file` and `gzip` stream 1 byte to 512 MiB over SSH. Binary data stays

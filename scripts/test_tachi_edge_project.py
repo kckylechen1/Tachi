@@ -1,5 +1,7 @@
 """Project dispatch must leave one claim and evaluation in the selected Hub."""
+from contextlib import redirect_stdout
 import datetime as dt
+import io
 import json
 import os
 from pathlib import Path
@@ -57,6 +59,78 @@ class ProjectTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     project.connect("edge-test")
 
+    def declared_job(self):
+        import tachi_edge
+
+        node = self.root / "node.json"
+        node.write_text(json.dumps(dict(schema="tachi.edge.node.v1", node="test", host="local-stub",
+                                        enabled=True, role="verifier", jobs={"hash-file": "sha256:" + "a"*64})))
+        args = dict(tachi=None, project_root=self.repo, hub="http://127.0.0.1:1234/mcp",
+                    node=node, job="hash-file", source=self.source)
+        expected = self.root / "expected.json"
+        with patch.dict(os.environ), redirect_stdout(io.StringIO()) as out:
+            tachi_edge.run(**args, root=None, prepare=True)
+        expected.write_text(out.getvalue())
+        return dict(args, root=self.root / "state", require_declaration=expected)
+
+    def test_declared_input_path_must_match_before_creating_state_or_contacting_hub(self):
+        import tachi_edge
+
+        args = self.declared_job()
+        other = self.repo / "same-content.bin"
+        other.write_bytes(self.source.read_bytes())
+        with patch.dict(os.environ), patch.object(Project, "connect", side_effect=AssertionError):
+            with self.assertRaises(ValueError):
+                tachi_edge.run(**dict(args, source=other))
+            self.assertFalse(args["root"].exists())
+
+    def test_binding_cannot_switch_the_checked_revision_or_local_ssh_alias(self):
+        import tachi_edge
+
+        def drift(identity):
+            if change == "head":
+                subprocess.run(["git", "-C", self.repo, "-c", "user.name=test", "-c", "user.email=test@invalid",
+                                "commit", "-qm", "Advance HEAD", "--allow-empty"], check=True)
+            else:
+                node = args["node"]
+                node.write_text(json.dumps(dict(json.loads(node.read_bytes()), host="other-host")))
+            return object()
+
+        for change in ("head", "host"):
+            with self.subTest(change=change), patch.dict(os.environ):
+                args = dict(self.declared_job(), root=self.root / change)
+                with patch.object(Project, "connect", side_effect=drift) as connect, \
+                        patch.object(Project, "binding", return_value={}), \
+                        patch.object(tachi_edge, "transition", side_effect=AssertionError):
+                    with self.assertRaises((ValueError, RuntimeError)):
+                        tachi_edge.run(**args)
+                    connect.assert_called_once()
+                    self.assertFalse((args["root"] / "state.json").exists())
+
+    def test_snapshot_changed_during_heartbeat_cannot_replace_declared_input(self):
+        import tachi_edge
+
+        args = self.declared_job()
+        expected = json.loads(args["require_declaration"].read_bytes())
+        claim = "claim-12345678-1234-1234-1234-123456789abc"
+
+        def heartbeat(worker, action, *params, **kwargs):
+            if action == "claim":
+                self.assertEqual(kwargs["expected_head"], expected["head"])
+                return {"claim_id": claim}
+            self.assertEqual((action, params), ("heartbeat", (claim, 0)))
+            (args["root"] / "input.bin").write_bytes(b"different input")
+            return {"lease_expires_at": "2099-01-01T00:00:00Z"}
+
+        with patch.dict(os.environ), patch.object(Project, "connect"), \
+                patch.object(Project, "binding", return_value={}), \
+                patch.object(tachi_edge, "transition", side_effect=heartbeat) as transition, \
+                patch.object(tachi_edge, "submit_file", side_effect=AssertionError):
+            with self.assertRaises((RuntimeError, ValueError)):
+                tachi_edge.run(**args, park=True)
+            self.assertEqual(transition.call_count, 2)
+            self.assertFalse((args["root"] / "state.json").exists())
+
     @unittest.skipUnless(os.environ.get("TACHI_EDGE_TEST_BINARY"), "requires local Tachi binary")
     def test_existing_hub_owns_evaluation_and_rejects_changed_input(self):
         daemon = Daemon(Path(os.environ["TACHI_EDGE_TEST_BINARY"]), self.root, free_port())
@@ -87,9 +161,15 @@ class ProjectTests(unittest.TestCase):
         expected = self.root / "expected.json"
         expected.write_text(invoke(0, "--prepare", *job))
         self.assertFalse(state.exists())
-        invoke(0, *job, "--park")
+        self.source.write_bytes(b"z\nb\n")
+        invoke(2, *job, "--park", "--require-declaration", expected)
+        self.assertFalse(state.exists())
+        self.assertFalse((self.root / "connections").exists())
+        self.source.write_bytes(b"z\na\n")
+        invoke(0, *job, "--park", "--require-declaration", expected)
         journal = state / "state.json"
         pending = json.loads(journal.read_bytes())
+        invoke(2, "--resume", "--require-declaration", expected)
         other = self.root / "other"
         other.mkdir()
         other_repo = make_fixture_repo(other)
