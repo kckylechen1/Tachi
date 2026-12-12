@@ -441,6 +441,36 @@ interrupted upload needs a fresh submission only after reconciliation. There
 is no byte-offset resume or automatic takeover. A successful ACK removes
 the remote result. A lost ACK response can be retried with `--resume`.
 
+### Offline reconciliation
+
+With the controller stopped, replace `--resume` with `--reconcile` on the
+same command (including the original mode, node and state directory). This
+takes the existing lock and checks the enabled profile, snapshot, checkout
+HEAD, claim version and any saved receipt and output. In project mode it also
+compares the recorded checkout and Hub URL and checks the current input.
+It never starts or calls a Hub, contacts the worker, renews, fetches, releases,
+acknowledges or edits the journal. Both worker protocols lack a status query.
+
+The JSON report (`tachi.edge.reconciliation.v1`) distinguishes local consistency
+from remote or Hub confirmation. The lease timestamp and any evaluation ID
+are journal records. A submitted job may never have reached the worker.
+Exit 0 means the report is available, including expired or ambiguous cases.
+Read `next_step` before acting.
+
+- `resume_original` permits trying the existing `--resume` checks while the
+  lease is live. If the worker already reported failure, preserve the state
+  for manual inspection. An output without a receipt is unverified.
+- `manual_reconciliation` covers an expired pending claim, exhausted renewals
+  or `completing`, even with a valid receipt. Check the original job and Hub
+  evaluation using the reported job and claim IDs. Never infer a new grant.
+- `resume_ack` allows retrying the original terminal ACK via `--resume`.
+  The claim was already released according to the journal. `none` means the
+  journal already records ACK.
+
+A busy, missing or inconsistent local state returns exit 2 with
+`local=unverified`. Preserve it for inspection. Local consistency cannot
+authenticate a rewritten journal or confirm current worker or Hub state.
+
 ## Opt-in Docker Edge pilot
 
 Run from the repository root on a Mac with Python 3, Git and a Tachi binary.
