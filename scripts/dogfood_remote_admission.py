@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
@@ -482,8 +483,13 @@ def _origin_submissions(ctx, origin, origin_config, origin_path, gateway, ca, le
                 if mode == "drop_once":
                     control["mode"] = "pass"
                 self.close_connection = True
-                self.connection.shutdown(socket.SHUT_RDWR)
-                self.connection.close()
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError as error:
+                    if error.errno != errno.ENOTCONN:
+                        raise
+                finally:
+                    self.connection.close()
                 return
             if mode == "wrong_receipt":
                 payload["result"]["task"]["metadata"][_PROVENANCE]["input_digest"] = "f" * 64
