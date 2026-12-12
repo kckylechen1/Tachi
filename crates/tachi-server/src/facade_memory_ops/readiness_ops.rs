@@ -10,7 +10,7 @@ use super::evidence_format::{
     wants_json,
 };
 use crate::agent_markdown;
-use crate::facade_search_ops::collect_tachi_search_sections;
+use crate::facade_search_ops::{collect_tachi_search_sections_detailed, PROJECT_MATCH_NOTE};
 use crate::tool_params::*;
 use crate::MemoryServer;
 use serde_json::{json, Value};
@@ -115,8 +115,8 @@ pub(crate) async fn handle_memory_ask(
         include_superseded: params.include_superseded,
         include_test: params.include_test,
     };
-    let (sections, _, _) = collect_tachi_search_sections(server, &search_params).await;
-    let evidence = sections_to_evidence(&sections)?;
+    let result = collect_tachi_search_sections_detailed(server, &search_params, None, false).await;
+    let evidence = sections_to_evidence(&result.sections)?;
     // Tag each evidence row with the store it came from, and surface a warning
     // when the user did not pin `project` and evidence spans both stores.
     let has_project_db = evidence_rows(&evidence)
@@ -183,6 +183,9 @@ pub(crate) async fn handle_memory_ask(
             "grounding_status": grounding_status.as_str(),
             "required_anchors": required_anchors,
         });
+        if let Some(coverage) = result.library_coverage {
+            response["library_coverage"] = coverage;
+        }
         if missing {
             crate::memory_search_ops::mark_partial_recall(
                 response.as_object_mut().expect("ask object"),
@@ -222,6 +225,9 @@ pub(crate) async fn handle_memory_ask(
                 .to_string(),
         ),
     ];
+    if result.library_coverage.is_some() {
+        fields.push(("library_coverage", PROJECT_MATCH_NOTE.to_string()));
+    }
     if missing {
         fields.insert(
             0,

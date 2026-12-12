@@ -156,6 +156,12 @@ impl WorkspaceRecallPlan {
         }
     }
 
+    /// True only after selecting the current workspace and before trying
+    /// the global layer. Never probe the next store to describe a stop.
+    pub(crate) fn global_memory_pending(&self) -> bool {
+        self.memory && self.stage == 1 && self.last_stage >= 1
+    }
+
     /// Select only the read-only global memory/shared Wiki layer, skipping
     /// the workspace and configured fallbacks.
     pub(crate) fn select_global_layer(&mut self) {
