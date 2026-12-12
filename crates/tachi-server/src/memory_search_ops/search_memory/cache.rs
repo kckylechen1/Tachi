@@ -714,8 +714,8 @@ pub(super) fn recall_cache_key(
 ) -> Result<String, String> {
     validate_cache_request_floats(params)?;
     let request = RecallCacheRequest {
-        // v9 includes the read-time precedent authority projection.
-        version: 9,
+        // Pre-v10 rendered rows lack the links needed by evidence readers.
+        version: 10,
         query: &params.query,
         query_vec: &params.query_vec,
         top_k_requested: params.top_k,
