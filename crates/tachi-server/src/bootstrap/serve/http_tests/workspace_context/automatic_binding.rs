@@ -869,3 +869,127 @@ fn http_explicit_context_and_global_saves_skip_roots_discovery() {
         });
     });
 }
+
+#[test]
+fn http_memory_project_directory_recovers_only_existing_project_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    with_tachi_home(temp.path(), || {
+        let _embedding = EnvRestore::set("TACHI_SEARCH_DISABLE_QUERY_EMBEDDING", "1");
+        let global = temp.path().join("global/memory.db");
+        let target = temp.path().join("target");
+        let child = target.join("src");
+        let other = temp.path().join("unregistered");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        let hint = other.join("context.rs");
+        std::fs::write(&hint, "// ranking only").unwrap();
+        test_runtime().block_on(async {
+            let server = crate::MemoryServer::new(global.clone(), None).unwrap();
+            let observer = server.clone();
+            let (daemon, cancel, task) = spawn_test_http_daemon(server, &global).await;
+            let modern = Caller::new(&daemon.url, true, None, None).await;
+            let legacy = Caller::new(&daemon.url, false, None, None).await;
+            payload(
+                &modern
+                    .call_with_meta(
+                        750,
+                        "tachi_memory",
+                        save("directory-local"),
+                        json!({"tachiWorkspaceRoot":target}),
+                        None,
+                    )
+                    .await,
+            );
+            let project = observer
+                .resolve_existing_workspace_project(target.to_str().unwrap())
+                .unwrap();
+            let mut seed = save("globaldirectoryneedle");
+            seed["storage_scope"] = json!("global");
+            payload(&modern.call(751, "tachi_memory", seed, None).await);
+            assert_saved(&observer, &target, "directory-local");
+            assert_eq!(global_count(&observer), 1);
+            // A normal briefing logs Wiki activity in global when no Wiki DB exists.
+            let named = json!({"action":"briefing","project":project,"query":"WORKSPACEBINDING","format":"json"});
+            payload(&modern.call(749, "tachi_memory", named, None).await);
+            let global_ids = || observer.with_global_store_read(|store| {
+                let mut statement = store.connection().prepare("SELECT id FROM memories ORDER BY id").unwrap();
+                let rows = statement.query_map([], |row| row.get::<_, String>(0)).unwrap();
+                Ok(rows.collect::<Result<Vec<_>,_>>().unwrap())
+            }).unwrap();
+            let baseline = global_ids();
+            assert_eq!(baseline, ["globaldirectoryneedle", "wiki-operation-log"]);
+            let manifest = temp.path().join("manifest.json");
+            let before = std::fs::read(&manifest).ok();
+            let read = json!({"action":"search", "project":child, "query":"WORKSPACEBINDING",
+                "format":"json", "file_context":hint, "__tachi_project_explicit":false});
+            for (i, action) in ["search", "ask", "briefing"].into_iter().enumerate() {
+                let mut args = read.clone();
+                args["action"] = json!(action);
+                let body = payload(
+                    &modern
+                        .call_with_meta(752 + i as i64, "tachi_memory", args, roots_meta(), None)
+                        .await,
+                );
+                if action == "briefing" {
+                    assert_eq!(body["project"], project, "{body}");
+                } else {
+                    assert!(body.to_string().contains("directory-local"), "{body}");
+                }
+                assert!(
+                    !body.to_string().contains("globaldirectoryneedle"),
+                    "{body}"
+                );
+            }
+            let mut miss = read.clone();
+            miss["query"] = json!("globaldirectoryneedle");
+            miss["content_scope"] = json!("memory");
+            let body = payload(&legacy.call(755, "tachi_memory", miss, None).await);
+            assert_eq!(
+                body["binding"]["effective_named_project"], project,
+                "{body}"
+            );
+            assert_eq!(body["binding"]["session_project"], Value::Null, "{body}");
+            assert_eq!(body["status"], "completed", "{body}");
+            assert!(
+                body["sections"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|section| section["rows"].as_array().unwrap().is_empty()),
+                "{body}"
+            );
+            let mut write = save("no-directory-write");
+            write["project"] = json!(child);
+            assert_denied(legacy.call(756, "tachi_memory", write, None).await);
+            assert_denied(
+                legacy
+                    .call(757, "tachi_memory", save("no-inherited-binding"), None)
+                    .await,
+            );
+            for (i, path) in [&other, &hint].into_iter().enumerate() {
+                let mut args = read.clone();
+                args["project"] = json!(path);
+                assert_denied(
+                    modern
+                        .call(760 + i as i64, "tachi_memory", args, None)
+                        .await,
+                );
+            }
+            let mut conflict = read;
+            conflict["read_library"] = json!("global");
+            assert_denied(modern.call(762, "tachi_memory", conflict, None).await);
+            assert!(!other.join(".tachi").exists());
+            assert_eq!(std::fs::read(manifest).ok(), before);
+            assert_eq!(global_ids(), baseline);
+            observer.with_named_project_store_read(&project, |store| {
+                for id in ["no-directory-write", "no-inherited-binding", "globaldirectoryneedle"] {
+                    assert!(store.get(id).unwrap().is_none(), "{id} leaked to project");
+                }
+                Ok(())
+            }).unwrap();
+            assert!(observer.session_project().is_none());
+            cancel.cancel();
+            task.await.unwrap();
+        });
+    });
+}

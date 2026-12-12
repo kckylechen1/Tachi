@@ -147,6 +147,13 @@ pub(crate) async fn handle_tachi_memory(
                     "status".to_string(),
                     json!(if incomplete { "partial" } else { "completed" }),
                 );
+                if crate::memory_search_ops::project_recall_missing(
+                    server,
+                    search_params.project.as_deref(),
+                    search_params.read_library,
+                ) {
+                    crate::memory_search_ops::mark_partial_recall(&mut response);
+                }
                 response.insert("query".to_string(), json!(search_params.query));
                 response.insert("scope".to_string(), json!(scope));
                 response.insert("scope_remapped".to_string(), json!(scope_remapped));
@@ -373,6 +380,13 @@ pub(crate) async fn handle_tachi_memory_with_resources(
                 "completed"
             }),
         );
+        if crate::memory_search_ops::project_recall_missing(
+            server,
+            search_params.project.as_deref(),
+            search_params.read_library,
+        ) {
+            crate::memory_search_ops::mark_partial_recall(&mut response);
+        }
         response.insert("query".to_string(), json!(search_params.query));
         response.insert("scope".to_string(), json!(scope));
         response.insert("scope_remapped".to_string(), json!(scope_remapped));

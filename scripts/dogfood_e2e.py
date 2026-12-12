@@ -933,6 +933,47 @@ def headerless_connector_learns_what_is_missing(ctx: Context) -> None:
     ctx.done()
 
 
+@scenario("binding", "readiness", "recall")
+def headerless_recall_reports_partial_coverage(ctx: Context) -> None:
+    needle = f"marble{ctx.tag}"
+    for scope, fact in (("global", "amber lantern"), ("project", "indigo sail")):
+        ok, saved, raw = ctx.session.call(
+            "tachi_memory", action="save", storage_scope=scope, format="json",
+            text=f"{needle} release signal is {fact}", path=f"/scratch/dogfood/{ctx.tag}/{scope}",
+        )
+        ctx.require(f"seed {scope} recall", ok and bool(find_key(saved, "id")), raw)
+
+    client = ctx.connect()
+    query = dict(query=needle, format="json")
+    ok, result, raw = client.call("tachi_memory", action="search", project=str(ctx.repo), **query)
+    ctx.check("registered workspace path recovers the project hit for one read",
+              ok and "indigo sail" in raw and not result.get("coverage_warning"), raw)
+    for action in ("search", "ask", "briefing"):
+        ok, result, raw = client.call("tachi_memory", action=action, **query)
+        ctx.check(f"{action} reports partial coverage after project is omitted",
+                  ok and result.get("status") == "completed" and result.get("recall_status") == "partial"
+                  and bool(result.get("coverage_warning")) and "indigo sail" not in raw, raw)
+        if action != "briefing":
+            ctx.check(f"{action} retains the global hit", ok and "amber lantern" in raw, raw)
+            ok, result, raw = client.call("tachi_memory", action=action, read_library="global", **query)
+            ctx.check(f"{action} explicit global has no project warning",
+                      ok and "amber lantern" in raw and not result.get("coverage_warning")
+                      and result.get("recall_status") != "partial", raw)
+
+    fresh = ctx.repo.parent / f"unregistered-{ctx.tag}"
+    fresh.mkdir()
+    projects = ctx.daemon.app_home / "projects"
+    before = set(projects.iterdir())
+    ok, _, raw = client.call("tachi_memory", action="search", project=str(fresh), **query)
+    ctx.check("unregistered workspace path is rejected", not ok, raw)
+    ctx.check("workspace lookup creates no library or alias",
+              not (fresh / ".tachi").exists() and set(projects.iterdir()) == before, raw)
+    ok, _, raw = client.call("tachi_memory", action="save", storage_scope="project",
+                             text=f"{needle} unbound write", format="json")
+    ctx.check("workspace path recall leaves project writes unbound", not ok and "not bound" in raw, raw)
+    ctx.done()
+
+
 @scenario("binding", "briefing")
 def workspace_header_binds_and_briefing_stays_small(ctx: Context) -> None:
     ctx.check("workspace header binds the session", bool(ctx.bound_project), ctx.bound_project)
