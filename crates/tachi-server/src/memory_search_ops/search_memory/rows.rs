@@ -23,8 +23,7 @@ use crate::tool_params::{SearchMemoryParams, StoreRef};
 use crate::utils::{is_active_global_rule, parse_env_bool};
 use crate::{DbScope, MemoryServer};
 use serde_json::json;
-
-const MAX_CONTEXT_SYMBOLS: usize = 32;
+use tachi_params::MAX_CONTEXT_SYMBOLS;
 
 #[derive(Debug)]
 pub(crate) struct WikiStoreSearchCandidate {
