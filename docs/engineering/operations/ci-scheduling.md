@@ -91,7 +91,7 @@ docs listed in `memory-action-contract-v1.fixture.json`, governance docs
 (`AGENTS.md`, `CLAUDE.md`, `docs/engineering/architecture/dispatch-lifecycle.md`,
 `docs/engineering/architecture/issue-portfolio-governance.md`,
 `docs/engineering/operations/ci-scheduling.md`), and any non-Markdown file
-(such as `docs/**/*.json` fixtures or `docs/current-state.agent.yaml`) remain
+(such as `docs/**/*.json` fixtures) remain
 `full`. Native Node, transport, daemon, credentials/config, protocol and
 package/build inputs remain full. Executable-mode or symlink changes, dirty
 source, missing/shallow ancestry and invalid inputs never reduce coverage.

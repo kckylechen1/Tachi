@@ -46,10 +46,6 @@ def release_fixture(rename_manifest: str | None = None, lock_version: str = VERS
             ),
             encoding="utf-8",
         )
-        (root / "docs").mkdir()
-        (root / "docs/current-state.agent.yaml").write_text(
-            f"release: v{VERSION}\n", encoding="utf-8"
-        )
         for path in [
             "README.md",
             "README.zh-CN.md",
