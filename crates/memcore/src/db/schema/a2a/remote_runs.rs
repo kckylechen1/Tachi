@@ -204,6 +204,31 @@ pub(super) fn validate(conn: &Connection) -> Result<(), MemoryError> {
 }
 
 #[cfg(test)]
+mod portable_tests {
+    use super::Connection;
+    use crate::db::{DbOpenContext, StoreProfile};
+    use crate::MemoryStore;
+
+    #[test]
+    fn portable_kernel_stays_at_v44() {
+        let portable_dir = tempfile::tempdir().unwrap();
+        let portable_path = portable_dir.path().join("portable.db");
+        drop(
+            MemoryStore::open_with_context(
+                portable_path.to_str().unwrap(),
+                &DbOpenContext::create_fresh().with_profile(StoreProfile::PortableKernel),
+            )
+            .unwrap(),
+        );
+        let portable = Connection::open(&portable_path).unwrap();
+        assert_eq!(
+            crate::db::migrations::read_schema_version(&portable).unwrap(),
+            44
+        );
+    }
+}
+
+#[cfg(all(test, feature = "admin"))]
 mod tests {
     use super::*;
     use crate::db::a2a::{
@@ -213,13 +238,13 @@ mod tests {
     use crate::db::migrations::catalogue::test_support::with_prefix;
     use crate::db::schema::inventory::{query_rows, schema_inventory};
     use crate::db::session_claims::{record_unverified_admission, UnverifiedAdmissionState};
-    use crate::db::{DbOpenContext, StoreProfile, VerifiedAdmissionBinding};
+    use crate::db::{DbOpenContext, VerifiedAdmissionBinding};
     use crate::MemoryStore;
     use serde_json::json;
     use sha2::{Digest, Sha256};
 
     #[test]
-    fn v46_upgrade_preserves_local_refusals_and_submissions_and_keeps_portable_44() {
+    fn v46_upgrade_preserves_local_refusals_and_submissions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("destination.db");
         let now = jiff::Timestamp::now();
@@ -566,21 +591,6 @@ mod tests {
             matches!(verify_replay, RemoteTaskInsertOutcome::Replay(ref t) if t.envelope.envelope_id == "remote-v46-verify")
         );
         drop(store);
-
-        let portable_dir = tempfile::tempdir().unwrap();
-        let portable_path = portable_dir.path().join("portable.db");
-        drop(
-            MemoryStore::open_with_context(
-                portable_path.to_str().unwrap(),
-                &DbOpenContext::create_fresh().with_profile(StoreProfile::PortableKernel),
-            )
-            .unwrap(),
-        );
-        let portable = Connection::open(&portable_path).unwrap();
-        assert_eq!(
-            crate::db::migrations::read_schema_version(&portable).unwrap(),
-            44
-        );
 
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch("DROP TABLE a2a_remote_runs;").unwrap();
