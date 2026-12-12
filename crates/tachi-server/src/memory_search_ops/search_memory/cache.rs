@@ -699,6 +699,7 @@ struct RecallCacheRequest<'a> {
     format: &'a Option<String>,
     project_only: bool,
     pipeline_enabled: bool,
+    retrieval_version: u8,
 }
 
 /// Build the opaque recall-cache key from deterministic structured
@@ -745,6 +746,8 @@ pub(super) fn recall_cache_key(
         format: &params.format,
         project_only,
         pipeline_enabled,
+        // Independent of rendered rows. Older entries used loose alias fragments.
+        retrieval_version: 1,
     };
     let serialized = serde_json::to_string(&request)
         .map_err(|error| format!("serialize recall cache request: {error}"))?;

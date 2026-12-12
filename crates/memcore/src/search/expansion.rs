@@ -52,6 +52,10 @@ fn token_expansion_variants(token: &str) -> &'static [&'static [&'static str]] {
     }
 }
 
+pub(super) fn expansion_groups(token: &str) -> impl Iterator<Item = &'static [&'static str]> {
+    token_expansion_variants(token).iter().copied()
+}
+
 fn phrase_expansion_variants(tokens: &[String]) -> Vec<String> {
     const PHRASES: &[(&[&str], &[&str])] = &[
         (&["model", "context", "protocol"], &["mcp"]),
@@ -196,6 +200,19 @@ fn fts_or_fallback_match_query(
         }
     }
 
+    // Keep at least one Han pair alongside the original ASCII terms. A
+    // quoted alias is one OR alternative, never a series of loose words.
+    if !han_pairs.is_empty() && terms.len() + 1 < max_terms {
+        let mut aliases = Vec::new();
+        for term in &terms {
+            for parts in expansion_groups(term.trim_end_matches('*')).filter(|p| p.len() > 1) {
+                if terms.len() + aliases.len() + 1 < max_terms {
+                    push_unique(&mut aliases, &format!("\"{}\"", parts.join(" ")));
+                }
+            }
+        }
+        terms.extend(aliases);
+    }
     // In mixed queries, reserve the bounded fallback for whole technical
     // terms and contiguous Han pairs. Otherwise a long Han prefix exhausts
     // the budget and unrelated prose wins on scattered characters alone.
