@@ -91,13 +91,14 @@ version. For a verified source, put the exact issue or PR reference
 facade's correction/supersession mechanism when available; never silently
 rewrite old evidence.
 
-Write for a fresh agent without the conversation. Make the verified result
-and its conditions clear in `text`. Preserve exact paths, symbols and error
-codes that locate the evidence. If useful, state the result and scope in a
-standalone `summary`. In `keywords`, pair the object with its observed
-symptom, operation, or condition using a few short terms. Use `entities`
-for exact names from the source. Add a cross-language term only when it
-helps locate the same concept. Skip guessed identifiers, generic tags,
+Write for a fresh agent without the conversation. In `text` give the
+verified result and its conditions. Keep paths, symbols and error codes
+exact. Use `entities` for names from the source. When a short
+`summary` helps, state the result and scope in one standalone sentence.
+If the project's working language differs from the evidence, add that
+summary in the working language and keep the original technical terms.
+In `keywords` pair the object with a few short terms for the observed
+symptom, operation or condition. Skip guessed identifiers, generic tags,
 repeated prose and full questions.
 
 Read the save receipt before claiming durability. Retrieve the first saved record
@@ -107,25 +108,31 @@ ambiguous mutation blindly.
 
 ## Recall without adding noise
 
-On handoff, start with existing task status and evidence pointers. For a
-cited memory ID, use `get` first in its original project and library. Never
-guess another library for that ID. Without an ID, search the project for a
+On handoff, start with task status and evidence pointers. For a cited
+memory ID, use `get` first in the original project and library. Check
+the returned library and source against the citation. Never guess
+another library for that ID. Without an ID, search the project for a
 known distinctive code symbol alone, spelled exactly as in the workspace.
-Otherwise use a focused query. Keep the result limit small and scope narrow.
+Otherwise use a focused query.
+Keep the result limit small and scope narrow.
 
-If project search misses, reformulate once in that project. After a
-descriptive search, use the exact symbol alone if known and distinctive.
-Otherwise use only the question in the likely source language. Keep names,
-quoted phrases, identifiers and the operation or measurement. Drop filler
-and repetition. Never guess or add facts.
+Check the text, source and date. Stop when the evidence answers the
+question. Even a full page can miss the point. If evidence is missing,
+keep useful hits and reformulate once in the same project. After a
+descriptive search, try the exact distinctive symbol alone if known.
+Otherwise rephrase in the likely source language. Preserve names,
+quoted phrases, identifiers and the operation or measurement. Drop
+filler and repetition. Never guess or add facts.
 
-If that still misses and the answer could be shared, reuse the reformulation
-unchanged once with `read_library="global"` and `content_scope="memory"`,
-omitting `project`. Stop there and report any missing evidence.
+If still unanswered, consider a global read only for a potentially shared
+fact and an authorized query. Check which libraries the last search
+covered. When present, `library_coverage.global_layer="not_searched"`
+means global was skipped. If global was already searched, stop. Otherwise
+reuse the reformulation once with `read_library="global"` and
+`content_scope="memory"`, omitting `project`. Stop and report any gap.
 
-Check each hit's text, source and date. Stop once answered. Verify current
-state against code or runtime. For orientation use compact briefing. Avoid
-loading a broad board or model-evaluation matrix for one decision.
+Verify current state against code or runtime. For orientation use compact
+briefing. Avoid loading a broad board or evaluation matrix for one decision.
 
 ## Useful records
 
