@@ -390,6 +390,35 @@ future dispatch and resume through its registered path, run
 `python3 scripts/tachi_edge_nodes.py disable --registry "$registry" --name pilot`.
 This does not cancel running work or revoke independent profile copies.
 
+### Borrow a verifier until a deadline
+
+For a temporary node, start with the verifier profile below. Change `schema`
+to `tachi.edge.node.v2` and add one required field, for example
+`"expires_at": "2027-03-04T12:00:00Z"`. Choose your own deadline in UTC,
+to the second, allowing time to retrieve and acknowledge the result.
+The original `tachi.edge.node.v1` profile keeps its exact fields and has
+no automatic expiry. Both versions use the same fixed verifier jobs.
+
+At or after the deadline on the controller clock, registration fails.
+The registered copy remains visible and can still be disabled. Only v2
+list entries include `expired`. An expired profile keeps its stored
+`enabled` value and shows `online: null` even with `--probe`. No SSH
+probe starts for that entry.
+
+Expiry applies to the selected local profile, independently of the Hub
+claim lease. The controller checks it when preparing, claiming, submitting,
+resuming, renewing, fetching, completing and acknowledging a job. An action
+already started may finish, including release after successful completion.
+Expiry cannot cancel a running container or revoke a separate profile.
+
+If a check fails, preserve the original state. An expired profile blocks
+`--resume` even for a parked job. As with a disabled profile, `--reconcile`
+exits 2 with `local=unverified` and `next_step=manual_reconciliation`.
+A claim may remain open or an output may still await ACK. To resume, the
+operator needs a current grant matching the original node, host, template
+and image, plus the usual recovery checks below. A declaration or advisory
+message cannot renew the grant. Never resubmit just because it expired.
+
 ### Dispatch from a real checkout
 
 Use the existing local Hub's loopback URL, the actual Git root and a regular
@@ -518,7 +547,7 @@ acknowledges or edits the journal. Both worker protocols lack a status query.
 The JSON report (`tachi.edge.reconciliation.v1`) distinguishes local consistency
 from remote or Hub confirmation. The lease timestamp and any evaluation ID
 are journal records. A submitted job may never have reached the worker.
-Exit 0 means the report is available, including expired or ambiguous cases.
+Exit 0 means a report is available, including for expired claim leases or ambiguous completions.
 Read `next_step` before acting.
 
 - `resume_original` permits trying the existing `--resume` checks while the
