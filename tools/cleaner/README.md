@@ -52,6 +52,14 @@ removed through `git worktree remove --force`.
 outputs. It deletes `target/debug` and `target/release/{deps,build,incremental,examples,.fingerprint}`
 only when `--force` is passed.
 
+With no path, `target` checks `CARGO_TARGET_DIR` first, then the current
+checkout's `target`, then `TACHI_SHARED_CARGO_TARGET_DIR` (default
+`~/.cache/sigil-shared-target`). A missing output directory produces an empty
+preview. Pass a repository root to select its local target explicitly.
+Configured and shared directories are report-only, even when named directly.
+The cleaner also refuses `--force` through a linked local target or release
+directory. Discovery does not parse Cargo configuration files.
+
 `tachi` cleans Tachi self-maintenance artifacts under `TACHI_HOME` or
 `~/.tachi`. It retains `runs`, `.agent/claude-code-runs`, and every
 `cleanup-backups` entry: their age or terminal status does not establish that

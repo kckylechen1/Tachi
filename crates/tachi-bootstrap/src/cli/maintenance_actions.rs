@@ -267,10 +267,11 @@ pub enum WorktreeAction {
 pub enum CleanAction {
     /// Clean Cargo target artifacts while preserving top-level release binaries.
     Target {
-        /// Repository root or target directory. Defaults to the current directory.
+        /// Repository root or target directory. If omitted, check CARGO_TARGET_DIR,
+        /// the current checkout and then Tachi's shared target.
         #[arg(value_name = "PATH")]
         path: Option<PathBuf>,
-        /// Delete planned artifacts. Without this flag, only prints the plan.
+        /// Delete local intermediates. Configured and shared targets are report-only.
         #[arg(long, conflicts_with = "dry_run")]
         force: bool,
         /// Preview only (default).

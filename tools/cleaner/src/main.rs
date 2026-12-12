@@ -153,7 +153,7 @@ fn run_target_clean(args: Vec<String>) -> Result<(), String> {
     }
 
     target_clean::run_target_clean(TargetCleanOptions {
-        path: path.unwrap_or_else(|| PathBuf::from(".")),
+        path,
         force,
         output: if json {
             OutputFormat::Json
@@ -500,7 +500,7 @@ fn print_tachi_help() {
 
 fn print_target_help() {
     println!(
-        "Clean Cargo target build artifacts while keeping top-level release outputs.\n\nUsage:\n  tachi-clean target [path] [--dry-run|--force] [--json]\n\nOptions:\n  --dry-run  Preview only (default)\n  --force    Remove target/debug and release build subdirectories\n  --json     Print machine-readable JSON\n"
+        "Clean Cargo target build artifacts while keeping top-level release outputs.\n\nUsage:\n  tachi-clean target [path] [--dry-run|--force] [--json]\n\nOptions:\n  --dry-run  Preview only (default)\n  --force    Remove local target/debug and release build subdirectories\n\nWithout a path: CARGO_TARGET_DIR, local target, then Tachi shared target. Configured and shared targets are report-only.\n  --json     Print machine-readable JSON\n"
     );
 }
 
