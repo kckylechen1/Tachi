@@ -593,6 +593,29 @@ pub(crate) fn scoped_work_read_section(
     server: &MemoryServer,
     params: &TachiTaskParams,
 ) -> Option<Value> {
+    scoped_work_read(server, params, None)
+}
+
+/// Handoff uses a canonical issue key even when other sessions claimed its URL.
+/// Ordinary task views keep their original exact selectors.
+pub(crate) fn scoped_issue_handoff(
+    server: &MemoryServer,
+    project: &str,
+    issue: &str,
+) -> Option<Value> {
+    let target = parse_issue_ref(issue, None)?;
+    let params = serde_json::from_value(json!({
+        "action": "status", "project": project, "issue_ref": issue,
+    }))
+    .ok()?;
+    scoped_work_read(server, &params, Some(&target))
+}
+
+fn scoped_work_read(
+    server: &MemoryServer,
+    params: &TachiTaskParams,
+    handoff: Option<&GithubTarget>,
+) -> Option<Value> {
     use crate::claims_ops::project_ownership::{LocalProject, UNAVAILABLE};
     use memcore::db::session_claims;
     use tachi_params::current_truth::types::VisibilityClassV1;
@@ -640,13 +663,30 @@ pub(crate) fn scoped_work_read_section(
         }
         // SQL limits and selectors precede all receipt opens. Each receipt
         // has a 1 MiB limit, read once for metadata and once for its payload.
-        let claims = session_claims::list_project_work_claims_bounded(
+        let mut claims = session_claims::list_project_work_claims_bounded(
             conn,
             &binding.project,
             MAX_SCOPED_CLAIMS + 1,
         )?;
         if claims.len() > MAX_SCOPED_CLAIMS {
             return Ok(Err("project_claim_limit"));
+        }
+        // Normalize only this admitted snapshot, before both selection and
+        // projection so aliases also share one work key and receipt set.
+        if let Some(target) = handoff {
+            for claim in &mut claims {
+                if claim
+                    .issue_ref
+                    .as_deref()
+                    .and_then(|s| parse_issue_ref(s, None))
+                    .is_some_and(|other| {
+                        other.number == target.number
+                            && other.repo.eq_ignore_ascii_case(&target.repo)
+                    })
+                {
+                    claim.issue_ref.clone_from(&params.issue_ref);
+                }
+            }
         }
         let selected = claims
             .iter()

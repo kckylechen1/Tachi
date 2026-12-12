@@ -63,6 +63,8 @@ Use one key. `issue` and `pr` take a repository-qualified number or GitHub URL,
 `commit` a full SHA or GitHub commit URL, `file` an exact recorded path,
 `symbol` an exact entity or keyword, and `id` a project memory ID. This reads
 current structured matches only. Use ordinary search for prose or missing tags.
+Shorthand references share GitHub's number space. Save an explicit `/issues/N`
+or `/pull/N` URL when the object type matters.
 Check `protocol == "handoff_v1"` before interpreting the result.
 
 While retaining this view, send its `manifest` back as `handoff.retained`.

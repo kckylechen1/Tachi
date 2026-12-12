@@ -415,25 +415,32 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
             ctx.require("existing work claim released", ok, raw)
 
         owner = claim(writer, issue)
+        peer = connect("peer")
+        alternate = claim(peer, "https://github.com/Atelier/Notebook/issues/86")
         observer = claim(reader, "atelier/notebook#89")
         joined = read(reader, subject, delta["manifest"])
         work = joined.get("work", {})
-        ctx.require("second agent receives only the selected issue's shared state",
+        ctx.require("URL and shorthand claims for the same issue share one work item",
                     not joined["memories"] and work.get("state") == "available"
-                    and [row["claim_id"] for row in work["claims"]] == [owner]
+                    and {row["claim_id"] for row in work["claims"]} == {owner, alternate}
+                    and work["work_token"] == "atelier/notebook#issue:86"
                     and work["github"] == "unavailable", joined)
         unrelated = claim(writer, "atelier/notebook#90")
-        quiet = read(reader, subject, joined["manifest"])
+        quiet = read(reader, {"issue": issue_url}, joined["manifest"])
         ctx.check("unrelated issue activity does not resend the selected work",
                   "work" not in quiet and not quiet["memories"], quiet)
-        release(writer, owner)
+        release(peer, alternate)
         changed = read(reader, subject, quiet["manifest"])
-        ctx.check("another agent's release only changes the selected task",
-                  not changed["memories"] and changed["work"]["claims"][0]["state"] == "released", changed)
+        ctx.check("releasing the URL claim keeps the other owner in the work delta",
+                  not changed["memories"]
+                  and {c["claim_id"]: c["state"] for c in changed["work"]["claims"]}
+                  == {owner: "active", alternate: "released"}, changed)
         release(reader, observer)
         revoked = read(reader, subject, changed["manifest"])
         ctx.check("loss of admission replaces previously visible state",
-                  revoked.get("work") == {"state": "unavailable"} and owner not in json.dumps(revoked), revoked)
+                  revoked.get("work") == {"state": "unavailable"}
+                  and all(cid not in json.dumps(revoked) for cid in (owner, alternate)), revoked)
+        release(writer, owner)
         release(writer, unrelated)
         ctx.done()
 

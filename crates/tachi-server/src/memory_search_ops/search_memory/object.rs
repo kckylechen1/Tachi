@@ -66,8 +66,12 @@ enum Selector<'a> {
 }
 
 impl HandoffObject {
-    pub(crate) fn validate(&self) -> Result<(), String> {
-        self.selector().map(drop)
+    pub(crate) fn normalize(&mut self) -> Result<(), String> {
+        if let Selector::Github(target, pr) = self.selector()? {
+            let key = format!("{}#{}", target.repo, target.number);
+            *self = if pr { Self::Pr(key) } else { Self::Issue(key) };
+        }
+        Ok(())
     }
 
     fn selector(&self) -> Result<Selector<'_>, String> {
@@ -223,8 +227,8 @@ mod tests {
         assert!(!issue.selector().unwrap().matches_metadata(&json!({
             "source_refs":["org/app#70","other/app#7","https://github.com/org/app/pull/7"]
         })));
-        assert!(HandoffObject::Issue("#7".into()).validate().is_err());
-        assert!(HandoffObject::Commit("123abcd".into()).validate().is_err());
+        assert!(HandoffObject::Issue("#7".into()).normalize().is_err());
+        assert!(HandoffObject::Commit("123abcd".into()).normalize().is_err());
         let sha = "ab".repeat(20);
         let commit = HandoffObject::Commit(format!("https://github.com/org/app/commit/{sha}"));
         assert!(commit

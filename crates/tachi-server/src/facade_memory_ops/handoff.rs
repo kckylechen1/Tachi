@@ -4,8 +4,8 @@ use super::knowledge_context::{bounded_string, digest, is_digest};
 use crate::memory_resources::{sandbox_policy_clear, verified_project_source};
 use crate::memory_search_ops::{handoff_entries, HandoffObject};
 use crate::shared_defs::{add_compact_references, evidence_references};
-use crate::task_lifecycle::{parse_issue_ref, scoped_work_read_section};
-use crate::tool_params::{TachiMemoryParams, TachiTaskParams};
+use crate::task_lifecycle::scoped_issue_handoff;
+use crate::tool_params::TachiMemoryParams;
 use crate::MemoryServer;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,9 +37,9 @@ impl Request {
         if serde_json::to_vec(raw).map_err(|e| e.to_string())?.len() > MAX_REQUEST_BYTES {
             return Err("handoff exceeds 64 KiB".into());
         }
-        let req: Self =
+        let mut req: Self =
             serde_json::from_value(raw.clone()).map_err(|e| format!("invalid handoff: {e}"))?;
-        req.object.validate()?;
+        req.object.normalize()?;
         if !bounded_string(&req.context_epoch, 128)
             || req.retained.as_ref().is_some_and(|m| {
                 !bounded_string(&m.context_epoch, 128)
@@ -100,7 +100,7 @@ fn evidence(entry: &memcore::MemoryEntry) -> Value {
 }
 
 fn selected_work(server: &MemoryServer, project: &str, object: &HandoffObject) -> Option<Value> {
-    let HandoffObject::Issue(raw) = object else {
+    let HandoffObject::Issue(issue) = object else {
         return None;
     };
     let profile = server.active_tool_profile();
@@ -112,16 +112,10 @@ fn selected_work(server: &MemoryServer, project: &str, object: &HandoffObject) -
     {
         return None;
     }
-    let target = parse_issue_ref(raw, None)?;
-    let issue = format!("{}#{}", target.repo, target.number);
-    let token = tachi_params::work_read_model::WorkKey::parse_issue_ref(&issue)?.as_token();
-    let params: TachiTaskParams = serde_json::from_value(json!({
-        "action":"status", "project":project, "issue_ref":issue
-    }))
-    .ok()?;
+    let token = tachi_params::work_read_model::WorkKey::parse_issue_ref(issue)?.as_token();
     // The scoped reader rechecks the caller's current project claim. Never
     // invoke legacy status fallback, GitHub or the mailbox-consuming brief.
-    let section = scoped_work_read_section(server, &params)?;
+    let section = scoped_issue_handoff(server, project, issue)?;
     if section["available"] != true
         || section["scope"]["project"] != project
         || section["scope"]["selection"] != "available"
