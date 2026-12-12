@@ -344,33 +344,189 @@ launch per accepted job, cancellation and cleanup. For DGX2 verify zero
 agent-memory reads and a GitHub receipt for the exact PR head. GitHub remains
 authoritative for acceptance.
 
-## Opt-in Docker Edge checksum drill
+## Project dispatch and detached file jobs
 
-Use a trusted Linux host with a known SSH host key, a noninteractive SSH
-alias, Python 3 and Docker access. Supply the exact local image ID of an
-installed image containing `/usr/bin/sha256sum` (tested with Ubuntu 24.04).
-Start this observer on Linux before the drill and check for one container
-start during the run.
+The operator or a local agent runs these scripts on the Mac. A Linux node
+needs a trusted SSH alias, Python 3, Docker and approved local images. Use the
+profile format below. For large files add `"gzip": "<image ID>"` and/or
+`"hash-file": "<image ID>"` under `jobs`. The images must provide GNU
+`/usr/bin/timeout` plus `/usr/bin/gzip` or `/usr/bin/sha256sum`, respectively.
+The Docker host receives the file and manifest. Only send shareable inputs.
+
+### Register a node and check availability
+
+```sh
+umask 077
+registry="$HOME/.tachi-edge-nodes"
+python3 scripts/tachi_edge_nodes.py register --registry "$registry" --node /absolute/node.json
+python3 scripts/tachi_edge_nodes.py list --registry "$registry" --probe
+```
+
+Registration creates a private copy and refuses overwrites. Pass its returned
+`path` to the controller. Without `--probe`, listing is offline. Probing reports
+SSH reachability, architecture, CPU count, physical memory and which permitted
+jobs have their pinned images installed. It does not run the images, test the
+tools inside them or reserve resources. Choose a node explicitly. To revoke
+future dispatch and resume through its registered path, run
+`python3 scripts/tachi_edge_nodes.py disable --registry "$registry" --name pilot`.
+This does not cancel running work or revoke independent profile copies.
+
+### Dispatch from a real checkout
+
+Use the existing local Hub's loopback URL, the actual Git root and a regular
+file under that root. The example assumes a registered node named `pilot`,
+a running Hub on port 3000 and an approved input. Replace those values before
+running. Use a fresh private state path outside the checkout.
+
+```sh
+project=/absolute/path/to/checkout
+hub=http://127.0.0.1:3000/mcp
+work=$(mktemp -d "$HOME/edge-job.XXXXXXXX")
+python3 scripts/tachi_edge.py --project-root "$project" --hub "$hub" \
+  --node "$registry/pilot.json" --state "$work/state" \
+  --job gzip --input "$project/artifact.bin" --park
+python3 scripts/tachi_edge.py --project-root "$project" --hub "$hub" \
+  --node "$registry/pilot.json" --state "$work/state" --resume
+```
+
+Omit `--park` to wait in one invocation. The controller uses the local identity
+`edge-<node>`, checks the project and database paths, claims the input path as
+a read-only verifier and checks the actual Git HEAD and input digest. It explicitly targets
+the bound project for evaluation, even with an eval domain route, and checks the returned read target before
+releasing the claim. No mailbox is consumed. The operator's Hub stays running.
+Keep the node profile enabled, the original checkout and file unchanged, and
+use the same Hub and state directory when recovering. A private drill state
+cannot be converted into a project evaluation.
+
+### Transfer and recovery
+
+`hash-file` and `gzip` stream 1 byte to 512 MiB over SSH. Binary data stays
+outside MCP. The worker reserves a private directory, checks the upload and
+detaches on Linux. The Mac retains the input snapshot, output, receipt and
+journal. It checks the returned digest and size (at most 513 MiB), then compares
+the hash or the decompressed bytes against the snapshot. Budget disk space on
+both hosts for input and output. Use `output.bin` only after verified completion.
+
+The worker has a one-hour command timeout. An attached controller waits up to
+60 seconds per pending response. It renews before downloading when the live
+lease has ten minutes or less remaining. Both types of renewal count toward a
+shared limit of 60 across all invocations. File
+transfers have an eight-minute budget plus the requested wait. A parked or
+disconnected controller cannot renew the lease. Resume before `lease` in
+`state.json` expires. The immutable submission manifest stays at v1 while
+the journal tracks renewed claim versions. A missing receipt never authorizes
+resubmission. Preserve state for manual reconciliation if the lease expires,
+the worker reports failure or the controller stops in `completing`. A failed
+worker removes bulk files and leaves its failure marker for inspection. An
+interrupted upload needs a fresh submission only after reconciliation. There
+is no byte-offset resume or automatic takeover. A successful ACK removes
+the remote result. A lost ACK response can be retried with `--resume`.
+
+## Opt-in Docker Edge pilot
+
+Run from the repository root on a Mac with Python 3, Git and a Tachi binary.
+Use trusted, private local paths and input you can share with the Linux host.
+Configure a noninteractive SSH alias (here `pilot-edge`) with a known host key.
+The host needs Python 3, Docker access and trusted images already installed.
+The jobs run on CPU with container networking disabled and no host bind mounts.
+
+With `--tachi`, each job gets its own Mac Hub data, synthetic Git workspace and MCP identities.
+The Mac checks the local verifier profile before dispatch. This role provides
+no worker authentication on Linux. The host receives the input and manifest
+over SSH and needs no Tachi credentials.
+
+### Pin the images and run a job
+
+Replace the example image names with trusted local images on the SSH host.
+Check each image ID (`sha256:` followed by 64 lowercase hex digits) against
+your approved builds before dispatch. The tools image must contain
+`/usr/bin/sha256sum` and `/usr/bin/sort`, and the compiler image needs
+`/usr/bin/gcc` and GNU coreutils `/usr/bin/timeout`. Omit unwanted jobs from
+the profile.
+
+```sh
+umask 077
+pilot=$(mktemp -d "$HOME/tachi-edge.XXXXXXXX")
+tools=$(ssh -oBatchMode=yes -oStrictHostKeyChecking=yes pilot-edge "docker image inspect --format '{{.Id}}' pilot-tools:local")
+compiler=$(ssh -oBatchMode=yes -oStrictHostKeyChecking=yes pilot-edge "docker image inspect --format '{{.Id}}' pilot-gcc:local")
+cat > "$pilot/node.json" <<EOF
+{
+  "schema": "tachi.edge.node.v1",
+  "node": "pilot",
+  "host": "pilot-edge",
+  "enabled": true,
+  "role": "verifier",
+  "jobs": {"sha256": "$tools", "sort-lines": "$tools", "c-check": "$compiler"}
+}
+EOF
+```
+
+Use a new, nonexistent `--state` path for each job. This example parks after
+submission so you can exercise recovery. Omit `--park` for a single invocation.
+
+```sh
+printf 'pear\napple\n' > "$pilot/lines"
+python3 scripts/tachi_edge.py --tachi /absolute/candidate \
+  --node "$pilot/node.json" --state "$pilot/state" \
+  --job sort-lines --input "$pilot/lines" --park
+```
+
+After `status=parked v1`, resume before the lease in `state.json` expires.
+
+```sh
+python3 scripts/tachi_edge.py --tachi /absolute/candidate \
+  --node "$pilot/node.json" --state "$pilot/state" --resume
+cat "$pilot/state/output.bin"
+```
+
+Expect `status=verified v3 ack=confirmed` and two lines, `apple` then `pear`.
+The state directory retains private Hub data, `input.bin`, `output.bin`,
+`receipt.json` and `state.json` until you remove it.
+
+Inline sha256, sort-lines and c-check inputs must be 1–65,536 bytes. For `sort-lines`, terminate every record
+with LF and exclude NUL. The Mac recomputes the bytewise sort or SHA-256
+checksum and compares the exact output. For `c-check`, supply UTF-8 C11
+source without preprocessing directives or line splices. The input check
+rejects `#`, `%:` and `??` even in comments and string literals. Inside the
+container, `timeout` sends TERM after 20 seconds and KILL one second later
+if needed. A timeout is an infrastructure failure and produces no verdict.
+The Mac records only the remote syntax check verdict. Compiler rejection yields
+`status=rejected`, exit 1 and empty output. No diagnostics are returned.
+
+### Recovery limits
+
+Submit, fetch and ACK use separate SSH sessions. There is no durable queue.
+The Mac stops the private Hub before each SSH exchange and reopens the same
+Hub home after fetching the receipt. If the CLI exits abruptly during an MCP
+step, allow the Hub to shut down after 10 seconds of inactivity before resuming.
+If submission is uncertain, use `--resume` with the original profile and state.
+It fetches the saved receipt without launching Docker again. Recovery needs
+the same authorized node, host, image, input snapshot, workspace HEAD and
+live claim at version 1. Missing remote scratch, an expired lease or a
+mismatch stops recovery. Preserve the evidence and reconcile manually
+before considering another run.
+
+After verification the Mac renews the claim, records completion, releases
+the claim and checks one advisory delivery despite replay. Mailbox messages
+grant no execution authority. An interrupted `completing` phase requires
+manual reconciliation. Only after `terminal` does the Mac ACK removal of
+the remote receipt. Resume can retry that ACK without repeating completion.
+
+### Legacy checksum drill
+
+To count container starts, run this observer on Linux before the drill.
 
 ```sh
 docker events --filter label=tachi.dogfood=edge-checksum --filter event=start
 ```
 
-Run on the Mac to authorize one fixed checksum job on 16 KiB of random data.
+On the Mac, use the pinned tools ID above for one 16 KiB random checksum job.
 
 ```sh
 python3 scripts/dogfood_docker_edge.py --tachi /absolute/candidate \
-  --ssh-host pilot-edge --image "sha256:<64-hex-digits>"
+  --ssh-host pilot-edge --image "$tools"
 ```
 
-The temporary Mac Hub owns the synthetic workspace and both MCP identities.
-No Tachi credentials go to the host. The first SSH session intentionally
-closes after returning the saved receipt path. A separate session retrieves
-and removes the receipt. If recovery fails, cleanup is best effort. The
-drill never reruns Docker and has no durable retry queue.
-
-The Mac checks size, SHA-256, HEAD and lease, renews the same read-only claim,
-records completion and releases it. A mismatch stops before completion,
-release or advisory. Expect versions 0 through 3, a completion ID and one
-advisory delivery despite replay. Mailbox messages cannot trigger execution.
-This drill covers neither production gateway enrollment nor a GitHub verdict.
+Expect one container start. This wrapper uses temporary local state that
+disappears on exit. Use the generic CLI for resumable jobs. Neither path
+establishes production gateway enrollment or a GitHub verdict.

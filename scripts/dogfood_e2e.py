@@ -66,8 +66,9 @@ WINDOWS_SMOKE = frozenset({
 class McpSession:
     """One MCP session over the daemon's streamable HTTP endpoint."""
 
-    def __init__(self, url: str, headers: dict[str, str] | None = None, version: str = "2025-06-18"):
+    def __init__(self, url: str, headers: dict[str, str] | None = None, version: str = "2025-06-18", *, opener=None):
         self.url = url
+        self._open = opener.open if opener else urllib.request.urlopen
         self.headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -104,7 +105,7 @@ class McpSession:
             self.url, data=json.dumps(body).encode(), headers=headers, method="POST"
         )
         try:
-            with urllib.request.urlopen(request, timeout=120) as response:
+            with self._open(request, timeout=120) as response:
                 raw = response.read().decode()
                 response_headers = dict(response.headers)
         except urllib.error.HTTPError as error:
@@ -264,11 +265,15 @@ def make_fixture_repo(root: Path) -> Path:
 
 
 class Daemon:
-    def __init__(self, tachi: Path, root: Path, port: int):
+    def __init__(self, tachi: Path, root: Path, port: int, *, reopen: bool = False):
         self.tachi = tachi
         self.home = root / "home"
         self.app_home = self.home / ".tachi"
-        self.app_home.mkdir(parents=True)
+        if reopen:
+            if not self.app_home.is_dir():
+                raise FileNotFoundError(self.app_home)
+        else:
+            self.app_home.mkdir(parents=True)
         # (retries, time spent retrying, spawn->ready wall) — set on a
         # successful start(); read by the #2366 timing summary.
         self.ready_probes = (0, 0.0, 0.0)
