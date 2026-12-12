@@ -113,11 +113,26 @@ tachi a2a remote status --config /absolute/origin.json \
   --submission remote-submit-EXACT-ID
 ```
 
-Plain `status` reads the local submission snapshot. When it contains a remote
-task ID, add `--reconcile` to read the enrolled destination via `GetTask` and
-advance the stored snapshot without submitting the job again. To request
-cancellation, use `tachi a2a remote cancel --config /absolute/origin.json
---submission remote-submit-EXACT-ID` and reconcile to observe the outcome.
+Plain `status` reads the local submission snapshot. Adding `--reconcile`
+refreshes it from the enrolled destination without sending the job again.
+
+```sh
+tachi a2a remote status --config /absolute/origin.json \
+  --submission remote-submit-EXACT-ID --reconcile
+```
+
+With a known task ID, the origin calls `GetTask` directly. If a send attempt
+left the submission `unknown` without an ID, the same command first searches
+authorized `ListTasks` pages for the frozen input digest. Discovery requests
+no artifacts and stops after 5,000 tasks or 15 seconds. Only a validated
+`GetTask` receipt for the identified task can advance the local snapshot.
+If the task is absent, the lookup is interrupted or the receipts disagree,
+the command fails and the submission stays unresolved. Older tasks may fall
+outside the search window. Keep the original submission ID for investigation.
+
+Cancellation requires a known task ID. Use `tachi a2a remote cancel --config
+/absolute/origin.json --submission remote-submit-EXACT-ID` and reconcile to
+observe the outcome.
 
 Omit `--prepare-only` to prepare and send in one command. Preparation checks the
 actual local holder, active lease, transition version, project and expected
@@ -175,8 +190,8 @@ or an already revoked gateway key fail the command before allocating another
 attempt; a previously prepared row remains inspectable. A permanent HTTP/RPC
 refusal stops retries but remains `unknown` unless the host's exact durable
 refusal Task was validated. It is not proof that an earlier attempt created no
-task. Exhaustion requires authorized `GetTask`/`ListTasks` reconciliation at the
-destination; do not change the key, nonce or destination to escape ambiguity.
+task. After exhaustion, run `status --reconcile` with the original submission
+ID. Keep the same key, nonce and destination even if the lookup fails.
 
 ## Wire profile
 
@@ -316,6 +331,10 @@ submits through the product origin CLI, drops authenticated replies, kills and
 restarts the sender across its durable reservation, checks the three-attempt
 ceiling, rejects mismatched receipts and changed endpoints, and exercises live
 claim release and gateway-key revocation across separate existing stores.
+After three lost replies, the drill checks that an empty list, a missing
+task or conflicting receipt history leaves the submission unknown. Once
+replies resume, the origin recovers the original refusal and reads it
+offline, with only three sends and one destination task throughout.
 Its TLS-terminating fault proxy is test infrastructure; deployment still uses
 the separately reviewed pass-through relay boundary.
 
