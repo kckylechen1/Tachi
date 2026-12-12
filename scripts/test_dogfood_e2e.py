@@ -13,6 +13,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dogfood_e2e as dogfood
 
 
+class McpSessionTests(unittest.TestCase):
+    warning = "⚠️ stuck-detection: tool 'tachi_memory' has been called 3 times with identical arguments within 60s."
+
+    def call(self, *texts, error=False):
+        result = {"content": [{"type": "text", "text": text} for text in texts], "isError": error}
+        with patch.object(dogfood.McpSession, "_post", return_value=({"result": result}, {})):
+            return dogfood.McpSession("unused").call("tachi_memory", action="search")
+
+    def test_stuck_warning_preserves_payload_and_raw_text(self):
+        body = '{"recall_status":"partial"}'
+        self.assertEqual(self.call(body, self.warning),
+                         (True, {"recall_status": "partial"}, body + self.warning))
+
+    def test_unexpected_content_is_not_discarded(self):
+        for texts in (("{}", "unexpected"), ("{}", "unexpected", self.warning),
+                      ("{}", self.warning.replace("tachi_memory", "tachi_staff")),
+                      ("{", self.warning), ("{}" + self.warning,)):
+            with self.subTest(texts=texts):
+                raw = "".join(texts)
+                self.assertEqual(self.call(*texts), (True, raw, raw))
+        raw = "{}" + self.warning
+        self.assertEqual(self.call("{}", self.warning, error=True), (False, raw, raw))
+
+
 class DogfoodComparisonTests(unittest.TestCase):
     def compare(self, baseline, candidate, scenarios=("first",)):
         selected = [dogfood.Scenario(name, (), lambda ctx: None) for name in scenarios]
