@@ -5,3 +5,7 @@ pipelining = true
 # Avoid unbounded incremental state across shared worktrees. Cargo still
 # reuses dependency artifacts; an explicitly owned edit loop may opt in.
 incremental = false
+
+# Include the invoking checkout in bootstrap's shared-target fingerprint.
+[env]
+TACHI_BUILD_WORKTREE = { value = ".", relative = true, force = true }
