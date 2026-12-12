@@ -344,33 +344,108 @@ launch per accepted job, cancellation and cleanup. For DGX2 verify zero
 agent-memory reads and a GitHub receipt for the exact PR head. GitHub remains
 authoritative for acceptance.
 
-## Opt-in Docker Edge checksum drill
+## Opt-in Docker Edge pilot
 
-Use a trusted Linux host with a known SSH host key, a noninteractive SSH
-alias, Python 3 and Docker access. Supply the exact local image ID of an
-installed image containing `/usr/bin/sha256sum` (tested with Ubuntu 24.04).
-Start this observer on Linux before the drill and check for one container
-start during the run.
+Run from the repository root on a Mac with Python 3, Git and a Tachi binary.
+Use trusted, private local paths and input you can share with the Linux host.
+Configure a noninteractive SSH alias (here `pilot-edge`) with a known host key.
+The host needs Python 3, Docker access and trusted images already installed.
+The jobs run on CPU with container networking disabled and no host bind mounts.
+
+Each job gets its own Mac Hub data, synthetic Git workspace and MCP identities.
+The Mac checks the local verifier profile before dispatch. This role provides
+no worker authentication on Linux. The host receives the input and manifest
+over SSH and needs no Tachi credentials.
+
+### Pin the images and run a job
+
+Replace the example image names with trusted local images on the SSH host.
+Check each image ID (`sha256:` followed by 64 lowercase hex digits) against
+your approved builds before dispatch. The tools image must contain
+`/usr/bin/sha256sum` and `/usr/bin/sort`, and the compiler image needs
+`/usr/bin/gcc` and GNU coreutils `/usr/bin/timeout`. Omit unwanted jobs from
+the profile.
+
+```sh
+umask 077
+pilot=$(mktemp -d "$HOME/tachi-edge.XXXXXXXX")
+tools=$(ssh -oBatchMode=yes -oStrictHostKeyChecking=yes pilot-edge "docker image inspect --format '{{.Id}}' pilot-tools:local")
+compiler=$(ssh -oBatchMode=yes -oStrictHostKeyChecking=yes pilot-edge "docker image inspect --format '{{.Id}}' pilot-gcc:local")
+cat > "$pilot/node.json" <<EOF
+{
+  "schema": "tachi.edge.node.v1",
+  "node": "pilot",
+  "host": "pilot-edge",
+  "enabled": true,
+  "role": "verifier",
+  "jobs": {"sha256": "$tools", "sort-lines": "$tools", "c-check": "$compiler"}
+}
+EOF
+```
+
+Use a new, nonexistent `--state` path for each job. This example parks after
+submission so you can exercise recovery. Omit `--park` for a single invocation.
+
+```sh
+printf 'pear\napple\n' > "$pilot/lines"
+python3 scripts/tachi_edge.py --tachi /absolute/candidate \
+  --node "$pilot/node.json" --state "$pilot/state" \
+  --job sort-lines --input "$pilot/lines" --park
+```
+
+After `status=parked v1`, resume before the lease in `state.json` expires.
+
+```sh
+python3 scripts/tachi_edge.py --tachi /absolute/candidate \
+  --node "$pilot/node.json" --state "$pilot/state" --resume
+cat "$pilot/state/output.bin"
+```
+
+Expect `status=verified v3 ack=confirmed` and two lines, `apple` then `pear`.
+The state directory retains private Hub data, `input.bin`, `output.bin`,
+`receipt.json` and `state.json` until you remove it.
+
+All inputs must be 1–65,536 bytes. For `sort-lines`, terminate every record
+with LF and exclude NUL. The Mac recomputes the bytewise sort or SHA-256
+checksum and compares the exact output. For `c-check`, supply UTF-8 C11
+source without preprocessing directives or line splices. The input check
+rejects `#`, `%:` and `??` even in comments and string literals. Inside the
+container, `timeout` sends TERM after 20 seconds and KILL one second later
+if needed. A timeout is an infrastructure failure and produces no verdict.
+The Mac records only the remote syntax check verdict. Compiler rejection yields
+`status=rejected`, exit 1 and empty output. No diagnostics are returned.
+
+### Recovery limits
+
+Submit, fetch and ACK use separate SSH sessions. There is no durable queue.
+If submission is uncertain, use `--resume` with the original profile and state.
+It fetches the saved receipt without launching Docker again. Recovery needs
+the same authorized node, host, image, input snapshot, workspace HEAD and
+live claim at version 1. Missing remote scratch, an expired lease or a
+mismatch stops recovery. Preserve the evidence and reconcile manually
+before considering another run.
+
+After verification the Mac renews the claim, records completion, releases
+the claim and checks one advisory delivery despite replay. Mailbox messages
+grant no execution authority. An interrupted `completing` phase requires
+manual reconciliation. Only after `terminal` does the Mac ACK removal of
+the remote receipt. Resume can retry that ACK without repeating completion.
+
+### Legacy checksum drill
+
+To count container starts, run this observer on Linux before the drill.
 
 ```sh
 docker events --filter label=tachi.dogfood=edge-checksum --filter event=start
 ```
 
-Run on the Mac to authorize one fixed checksum job on 16 KiB of random data.
+On the Mac, use the pinned tools ID above for one 16 KiB random checksum job.
 
 ```sh
 python3 scripts/dogfood_docker_edge.py --tachi /absolute/candidate \
-  --ssh-host pilot-edge --image "sha256:<64-hex-digits>"
+  --ssh-host pilot-edge --image "$tools"
 ```
 
-The temporary Mac Hub owns the synthetic workspace and both MCP identities.
-No Tachi credentials go to the host. The first SSH session intentionally
-closes after returning the saved receipt path. A separate session retrieves
-and removes the receipt. If recovery fails, cleanup is best effort. The
-drill never reruns Docker and has no durable retry queue.
-
-The Mac checks size, SHA-256, HEAD and lease, renews the same read-only claim,
-records completion and releases it. A mismatch stops before completion,
-release or advisory. Expect versions 0 through 3, a completion ID and one
-advisory delivery despite replay. Mailbox messages cannot trigger execution.
-This drill covers neither production gateway enrollment nor a GitHub verdict.
+Expect one container start. This wrapper uses temporary local state that
+disappears on exit. Use the generic CLI for resumable jobs. Neither path
+establishes production gateway enrollment or a GitHub verdict.

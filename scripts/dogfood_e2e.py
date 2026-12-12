@@ -264,11 +264,15 @@ def make_fixture_repo(root: Path) -> Path:
 
 
 class Daemon:
-    def __init__(self, tachi: Path, root: Path, port: int):
+    def __init__(self, tachi: Path, root: Path, port: int, *, reopen: bool = False):
         self.tachi = tachi
         self.home = root / "home"
         self.app_home = self.home / ".tachi"
-        self.app_home.mkdir(parents=True)
+        if reopen:
+            if not self.app_home.is_dir():
+                raise FileNotFoundError(self.app_home)
+        else:
+            self.app_home.mkdir(parents=True)
         # (retries, time spent retrying, spawn->ready wall) — set on a
         # successful start(); read by the #2366 timing summary.
         self.ready_probes = (0, 0.0, 0.0)
