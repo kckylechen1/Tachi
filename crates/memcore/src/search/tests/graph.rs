@@ -422,6 +422,52 @@ fn graph_injection_provenance_attributes_every_result_to_its_seed() {
     assert!(graph_receipt_off.relation_counts.is_empty());
 }
 
+#[test]
+fn equivalent_graph_paths_tie_without_changing_injection_provenance() {
+    let mut conn = setup();
+    insert(&mut conn, "seed", "NeedleRoot decision", &["needleroot"]);
+    for (id, time) in [
+        ("aa", "2022-01-01T00:00:00Z"),
+        ("zz", "2021-01-01T00:00:00Z"),
+    ] {
+        let mut entry = memory_entry(id, "Graph-only neighbor", &[id]);
+        entry.timestamp = time.to_string();
+        insert_entry(&mut conn, entry);
+        // BFS encounters supports first for aa and last for zz.
+        add_graph_edge(&conn, id, "seed", "supports", 0.8);
+        add_graph_edge(&conn, "seed", id, "elaborates", 0.8);
+        add_graph_edge(&conn, "seed", id, "references", 0.8);
+    }
+
+    let edges = crate::db::graph_expand(&conn, &["seed".into()], 1, None, false)
+        .unwrap()
+        .edges;
+    let weights = HashMap::from([("seed".to_string(), 1.0)]);
+    let activation =
+        crate::scorer::graph_spreading_activation_with_seed_weights(&weights, &edges, 1, 0.5);
+    assert_eq!(activation["aa"].to_bits(), activation["zz"].to_bits());
+    // Contributions of 0.36, 0.34 and 0.28 must all count.
+    assert!((activation["aa"] - 0.695872).abs() < 1e-12);
+
+    let opts = SearchOptions {
+        top_k: 3,
+        graph_expand_hops: 1,
+        record_access: false,
+        ..Default::default()
+    };
+    let results = hybrid_search(&conn, "NeedleRoot", &opts).unwrap();
+    let neighbors: Vec<_> = results
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r.entry.id.as_str(),
+                r.graph_provenance.as_ref()?.via_edge.as_str(),
+            ))
+        })
+        .collect();
+    assert_eq!(neighbors, [("aa", "supports"), ("zz", "elaborates")]);
+}
+
 /// tachi#1647 follow-up: the receipt must name the edge that actually
 /// inserted a node during BFS, not a stronger same-depth parent found later.
 #[test]
