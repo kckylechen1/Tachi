@@ -49,11 +49,11 @@ pub(super) fn scan(
     .map_err(|_| UNAVAILABLE.to_owned())?;
     let mut files: Vec<_> = files.into_iter().collect();
     files.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-    for (stem, path) in files {
-        if target.is_some_and(|id| !stem.ends_with(id)) {
+    for (id, path) in files {
+        if target.is_some_and(|target| target != id) {
             continue;
         }
-        match read_session(&path, &stem, workspace, target, &mut budget, &mut coverage) {
+        match read_session(&path, &id, workspace, &mut budget, &mut coverage) {
             Ok(Some(session)) => {
                 coverage.sessions += 1;
                 visit(session);
@@ -115,12 +115,22 @@ fn walk(
             if !stem.starts_with("rollout-") {
                 continue;
             }
+            // The timestamp can differ across copies of the same session.
+            // The reference names the UUID, so search and expansion must agree.
+            let Some(id) = stem.get(stem.len().saturating_sub(36)..) else {
+                coverage.skipped += 1;
+                continue;
+            };
+            if id.len() != 36 || !uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id) {
+                coverage.skipped += 1;
+                continue;
+            }
             let path = entry.path();
-            if files.get(stem).is_none_or(|previous| {
+            if files.get(id).is_none_or(|previous| {
                 let rank = |p: &Path| p.extension().is_some_and(|ext| ext == "jsonl");
                 (rank(&path), &path) > (rank(previous), previous)
             }) {
-                files.insert(stem.to_owned(), path);
+                files.insert(id.to_owned(), path);
             }
         }
     }
@@ -141,9 +151,8 @@ struct Budget {
 
 fn read_session(
     path: &Path,
-    stem: &str,
+    filename_id: &str,
     workspace: &Path,
-    target: Option<&str>,
     budget: &mut Budget,
     coverage: &mut Coverage,
 ) -> io::Result<Option<Conversation>> {
@@ -164,9 +173,8 @@ fn read_session(
         let mut reader = BufReader::new(file.take(size));
         return parse_session(
             &mut reader,
-            stem,
+            filename_id,
             workspace,
-            target,
             Some(size),
             &mut budget.remaining,
             coverage,
@@ -192,9 +200,8 @@ fn read_session(
         .inspect_err(|_| *coverage.zstd_unavailable.get_or_insert(0) += 1)?;
     decode(
         child,
-        stem,
+        filename_id,
         workspace,
-        target,
         &mut budget.remaining,
         coverage,
     )
@@ -211,9 +218,8 @@ impl Drop for Decoder {
 
 fn decode(
     child: Child,
-    stem: &str,
+    filename_id: &str,
     workspace: &Path,
-    target: Option<&str>,
     remaining: &mut u64,
     coverage: &mut Coverage,
 ) -> io::Result<Option<Conversation>> {
@@ -225,9 +231,8 @@ fn decode(
     let mut reader = BufReader::new(stdout.take(limit));
     let result = parse_session(
         &mut reader,
-        stem,
+        filename_id,
         workspace,
-        target,
         None,
         remaining,
         coverage,
@@ -256,9 +261,8 @@ fn decode(
 
 fn parse_session(
     reader: &mut impl BufRead,
-    stem: &str,
+    filename_id: &str,
     workspace: &Path,
-    target: Option<&str>,
     plain_size: Option<u64>,
     remaining: &mut u64,
     coverage: &mut Coverage,
@@ -273,16 +277,10 @@ fn parse_session(
     let (Some(id), Some(cwd)) = (p["id"].as_str(), p["cwd"].as_str()) else {
         return Err(io::ErrorKind::InvalidData.into());
     };
-    if meta["type"] != "session_meta"
-        || id.len() != 36
-        || !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
-        || !Path::new(cwd).is_absolute()
-        || !stem.ends_with(id)
-    {
+    if meta["type"] != "session_meta" || id != filename_id || !Path::new(cwd).is_absolute() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    if target.is_some_and(|t| t != id)
-        || (!p["thread_source"].is_null() && p["thread_source"] != "user")
+    if (!p["thread_source"].is_null() && p["thread_source"] != "user")
         || (!p["source"].is_null()
             && !matches!(
                 p["source"].as_str(),
@@ -315,6 +313,9 @@ fn parse_session(
             coverage.skipped += 1;
             if n as u64 == LINE {
                 coverage.truncated = true;
+                if !safe_to_skip_long_line(&buf) {
+                    break;
+                }
                 body.skip_until(b'\n')?;
                 continue;
             }
@@ -345,6 +346,28 @@ fn parse_session(
         id: id.to_owned(),
         steps,
     }))
+}
+
+// A giant payload may be a workspace switch. Only skip a structured
+// line when its native header identifies a message or event first.
+// Never search the payload itself for markers that might be quoted text.
+fn safe_to_skip_long_line(line: &[u8]) -> bool {
+    let line = line.trim_ascii_start();
+    if !line.starts_with(b"{") {
+        return !line.is_empty();
+    }
+    const PAYLOAD: &[u8] = br#""payload""#;
+    let prefix = &line[..line.len().min(512)];
+    let Some(start) = prefix.windows(PAYLOAD.len()).position(|w| w == PAYLOAD) else {
+        return false;
+    };
+    let Some(header) = prefix[..start].trim_ascii_end().strip_suffix(b",") else {
+        return false;
+    };
+    let mut header = header.to_vec();
+    header.push(b'}');
+    serde_json::from_slice::<Value>(&header)
+        .is_ok_and(|v| matches!(v["type"].as_str(), Some("response_item" | "event_msg")))
 }
 
 fn utterance(row: &Value, index: u64) -> Option<Step> {
@@ -431,6 +454,39 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn oversized_records_cannot_hide_a_project_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":root}});
+        let msg = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"visible"}]}});
+        let large = "x".repeat(LINE as usize);
+        let payload = json!({"cwd":root.join("foreign"), "extra":large});
+        let sw = format!(r#"{{"type":"turn_context","payload":{payload}}}"#);
+        let late = format!(r#"{{"payload":{payload},"type":"turn_context"}}"#);
+        let event =
+            format!(r#"{{"timestamp":"2026-01-01","type":"event_msg","payload":{payload}}}"#);
+        for (row, visible) in [(sw, 1), (late, 1), (event, 2)] {
+            let data = format!("{meta}\n{msg}\n{row}\n{msg}\n");
+            let mut remaining = TOTAL;
+            let mut coverage = Coverage::default();
+            let session = parse_session(
+                &mut data.as_bytes(),
+                id,
+                &root,
+                Some(data.len() as u64),
+                &mut remaining,
+                &mut coverage,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(coverage.truncated);
+            assert_eq!(session.steps.len(), visible);
+            assert_eq!(session.steps[0].index, 2);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn decoder_requires_success_and_charges_discarded_bytes() {
@@ -457,7 +513,7 @@ mod tests {
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap();
-            decode(child, id, &root, None, remaining, coverage)
+            decode(child, id, &root, remaining, coverage)
         };
         let mut coverage = Coverage::default();
         let mut remaining = TOTAL;
@@ -489,9 +545,7 @@ mod tests {
                 compressed,
                 starts,
             };
-            assert!(
-                read_session(&file, "rollout-a", root, None, &mut budget, &mut coverage).is_err()
-            );
+            assert!(read_session(&file, "rollout-a", root, &mut budget, &mut coverage).is_err());
             assert!(coverage.truncated);
             assert_eq!(budget.starts, starts);
             assert_eq!(budget.compressed, compressed);
@@ -550,7 +604,11 @@ mod tests {
             "x".repeat(LINE as usize + 1)
         );
         fs::write(&file, format!("{meta}\n{body}")).unwrap();
-        fs::write(file.with_extension("jsonl.zst"), "stale").unwrap();
+        fs::write(
+            dir.join(format!("rollout-2099-12-12-{id}.jsonl.zst")),
+            "stale",
+        )
+        .unwrap();
         let mut found = Vec::new();
         let coverage = scan(&root, &root, Some(id), &mut |c| found.push(c)).unwrap();
         assert!(coverage.truncated);

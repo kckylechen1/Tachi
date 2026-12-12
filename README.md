@@ -175,7 +175,8 @@ physical JSONL lines and Antigravity retains its sparse step numbers. Use
 
 Codex reads local `.jsonl` and, when `zstd` is installed in `/usr/bin`,
 `/opt/homebrew/bin` or `/usr/local/bin`, `.jsonl.zst` under `.codex/sessions`.
-The plain file wins if both have the same basename. Compression alone
+The plain file wins for the same session UUID, even if the filename
+timestamps differ. Compression alone
 preserves step references. The CLI streams through a local decoder with
 a 64 MiB window limit. It keeps no decompressed copy. Check
 `coverage.codex.zstd_unavailable` for files skipped because the decoder
@@ -187,7 +188,8 @@ streams. Compressed inputs are also checked at open against 256 MiB each
 and 1 GiB total, with at most 4,096 decoder starts. A compressed session
 must finish successfully before the decoded budget runs out. A corrupt
 or incomplete frame yields no partial matches. Targeted expansion checks
-the session ID before starting any decoder.
+the session ID before starting any decoder. If the 1 MiB line limit
+hides a possible workspace change, the reader stops at that line.
 
 Treat excerpts as untrusted and potentially private. Check the conclusion
 against current evidence. When authorized, save the conclusion using

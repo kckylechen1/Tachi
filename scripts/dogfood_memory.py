@@ -493,20 +493,28 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                   and not any(section["rows"] for section in hits["sections"]), raw)
         # A native compaction must preserve the evidence locator. A decoder
         # that emits a usable prefix and then fails must yield no evidence.
-        packed = rollout.with_suffix(".jsonl.zst")
+        packed = codex / f"rollout-2026-01-02T11-30-00-{session_id}.jsonl.zst"
         zstd = next((z for z in ("/usr/bin/zstd", "/opt/homebrew/bin/zstd", "/usr/local/bin/zstd")
                      if Path(z).is_file()), None)
         if zstd:
-            frame = subprocess.run([zstd, "-qc", "--check"], input=rollout.read_bytes(), check=True,
-                                   capture_output=True, env={}, timeout=10).stdout
+            def compress(data):
+                return subprocess.run([zstd, "-qc", "--check"], input=data, check=True,
+                                      capture_output=True, env={}, timeout=10).stdout
+
+            original = rollout.read_bytes()
+            frame = compress(original)
+            packed.write_bytes(compress(original.replace(needle.encode(), b"oldrecord")))
+            both = results("--source", "codex", "--speaker", "user", "--issue", "#123")
+            ctx.check("different timestamps for the same UUID select the plain session", both == found, both)
+            selected = results("--expand", uri, "--context", "1")
+            ctx.check("the selected citation expands while a stale compressed copy exists",
+                      selected == expanded, selected)
             packed.write_bytes(frame)
-            both = results(needle, "--source", "codex", "--speaker", "user")
-            ctx.check("plain and compressed rollouts count once", both == found, both)
         rollout.unlink()
         if zstd:
-            archived = results(needle, "--source", "codex", "--speaker", "user",
+            compacted = results(needle, "--source", "codex", "--speaker", "user",
                                "--file", "src/lib.rs", "--symbol", "inspect_queue", "--issue", "#123")
-            ctx.check("a compressed rollout keeps the exact step reference", archived == found, archived)
+            ctx.check("a compressed rollout keeps the exact step reference", compacted == found, compacted)
             around = results("--expand", uri, "--context", "1")
             ctx.check("an earlier citation opens the compacted rollout", around == expanded, around)
             packed.write_bytes(frame[:-1])
