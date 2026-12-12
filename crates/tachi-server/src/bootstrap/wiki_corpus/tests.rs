@@ -454,7 +454,7 @@ fn wiki_recall_diagnostics_preserve_the_v1_migration_plan() {
         fixture_scan(LogicalStore::LegacyGlobal, &source),
         fixture_scan(LogicalStore::SharedWiki, &target),
     ];
-    finalize_classifications(&mut scans);
+    classify_scans(&mut scans);
     let original_plan = build_plan(&scans).unwrap();
     assert_eq!(original_plan.items.len(), 3);
     refresh_report(&mut scans[0]);
