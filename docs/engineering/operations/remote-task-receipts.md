@@ -319,6 +319,22 @@ claim release and gateway-key revocation across separate existing stores.
 Its TLS-terminating fault proxy is test infrastructure; deployment still uses
 the separately reviewed pass-through relay boundary.
 
+Use the command above for a loopback recovery drill. In `admit_only`, the
+fixture stops its temporary gateway after `CancelTask` records revision 3.
+While disconnected, `status --reconcile` must fail at the health request and
+plain `status` must still show revision 2. Restarting with the same home,
+identity and port lets `status --reconcile` read revision 3 without another
+submission. Check that the task, input digest, run and claim match the original
+admission, with one attempt, one run, one active claim and zero dispatches.
+`cancel_requested` leaves the task submitted. It does not confirm cancellation.
+
+In `execute`, the fixture resends the completed PR 101 job directly to the
+restarted gateway and checks for HTTP 200 with an identical receipt. After
+PRs 102 and 103 finish, it checks that PR 101 still has one verifier launch
+and one persisted run with the original task and run IDs.
+The verifier and GitHub reference are fixtures. This drill covers neither
+a live GitHub verdict nor recovery of a running worker on a remote host.
+
 The [A6/A7 handoff](https://github.com/kckylechen1/Tachi/issues/2428)
 retains the deployment checks: verify separate gateway/worker OS authority on
 the named hosts, enroll the owner-operated TLS pass-through endpoints, and
