@@ -78,7 +78,7 @@ class McpSession:
         }
         self.session_id: str | None = None
         self._next = 0
-        _, response_headers = self._post(
+        response, response_headers = self._post(
             {
                 "jsonrpc": "2.0",
                 "id": self._id(),
@@ -90,6 +90,20 @@ class McpSession:
                 },
             }
         )
+        if isinstance(response, dict) and "error" in response:
+            error = response["error"] if isinstance(response["error"], dict) else {}
+            code = error.get("code")
+            suffix = f" ({code})" if type(code) is int else ""
+            message = error.get("message")
+            hint = "request rejected"
+            if isinstance(message, str):
+                if message.startswith("invalid HTTP direct-connect project binding:"):
+                    hint = "set X-Tachi-Project to a registered project name"
+                elif message.startswith("invalid HTTP direct-connect X-Tachi-Workspace-Root binding:"):
+                    hint = "set X-Tachi-Workspace-Root to an absolute path visible to the daemon"
+            raise RuntimeError(f"MCP initialize failed{suffix}: {hint}")
+        if not isinstance(response, dict) or not isinstance(response.get("result"), dict):
+            raise RuntimeError("MCP initialize failed: missing or invalid result")
         self.session_id = response_headers.get("Mcp-Session-Id") or response_headers.get(
             "mcp-session-id"
         )
@@ -949,6 +963,16 @@ def headerless_connector_learns_what_is_missing(ctx: Context) -> None:
         ok and find_key(brief, "empty_reason") is not None,
         find_key(brief, "empty_reason"),
     )
+    for header, value in (("X-Tachi-Project", f"unknown-{ctx.tag}"),
+                          ("X-Tachi-Workspace-Root", "${workspaceFolder}")):
+        label = f"initialize identifies a rejected {header} without its value"
+        try:
+            ctx.connect(**{header: value})
+        except RuntimeError as error:
+            message = str(error)
+            ctx.check(label, "-32602" in message and header in message and value not in message, message)
+        else:
+            ctx.check(label, False, "unexpectedly initialized")
     ctx.done()
 
 
