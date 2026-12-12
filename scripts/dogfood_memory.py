@@ -460,7 +460,7 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                 if action == "search":
                     rows = [row for section in result["sections"] for row in section["rows"]]
                 elif action == "ask":
-                    rows = result["thinking"]["key_evidence"]
+                    rows = result["evidence"]
                 else:
                     rows = result.get("memories", [])
                 ctx.check(f"{action} selects the {symbol} decision from this project",
