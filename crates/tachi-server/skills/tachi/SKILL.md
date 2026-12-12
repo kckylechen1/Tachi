@@ -26,6 +26,13 @@ A relevant `briefing` or focused `search` is enough; do not run every memory or
 ledger action merely because the task is non-trivial. Verify changing facts and
 load-bearing claims against current code or runtime evidence.
 
+When a query is ambiguous, choose a distinctive code symbol already in view.
+On Tachi's memory `search`, `ask`, or `briefing`, pass it alongside the original
+query as `metadata={"context_symbols":["LedgerCursor"]}`. Use only public or
+approved identifiers. Hints can reach the same retrieval providers as the query.
+Exact ID-like queries ignore hints. Check the returned evidence against current
+sources, since hints affect relevance only.
+
 ## Session and transport
 
 For project work, use the live task facade's `brief` action with your agent

@@ -64,6 +64,7 @@ pub(crate) async fn handle_tachi_memory(
     if action == "ask" && params.synthesize {
         return Err("action='ask' returns evidence only; synthesize=true is retired. Omit synthesize and compose the answer in the host harness.".to_string());
     }
+    let context_symbols = params.retrieval_context_symbols()?;
     if should_forward_facade_read(&action) {
         if let Some(body) =
             crate::cli_client::maybe_forward_server_read(server, "tachi_memory", &params).await?
@@ -93,7 +94,7 @@ pub(crate) async fn handle_tachi_memory(
                 domain: params.domain.clone(),
                 file_context: params.file_context.clone(),
                 error_context: params.error_context.clone(),
-                context_symbols: Vec::new(),
+                context_symbols,
                 agent_role: params.agent_role.clone(),
                 category: params.category.clone(),
                 include_archived: params.include_archived,
@@ -286,10 +287,10 @@ pub(crate) async fn handle_tachi_memory(
             }
             Ok(format_extract_result(&body))
         }
-        "briefing" => briefing_ops::handle_memory_briefing(server, &params).await,
+        "briefing" => briefing_ops::handle_memory_briefing(server, &params, context_symbols).await,
         "checkpoint" => checkpoint_ops::handle_memory_checkpoint(server, params).await,
         "alerts" => readiness_ops::handle_memory_alerts(server, &params).await,
-        "ask" => readiness_ops::handle_memory_ask(server, &params).await,
+        "ask" => readiness_ops::handle_memory_ask(server, &params, context_symbols).await,
         "consolidate" => consolidate_ops::handle_memory_consolidate(server, &params).await,
         _ => Err(action
             .parse::<TachiMemoryAction>()
@@ -310,6 +311,7 @@ pub(crate) async fn handle_tachi_memory_with_resources(
             .await
             .map(|body| (body, Vec::new()));
     }
+    let context_symbols = params.retrieval_context_symbols()?;
     if should_forward_facade_read("search") {
         if let Some(body) =
             crate::cli_client::maybe_forward_server_read(server, "tachi_memory", &params).await?
@@ -335,7 +337,7 @@ pub(crate) async fn handle_tachi_memory_with_resources(
         domain: params.domain.clone(),
         file_context: params.file_context.clone(),
         error_context: params.error_context.clone(),
-        context_symbols: Vec::new(),
+        context_symbols,
         agent_role: params.agent_role.clone(),
         category: params.category.clone(),
         include_archived: params.include_archived,

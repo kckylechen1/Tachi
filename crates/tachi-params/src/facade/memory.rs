@@ -17,6 +17,8 @@ pub(super) fn default_facade_true() -> bool {
 
 pub const MAX_FACADE_TOP_K: usize = 100;
 
+pub const MAX_CONTEXT_SYMBOLS: usize = 32;
+
 pub fn clamp_facade_top_k(top_k: usize) -> usize {
     top_k.clamp(1, MAX_FACADE_TOP_K)
 }
@@ -633,6 +635,40 @@ fn default_evidence_pack_enabled() -> bool {
 }
 
 impl TachiMemoryParams {
+    /// Only explicit retrieval hints may join the provider-facing query.
+    /// On writes the same metadata is opaque caller content.
+    pub fn retrieval_context_symbols(&self) -> Result<Vec<String>, String> {
+        if !["search", "ask", "briefing"]
+            .iter()
+            .any(|action| self.action.eq_ignore_ascii_case(action))
+        {
+            return Ok(Vec::new());
+        }
+        let Some(value) = self
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("context_symbols"))
+        else {
+            return Ok(Vec::new());
+        };
+        let symbols = value.as_array()
+            .filter(|items| items.len() <= MAX_CONTEXT_SYMBOLS)
+            .ok_or_else(|| format!("metadata.context_symbols requires an array of up to {MAX_CONTEXT_SYMBOLS} strings"))?;
+        let mut total = 0;
+        let mut hints = Vec::with_capacity(symbols.len());
+        for symbol in symbols {
+            let symbol = symbol.as_str()
+                .filter(|s| s.len() <= 128 && !s.trim().is_empty() && !s.chars().any(char::is_control))
+                .ok_or("metadata.context_symbols requires nonempty strings of up to 128 bytes without control characters")?;
+            total += symbol.len();
+            if total > 1024 {
+                return Err("metadata.context_symbols exceeds 1024 bytes total".into());
+            }
+            hints.push(symbol.to_owned());
+        }
+        Ok(hints)
+    }
+
     /// Preserve legacy scope while keeping content selection separate from writes.
     pub fn normalize_scopes(&mut self) -> Result<(), String> {
         for scope in [&mut self.content_scope, &mut self.storage_scope]

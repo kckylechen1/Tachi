@@ -269,6 +269,7 @@ fn briefing_empty_reason(
 pub(crate) async fn handle_memory_briefing(
     server: &MemoryServer,
     params: &TachiMemoryParams,
+    context_symbols: Vec<String>,
 ) -> Result<String, String> {
     static SEATS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     let seats = SEATS.get_or_init(|| {
@@ -278,12 +279,13 @@ pub(crate) async fn handle_memory_briefing(
             .min(4);
         Arc::new(Semaphore::new(capacity))
     });
-    handle_memory_briefing_with_seats(server, params, seats.clone()).await
+    handle_memory_briefing_with_seats(server, params, context_symbols, seats.clone()).await
 }
 
 async fn handle_memory_briefing_with_seats(
     server: &MemoryServer,
     params: &TachiMemoryParams,
+    context_symbols: Vec<String>,
     seats: Arc<Semaphore>,
 ) -> Result<String, String> {
     let server = server.clone();
@@ -296,7 +298,11 @@ async fn handle_memory_briefing_with_seats(
     // cap threads awaiting nested work. Cancellation keeps ownership until the
     // native operation completes; it does not cancel native open.
     crate::executor_offload::run_bounded_blocking(seats, move || {
-        runtime.block_on(handle_memory_briefing_inner(&server, &params))
+        runtime.block_on(handle_memory_briefing_inner(
+            &server,
+            &params,
+            context_symbols,
+        ))
     })
     .await
     .map_err(|error| format!("briefing {error}"))?
@@ -305,6 +311,7 @@ async fn handle_memory_briefing_with_seats(
 async fn handle_memory_briefing_inner(
     server: &MemoryServer,
     params: &TachiMemoryParams,
+    context_symbols: Vec<String>,
 ) -> Result<String, String> {
     // #1575: an explicit `project=` that names a store which does not exist
     // must fail loudly here — the same shape as the non-`project_only`
@@ -395,7 +402,7 @@ async fn handle_memory_briefing_inner(
         graph_expand_hops: 1,
         graph_relation_filter: None,
         weights: None,
-        context_symbols: Vec::new(),
+        context_symbols: context_symbols.clone(),
         agent_role: knowledge_request.as_ref().and(params.agent_role.clone()),
         project: named_project.clone(),
         domain: params.domain.clone(),
@@ -439,7 +446,7 @@ async fn handle_memory_briefing_inner(
             graph_expand_hops: 1,
             graph_relation_filter: None,
             weights: None,
-            context_symbols: Vec::new(),
+            context_symbols,
             agent_role: knowledge_request.as_ref().and(params.agent_role.clone()),
             // If the caller did not explicitly target a project, keep wiki
             // search unscoped so the /wiki retrieval path can merge the
@@ -866,7 +873,7 @@ mod tests {
         let seats = Arc::new(Semaphore::new(1));
         let body = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            handle_memory_briefing_with_seats(&server, &params, seats.clone()),
+            handle_memory_briefing_with_seats(&server, &params, Vec::new(), seats.clone()),
         )
         .await
         .expect("nested recall must not share the enclosing seat")

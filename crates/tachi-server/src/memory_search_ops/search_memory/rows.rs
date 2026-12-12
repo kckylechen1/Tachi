@@ -23,8 +23,7 @@ use crate::tool_params::{SearchMemoryParams, StoreRef};
 use crate::utils::{is_active_global_rule, parse_env_bool};
 use crate::{DbScope, MemoryServer};
 use serde_json::json;
-
-const MAX_CONTEXT_SYMBOLS: usize = 32;
+use tachi_params::MAX_CONTEXT_SYMBOLS;
 
 #[derive(Debug)]
 pub(crate) struct WikiStoreSearchCandidate {
@@ -462,7 +461,6 @@ async fn search_memory_rows_inner(
     resource_project: Option<String>,
     only_store: Option<StoreRef>,
 ) -> Result<(Vec<serde_json::Value>, Vec<rmcp::model::Resource>), String> {
-    params.query = query_with_context_symbols(&params.query, &params.context_symbols);
     let resource_project = resource_project.filter(|project| {
         params.project.as_deref() == Some(project.as_str())
             && sandbox_role(&params).is_none()
@@ -477,6 +475,10 @@ async fn search_memory_rows_inner(
     if memory_query_skip_reason(&params).is_some() {
         return Ok((vec![], vec![]));
     }
+    // Only candidate retrieval sees hints. Project inference and domain opt-in
+    // must reflect the caller's original query, just like cache planning.
+    let original_query = params.query;
+    params.query = query_with_context_symbols(&original_query, &params.context_symbols);
     let desired_top_k = params.normalized_top_k();
     // tachi#2124: inflate candidate window for path-diverse multi-evidence pack,
     // then pack back down to desired_top_k after slim.
@@ -715,7 +717,7 @@ async fn search_memory_rows_inner(
                 } else {
                     infer_search_project(
                         &server.tachi_home_dir(),
-                        &params.query,
+                        &original_query,
                         params.domain.as_deref(),
                         &routing_config,
                     )
@@ -779,6 +781,8 @@ async fn search_memory_rows_inner(
             }
         }
     }
+
+    params.query = original_query;
 
     // An ID returned by more than one physical source has ambiguous provenance
     // even when the existing dedupe policy later chooses one row. Keep the

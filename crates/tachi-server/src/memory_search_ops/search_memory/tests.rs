@@ -793,6 +793,41 @@ fn sigil_project_scope_defaults_do_not_special_case_domain_pack_rows() {
     ));
 }
 
+#[tokio::test]
+async fn context_symbols_cannot_opt_into_foreign_project_domains() {
+    let (server, _db) = crate::tests::make_server_with_project_fixture("sigil");
+    std::fs::write(
+        server.tachi_home_dir().join("routing.json"),
+        serde_json::to_vec(&domain_pack_routing_config()).unwrap(),
+    )
+    .unwrap();
+    let mut foreign = entry(None, "/domain-pack/v4");
+    foreign.text = "V8 release blocker".into();
+    foreign.entities = vec!["V8".into()];
+    server
+        .with_project_store(|store| store.upsert(&foreign).map_err(|e| e.to_string()))
+        .unwrap();
+
+    for (query, hinted, visible) in [
+        ("release blocker", false, false),
+        ("V8 release blocker", true, true),
+        ("release blocker", true, false),
+    ] {
+        let mut request = params(query);
+        request.format = Some("json".into());
+        if hinted {
+            request.context_symbols = vec!["V8".into()];
+        }
+        let body = handle_search_memory(&server, request, true).await.unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            rows.iter().any(|row| row["id"] == foreign.id),
+            visible,
+            "query={query} hinted={hinted} rows={body}"
+        );
+    }
+}
+
 #[test]
 fn sigil_project_scope_filters_configured_foreign_domains_for_default_recall() {
     let params = params("Tachi recall vector issue");
