@@ -85,10 +85,21 @@ host restriction or authorize writes to another project.
 Before saving, use the context already retrieved to avoid duplicating an existing
 record; search narrowly if duplication is uncertain. Save the new conclusion or
 correction, not a transcript, routine progress, speculation, or an unverified
-agent report. Include the observation date, project, evidence reference, and any
-version or condition that limits applicability. Distinguish a historical result
-from current project state. Use the current facade's correction/supersession
-mechanism when available; never silently rewrite old evidence.
+agent report. Include the observation date, project, evidence and applicable
+version. For a verified source, put the exact issue or PR reference
+(`owner/repo#N`), URL or absolute path in `references`. Use the current
+facade's correction/supersession mechanism when available; never silently
+rewrite old evidence.
+
+Write for a fresh agent without the conversation. In `text` give the
+verified result and its conditions. Keep paths, symbols and error codes
+exact. Use `entities` for names from the source. When a short
+`summary` helps, state the result and scope in one standalone sentence.
+If the project's working language differs from the evidence, add that
+summary in the working language and keep the original technical terms.
+In `keywords` pair the object with a few short terms for the observed
+symptom, operation or condition. Skip guessed identifiers, generic tags,
+repeated prose and full questions.
 
 Read the save receipt before claiming durability. Retrieve the first saved record
 in a new binding to verify its project and content. An unavailable write is a
@@ -97,23 +108,31 @@ ambiguous mutation blindly.
 
 ## Recall without adding noise
 
-Start with a focused query, a small result limit and the narrowest appropriate
-content scope. Check each hit's text, source and date. Stop when a record
-answers the question.
+On handoff, start with task status and evidence pointers. For a cited
+memory ID, use `get` first in the original project and library. Check
+the returned library and source against the citation. Never guess
+another library for that ID. Without an ID, search the project for a
+known distinctive code symbol alone, spelled exactly as in the workspace.
+Otherwise use a focused query.
+Keep the result limit small and scope narrow.
 
-If the project results miss the answer, make one compact reformulation from
-the question alone. Use the likely source language. Keep named objects, quoted
-phrases, identifiers and the operation or measurement. Drop repeated words and
-connecting words outside those names so the important terms fit in the query.
-Do not guess the answer or add new facts. Search the same project with that
-wording. If it still misses and the answer could be shared, reuse exactly that
-wording once with `read_library="global"` and `content_scope="memory"`,
-omitting `project`. The normal workspace search remains project-first.
-Stop after that follow-up and report missing evidence if no record answers.
+Check the text, source and date. Stop when the evidence answers the
+question. Even a full page can miss the point. If evidence is missing,
+keep useful hits and reformulate once in the same project. After a
+descriptive search, try the exact distinctive symbol alone if known.
+Otherwise rephrase in the likely source language. Preserve names,
+quoted phrases, identifiers and the operation or measurement. Drop
+filler and repetition. Never guess or add facts.
 
-Use compact briefing for orientation; fetch a specific record when its full
-content matters. Avoid loading a broad board or model-evaluation matrix merely
-to recall one decision. Verify changing claims against current code or runtime.
+If still unanswered, consider a global read only for a potentially shared
+fact and an authorized query. Check which libraries the last search
+covered. When present, `library_coverage.global_layer="not_searched"`
+means global was skipped. If global was already searched, stop. Otherwise
+reuse the reformulation once with `read_library="global"` and
+`content_scope="memory"`, omitting `project`. Stop and report any gap.
+
+Verify current state against code or runtime. For orientation use compact
+briefing. Avoid loading a broad board or evaluation matrix for one decision.
 
 ## Useful records
 

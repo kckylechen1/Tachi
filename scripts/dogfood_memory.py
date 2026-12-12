@@ -259,36 +259,70 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
     @scenario("memory", "cross-library-recall")
     def project_conversation_preserves_global_evidence(ctx: Context) -> None:
         query = "flywheel calibration spindle"
+        cue = "主轴校准"
+        entity = "MX41"
+        summary = "MX41 requires a stationary spindle for calibration."
         notes = [
-            ("global", "/scratch/workshop/manual", "Flywheel calibration spindle specifications and balancing procedure."),
-            ("project", "/scratch/lathe/setup", "Flywheel calibration spindle requirements for the lathe workshop."),
+            ("global", "/scratch/workshop/manual",
+             "Flywheel calibration spindle specifications and balancing procedure.", {}),
+            ("project", "/scratch/lathe/setup",
+             "Flywheel calibration spindle requirements for the lathe workshop. Stop the MX41 spindle before calibration.",
+             dict(summary=summary, keywords=[cue, "stationary spindle"], entities=[entity])),
         ]
         saved_ids = []
-        for store, path, text in notes:
+        for store, path, text, metadata in notes:
             session = ctx.connect() if store == "global" else ctx.session
             ok, saved, raw = session.call(
                 "tachi_memory", action="save", storage_scope=store, path=path,
-                text=text, format="json",
+                text=text, format="json", **metadata,
             )
             ctx.require(f"saved {path}", ok and isinstance(saved, dict) and bool(saved.get("id")), raw)
             saved_ids.append(saved["id"])
-        def lookup(**options):
-            ok, found, raw = ctx.session.call(
-                "tachi_memory", action="search", query=query, content_scope="memory",
+        reader = ctx.connect(**ctx.workspace_headers, **{"X-Tachi-Agent-Identity": f"reader-{ctx.tag}"})
+        ok, brief, raw = reader.call("tachi_memory", action="briefing", format="json")
+        ctx.require("fresh reader binds to the writer's project",
+                    ok and bool(ctx.bound_project) and find_key(brief, "session_project") == ctx.bound_project, raw)
+        ok, got, raw = reader.call("tachi_memory", action="get", id=saved_ids[1], format="json")
+        ctx.require("fresh reader gets the summary, keyword and exact entity",
+                    ok and isinstance(got, dict) and got.get("id") == saved_ids[1]
+                    and got.get("summary") == summary and cue in got.get("keywords", [])
+                    and entity in got.get("entities", []), raw)
+
+        def lookup(session, term, **options):
+            ok, found, raw = session.call(
+                "tachi_memory", action="search", query=term, content_scope="memory",
                 format="json", top_k=5, enable_rerank=False, **options,
             )
             ctx.require(f"search completed with {options or 'default routing'}",
                         ok and isinstance(found, dict) and found.get("status") == "completed", raw)
             return [row for section in found["sections"] for row in section["rows"]]
 
-        workspace_rows = lookup()
+        workspace_rows = lookup(ctx.session, query)
         ctx.check("workspace notes answer the first search",
                   any(row["id"] == saved_ids[1] for row in workspace_rows)
                   and all(row["id"] != saved_ids[0] for row in workspace_rows), [r["id"] for r in workspace_rows])
-        global_rows = lookup(read_library="global")
+        global_rows = lookup(ctx.session, query, read_library="global")
         ctx.check("explicit follow-up finds the global manual",
                   any(row["id"] == saved_ids[0] for row in global_rows)
                   and all(row["store"]["kind"] == "legacy_global" for row in global_rows), [r["id"] for r in global_rows])
+
+        # Only the keyword contains this term. The English body and summary cannot supply it.
+        matches = lookup(reader, cue)
+        ctx.check("keyword alone recalls the project record",
+                  any(row["id"] == saved_ids[1] for row in matches), matches)
+        other_root = ctx.daemon.home / f"recall-other-{ctx.tag}"
+        other_root.mkdir()
+        other_repo = make_fixture_repo(other_root)
+        subprocess.run(["git", "-C", str(other_repo), "remote", "set-url", "origin",
+                        "https://github.com/kckylechen1/Dogfood-Recall-Other.git"], check=True)
+        foreign = ctx.connect(**{"X-Tachi-Workspace-Root": str(other_repo)})
+        ok, brief, raw = foreign.call("tachi_memory", action="briefing", format="json")
+        project = find_key(brief, "session_project")
+        ctx.require("second workspace binds a distinct project",
+                    ok and bool(project) and bool(ctx.bound_project) and project != ctx.bound_project, raw)
+        foreign_matches = lookup(foreign, cue)
+        ctx.check("keyword lookup stays within the bound project",
+                  all(row["id"] != saved_ids[1] for row in foreign_matches), foreign_matches)
         ctx.done()
 
     @scenario("memory", "list")
