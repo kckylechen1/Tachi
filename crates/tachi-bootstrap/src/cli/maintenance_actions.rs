@@ -338,6 +338,9 @@ pub enum CleanAction {
         /// Tachi home. Defaults to TACHI_HOME or ~/.tachi.
         #[arg(long, value_name = "PATH")]
         home: Option<PathBuf>,
+        /// Also list retained backups, poke runs and stale project entries (report only).
+        #[arg(long, conflicts_with = "force")]
+        inventory: bool,
         /// Delete planned artifacts. Without this flag, only prints the plan.
         #[arg(long, conflicts_with = "dry_run")]
         force: bool,

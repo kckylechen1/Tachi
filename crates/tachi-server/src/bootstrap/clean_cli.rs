@@ -529,11 +529,13 @@ fn run_clean_command_sync(action: CleanAction) -> Result<(), String> {
         ),
         CleanAction::Tachi {
             home,
+            inventory,
             force,
             dry_run: _,
             json,
         } => tachi_clean::tachi_clean::run_tachi_clean(TachiCleanOptions {
             home,
+            inventory,
             force,
             output: output_format(json),
         }),

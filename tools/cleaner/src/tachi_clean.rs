@@ -9,6 +9,7 @@ const DEFAULT_MAX_AGE_DAYS: u64 = 7;
 #[derive(Debug)]
 pub struct TachiCleanOptions {
     pub home: Option<PathBuf>,
+    pub inventory: bool,
     pub force: bool,
     pub output: OutputFormat,
 }
@@ -20,6 +21,8 @@ struct TachiCleanReport {
     dry_run: bool,
     removed: Vec<String>,
     candidates: Vec<TachiCleanCandidate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained: Option<Vec<RetainedArtifact>>,
     warnings: Vec<String>,
     errors: Vec<String>,
     /// Lossless filesystem path; `home` is only its display form, which can
@@ -32,6 +35,13 @@ struct TachiCleanReport {
     logs_identity: Option<PathSnapshot>,
     #[serde(skip)]
     max_age: Duration,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct RetainedArtifact {
+    path: String,
+    kind: &'static str,
+    observed_bytes: u64,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -113,12 +123,21 @@ fn holder_refusal(
 }
 
 pub fn run_tachi_clean(options: TachiCleanOptions) -> Result<(), String> {
+    if options.inventory && options.force {
+        return Err("--inventory is report-only and cannot be combined with --force".into());
+    }
     let mut report = plan_tachi_clean(
         options.home.as_deref(),
         !options.force,
         SystemTime::now(),
         Duration::from_secs(DEFAULT_MAX_AGE_DAYS * 24 * 60 * 60),
     );
+    if options.inventory && report.home_identity.is_some() {
+        match retained_inventory(&report.home_path) {
+            Ok(entries) => report.retained = Some(entries),
+            Err(error) => report.errors.push(format!("incomplete inventory: {error}")),
+        }
+    }
     if options.force && report.errors.is_empty() {
         execute_tachi_clean(&mut report);
     }
@@ -161,6 +180,7 @@ fn plan_tachi_clean_with_probe(
         dry_run,
         removed: Vec::new(),
         candidates: Vec::new(),
+        retained: None,
         warnings: Vec::new(),
         errors: Vec::new(),
         home_identity: None,
@@ -220,15 +240,79 @@ fn prepare_log_root(home: &Path, report: &mut TachiCleanReport) -> std::io::Resu
     if !same_directory(&canonical, &home_identity) {
         return Err(std::io::Error::other("Tachi home identity changed"));
     }
-    let logs_identity = snapshot(&canonical.join("logs"))?;
-    if !logs_identity.directory {
-        return Err(std::io::Error::other("logs is not a real directory"));
-    }
     report.home = canonical.display().to_string();
     report.home_path = canonical;
     report.home_identity = Some(home_identity);
+    let logs_identity = snapshot(&report.home_path.join("logs"))?;
+    if !logs_identity.directory {
+        return Err(std::io::Error::other("logs is not a real directory"));
+    }
     report.logs_identity = Some(logs_identity);
     Ok(())
+}
+
+/// Inspect only known locations. Project aliases may point outside this home,
+/// so check for dangling links without traversing the directory they name.
+fn retained_inventory(home: &Path) -> std::io::Result<Vec<RetainedArtifact>> {
+    fn children(path: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => std::fs::read_dir(path)?.collect(),
+            Ok(_) => Ok(Vec::new()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
+    }
+
+    let mut retained = Vec::new();
+    let mut record = |path: &Path, kind| {
+        retained.push(RetainedArtifact {
+            path: path.display().to_string(),
+            kind,
+            observed_bytes: crate::observed_bytes(path),
+        });
+    };
+    let mut stores = vec![home.to_path_buf(), home.join("global")];
+    for entry in children(&home.join("projects"))? {
+        let path = entry.path();
+        let ty = entry.file_type()?;
+        if ty.is_symlink() && !path.try_exists()? {
+            record(&path, "broken-project-link");
+        } else if ty.is_dir() {
+            if std::fs::read_dir(&path)?.next().transpose()?.is_none() {
+                record(&path, "empty-project");
+            } else {
+                stores.push(path);
+            }
+        }
+    }
+    for store in stores {
+        for entry in children(&store)? {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name
+                .split_once(".migration-bak.")
+                .is_some_and(|(db, suffix)| {
+                    memcore::is_memory_db_filename(db) && !suffix.is_empty()
+                })
+                && entry.file_type()?.is_file()
+            {
+                record(&entry.path(), "migration-backup");
+            } else if store == home
+                && (name.starts_with("pre-recall-")
+                    || (name.starts_with("pre-v") && name.contains("-backup-")))
+                && !entry.file_type()?.is_symlink()
+            {
+                record(&entry.path(), "snapshot");
+            }
+        }
+    }
+    for entry in children(&home.join("runs"))? {
+        if entry.file_name().to_string_lossy().starts_with("poke_") && entry.file_type()?.is_dir() {
+            record(&entry.path(), "poke-run");
+        }
+    }
+    retained.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(retained)
 }
 
 fn collect_age_candidates(
@@ -375,6 +459,15 @@ fn emit_report(report: &TachiCleanReport, output: OutputFormat) -> Result<(), St
             let mode = if report.dry_run { "dry-run" } else { "force" };
             println!("tachi-clean tachi ({mode})");
             println!("  home: {}", report.home);
+            if let Some(entries) = &report.retained {
+                println!("  retained (report only): {}", entries.len());
+                for row in entries {
+                    println!(
+                        "    {} {} observed_bytes={}",
+                        row.kind, row.path, row.observed_bytes
+                    );
+                }
+            }
             for candidate in &report.candidates {
                 println!(
                     "  candidate: {} kind={} bytes={} reason={}",
@@ -594,6 +687,7 @@ mod tests {
         );
         run_tachi_clean(TachiCleanOptions {
             home: Some(home.clone()),
+            inventory: false,
             force: false,
             output: OutputFormat::Json,
         })

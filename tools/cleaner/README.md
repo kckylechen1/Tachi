@@ -14,6 +14,7 @@ tachi clean sweep                     # dry-run stale marked worktrees
 tachi clean sweep --root /tmp --json
 tachi clean sweep --force             # remove candidates with git worktree remove
 tachi clean tachi                     # dry-run by default
+tachi clean tachi --inventory --json  # include retained artifacts, report only
 tachi clean tachi --force             # remove eligible old log files after safety checks
 tachi clean tachi --home /tmp/tachi --json
 ```
@@ -25,6 +26,7 @@ tachi-clean sweep                   # dry-run stale marked worktrees
 tachi-clean sweep --root /tmp --json
 tachi-clean sweep --force           # remove candidates with git worktree remove
 tachi-clean tachi                   # dry-run by default
+tachi-clean tachi --inventory --json
 tachi-clean tachi --force           # remove eligible old log files after safety checks
 tachi-clean tachi --home /tmp/tachi --json
 tachi-clean target [path]            # dry-run by default
@@ -55,13 +57,22 @@ only when `--force` is passed.
 `cleanup-backups` entry: their age or terminal status does not establish that
 identity receipts, evaluation evidence, or database rollback images are disposable.
 
+`--inventory` adds a separate `retained` list to the preview and conflicts with
+`--force`. It reports broken project links, empty project directories, `runs/poke_*`
+directories, `pre-recall-*` and `pre-v*-backup-*` snapshots, and migration backups
+next to Tachi stores under the home, `global` or real project directories. Use
+`--home <repo>/.tachi` to inspect an external project store directly. The scan
+does not descend through project links. Each `observed_bytes` value counts visible
+file sizes, skipping symlinks and unreadable content. No entry in this list is
+automatically disposable. The command leaves the project manifest unchanged.
+
 Only ordinary files directly inside `logs` can be removed after seven days.
 Log directories, symlinks, special entries and future-dated files are retained.
 When `lsof` finds open files in the logs directory, the cleaner checks each
 eligible file separately. An open daemon log can coexist with closed rotated
 logs. Missing or inconclusive holder evidence prevents cleanup. Before removal,
-the cleaner repeats the holder check and verifies the home, logs directory and each file's
-identity, modification time and size.
+the cleaner repeats the holder check, verifies both directory identities and
+checks each file's identity, modification time and size.
 `--force` enables execution without bypassing those checks. On platforms without
 the supported stable filesystem identity, this mode retains all files.
 

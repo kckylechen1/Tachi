@@ -75,7 +75,11 @@ fn plan_target_clean(path: &Path, dry_run: bool) -> TargetCleanReport {
     for (path, kind) in candidates {
         let exists = path.exists();
         report.candidates.push(TargetCleanCandidate {
-            bytes: if exists { dir_size(&path) } else { 0 },
+            bytes: if exists {
+                crate::observed_bytes(&path)
+            } else {
+                0
+            },
             path: path.display().to_string(),
             kind,
             exists,
@@ -124,26 +128,6 @@ fn resolve_target_dir(path: &Path) -> Result<PathBuf, String> {
             canonical.display()
         ))
     }
-}
-
-fn dir_size(path: &Path) -> u64 {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if metadata.is_file() {
-        return metadata.len();
-    }
-    if !metadata.is_dir() {
-        return 0;
-    }
-
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    entries
-        .filter_map(Result::ok)
-        .map(|entry| dir_size(&entry.path()))
-        .sum()
 }
 
 fn emit_report(report: &TargetCleanReport, output: OutputFormat) -> Result<(), String> {
