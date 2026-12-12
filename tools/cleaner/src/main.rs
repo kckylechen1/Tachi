@@ -91,6 +91,7 @@ fn run_sweep(args: Vec<String>) -> Result<(), String> {
 
 fn run_tachi_clean(args: Vec<String>) -> Result<(), String> {
     let mut force = false;
+    let mut requested_force = false;
     let mut inventory = false;
     let mut json = false;
     let mut home: Option<PathBuf> = None;
@@ -99,7 +100,10 @@ fn run_tachi_clean(args: Vec<String>) -> Result<(), String> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--inventory" => inventory = true,
-            "--force" => force = true,
+            "--force" => {
+                requested_force = true;
+                force = true;
+            }
             "--dry-run" => force = false,
             "--json" => json = true,
             "--home" => {
@@ -117,6 +121,9 @@ fn run_tachi_clean(args: Vec<String>) -> Result<(), String> {
         }
     }
 
+    if inventory && requested_force {
+        return Err("--inventory is report-only and cannot be combined with --force".into());
+    }
     tachi_clean::run_tachi_clean(TachiCleanOptions {
         home,
         inventory,

@@ -97,17 +97,7 @@ fn plan_target_clean(path: Option<&Path>, dry_run: bool) -> TargetCleanReport {
         report.warnings.push(message.into());
     }
 
-    let release_dir = target_dir.join("release");
-    let candidates = [
-        (target_dir.join("debug"), "debug"),
-        (release_dir.join("deps"), "release-deps"),
-        (release_dir.join("build"), "release-build"),
-        (release_dir.join("incremental"), "release-incremental"),
-        (release_dir.join("examples"), "release-examples"),
-        (release_dir.join(".fingerprint"), "release-fingerprint"),
-    ];
-
-    for (path, kind) in candidates {
+    for (path, kind) in target_artifacts(&target_dir) {
         let exists = path.exists();
         report.candidates.push(TargetCleanCandidate {
             bytes: if exists {
@@ -149,6 +139,18 @@ fn execute_target_clean(report: &mut TargetCleanReport) {
     }
 }
 
+fn target_artifacts(target_dir: &Path) -> [(PathBuf, &'static str); 6] {
+    let release_dir = target_dir.join("release");
+    [
+        (target_dir.join("debug"), "debug"),
+        (release_dir.join("deps"), "release-deps"),
+        (release_dir.join("build"), "release-build"),
+        (release_dir.join("incremental"), "release-incremental"),
+        (release_dir.join("examples"), "release-examples"),
+        (release_dir.join(".fingerprint"), "release-fingerprint"),
+    ]
+}
+
 /// Only the existing local target route authorizes removal. Discovery via
 /// Cargo or a shared worktree setting adds visibility, never deletion scope.
 fn resolve_target_dir(path: Option<&Path>) -> Result<(PathBuf, bool), String> {
@@ -165,17 +167,21 @@ fn resolve_target_dir(path: Option<&Path>) -> Result<(PathBuf, bool), String> {
         .map(|value| absolute(Path::new(&value)))
         .transpose()?;
     let shared = crate::wt_open::default_shared_cargo_target_dir();
-    let requested = absolute(path.unwrap_or(Path::new(".")))?;
+    // Strip trailing separators before inspecting the final component. On
+    // Unix, lstat("target/") dereferences a link that lstat("target") sees.
+    let requested: PathBuf = absolute(path.unwrap_or(Path::new(".")))?
+        .components()
+        .collect();
     if let (None, Some(dir)) = (path, &cargo) {
         return Ok((dir.clone(), true));
     }
-    let configured = |candidate: &Path| {
-        [cargo.as_ref(), shared.as_ref().ok()]
-            .into_iter()
-            .flatten()
-            .any(|dir| same_dir(candidate, dir))
-    };
-    if configured(&requested) || (requested.ends_with("target") && requested.is_symlink()) {
+    let configured = [cargo.as_ref(), shared.as_ref().ok()];
+    if configured
+        .into_iter()
+        .flatten()
+        .any(|dir| same_dir(&requested, dir))
+        || (requested.ends_with("target") && requested.is_symlink())
+    {
         return Ok((requested, true));
     }
 
@@ -197,8 +203,19 @@ fn resolve_target_dir(path: Option<&Path>) -> Result<(PathBuf, bool), String> {
     {
         return Ok((shared?, true));
     }
-    let preview_only =
-        local.is_symlink() || local.join("release").is_symlink() || configured(&local);
+    // Removal is recursive. Reject the whole plan before touching any
+    // sibling if a configured cache contains or lies inside a removal tree.
+    let artifacts = target_artifacts(&local);
+    let overlaps = |dir: &Path| {
+        artifacts
+            .iter()
+            .any(|(path, _)| path.starts_with(dir) || dir.starts_with(path))
+    };
+    let protected = configured
+        .into_iter()
+        .flatten()
+        .any(|dir| overlaps(dir) || dir.canonicalize().is_ok_and(|real| overlaps(&real)));
+    let preview_only = protected || local.is_symlink() || local.join("release").is_symlink();
     Ok((local, preview_only))
 }
 

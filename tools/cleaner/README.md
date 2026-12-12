@@ -56,7 +56,8 @@ With no path, `target` checks `CARGO_TARGET_DIR` first, then the current
 checkout's `target`, then `TACHI_SHARED_CARGO_TARGET_DIR` (default
 `~/.cache/sigil-shared-target`). A missing output directory produces an empty
 preview. Pass a repository root to select its local target explicitly.
-Configured and shared directories are report-only, even when named directly.
+Configured and shared directories are report-only, even when named directly
+or nested inside a local build subtree.
 The cleaner also refuses `--force` through a linked local target or release
 directory. Discovery does not parse Cargo configuration files.
 

@@ -56,6 +56,12 @@ fn target_discovery_previews_shared_artifacts_without_redirecting_deletion() {
     let report = run(&[], Some("other-output"), true);
     assert_eq!(report["target_dir"], configured.to_str().unwrap());
     run(&[".", "--force"], Some("target"), false);
+    let nested = root.join("target/debug/shared/debug");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("active"), b"build").unwrap();
+    run(&[".", "--force"], Some("target/debug/shared"), false);
+    assert_eq!(fs::read(nested.join("active")).unwrap(), b"build");
+    fs::rename(root.join("target/debug/shared"), root.join("saved")).unwrap();
     run(&[".", "--force"], Some("other-output"), true);
     assert!(!root.join("target/debug").exists());
     #[cfg(unix)]
@@ -69,6 +75,7 @@ fn target_discovery_previews_shared_artifacts_without_redirecting_deletion() {
         std::os::unix::fs::symlink(root.join("outside/target"), root.join("linked/target"))
             .unwrap();
         run(&["linked/target", "--force"], None, false);
+        run(&["linked/target/", "--force"], None, false);
         assert!(root.join("outside/target/debug").exists());
     }
     for dir in [&shared, &configured] {
@@ -131,6 +138,7 @@ fn inventory_without_logs_distinguishes_retained_evidence_from_deletion_candidat
     );
     let forced = command.arg("--force").output().unwrap();
     assert!(!forced.status.success());
+    assert!(!command.arg("--dry-run").output().unwrap().status.success());
     assert!(home.join("projects/broken").is_symlink());
     assert!(home.join("runs/poke_example/data").is_file());
     fs::remove_dir_all(root).unwrap();
