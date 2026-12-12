@@ -374,8 +374,7 @@ pub(crate) fn authority_markers(row: &RawRow) -> Vec<String> {
     markers
 }
 
-pub(crate) fn operational_markers(row: &RawRow) -> Vec<String> {
-    let entry = memory_entry_from_raw(row);
+fn operational_markers(row: &RawRow, entry: &MemoryEntry) -> Vec<String> {
     let mut markers = marker_list(
         &row.metadata,
         &[
@@ -415,10 +414,10 @@ pub(crate) fn operational_markers(row: &RawRow) -> Vec<String> {
     {
         markers.push(format!("source={source}"));
     }
-    if memcore::namespace::is_wiki_log_entry(&entry) {
+    if memcore::namespace::is_wiki_log_entry(entry) {
         markers.push("canonical_wiki_log_signal".to_string());
     }
-    if memcore::namespace::is_recall_cache_entry(&entry) {
+    if memcore::namespace::is_recall_cache_entry(entry) {
         markers.push("canonical_recall_cache_signal".to_string());
     }
     if memcore::namespace::is_reserved_wiki_rem_id(&row.id) || row.metadata.get("rem").is_some() {
@@ -444,7 +443,7 @@ pub(crate) fn operational_markers(row: &RawRow) -> Vec<String> {
     markers
 }
 
-pub(crate) fn test_markers(row: &RawRow) -> Vec<String> {
+fn test_markers(row: &RawRow, entry: &MemoryEntry) -> Vec<String> {
     let mut markers = marker_list(
         &row.metadata,
         &[
@@ -457,6 +456,9 @@ pub(crate) fn test_markers(row: &RawRow) -> Vec<String> {
         ],
         &["test", "fixture", "ephemeral", "test_ephemeral"],
     );
+    if memcore::is_synthetic_memory_entry(entry) {
+        markers.push("canonical_synthetic_fixture".to_string());
+    }
     let source = row.source.trim().to_ascii_lowercase();
     if ["test", "fixture", "ephemeral"].contains(&source.as_str()) {
         markers.push(format!("source={source}"));
@@ -523,8 +525,9 @@ pub(crate) fn classify_row(
 ) {
     let effective = derive_effective_knowledge_artifact(&row.metadata, &row.path, &row.scope);
     let authority = authority_markers(row);
-    let operational = operational_markers(row);
-    let test = test_markers(row);
+    let entry = memory_entry_from_raw(row);
+    let operational = operational_markers(row, &entry);
+    let test = test_markers(row, &entry);
     let valid_shared = valid_typed_shared(row, &effective);
     let mut reasons = Vec::new();
     let classification = if !authority.is_empty() {
@@ -567,6 +570,19 @@ pub(crate) fn classify_row(
         reasons.push("path_or_category_alone_never_promotes_shared_knowledge".to_string());
         CorpusClassification::ManualReview
     };
+    // A test-like name alone cannot authorize excluding or relabeling a page.
+    if test.is_empty()
+        && row.metadata.get("synthetic_fixture").is_none()
+        && marker_string(&row.metadata, "wiki_title")
+            .is_some_and(|title| title.starts_with("test-"))
+        && row
+            .normalized_path()
+            .rsplit('/')
+            .next()
+            .is_some_and(|slug| slug.starts_with("test-"))
+    {
+        reasons.push("possible_unmarked_fixture_check_title_and_path".to_string());
+    }
     if row.metadata_parse_error.is_some() {
         reasons.push("invalid_metadata_json".to_string());
     }
@@ -657,11 +673,12 @@ pub(crate) fn row_report(scan: &StoreScan, row: &RawRow) -> WikiCorpusRow {
     let effective = row.effective.clone().unwrap_or_else(|| {
         derive_effective_knowledge_artifact(&row.metadata, &row.path, &row.scope)
     });
+    let entry = memory_entry_from_raw(row);
     let evidence = typed_metadata_evidence(
         row,
         authority_markers(row),
-        operational_markers(row),
-        test_markers(row),
+        operational_markers(row, &entry),
+        test_markers(row, &entry),
     );
     WikiCorpusRow {
         logical_store_ref: scan.spec.logical_store.reference().to_string(),

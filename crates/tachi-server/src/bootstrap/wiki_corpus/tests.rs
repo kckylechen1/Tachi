@@ -430,6 +430,60 @@ fn valid_shared_requires_bounded_typed_applicability() {
 }
 
 #[test]
+fn wiki_plan_excludes_declared_fixtures_but_names_only_prompt_review() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("legacy.db");
+    let target = directory.path().join("shared.db");
+    let mut marked = shared_metadata();
+    marked["synthetic_fixture"] = json!(true);
+    let mut ambiguous = shared_metadata();
+    ambiguous["wiki_title"] = json!("test-batch-A");
+    let mut lesson = shared_metadata();
+    lesson["wiki_title"] = json!("Lessons from a failed test run");
+    lesson["synthetic_fixture"] = json!("true");
+    create_current_fixture(
+        &source,
+        &[
+            fixture_entry("declared", "/wiki/general/probe", marked),
+            fixture_entry("ambiguous", "/wiki/general/test-batch", ambiguous),
+            fixture_entry("lesson", "/wiki/general/test-fixtures", lesson),
+        ],
+    );
+    create_current_fixture(&target, &[]);
+    let mut scans = vec![
+        fixture_scan(LogicalStore::LegacyGlobal, &source),
+        fixture_scan(LogicalStore::SharedWiki, &target),
+    ];
+    classify_scans(&mut scans);
+    let rows = &scans[0].report.rows;
+    let find = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(
+        find("declared").classification,
+        CorpusClassification::TestEphemeral
+    );
+    assert!(find("declared")
+        .typed_metadata_evidence
+        .test_markers
+        .iter()
+        .any(|marker| marker == "canonical_synthetic_fixture"));
+    let needs_review = |row: &WikiCorpusRow| {
+        row.reasons
+            .iter()
+            .any(|reason| reason == "possible_unmarked_fixture_check_title_and_path")
+    };
+    assert!(needs_review(find("ambiguous")));
+    assert!(!needs_review(find("lesson")));
+    let plan = build_plan(&scans).unwrap();
+    let mut ids: Vec<_> = plan
+        .items
+        .iter()
+        .map(|item| item.source_id.as_str())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["ambiguous", "lesson"]);
+}
+
+#[test]
 fn production_copy_only_completion_is_honest_and_idempotent() {
     let directory = tempfile::tempdir().unwrap();
     let source_path = directory.path().join("legacy.db");
