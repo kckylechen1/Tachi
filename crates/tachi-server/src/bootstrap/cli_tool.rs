@@ -30,6 +30,7 @@ pub(super) async fn run_cli_command(
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Commands::Serve => Ok(()),
+        Commands::History(_) => Err("history must run before Tachi initialization".into()),
         Commands::RecallCoverage(_) => Err(
             "recall coverage invariant: recall-coverage must run through the explicit in-process read-only route before generic CLI tool dispatch"
                 .into(),
