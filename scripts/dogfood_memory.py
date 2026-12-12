@@ -458,8 +458,8 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                   first["more"] and first["results"] == representatives[:1] and first["matched_sessions"] == 2
                   and first["matched"] == 3 and first["coverage"] == coverage, first)
         both_sessions = results("--source", "codex", "--by-session", "--limit", "2")
-        ctx.check("session grouping precedes each source's result limit",
-                  [r["session_id"] for r in both_sessions] == [session_id, older_id], both_sessions)
+        ctx.require("session grouping precedes each source's result limit",
+                    [r["session_id"] for r in both_sessions] == [session_id, older_id], both_sessions)
         representative = representatives[0]["reference"]
         reopened = json.loads(history("--expand", representative, "--context", "0").stdout)
         ctx.check("a session representative opens as a regular step without session fields",
@@ -490,6 +490,24 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
         around = results("--expand", hit[0]["reference"], "--context", "1")
         ctx.check("Antigravity expansion includes the preceding visible step",
                   [(r["step"], r["text"]) for r in around] == [(0, "Next step?"), (4, response)], around)
+        for row in representatives:
+            target = ["--source", row["source"], "--session-id", row["session_id"]]
+            expected = question if row["source"] == "codex" else "Next step?"
+            focused = results(*target, "--speaker", "user")
+            ctx.check(f"{row['source']} can change filters inside the selected conversation",
+                      [(r["source"], r["text"]) for r in focused] == [(row["source"], expected)]
+                      and not results(*target, project=foreign), focused)
+        absent = results("--source", "antigravity", "--session-id", older_id)
+        ctx.check("a Codex-only ID cannot select another Antigravity conversation", not absent, absent)
+        invalid = [
+            ["--session-id", session_id],
+            ["--source", "codex", "--session-id", session_id.replace("-", "")],
+            ["--source", "codex", "--session-id", session_id, "--expand", uri],
+        ]
+        rejected = [history(*args) for args in invalid]
+        ctx.check("invalid session filters never fall back to a broad search",
+                  all(run.returncode != 0 and not run.stdout for run in rejected),
+                  [run.returncode for run in rejected])
         unrelated = results(needle, project=foreign)
         denied = history("--expand", uri, project=foreign)
         ctx.check("another checkout of the same repository cannot read the source conversation",
@@ -562,6 +580,23 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
         ctx.check("a failed decoder discloses the skipped input and returns no prefix",
                   not failed["results"] and detail["skipped"] == 1
                   and (zstd is not None or detail.get("zstd_unavailable") == 1), failed)
+        # A distant earlier match lies outside even the widest expansion window.
+        with older.open("a", encoding="utf-8") as out:
+            for i in range(10):
+                line = "A different verdict." if i == 9 else "Intermediate note."
+                out.write(json.dumps({"type": "response_item", "timestamp": f"2026-01-02T10:01:{i:02d}Z",
+                                      "payload": {"type": "message", "role": "assistant",
+                                                  "content": [{"type": "output_text", "text": line}]}}) + "\n")
+        target = ["--source", "codex", "--session-id", both_sessions[1]["session_id"]]
+        focused = json.loads(history("different", *target).stdout)
+        detail = focused["coverage"]["codex"]
+        ctx.require("session search skips unrelated broken files and finds distant matching steps",
+                    detail["skipped"] == 0 and detail["sessions"] == 1 and not focused["more"]
+                    and [r["step"] for r in focused["results"]] == [12, 2], focused)
+        earlier = results("--expand", focused["results"][1]["reference"], "--context", "1")
+        ctx.check("the earlier match opens in original order with its own context",
+                  [(r["step"], r["text"]) for r in earlier] == [(2, "A different discussion."),
+                                                                (3, "Intermediate note.")], earlier)
         packed.unlink()
         missing = history("--expand", uri)
         ctx.check("missing evidence cannot be expanded from a retained copy",
