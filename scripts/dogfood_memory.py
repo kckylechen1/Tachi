@@ -371,7 +371,7 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
     def history_evidence_round_trips_without_importing_conversations(ctx: Context) -> None:
         home, repo = ctx.daemon.home / f"history-{ctx.tag}", ctx.repo.resolve()
         needle = f"quartztrace{ctx.tag}"
-        question = f"Investigate {needle} in src/lib.rs for #123 using inspect_queue."
+        question = f"<Button /> 为什么报错？ {needle} in src/lib.rs for #123 using inspect_queue."
         answer = f"Verified {needle} against the release build."
         codex = home / ".codex" / "sessions" / "2026" / "01" / "02"
         codex.mkdir(parents=True, exist_ok=True)
@@ -380,7 +380,8 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
         rows = [
             {"type": "session_meta", "payload": {"id": session_id, "cwd": str(repo), "source": "cli"}},
             {"type": "response_item", "timestamp": "2026-01-02T12:00:00Z", "payload": {
-                "type": "message", "role": "user", "content": [{"type": "input_text", "text": question}]}},
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": question}],
+                "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["user.text"]}}},
             {"type": "response_item", "timestamp": "2026-01-02T12:01:00Z", "payload": {
                 "type": "message", "role": "assistant", "phase": "final_answer",
                 "content": [{"type": "output_text", "text": answer}]}},

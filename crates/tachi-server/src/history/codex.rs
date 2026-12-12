@@ -251,9 +251,20 @@ fn utterance(row: &Value, index: u64) -> Option<Step> {
                 let metadata = &md["content_item_metadata"];
                 if (!kinds.is_null() && kinds[i] != "user.text")
                     || (!metadata.is_null() && metadata[i]["provenance"]["type"] != "user")
-                    || [
+                {
+                    return None;
+                }
+                // Only older rollouts lack per-part authorship. A user may
+                // legitimately quote a wrapper or start a question with JSX.
+                if kinds.is_null()
+                    && metadata.is_null()
+                    && [
                         "# AGENTS.md",
-                        "<",
+                        "<environment_context>",
+                        "<turn_aborted>",
+                        "<subagent_notification>",
+                        "<user_instructions>",
+                        "<skill>",
                         "Message Type:",
                         "You are a coding agent",
                         "# Context from my IDE",
@@ -283,6 +294,36 @@ fn utterance(row: &Value, index: u64) -> Option<Step> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn user_authorship_precedes_legacy_envelope_filter() {
+        let mut row = json!({"type":"response_item","payload":{
+            "type":"message","role":"user","content":[
+                {"type":"input_text","text":"<Button /> 为什么报错 #42"},
+                {"type":"input_text","text":"<turn_aborted> 是什么意思？"},
+                {"type":"input_text","text":"internal note"}
+            ],
+            "internal_chat_message_metadata_passthrough":{
+                "content_item_kinds":["user.text","user.text","user.text"],
+                "content_item_metadata":[
+                    {"provenance":{"type":"user"}},
+                    {"provenance":{"type":"user"}},
+                    {"provenance":{"type":"harness"}}
+                ]
+            }
+        }});
+        assert_eq!(
+            utterance(&row, 2).unwrap().text,
+            "<Button /> 为什么报错 #42\n<turn_aborted> 是什么意思？"
+        );
+        row["payload"]["internal_chat_message_metadata_passthrough"] = Value::Null;
+        row["payload"]["content"] = json!([
+            {"type":"input_text","text":"<environment_context>private</environment_context>"},
+            {"type":"input_text","text":"<turn_aborted>interrupted</turn_aborted>"},
+            {"type":"input_text","text":"<Panel> 错了 #46"}
+        ]);
+        assert_eq!(utterance(&row, 3).unwrap().text, "<Panel> 错了 #46");
+    }
 
     #[test]
     fn scoped_rollout_preserves_offsets_across_oversize_and_private_rows() {

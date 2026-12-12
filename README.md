@@ -166,7 +166,9 @@ and Antigravity only provides conversation activity time.
 
 The JSON report gives the newest matches and per-source `coverage`.
 Inspect unavailable sources, skipped records and truncation before concluding
-that nothing was discussed. Narrow a busy result set with `--source codex`
+that nothing was discussed. Codex reads up to 256 MiB per matching session
+and 1 GiB in total, newest files first. An older date filter still applies
+within that scan. Narrow a busy result set with `--source codex`
 or `--source antigravity`. Pass a result's `reference` to `--expand` for
 neighboring visible steps in their original order. Codex step numbers are
 physical JSONL lines and Antigravity retains its sparse step numbers. Use
