@@ -19,8 +19,9 @@ class Project:
         checkout = subprocess.check_output(
             ["git", "-C", str(self.root), "rev-parse", "--show-toplevel"], text=True
         ).removesuffix("\n")
-        if Path(checkout).resolve(strict=True) != self.root:
+        if not self.root.samefile(checkout):
             raise ValueError("project root must be the checkout root")
+        self.root = Path(checkout).resolve(strict=True)
         self._binding = None
 
     def resolve_input(self, source: Path) -> str:
@@ -28,7 +29,12 @@ class Project:
         # file symlink into an unrelated claim scope.
         if source.is_symlink() or not source.is_file():
             raise ValueError("expected a regular project file")
-        relative = source.resolve(strict=True).relative_to(self.root)
+        resolved = source.resolve(strict=True)
+        # Git returns the on-disk checkout spelling on case-insensitive macOS.
+        prefix = Path(*resolved.parts[:len(self.root.parts)])
+        if not self.root.samefile(prefix):
+            raise ValueError("input is outside the project checkout")
+        relative = resolved.relative_to(prefix)
         if any(part.lower() in {".git", ".tachi"} for part in relative.parts):
             raise ValueError("project metadata is not an Edge input")
         name = relative.as_posix()

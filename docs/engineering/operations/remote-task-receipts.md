@@ -391,8 +391,8 @@ python3 scripts/tachi_edge.py --project-root "$project" --hub "$hub" \
 
 Omit `--park` to wait in one invocation. The controller uses the local identity
 `edge-<node>`, checks the project and database paths, claims the input path as
-a read-only verifier and checks the actual Git HEAD and input digest. It records
-the evaluation in the bound project and checks the returned read target before
+a read-only verifier and checks the actual Git HEAD and input digest. It explicitly targets
+the bound project for evaluation, even with an eval domain route, and checks the returned read target before
 releasing the claim. No mailbox is consumed. The operator's Hub stays running.
 Keep the node profile enabled, the original checkout and file unchanged, and
 use the same Hub and state directory when recovering. A private drill state
@@ -408,7 +408,9 @@ the hash or the decompressed bytes against the snapshot. Budget disk space on
 both hosts for input and output. Use `output.bin` only after verified completion.
 
 The worker has a one-hour command timeout. An attached controller waits up to
-60 seconds per pending response and renews its claim up to 60 times. File
+60 seconds per pending response. It renews before downloading when the live
+lease has ten minutes or less remaining. Both types of renewal count toward a
+shared limit of 60 across all invocations. File
 transfers have an eight-minute budget plus the requested wait. A parked or
 disconnected controller cannot renew the lease. Resume before `lease` in
 `state.json` expires. The immutable submission manifest stays at v1 while

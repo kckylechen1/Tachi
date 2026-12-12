@@ -24,7 +24,7 @@ from tachi_edge_project import Project
 from tachi_edge_stream import FileJobFailed, ack_file, fetch_file, submit_file
 
 
-MAX_RENEWALS = 60  # One hour of 60-second waits, matching the worker timeout.
+MAX_RENEWALS = 60  # Shared by pending waits and pre-fetch renewals across resumes.
 
 
 def call(session, tool, action, **params):
@@ -188,8 +188,10 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
             raise RuntimeError("unexpected Edge claim version")
         if state["phase"] in ("submitted", "completing"):
             lease = dt.datetime.strptime(state["lease"], "%Y-%m-%dT%H:%M:%SZ")
-            if dt.datetime.now(dt.timezone.utc) >= lease.replace(tzinfo=dt.timezone.utc):
+            remaining = lease.replace(tzinfo=dt.timezone.utc) - dt.datetime.now(dt.timezone.utc)
+            if remaining <= dt.timedelta(0):
                 raise RuntimeError("stale Edge claim")
+            return remaining
 
     @contextmanager
     def hub(*, reopen):
@@ -208,6 +210,14 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
             yield connect
         finally:
             daemon.stop()
+
+    def renew():
+        with hub(reopen=True) as connect:
+            worker = connect(identity)
+            guard()
+            beat = transition(worker, "heartbeat", manifest["claim_id"], state["version"])
+            save("submitted", version=beat["transition_version"], lease=beat["lease_expires_at"],
+                 renewals=state.get("renewals", 0) + 1)
 
     # The private Hub must not hold the singleton lock across SSH. If the
     # controller dies waiting for the worker, a new controller can resume.
@@ -238,20 +248,17 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
             return 0
 
     if state["phase"] == "submitted":
-        guard()
+        remaining = guard()
         claim = manifest["claim_id"]
         if streaming:
             while state.get("renewals", 0) < MAX_RENEWALS:
-                receipt = fetch_file(host, manifest, output_path, wait_seconds=60)
-                if receipt is not None:
-                    break
-                with hub(reopen=True) as connect:
-                    worker = connect(identity)
-                    guard()
-                    beat = transition(worker, "heartbeat", claim, state["version"])
-                    save("submitted", version=beat["transition_version"], lease=beat["lease_expires_at"],
-                         renewals=state.get("renewals", 0) + 1)
-                guard()
+                # Budget 480s for transfer, 60s for the worker and 60s for verification.
+                if remaining > dt.timedelta(seconds=600):
+                    receipt = fetch_file(host, manifest, output_path, wait_seconds=60)
+                    if receipt is not None:
+                        break
+                renew()
+                remaining = guard()
             else:
                 raise RuntimeError("Edge wait limit reached. Inspect remote job state before recovery")
             verify_file_result(manifest, snapshot, receipt, output_path)
@@ -271,13 +278,15 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
             refs = [claim, f"sha256:{digest}", f"bytes:{manifest['byte_size']}",
                     "output-sha256:" + receipt["output_sha256"], f"exit:{receipt['exit_code']}",
                     "head:" + manifest["head"], "node:" + grant["node"], "image:" + grant["image"]]
+            destination = {}
             if project:
+                destination["project"] = state["project"]["project"]
                 refs.extend(["project:" + state["project"]["project"], "input:" + state["input"]])
             outcome = "failure" if receipt["exit_code"] else "success"
             status = "rejected" if receipt["exit_code"] else "verified"
             done = call(worker, "tachi_task", "complete", task_id=task, task=f"Verify Docker Edge {job}",
                         agent=identity, outcome=outcome, format="full", evidence_refs=refs,
-                        tests_run=[f"Hub verified {job} receipt and output"])
+                        tests_run=[f"Hub verified {job} receipt and output"], **destination)
             if (done["recorded"] is not True or not done["eval_entry"]["id"] or done["outcome"] != outcome
                     or done["task_id"] != task or done["evidence_refs"] != refs):
                 raise RuntimeError("completion missing verified evidence")
