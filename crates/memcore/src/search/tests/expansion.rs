@@ -621,3 +621,43 @@ fn a_standalone_synonym_remains_evidence_when_an_alias_overlaps_it() {
     let hits = hybrid_search(&conn, "为什么 FTS recall 失败", &opts).unwrap();
     assert!(hits.iter().any(|hit| hit.entry.id == "index"));
 }
+
+#[test]
+fn mixed_acronym_does_not_replace_other_explicit_terms_with_a_broad_alias() {
+    let mut conn = setup();
+    insert(
+        &mut conn,
+        "unrelated",
+        "Retrieval augmented generation overview",
+        &[],
+    );
+    let opts = SearchOptions {
+        record_access: false,
+        ..Default::default()
+    };
+    for query in ["如何修复 RAG reranker", "如何修复 RAG #427"] {
+        let (candidates, _) =
+            collect_candidates(&conn, query, &opts, false, None, false, None).unwrap();
+        assert!(!candidates.fts_scores.contains_key("unrelated"), "{query}");
+    }
+}
+
+#[test]
+fn mixed_acronym_at_the_expansion_limit_still_needs_the_complete_group() {
+    let mut conn = setup();
+    insert(
+        &mut conn,
+        "adapter",
+        "Model Context Protocol 为插件提供适配器",
+        &[],
+    );
+    insert(&mut conn, "fragment", "Model Context 为插件提供适配器", &[]);
+    let opts = SearchOptions {
+        record_access: false,
+        ..Default::default()
+    };
+    // Only the first two words of MCP fit in the symbolic expansion budget.
+    let hits = hybrid_search(&conn, "为什么 MMR CI RAG FTS MCP", &opts).unwrap();
+    assert!(hits.iter().any(|hit| hit.entry.id == "adapter"));
+    assert!(hits.iter().all(|hit| hit.entry.id != "fragment"));
+}

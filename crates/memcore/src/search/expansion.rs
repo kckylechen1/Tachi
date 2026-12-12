@@ -200,18 +200,14 @@ fn fts_or_fallback_match_query(
         }
     }
 
-    // Keep at least one Han pair alongside the original ASCII terms. A
-    // quoted alias is one OR alternative, never a series of loose words.
-    if !han_pairs.is_empty() && terms.len() + 1 < max_terms {
-        let mut aliases = Vec::new();
-        for term in &terms {
-            for parts in expansion_groups(term.trim_end_matches('*')).filter(|p| p.len() > 1) {
-                if terms.len() + aliases.len() + 1 < max_terms {
-                    push_unique(&mut aliases, &format!("\"{}\"", parts.join(" ")));
-                }
-            }
+    // A phrase for a lone acronym can reach an English-only entry. With
+    // other technical terms or an ID, a broad alias on its own can instead
+    // displace specific matches. Never take a slot from an existing Han pair.
+    if terms.len() == 1 && !han_pairs.is_empty() && terms.len() + han_pairs.len() < max_terms {
+        let token = terms[0].trim_end_matches('*');
+        if let Some(parts) = expansion_groups(token).find(|parts| parts.len() > 1) {
+            terms.push(format!("\"{}\"", parts.join(" ")));
         }
-        terms.extend(aliases);
     }
     // In mixed queries, reserve the bounded fallback for whole technical
     // terms and contiguous Han pairs. Otherwise a long Han prefix exhausts

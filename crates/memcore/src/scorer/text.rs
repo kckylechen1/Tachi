@@ -131,7 +131,9 @@ impl CjkLexicalEvidence {
                         continue;
                     }
                     fragments.extend(parts.iter().copied());
-                    if parts.iter().all(|part| expanded.position(part).is_some()) {
+                    // The expansion budget can end mid-group. Check the full
+                    // alias for evidence without adding any scoring terms.
+                    if parts.iter().any(|part| expanded.position(part).is_some()) {
                         aliases.push(SymbolicQuery::new(&parts.join(" ")));
                     }
                 }
