@@ -25,6 +25,7 @@ from tachi_edge_stream import FileJobFailed, ack_file, fetch_file, submit_file
 
 
 MAX_RENEWALS = 60  # Shared by pending waits and pre-fetch renewals across resumes.
+FILE_FETCH_BUDGET = dt.timedelta(seconds=600)  # 480s transfer, 60s worker, 60s verification.
 
 
 def call(session, tool, action, **params):
@@ -175,6 +176,8 @@ def reconcile_local(root, node, project):
 
     output = root / "output.bin"
     evidence = "output_only" if present(output) else "none"
+    if phase == "completing" and evidence == "none":
+        raise ValueError("missing output before completion")
     result = None
     if terminal or present(root / "receipt.json"):
         if phase == "submitted" or evidence == "none":
@@ -184,11 +187,14 @@ def reconcile_local(root, node, project):
         evidence = "receipt_and_output_verified"
         result = dict(status=status, output_sha256=receipt["output_sha256"], exit_code=receipt["exit_code"])
 
-    expired = lease_remaining(state) <= dt.timedelta(0)
+    remaining = lease_remaining(state)
+    expired = remaining <= dt.timedelta(0)
     renewals = state.get("renewals", 0)
+    # The fetch loop tests its renewal limit again after a pre-fetch heartbeat.
+    needs_renewal = streaming and remaining <= FILE_FETCH_BUDGET
     if terminal:
         step = "resume_ack" if phase == "terminal" else "none"
-    elif phase == "completing" or expired or renewals >= MAX_RENEWALS:
+    elif phase == "completing" or expired or renewals + int(needs_renewal) >= MAX_RENEWALS:
         step = "manual_reconciliation"
     else:
         step = "resume_original"
@@ -361,8 +367,7 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
         claim = manifest["claim_id"]
         if streaming:
             while state.get("renewals", 0) < MAX_RENEWALS:
-                # Budget 480s for transfer, 60s for the worker and 60s for verification.
-                if remaining > dt.timedelta(seconds=600):
+                if remaining > FILE_FETCH_BUDGET:
                     receipt = fetch_file(host, manifest, output_path, wait_seconds=60)
                     if receipt is not None:
                         break

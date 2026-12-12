@@ -461,8 +461,12 @@ Read `next_step` before acting.
   lease is live. If the worker already reported failure, preserve the state
   for manual inspection. An output without a receipt is unverified.
 - `manual_reconciliation` covers an expired pending claim, exhausted renewals
-  or `completing`, even with a valid receipt. Check the original job and Hub
-  evaluation using the reported job and claim IDs. Never infer a new grant.
+  or `completing`, even with a valid receipt. At 59 renewals a file job needs
+  more than 600 seconds left to fetch. Otherwise the pre-fetch heartbeat
+  would exhaust the budget. A `completing` journal must have `output.bin`
+  even if the controller stopped before saving the receipt. Missing output
+  returns exit 2. Check the original job and Hub evaluation using the job
+  and claim IDs. Never infer a new grant.
 - `resume_ack` allows retrying the original terminal ACK via `--resume`.
   The claim was already released according to the journal. `none` means the
   journal already records ACK.

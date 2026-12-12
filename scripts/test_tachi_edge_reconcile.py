@@ -1,5 +1,6 @@
 """Offline controller reconciliation with synthetic state and no Hub or worker."""
 import base64
+import datetime as dt
 from contextlib import ExitStack, redirect_stdout
 import fcntl
 import hashlib
@@ -84,12 +85,27 @@ class ReconciliationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "stale Edge claim"):
             edge.run(Path(sys.executable), self.root, self.node, resume=True)
 
+    def test_last_file_renewal_must_leave_a_fetch_attempt(self):
+        self.state.update(renewals=59, version=60)
+        for seconds, step in ((599, "manual_reconciliation"), (600, "manual_reconciliation"),
+                              (601, "resume_original")):
+            with self.subTest(seconds=seconds), patch.object(edge, "lease_remaining",
+                                                            return_value=dt.timedelta(seconds=seconds)):
+                report = self.inspect()
+                self.assertFalse(report["lease_expired"])
+                self.assertEqual(report["next_step"], step)
+        self.state.update(renewals=58, version=59)
+        with patch.object(edge, "lease_remaining", return_value=dt.timedelta(seconds=600)):
+            self.assertEqual(self.inspect()["next_step"], "resume_original")
+
     def test_unconfirmed_completion_and_lost_ack(self):
         manifest = self.state["manifest"]
         output = (manifest["input_sha256"] + "  -\n").encode()
-        self.output.write_bytes(output)
         self.state.update(phase="completing", version=2)
-        self.assertEqual(self.inspect()["next_step"], "manual_reconciliation")
+        self.inspect(2)
+        self.output.write_bytes(output)
+        report = self.inspect()
+        self.assertEqual((report["evidence"], report["next_step"]), ("output_only", "manual_reconciliation"))
         receipt = dict(manifest=manifest, exit_code=0, output_size=len(output),
                        output_sha256=hashlib.sha256(output).hexdigest())
         (self.root / "receipt.json").write_text(json.dumps(receipt))
