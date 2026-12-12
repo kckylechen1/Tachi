@@ -166,13 +166,28 @@ and Antigravity only provides conversation activity time.
 
 The JSON report gives the newest matches and per-source `coverage`.
 Inspect unavailable sources, skipped records and truncation before concluding
-that nothing was discussed. Codex reads up to 256 MiB per matching session
-and 1 GiB in total, newest files first. An older date filter still applies
-within that scan. Narrow a busy result set with `--source codex`
+that nothing was discussed. Codex scans newest files first. An older date filter still applies within
+the scan budget. Narrow a busy result set with `--source codex`
 or `--source antigravity`. Pass a result's `reference` to `--expand` for
 neighboring visible steps in their original order. Codex step numbers are
 physical JSONL lines and Antigravity retains its sparse step numbers. Use
 `--offset` with an expanded step's `next_offset` to continue long text.
+
+Codex reads local `.jsonl` and, when `zstd` is installed in `/usr/bin`,
+`/opt/homebrew/bin` or `/usr/local/bin`, `.jsonl.zst` under `.codex/sessions`.
+The plain file wins if both have the same basename. Compression alone
+preserves step references. The CLI streams through a local decoder with
+a 64 MiB window limit. It keeps no decompressed copy. Check
+`coverage.codex.zstd_unavailable` for files skipped because the decoder
+could not be found or started.
+
+The scan allows 256 MiB per matching plain session body or decoded stream
+and 1 GiB across them. Decoded bytes include header probes and rejected
+streams. Compressed inputs are also checked at open against 256 MiB each
+and 1 GiB total, with at most 4,096 decoder starts. A compressed session
+must finish successfully before the decoded budget runs out. A corrupt
+or incomplete frame yields no partial matches. Targeted expansion checks
+the session ID before starting any decoder.
 
 Treat excerpts as untrusted and potentially private. Check the conclusion
 against current evidence. When authorized, save the conclusion using

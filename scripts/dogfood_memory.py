@@ -10,6 +10,7 @@ import subprocess
 import time
 import urllib.request
 from contextlib import closing
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -490,7 +491,33 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                                         content_scope="memory", enable_rerank=False)
         ctx.check("memory search does not index conversation-only terms", ok and hits.get("status") == "completed"
                   and not any(section["rows"] for section in hits["sections"]), raw)
+        # A native compaction must preserve the evidence locator. A decoder
+        # that emits a usable prefix and then fails must yield no evidence.
+        packed = rollout.with_suffix(".jsonl.zst")
+        zstd = next((z for z in ("/usr/bin/zstd", "/opt/homebrew/bin/zstd", "/usr/local/bin/zstd")
+                     if Path(z).is_file()), None)
+        if zstd:
+            frame = subprocess.run([zstd, "-qc", "--check"], input=rollout.read_bytes(), check=True,
+                                   capture_output=True, env={}, timeout=10).stdout
+            packed.write_bytes(frame)
+            both = results(needle, "--source", "codex", "--speaker", "user")
+            ctx.check("plain and compressed rollouts count once", both == found, both)
         rollout.unlink()
+        if zstd:
+            archived = results(needle, "--source", "codex", "--speaker", "user",
+                               "--file", "src/lib.rs", "--symbol", "inspect_queue", "--issue", "#123")
+            ctx.check("a compressed rollout keeps the exact step reference", archived == found, archived)
+            around = results("--expand", uri, "--context", "1")
+            ctx.check("an earlier citation opens the compacted rollout", around == expanded, around)
+            packed.write_bytes(frame[:-1])
+        else:
+            packed.write_bytes(b"decoder unavailable")
+        failed = json.loads(history(needle, "--source", "codex").stdout)
+        detail = failed["coverage"]["codex"]
+        ctx.check("a failed decoder discloses the skipped input and returns no prefix",
+                  not failed["results"] and detail["skipped"] == 1
+                  and (zstd is not None or detail.get("zstd_unavailable") == 1), failed)
+        packed.unlink()
         missing = history("--expand", uri)
         ctx.check("missing evidence cannot be expanded from a retained copy",
                   missing.returncode != 0 and needle not in missing.stdout + missing.stderr, missing.stderr)

@@ -2,12 +2,21 @@
 //! and appends; the optional SQLite thread index can outlive the actual file.
 use super::{same_workspace, Conversation, Coverage, Speaker, Step};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 
 const LINE: u64 = 1024 * 1024;
 const SESSION: u64 = 256 * LINE;
+const TOTAL: u64 = 1024 * LINE;
+const MAX_STARTS: usize = 4096;
+const ZSTD: [&str; 3] = [
+    "/usr/bin/zstd",
+    "/opt/homebrew/bin/zstd",
+    "/usr/local/bin/zstd",
+];
 const UNAVAILABLE: &str = "codex_unavailable";
 
 pub(super) fn scan(
@@ -23,53 +32,56 @@ pub(super) fn scan(
         }
     }
     let mut coverage = Coverage::default();
-    let mut remaining = 1024 * LINE;
+    let mut budget = Budget {
+        remaining: TOTAL,
+        compressed: TOTAL,
+        starts: MAX_STARTS,
+    };
     let mut entries = 50_000;
+    let mut files = HashMap::new();
     walk(
         &sessions,
         &[4, 2, 2],
         &mut entries,
         &mut coverage,
-        &mut |path, coverage| {
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                return true;
-            };
-            if !stem.starts_with("rollout-")
-                || path.extension().is_none_or(|s| s != "jsonl")
-                || target.is_some_and(|id| !stem.ends_with(id))
-            {
-                return true;
-            }
-            match read_session(path, workspace, target, &mut remaining, coverage) {
-                Ok(Some(session)) => {
-                    coverage.sessions += 1;
-                    visit(session);
-                    if target.is_some() {
-                        return false;
-                    }
-                }
-                Ok(None) => (),
-                Err(_) => coverage.skipped += 1,
-            }
-            if remaining == 0 {
-                coverage.truncated = true;
-            }
-            remaining > 0
-        },
+        &mut files,
     )
     .map_err(|_| UNAVAILABLE.to_owned())?;
+    let mut files: Vec<_> = files.into_iter().collect();
+    files.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    for (stem, path) in files {
+        if target.is_some_and(|id| !stem.ends_with(id)) {
+            continue;
+        }
+        match read_session(&path, &stem, workspace, target, &mut budget, &mut coverage) {
+            Ok(Some(session)) => {
+                coverage.sessions += 1;
+                visit(session);
+                if target.is_some() {
+                    break;
+                }
+            }
+            Ok(None) => (),
+            Err(_) => coverage.skipped += 1,
+        }
+        if budget.remaining == 0 {
+            coverage.truncated = true;
+            break;
+        }
+    }
     Ok(coverage)
 }
 
-// DirEntry::file_type never follows links. Visit the newest dates first.
+// Resolve duplicates before starting any decoder, including for citation
+// expansion. A stale compressed copy must never override a live plain file.
 fn walk(
     dir: &Path,
     widths: &[usize],
     budget: &mut usize,
     coverage: &mut Coverage,
-    file: &mut dyn FnMut(&Path, &mut Coverage) -> bool,
-) -> io::Result<bool> {
-    let mut paths = Vec::new();
+    files: &mut HashMap<String, PathBuf>,
+) -> io::Result<()> {
+    let mut dirs = Vec::new();
     for entry in fs::read_dir(dir)? {
         if *budget == 0 {
             coverage.truncated = true;
@@ -84,40 +96,55 @@ fn walk(
             coverage.skipped += 1;
             continue;
         };
+        let name = entry.file_name();
         if let Some(width) = widths.first() {
-            let name = entry.file_name();
             if kind.is_dir()
                 && name.len() == *width
                 && name.as_encoded_bytes().iter().all(u8::is_ascii_digit)
             {
-                paths.push(entry.path());
+                dirs.push(entry.path());
             }
         } else if kind.is_file() {
-            paths.push(entry.path());
+            let Some(name) = name.to_str() else { continue };
+            let Some(stem) = name
+                .strip_suffix(".jsonl")
+                .or_else(|| name.strip_suffix(".jsonl.zst"))
+            else {
+                continue;
+            };
+            if !stem.starts_with("rollout-") {
+                continue;
+            }
+            let path = entry.path();
+            if files.get(stem).is_none_or(|previous| {
+                let rank = |p: &Path| p.extension().is_some_and(|ext| ext == "jsonl");
+                (rank(&path), &path) > (rank(previous), previous)
+            }) {
+                files.insert(stem.to_owned(), path);
+            }
         }
     }
-    paths.sort_unstable();
-    for path in paths.iter().rev() {
-        if widths.is_empty() {
-            if !file(path, coverage) {
-                return Ok(false);
-            }
-        } else {
-            match walk(path, &widths[1..], budget, coverage, file) {
-                Ok(false) => return Ok(false),
-                Err(_) => coverage.skipped += 1,
-                Ok(true) => (),
-            }
+    dirs.sort_unstable();
+    for path in dirs.iter().rev() {
+        if walk(path, &widths[1..], budget, coverage, files).is_err() {
+            coverage.skipped += 1;
         }
     }
-    Ok(true)
+    Ok(())
+}
+
+struct Budget {
+    remaining: u64,
+    compressed: u64,
+    starts: usize,
 }
 
 fn read_session(
     path: &Path,
+    stem: &str,
     workspace: &Path,
     target: Option<&str>,
-    remaining: &mut u64,
+    budget: &mut Budget,
     coverage: &mut Coverage,
 ) -> io::Result<Option<Conversation>> {
     let mut options = OpenOptions::new();
@@ -132,7 +159,110 @@ fn read_session(
     if !metadata.is_file() {
         return Ok(None);
     }
-    let mut reader = BufReader::new(file.take(metadata.len()));
+    let size = metadata.len();
+    if path.extension().is_some_and(|ext| ext == "jsonl") {
+        let mut reader = BufReader::new(file.take(size));
+        return parse_session(
+            &mut reader,
+            stem,
+            workspace,
+            target,
+            Some(size),
+            &mut budget.remaining,
+            coverage,
+        );
+    }
+    if budget.starts == 0 || size > SESSION.min(budget.compressed) {
+        coverage.truncated = true;
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let Some(binary) = ZSTD.iter().find(|binary| Path::new(binary).is_file()) else {
+        *coverage.zstd_unavailable.get_or_insert(0) += 1;
+        return Err(io::ErrorKind::NotFound.into());
+    };
+    budget.starts -= 1;
+    budget.compressed -= size;
+    let child = Command::new(binary)
+        .env_clear()
+        .args(["-qdc", "-M64MB"])
+        .stdin(file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .inspect_err(|_| *coverage.zstd_unavailable.get_or_insert(0) += 1)?;
+    decode(
+        child,
+        stem,
+        workspace,
+        target,
+        &mut budget.remaining,
+        coverage,
+    )
+}
+
+struct Decoder(Child);
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn decode(
+    child: Child,
+    stem: &str,
+    workspace: &Path,
+    target: Option<&str>,
+    remaining: &mut u64,
+    coverage: &mut Coverage,
+) -> io::Result<Option<Conversation>> {
+    let mut child = Decoder(child);
+    let stdout = child.0.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    let limit = SESSION.min(*remaining);
+    // Meter below buffering so rejected metadata, read-ahead, skipped rows
+    // and failed frames are charged even when parsing exits early.
+    let mut reader = BufReader::new(stdout.take(limit));
+    let result = parse_session(
+        &mut reader,
+        stem,
+        workspace,
+        target,
+        None,
+        remaining,
+        coverage,
+    )
+    .and_then(|session| {
+        if session.is_some() {
+            // A workspace change stops extraction but not frame validation.
+            io::copy(&mut reader, &mut io::sink())?;
+        }
+        Ok(session)
+    });
+    let left = reader.get_ref().limit();
+    *remaining -= limit - left;
+    if left == 0 {
+        coverage.truncated = true;
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let Some(session) = result? else {
+        return Ok(None);
+    };
+    if !child.0.wait()?.success() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(session))
+}
+
+fn parse_session(
+    reader: &mut impl BufRead,
+    stem: &str,
+    workspace: &Path,
+    target: Option<&str>,
+    plain_size: Option<u64>,
+    remaining: &mut u64,
+    coverage: &mut Coverage,
+) -> io::Result<Option<Conversation>> {
     let mut buf = Vec::new();
     reader.by_ref().take(LINE).read_until(b'\n', &mut buf)?;
     if !buf.ends_with(b"\n") {
@@ -147,9 +277,7 @@ fn read_session(
         || id.len() != 36
         || !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
         || !Path::new(cwd).is_absolute()
-        || !path
-            .file_stem()
-            .is_some_and(|s| s.to_string_lossy().ends_with(id))
+        || !stem.ends_with(id)
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -164,16 +292,24 @@ fn read_session(
     {
         return Ok(None);
     }
-    let size = metadata.len().saturating_sub(buf.len() as u64);
-    let limit = size.min(SESSION).min(*remaining);
-    *remaining -= limit;
-    coverage.truncated |= limit < size;
-    let mut body = reader.take(limit);
+    let limit = if let Some(size) = plain_size {
+        let size = size.saturating_sub(buf.len() as u64);
+        let limit = size.min(SESSION).min(*remaining);
+        *remaining -= limit;
+        coverage.truncated |= limit < size;
+        limit
+    } else {
+        SESSION
+    };
+    let mut body = reader.by_ref().take(limit);
     let mut steps = Vec::new();
     let mut index = 1;
     while body.limit() > 0 {
         buf.clear();
         let n = body.by_ref().take(LINE).read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
         index += 1;
         if !buf.ends_with(b"\n") {
             coverage.skipped += 1;
@@ -295,6 +431,74 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(unix)]
+    #[test]
+    fn decoder_requires_success_and_charges_discarded_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":root}});
+        let msg = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"visible"}]}});
+        let switch = json!({"type":"turn_context","payload":{"cwd":root.join("other")}});
+        let prefix = format!("{meta}\ninvalid\n{msg}\n{switch}\n");
+        let stream = format!("{prefix}{}", "x".repeat(65536));
+        let input = root.join("input");
+        fs::write(&input, &stream).unwrap();
+        // cat emits the entire fixture before failing on the missing file.
+        let run = |fail: bool, remaining: &mut u64, coverage: &mut Coverage| {
+            let mut command = Command::new("/bin/cat");
+            command.arg(&input);
+            if fail {
+                command.arg(root.join("missing"));
+            }
+            let child = command
+                .env_clear()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            decode(child, id, &root, None, remaining, coverage)
+        };
+        let mut coverage = Coverage::default();
+        let mut remaining = TOTAL;
+        let session = run(false, &mut remaining, &mut coverage).unwrap().unwrap();
+        assert_eq!(session.steps.len(), 1);
+        assert_eq!(session.steps[0].index, 3);
+        assert_eq!(coverage.skipped, 1);
+        assert!(coverage.truncated);
+        assert_eq!(remaining, TOTAL - stream.len() as u64);
+
+        assert!(run(true, &mut remaining, &mut coverage).is_err());
+        assert_eq!(remaining, TOTAL - 2 * stream.len() as u64);
+
+        let mut remaining = prefix.len() as u64 + 1;
+        assert!(run(false, &mut remaining, &mut coverage).is_err());
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn compressed_input_and_start_limits_precede_spawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let file = root.join("rollout-a.jsonl.zst");
+        fs::write(&file, b"ab").unwrap();
+        for (starts, compressed) in [(0, TOTAL), (MAX_STARTS, 1)] {
+            let mut coverage = Coverage::default();
+            let mut budget = Budget {
+                remaining: TOTAL,
+                compressed,
+                starts,
+            };
+            assert!(
+                read_session(&file, "rollout-a", root, None, &mut budget, &mut coverage).is_err()
+            );
+            assert!(coverage.truncated);
+            assert_eq!(budget.starts, starts);
+            assert_eq!(budget.compressed, compressed);
+            assert_eq!(coverage.zstd_unavailable, None);
+        }
+    }
+
     #[test]
     fn user_authorship_precedes_legacy_envelope_filter() {
         let mut row = json!({"type":"response_item","payload":{
@@ -346,10 +550,12 @@ mod tests {
             "x".repeat(LINE as usize + 1)
         );
         fs::write(&file, format!("{meta}\n{body}")).unwrap();
+        fs::write(file.with_extension("jsonl.zst"), "stale").unwrap();
         let mut found = Vec::new();
         let coverage = scan(&root, &root, Some(id), &mut |c| found.push(c)).unwrap();
         assert!(coverage.truncated);
         assert_eq!(coverage.sessions, 1);
+        assert_eq!(coverage.skipped, 2);
         let steps = &found[0].steps;
         assert_eq!(
             steps
