@@ -67,7 +67,7 @@ fn resolve_seed_ancestor(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // reason=bounded search-phase argument list shared by the hybrid search callers; expires=2027-06-07; owner=kckylechen1
 pub(super) fn append_graph_expansion(
     conn: &Connection,
     results: &mut Vec<SearchResult>,
