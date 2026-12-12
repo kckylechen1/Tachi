@@ -107,25 +107,25 @@ ambiguous mutation blindly.
 
 ## Recall without adding noise
 
-Start with a focused query, a small result limit and the narrowest appropriate
-content scope. Check each hit's text, source and date. Stop when a record
-answers the question.
+On handoff, start with existing task status and evidence pointers. For a
+cited memory ID, use `get` first in its original project and library. Never
+guess another library for that ID. Without an ID, search the project for a
+known distinctive code symbol alone, spelled exactly as in the workspace.
+Otherwise use a focused query. Keep the result limit small and scope narrow.
 
-If the project results miss the answer, make one compact reformulation from
-the question alone. Use the likely source language. Keep named objects, quoted
-phrases, identifiers and the operation or measurement. Drop repeated words and
-connecting words outside those names so the important terms fit in the query.
-Do not guess the answer or add new facts. Search the same project with that
-wording. If it still misses and the answer could be shared, reuse exactly that
-wording once with `read_library="global"` and `content_scope="memory"`,
-omitting `project`. The normal workspace search remains project-first.
-Stop after that follow-up and report missing evidence if no record answers.
+If project search misses, reformulate once in that project. After a
+descriptive search, use the exact symbol alone if known and distinctive.
+Otherwise use only the question in the likely source language. Keep names,
+quoted phrases, identifiers and the operation or measurement. Drop filler
+and repetition. Never guess or add facts.
 
-Use compact briefing for orientation. On handoff, start with existing task
-status and evidence pointers. Retrieve a cited memory by ID with `get` and
-check its source and date. Verify current state against code or runtime before
-carrying a historical result forward. Avoid loading a broad board or
-model-evaluation matrix merely to recall one decision.
+If that still misses and the answer could be shared, reuse the reformulation
+unchanged once with `read_library="global"` and `content_scope="memory"`,
+omitting `project`. Stop there and report any missing evidence.
+
+Check each hit's text, source and date. Stop once answered. Verify current
+state against code or runtime. For orientation use compact briefing. Avoid
+loading a broad board or model-evaluation matrix for one decision.
 
 ## Useful records
 
