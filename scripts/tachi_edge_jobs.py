@@ -1,5 +1,6 @@
 """Local operator grants and byte-level checks for the fixed edge job templates."""
 import base64
+from datetime import datetime, timezone
 import gzip
 import hashlib
 import json
@@ -39,11 +40,25 @@ def _validate_grant(grant):
         raise ValueError("invalid edge node, SSH alias or image ID")
 
 
+def _deadline(profile):
+    stamp = profile["expires_at"]
+    if not _matches(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", stamp):
+        raise ValueError("expected a UTC node deadline in YYYY-MM-DDTHH:MM:SSZ format")
+    return datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def profile_expired(profile):
+    return "expires_at" in profile and _deadline(profile) <= datetime.now(timezone.utc)
+
+
 def validate_profile(profile):
+    fields = {"schema", "node", "host", "enabled", "role", "jobs"}
+    if isinstance(profile, dict) and profile.get("schema") == "tachi.edge.node.v2":
+        fields.add("expires_at")
     if not (
         isinstance(profile, dict)
-        and profile.keys() == {"schema", "node", "host", "enabled", "role", "jobs"}
-        and profile["schema"] == "tachi.edge.node.v1"
+        and profile.keys() == fields
+        and profile["schema"] in ("tachi.edge.node.v1", "tachi.edge.node.v2")
         and type(profile["enabled"]) is bool
         and profile["role"] == "verifier"
         and isinstance(profile["jobs"], dict)
@@ -51,6 +66,8 @@ def validate_profile(profile):
         and profile["jobs"]
     ):
         raise ValueError("node profile does not authorize this verifier job")
+    if "expires_at" in profile:
+        _deadline(profile)  # Expired nodes must remain listable and revocable.
     grants = {}
     for key, image in profile["jobs"].items():
         grant = {"node": profile["node"], "host": profile["host"], "image": image}
@@ -62,6 +79,8 @@ def validate_profile(profile):
 def load_node(path, job):
     profile = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
     grants = validate_profile(profile)
+    if profile_expired(profile):
+        raise ValueError("Edge node profile expired")
     if not profile["enabled"] or job not in JOBS or job not in grants:
         raise ValueError("node profile does not authorize this verifier job")
     return grants[job]
