@@ -213,7 +213,9 @@ pub const TACHI_MEMORY_ACTION_NOTES: &[ActionParamNote] = &[
         optional: &["scope", "top_k"],
         defaults: &[("top_k", "6"), ("scope", "all")],
         example: r#"{"action":"search","query":"briefing cap"}"#,
-        note: None,
+        note: Some(
+            "If hits miss the answer, keep them and retry once in the same project using exact names or source wording.",
+        ),
     },
     ActionParamNote {
         action: "get",

@@ -94,8 +94,25 @@ adds two fallback sources. Directory entries must be absolute, existing workspac
 directories with registered memory stores. Read fallback never creates a database
 or silently registers a new identity; bind a new directory once before listing it.
 
+When a workspace hit stops default memory recall before layer 2,
+`tachi_memory` search and evidence-based ask include a compact routing receipt.
+
+```json
+{"library_coverage":{"stopped_at":"project_match","global_layer":"not_searched","if_shared":{"read_library":"global"}}}
+```
+
+This describes where recall stopped. A successful project match gives no
+information about whether a different library holds a better answer. The
+receipt does not imply partial project coverage or the existence of global
+matches. Explicit project reads, explicit global reads, Wiki-only queries
+and searches that proceeded past the workspace omit this field.
+
+Check whether the result addresses the question, even when the page is full.
+Keep any useful evidence. When needed, retry once in the same project using
+the exact symbol or the wording of the original source.
+
 If a workspace result does not answer the question, `tachi_memory` search/ask
-and `tachi_search` accept `read_library: "global"` for a second lookup. This
+and `tachi_search` accept `read_library: "global"` for a shared lookup. This
 selects layer 2 directly, with no workspace lookup, configured fallback, or
 access-count writes. For `content_scope: "memory"` it reads global memory.
 For `wiki` it reads the shared Wiki, and for `all` it reads both. The usual
