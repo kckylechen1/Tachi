@@ -114,6 +114,15 @@ fn is_db_candidate_filename(name: &str) -> bool {
     if name.ends_with(".sqlite") || name.ends_with(".db") {
         return true;
     }
+    // Exclude the connection catalog and its lock before the broad backup match.
+    if name
+        .strip_suffix(".lock")
+        .unwrap_or(name)
+        .strip_suffix(".connections.json")
+        .is_some_and(memcore::is_memory_db_filename)
+    {
+        return false;
+    }
     // memory.db.bak.<ts>, tachi-memory.db.migration-bak.<ts>, etc. — a suffixed
     // backup doesn't end in .db/.sqlite so the generic check above misses it.
     if name.starts_with("memory.db.")
