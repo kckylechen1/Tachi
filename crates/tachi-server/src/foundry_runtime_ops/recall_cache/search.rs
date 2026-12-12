@@ -10,6 +10,10 @@ pub(in crate::foundry_runtime_ops::recall_cache) async fn search_rows_for_recall
     mut params: SearchMemoryParams,
 ) -> Result<Vec<serde_json::Value>, String> {
     if item.background.is_some() || item.db_path.is_some() {
+        // Direct store work bypasses the internal row search's noise gate.
+        if crate::memory_search_ops::literal_reference(&params) {
+            return Ok(Vec::new());
+        }
         // #926: mirror the main search path — a failed query embedding falls
         // back to lexical-only and the rows carry the machine-readable marker.
         let mut embed_degraded: Option<String> = None;

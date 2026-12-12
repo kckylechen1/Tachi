@@ -277,7 +277,7 @@ pub(super) fn query_with_context_symbols(query: &str, context_symbols: &[String]
 
 /// Short references use the local symbolic index. The general noise policy
 /// still excludes them from cache reuse and automatic evaluation capture.
-pub(super) fn literal_reference(params: &SearchMemoryParams) -> bool {
+pub(crate) fn literal_reference(params: &SearchMemoryParams) -> bool {
     let query = params.query.trim();
     // A context symbol can supply the entire query or turn a bare reference
     // into a contextual search. Use the same text and scope as the store.
@@ -355,28 +355,7 @@ pub(crate) async fn search_memory_rows(
     params: SearchMemoryParams,
     project_only: bool,
 ) -> Result<Vec<serde_json::Value>, String> {
-    search_memory_rows_with_access(server, params, project_only, false).await
-}
-
-pub(crate) async fn search_memory_rows_with_access(
-    server: &MemoryServer,
-    params: SearchMemoryParams,
-    project_only: bool,
-    record_access: bool,
-) -> Result<Vec<serde_json::Value>, String> {
-    let server = server.clone();
-    super::concurrency::run_bounded_recall(move || async move {
-        search_memory_rows_with_named_project_reads(
-            &server,
-            params,
-            project_only,
-            record_access,
-            None,
-            None,
-        )
-        .await
-    })
-    .await?
+    search_memory_rows_with_recall_config(server, params, project_only, false, None).await
 }
 
 pub(crate) async fn search_memory_rows_with_recall_config(
@@ -386,6 +365,11 @@ pub(crate) async fn search_memory_rows_with_recall_config(
     record_access: bool,
     recall_config: Option<&memcore::RecallConfig>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    // Internal callers can rerank rows independently. Only public handlers
+    // enforce local_reference_policy before allowing a short literal through.
+    if literal_reference(&params) {
+        return Ok(Vec::new());
+    }
     let server = server.clone();
     let recall_config = recall_config.cloned();
     super::concurrency::run_bounded_recall(move || async move {

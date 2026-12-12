@@ -449,8 +449,7 @@ async fn collect_tachi_search_source(
             include_superseded: params.include_superseded,
             include_test: params.include_test,
             include_metadata: true,
-            // Goes through search_memory_rows_with_access (Vec<Value>, no
-            // string round trip) below, so format is compile-only here.
+            // The caller consumes rows directly, without a format round trip.
             format: None,
         };
         if let Some(reason) = crate::memory_search_ops::memory_query_skip_reason(&pattern_params) {
@@ -515,8 +514,7 @@ async fn collect_tachi_search_source(
             include_superseded: params.include_superseded,
             include_test: params.include_test,
             include_metadata: false,
-            // Goes through search_memory_rows_with_access (Vec<Value>, no
-            // string round trip) below, so format is compile-only here.
+            // The caller consumes rows directly, without a format round trip.
             format: None,
         };
         let plan = WikiReadPlan::NamedOnly(source.store.clone());
