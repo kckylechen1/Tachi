@@ -1712,7 +1712,7 @@ def project_mailbox_delivers_at_a_host_turn_boundary(ctx: Context) -> None:
     dbs = sorted({*ctx.daemon.app_home.rglob("*.db"), *ctx.repo.rglob("*.db"), *other_repo.rglob("*.db")})
     inspected, leaked = 0, 0
     for db in dbs:
-        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as connection:
+        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as connection:
             if connection.execute("SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='memories'").fetchone()[0]:
                 inspected += 1
                 leaked += connection.execute("SELECT COUNT(*) FROM memories WHERE instr(text,?)>0 OR instr(summary,?)>0", (body, body)).fetchone()[0]

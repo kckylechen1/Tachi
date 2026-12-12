@@ -343,3 +343,34 @@ exercise reconnect and key rotation/revocation. Run Cloud → Mac
 launch per accepted job, cancellation and cleanup. For DGX2 verify zero
 agent-memory reads and a GitHub receipt for the exact PR head. GitHub remains
 authoritative for acceptance.
+
+## Opt-in Docker Edge checksum drill
+
+Use a trusted Linux host with a known SSH host key, a noninteractive SSH
+alias, Python 3 and Docker access. Supply the exact local image ID of an
+installed image containing `/usr/bin/sha256sum` (tested with Ubuntu 24.04).
+Start this observer on Linux before the drill and check for one container
+start during the run.
+
+```sh
+docker events --filter label=tachi.dogfood=edge-checksum --filter event=start
+```
+
+Run on the Mac to authorize one fixed checksum job on 16 KiB of random data.
+
+```sh
+python3 scripts/dogfood_docker_edge.py --tachi /absolute/candidate \
+  --ssh-host pilot-edge --image "sha256:<64-hex-digits>"
+```
+
+The temporary Mac Hub owns the synthetic workspace and both MCP identities.
+No Tachi credentials go to the host. The first SSH session intentionally
+closes after returning the saved receipt path. A separate session retrieves
+and removes the receipt. If recovery fails, cleanup is best effort. The
+drill never reruns Docker and has no durable retry queue.
+
+The Mac checks size, SHA-256, HEAD and lease, renews the same read-only claim,
+records completion and releases it. A mismatch stops before completion,
+release or advisory. Expect versions 0 through 3, a completion ID and one
+advisory delivery despite replay. Mailbox messages cannot trigger execution.
+This drill covers neither production gateway enrollment nor a GitHub verdict.
