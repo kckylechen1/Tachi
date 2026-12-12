@@ -86,10 +86,10 @@ fn classify_one_with_provider_mode(
         };
     }
 
-    // 3. Open read-only without `immutable=1`. Immutable SQLite handles ignore
-    // committed WAL frames, so they undercount a healthy live store. The
-    // shared inventory opener cannot create/migrate a DB or mutate authority.
+    // 3. The WAL-aware inventory opener registers sqlite-vec before opening.
+    // Strict scans need the same registration without touching WAL sidecars.
     let conn = match if immutable {
+        memcore::db::register_sqlite_vec();
         memcore::db::open_immutable_readonly(&make_immutable_uri(path))
     } else {
         crate::physical_db_identity::open_read_only_connection(path)
@@ -113,7 +113,6 @@ fn classify_one_with_provider_mode(
             };
         }
     };
-    let _ = memcore::db::try_load_sqlite_vec(&conn);
 
     // Validate this is actually a SQLite file before any further probing.
     // pragma schema_version is cheap and fails immediately on garbage bytes
