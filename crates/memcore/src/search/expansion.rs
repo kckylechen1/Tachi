@@ -52,6 +52,10 @@ fn token_expansion_variants(token: &str) -> &'static [&'static [&'static str]] {
     }
 }
 
+pub(super) fn expansion_groups(token: &str) -> impl Iterator<Item = &'static [&'static str]> {
+    token_expansion_variants(token).iter().copied()
+}
+
 fn phrase_expansion_variants(tokens: &[String]) -> Vec<String> {
     const PHRASES: &[(&[&str], &[&str])] = &[
         (&["model", "context", "protocol"], &["mcp"]),
@@ -160,11 +164,15 @@ fn fts_or_fallback_match_query(
     let mut han_pairs = Vec::new();
     let mut previous_han = None;
     let mut ascii = String::new();
+    // One-character identifiers such as #7 are still constraints even
+    // though they are too short for a standalone FTS prefix.
+    let mut has_short_term = false;
 
     for ch in query.chars().chain(std::iter::once(' ')) {
         if ch.is_ascii_alphanumeric() {
             ascii.push(ch.to_ascii_lowercase());
         } else {
+            has_short_term |= ascii.len() == 1;
             if ascii.len() >= 2 && terms.len() < max_terms {
                 push_unique(&mut terms, &format!("{ascii}*"));
             }
@@ -196,6 +204,19 @@ fn fts_or_fallback_match_query(
         }
     }
 
+    // A phrase for a lone acronym can reach an English-only entry. With
+    // other technical terms or an ID, a broad alias on its own can instead
+    // displace specific matches. Never take a slot from an existing Han pair.
+    if !has_short_term
+        && terms.len() == 1
+        && !han_pairs.is_empty()
+        && terms.len() + han_pairs.len() < max_terms
+    {
+        let token = terms[0].trim_end_matches('*');
+        if let Some(parts) = expansion_groups(token).find(|parts| parts.len() > 1) {
+            terms.push(format!("\"{}\"", parts.join(" ")));
+        }
+    }
     // In mixed queries, reserve the bounded fallback for whole technical
     // terms and contiguous Han pairs. Otherwise a long Han prefix exhausts
     // the budget and unrelated prose wins on scattered characters alone.
