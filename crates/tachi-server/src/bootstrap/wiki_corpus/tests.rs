@@ -430,7 +430,7 @@ fn valid_shared_requires_bounded_typed_applicability() {
 }
 
 #[test]
-fn wiki_plan_excludes_declared_fixtures_but_names_only_prompt_review() {
+fn wiki_recall_diagnostics_preserve_the_v1_migration_plan() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("legacy.db");
     let target = directory.path().join("shared.db");
@@ -454,33 +454,20 @@ fn wiki_plan_excludes_declared_fixtures_but_names_only_prompt_review() {
         fixture_scan(LogicalStore::LegacyGlobal, &source),
         fixture_scan(LogicalStore::SharedWiki, &target),
     ];
-    classify_scans(&mut scans);
+    finalize_classifications(&mut scans);
+    let original_plan = build_plan(&scans).unwrap();
+    assert_eq!(original_plan.items.len(), 3);
+    refresh_report(&mut scans[0]);
     let rows = &scans[0].report.rows;
-    let find = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
-    assert_eq!(
-        find("declared").classification,
-        CorpusClassification::TestEphemeral
-    );
-    assert!(find("declared")
-        .typed_metadata_evidence
-        .test_markers
+    let reasons = |id: &str| &rows.iter().find(|row| row.id == id).unwrap().reasons;
+    assert!(reasons("declared")
         .iter()
-        .any(|marker| marker == "canonical_synthetic_fixture"));
-    let needs_review = |row: &WikiCorpusRow| {
-        row.reasons
-            .iter()
-            .any(|reason| reason == "possible_unmarked_fixture_check_title_and_path")
-    };
-    assert!(needs_review(find("ambiguous")));
-    assert!(!needs_review(find("lesson")));
-    let plan = build_plan(&scans).unwrap();
-    let mut ids: Vec<_> = plan
-        .items
+        .any(|r| r == "recall_excludes_synthetic_fixture"));
+    assert!(reasons("ambiguous")
         .iter()
-        .map(|item| item.source_id.as_str())
-        .collect();
-    ids.sort_unstable();
-    assert_eq!(ids, ["ambiguous", "lesson"]);
+        .any(|r| r == "possible_unmarked_fixture_check_title_and_path"));
+    assert!(!reasons("lesson").iter().any(|r| r.contains("fixture")));
+    validate_plan(&scans, &original_plan).unwrap();
 }
 
 #[test]

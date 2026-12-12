@@ -85,15 +85,18 @@ real failure/avoidance lessons remain subject to their existing retrieval rules.
 The option does not override archive, supersession, domain, sandbox or knowledge
 lifecycle restrictions. Explicit `get(id)` remains available for inspection.
 
-To investigate a Wiki hit, run `tachi wiki corpus` in preview mode. Declared
-fixtures carry `canonical_synthetic_fixture` in
-`typed_metadata_evidence.test_markers` and stay out of new shared migration
-plans. For older pages without a fixture flag, a title and final path segment
-both starting with `test-` can add
-`possible_unmarked_fixture_check_title_and_path` to `reasons`. Review the
-source before deciding whether a page is synthetic. This hint alone changes
-neither recall visibility nor migration eligibility. Use the boolean metadata
-marker when creating synthetic Wiki pages.
+To investigate a Wiki hit, run `tachi wiki corpus` without `--apply` and
+inspect the page's `reasons`. The report distinguishes two cases.
+
+- `recall_excludes_synthetic_fixture` means the entry meets the default
+  recall exclusion rule. Use `include_test=true` to include eligible fixtures.
+- `possible_unmarked_fixture_check_title_and_path` flags a possible legacy
+  fixture with no explicit fixture flag and both a title and final path
+  segment starting with `test-`. Check its origin before treating it as test data.
+
+Both are diagnostic hints. They leave page metadata, search results and v1
+migration eligibility unchanged. Use `metadata.synthetic_fixture=true` when
+creating synthetic Wiki pages.
 
 Automatic Staff and task contexts do not opt in. Their normal, SFT and avoidance
 searches, retained knowledge reads, recent checkpoints, briefing Kanban rows and

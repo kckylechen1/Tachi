@@ -443,7 +443,7 @@ fn operational_markers(row: &RawRow, entry: &MemoryEntry) -> Vec<String> {
     markers
 }
 
-fn test_markers(row: &RawRow, entry: &MemoryEntry) -> Vec<String> {
+pub(crate) fn test_markers(row: &RawRow) -> Vec<String> {
     let mut markers = marker_list(
         &row.metadata,
         &[
@@ -456,9 +456,6 @@ fn test_markers(row: &RawRow, entry: &MemoryEntry) -> Vec<String> {
         ],
         &["test", "fixture", "ephemeral", "test_ephemeral"],
     );
-    if memcore::is_synthetic_memory_entry(entry) {
-        markers.push("canonical_synthetic_fixture".to_string());
-    }
     let source = row.source.trim().to_ascii_lowercase();
     if ["test", "fixture", "ephemeral"].contains(&source.as_str()) {
         markers.push(format!("source={source}"));
@@ -525,9 +522,8 @@ pub(crate) fn classify_row(
 ) {
     let effective = derive_effective_knowledge_artifact(&row.metadata, &row.path, &row.scope);
     let authority = authority_markers(row);
-    let entry = memory_entry_from_raw(row);
-    let operational = operational_markers(row, &entry);
-    let test = test_markers(row, &entry);
+    let operational = operational_markers(row, &memory_entry_from_raw(row));
+    let test = test_markers(row);
     let valid_shared = valid_typed_shared(row, &effective);
     let mut reasons = Vec::new();
     let classification = if !authority.is_empty() {
@@ -570,19 +566,6 @@ pub(crate) fn classify_row(
         reasons.push("path_or_category_alone_never_promotes_shared_knowledge".to_string());
         CorpusClassification::ManualReview
     };
-    // A test-like name alone cannot authorize excluding or relabeling a page.
-    if test.is_empty()
-        && row.metadata.get("synthetic_fixture").is_none()
-        && marker_string(&row.metadata, "wiki_title")
-            .is_some_and(|title| title.starts_with("test-"))
-        && row
-            .normalized_path()
-            .rsplit('/')
-            .next()
-            .is_some_and(|slug| slug.starts_with("test-"))
-    {
-        reasons.push("possible_unmarked_fixture_check_title_and_path".to_string());
-    }
     if row.metadata_parse_error.is_some() {
         reasons.push("invalid_metadata_json".to_string());
     }
@@ -678,13 +661,31 @@ pub(crate) fn row_report(scan: &StoreScan, row: &RawRow) -> WikiCorpusRow {
         row,
         authority_markers(row),
         operational_markers(row, &entry),
-        test_markers(row, &entry),
+        test_markers(row),
     );
+    let normalized_path = row.normalized_path();
+    // Recall visibility is independent of migration classification. Changing
+    // the candidate set can strand a partially applied v1 plan.
+    let mut reasons = row.reasons.clone();
+    if memcore::is_synthetic_memory_entry(&entry) {
+        reasons.push("recall_excludes_synthetic_fixture".to_string());
+    } else if evidence.test_markers.is_empty()
+        && row.metadata.get("synthetic_fixture").is_none()
+        && marker_string(&row.metadata, "wiki_title")
+            .is_some_and(|title| title.starts_with("test-"))
+        && normalized_path
+            .rsplit('/')
+            .next()
+            .is_some_and(|slug| slug.starts_with("test-"))
+    {
+        reasons.push("possible_unmarked_fixture_check_title_and_path".to_string());
+    }
+    reasons.sort();
     WikiCorpusRow {
         logical_store_ref: scan.spec.logical_store.reference().to_string(),
         id: row.id.clone(),
         path: row.path.clone(),
-        normalized_path: row.normalized_path(),
+        normalized_path,
         summary: row.summary.clone(),
         source: row.source.clone(),
         category: row.category.clone(),
@@ -697,7 +698,7 @@ pub(crate) fn row_report(scan: &StoreScan, row: &RawRow) -> WikiCorpusRow {
         classification: row
             .classification
             .unwrap_or(CorpusClassification::ManualReview),
-        reasons: row.reasons.clone(),
+        reasons,
         effective_typed_metadata: effective,
         typed_metadata_evidence: evidence,
     }
