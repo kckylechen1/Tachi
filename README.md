@@ -154,6 +154,7 @@ daemon. There is no remote history endpoint or background transcript import.
 ```sh
 tachi history "cache" --project "$PWD" --speaker user --issue '#42'
 tachi history "cache" --project "$PWD" --by-session --limit 10
+tachi history --project "$PWD" --source "$source" --session-id "$session_id" --speaker user
 tachi history --project "$PWD" --file src/lib.rs --symbol Queue::pop
 tachi history --project "$PWD" --expand "$reference" --context 2
 ```
@@ -180,8 +181,14 @@ happens before `--limit`. Each result includes `session_id` and the number
 of matching steps in that session (`session_matches`). The report and each
 available source count matching steps in `matched` and matching conversations
 in `matched_sessions`. In this mode `more` means more matching conversations
-were found than fit on the page. To inspect a result, pass its `reference`
-to a separate `--expand` command.
+were found than fit on the page.
+
+To find an earlier discussion outside the nearby steps, take `source` and
+`session_id` from the same grouped result. Pass both to a new search with
+the filters you need. The session ID must be a lowercase, hyphenated UUID.
+The workspace check and result limit still apply. This looks up the current
+session. To verify a specific step and inspect its neighbors, pass only its
+`reference` and the project to a separate `--expand` command.
 
 Codex reads local `.jsonl` and, when `zstd` is installed in `/usr/bin`,
 `/opt/homebrew/bin` or `/usr/local/bin`, `.jsonl.zst` under `.codex/sessions`.
