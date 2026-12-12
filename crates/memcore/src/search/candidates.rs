@@ -90,7 +90,7 @@ pub(super) fn collect_candidates(
     collect_candidates_for_search(
         conn,
         query,
-        &SymbolicEvidenceQuery::new(query, recall_config(opts)),
+        &SymbolicEvidenceQuery::new(query, opts),
         opts,
         include_superseded,
         as_of_utc,
@@ -127,12 +127,11 @@ pub(super) fn collect_candidates_for_search(
     let tables = RecallTables::probe(conn);
 
     // ── Vector KNN ───────────────────────────────────────────────────────────
-    // The "vector unavailable" branch is the `if opts.vec_available { ... }
-    // else { HashMap::new() }` at candidates.rs:30-31 / 44-45 — when the
-    // channel was structurally off we record `vec: None` (honest "did not
-    // run") rather than `Some({0 elapsed, 0 count})`.
+    // Report an inactive channel as None. A literal lookup requires no
+    // generated or caller-supplied vector.
     let vec_start = sample.then(Instant::now);
-    let mut vec_scores = if opts.vec_available {
+    let use_vector = opts.vec_available && !symbolic.is_number_reference();
+    let mut vec_scores = if use_vector {
         if let Some(qv) = &opts.query_vec {
             search_vec_with_domain(
                 conn,
@@ -153,7 +152,7 @@ pub(super) fn collect_candidates_for_search(
         HashMap::new()
     };
     apply_raw_vector_similarity_floor(conn, &mut vec_scores, recall_config(opts))?;
-    let vec_receipt = if opts.vec_available && opts.query_vec.is_some() {
+    let vec_receipt = if use_vector && opts.query_vec.is_some() {
         vec_start.map(|s| ChannelPhaseReceipt {
             elapsed: s.elapsed(),
             candidate_count: vec_scores.len(),
@@ -170,21 +169,27 @@ pub(super) fn collect_candidates_for_search(
     // from the original query — and could not give a bounded follow-up.
     // `as_of_utc` is already normalized, so the FTS leg does not repeat the
     // `julianday` preflight (audit B11).
-    let (fts_scores, fts_groups) = search_fts_with_expansion_normalized_and_domain(
-        conn,
-        query,
-        n,
-        opts.include_archived,
-        include_superseded,
-        opts.path_prefix.as_deref(),
-        as_of_utc,
-        recall_config(opts),
-        sample,
-        opts.surface,
-        opts.wiki_corpus_store,
-        opts.domain.as_deref(),
-        !vec_scores.is_empty(),
-    )?;
+    // FTS drops '#' and can expand the remaining digits to a prefix. Such
+    // matches must not become retrieval or access evidence for the literal.
+    let (fts_scores, fts_groups) = if symbolic.is_number_reference() {
+        (HashMap::new(), sample.then(Vec::new))
+    } else {
+        search_fts_with_expansion_normalized_and_domain(
+            conn,
+            query,
+            n,
+            opts.include_archived,
+            include_superseded,
+            opts.path_prefix.as_deref(),
+            as_of_utc,
+            recall_config(opts),
+            sample,
+            opts.surface,
+            opts.wiki_corpus_store,
+            opts.domain.as_deref(),
+            !vec_scores.is_empty(),
+        )?
+    };
     let fts_candidate_count = fts_scores.len();
 
     // ── Symbolic bag-of-words ────────────────────────────────────────────────

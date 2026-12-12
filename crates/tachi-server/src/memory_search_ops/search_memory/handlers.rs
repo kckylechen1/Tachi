@@ -97,6 +97,7 @@ async fn handle_search_memory_inner(
         )
         .map(|body| (body, Vec::new()));
     }
+    let params = local_reference_policy(params);
     let top_k = params.normalized_top_k();
 
     // ── Recall-cache read short-circuit ──────────────────────────────────
@@ -353,6 +354,13 @@ async fn handle_search_memory_inner(
         .map(|body| (body, resource_links))
 }
 
+fn local_reference_policy(mut params: SearchMemoryParams) -> SearchMemoryParams {
+    if super::rows::literal_reference(&params) {
+        params.enable_rerank = false;
+    }
+    params
+}
+
 fn parse_resource_link_id(uri: &str) -> Option<String> {
     crate::memory_resources::parse_resource_uri(uri).map(|reference| reference.id)
 }
@@ -366,6 +374,7 @@ pub(crate) async fn search_memory_in_store(
     record_access: bool,
     resource_project: Option<String>,
 ) -> Result<(Vec<serde_json::Value>, Vec<rmcp::model::Resource>), String> {
+    let params = local_reference_policy(params);
     let top_k = params.normalized_top_k();
     let mut search_params = params.clone();
     expand_search_params_for_rerank(&mut search_params, top_k);

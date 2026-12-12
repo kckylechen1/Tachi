@@ -693,7 +693,7 @@ fn hybrid_search_inner(
     // History is an explicit opt-in; a deep path_prefix never implies it (#2235).
     let include_superseded = opts.include_superseded || include_superseded_env_override_active();
 
-    let symbolic = ranking::SymbolicEvidenceQuery::new(query, recall_config(opts));
+    let symbolic = ranking::SymbolicEvidenceQuery::new(query, opts);
     let embed_rows = ranking_reads_entry_vectors(opts);
     let (mut candidates, candidates_receipt) = candidates::collect_candidates_for_search(
         conn,
@@ -779,6 +779,7 @@ fn hybrid_search_inner(
         conn,
         &mut results,
         opts,
+        symbolic.is_number_reference(),
         include_superseded,
         as_of_utc.as_deref(),
         sample,
@@ -935,7 +936,7 @@ fn hybrid_search_with_attribution(
     // History is an explicit opt-in; a deep path_prefix never implies it (#2235).
     let include_superseded = opts.include_superseded || include_superseded_env_override_active();
 
-    let symbolic = ranking::SymbolicEvidenceQuery::new(query, recall_config(opts));
+    let symbolic = ranking::SymbolicEvidenceQuery::new(query, opts);
     let (candidates, _receipt) = candidates::collect_candidates_for_search(
         conn,
         query,

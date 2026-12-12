@@ -1004,3 +1004,53 @@ fn locked_write_through_rejects_a_write_snapshotted_before_invalidation_complete
         "the rejected write-through must not have landed any row in recall_cache"
     );
 }
+
+#[tokio::test]
+async fn short_number_reference_reaches_raw_and_facade_recall_without_widening_noise() {
+    let server = make_server();
+    server
+        .with_global_store(|store| {
+            for (id, text) in [
+                ("marker", "Correction to project#2451 and #7"),
+                ("digits", "Port 2451 is unrelated to #24510 and #71"),
+            ] {
+                let mut row = entry(None, "/notes/rollout");
+                row.id = id.into();
+                row.text = text.into();
+                store.upsert(&row).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let mut request = params(" #2451 ");
+    request.project = None;
+    request.format = Some("json".to_string());
+    request.include_metadata = true;
+    request.enable_rerank = true;
+    let raw = handle_search_memory(&server, request.clone(), false)
+        .await
+        .unwrap();
+    let rows: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(rows[0]["id"], "marker", "{raw}");
+    assert_eq!(rows[0]["rerank_diagnostics"]["policy"], "disabled");
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    for query in ["#7", "#2451", "2451", "#0", "#01", "#2451x", "hi"] {
+        let args = serde_json::from_value(json!({
+            "action": "search", "query": query, "scope": "memory", "format": "json"
+        }))
+        .unwrap();
+        let body = crate::facade_memory_ops::handle_tachi_memory(&server, args)
+            .await
+            .unwrap();
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let section = &response["sections"][0];
+        if query == "#7" || query == "#2451" {
+            assert_eq!(section["rows"][0]["id"], "marker", "{body}");
+            assert_eq!(section["rows"].as_array().unwrap().len(), 1);
+        } else {
+            assert_eq!(section["skipped_reason"], "noise_query", "{body}");
+            assert_eq!(section["rows"], json!([]));
+        }
+    }
+}

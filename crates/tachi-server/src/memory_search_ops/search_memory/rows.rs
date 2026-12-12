@@ -275,13 +275,31 @@ pub(super) fn query_with_context_symbols(query: &str, context_symbols: &[String]
     }
 }
 
+/// Short references use the local symbolic index. The general noise policy
+/// still excludes them from cache reuse and automatic evaluation capture.
+pub(super) fn literal_reference(params: &SearchMemoryParams) -> bool {
+    let query = params.query.trim();
+    // A context symbol can supply the entire query or turn a bare reference
+    // into a contextual search. Use the same text and scope as the store.
+    if !query.is_empty() && !query.starts_with('#') {
+        return false;
+    }
+    let effective = query_with_context_symbols(query, &params.context_symbols);
+    memcore::noise::short_number_reference(&effective).is_some()
+        && !params
+            .effective_path_prefix()
+            .as_deref()
+            .is_some_and(|prefix| memcore::path_in_namespace(prefix, "/wiki"))
+}
+
 pub(crate) fn memory_query_skip_reason(params: &SearchMemoryParams) -> Option<&'static str> {
     let wiki_path_prefix = params
         .path_prefix
         .as_deref()
         .is_some_and(|prefix| prefix == "/wiki" || prefix.starts_with("/wiki/"));
     let query = query_with_context_symbols(&params.query, &params.context_symbols);
-    (!wiki_path_prefix && memcore::should_skip_query(&query)).then_some("noise_query")
+    (!wiki_path_prefix && !literal_reference(params) && memcore::should_skip_query(&query))
+        .then_some("noise_query")
 }
 
 /// Whether production row search will ask the embedding provider to create a
@@ -294,7 +312,8 @@ pub(super) fn auto_query_embedding_would_run_with_named_project_reads(
     params: &SearchMemoryParams,
     mut named_project_reads: Option<&mut RequestScopedNamedProjectReads>,
 ) -> bool {
-    if params.query_vec.is_some()
+    if literal_reference(params)
+        || params.query_vec.is_some()
         || parse_env_bool("TACHI_SEARCH_DISABLE_QUERY_EMBEDDING").unwrap_or(false)
     {
         return false;
@@ -492,7 +511,9 @@ async fn search_memory_rows_inner(
     // readable `recall_quality.degraded = "lexical_only: <reason>"` marker.
     let mut embed_degraded: Option<String> = None;
 
-    let embed_query = if let Some(store) = only_store.as_ref() {
+    let embed_query = if literal_reference(&params) {
+        false
+    } else if let Some(store) = only_store.as_ref() {
         if params.query_vec.is_some()
             || parse_env_bool("TACHI_SEARCH_DISABLE_QUERY_EMBEDDING").unwrap_or(false)
         {
@@ -959,7 +980,7 @@ async fn search_memory_rows_inner(
     );
     apply_aggregate_evidence_budget(&mut output);
 
-    let pipeline_rule_sources = if only_store.is_some() {
+    let pipeline_rule_sources = if only_store.is_some() || literal_reference(&params) {
         Vec::new()
     } else {
         pipeline_rule_read_sources(server)

@@ -762,3 +762,23 @@ fn graph_expansion_prefix_wildcards_stay_literal() {
         "the expanded-row boundary must treat % literally, got {ids:?}"
     );
 }
+
+#[test]
+fn short_reference_does_not_add_a_graph_only_neighbor() {
+    let mut conn = setup();
+    insert(&mut conn, "literal", "Project release #427", &[]);
+    insert(&mut conn, "other", "Second unrelated release", &[]);
+    add_graph_edge(&conn, "literal", "other", "supports", 1.0);
+    let opts = SearchOptions {
+        top_k: 3,
+        graph_expand_hops: 1,
+        record_access: false,
+        ..Default::default()
+    };
+    let (rows, receipt) = hybrid_search_with_receipt(&conn, "#427", &opts).unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.entry.id.as_str()).collect::<Vec<_>>(),
+        ["literal"]
+    );
+    assert!(!receipt.graph_expansion.unwrap().enabled);
+}
