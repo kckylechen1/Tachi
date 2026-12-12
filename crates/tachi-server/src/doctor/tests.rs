@@ -314,6 +314,36 @@ fn auto_fix_refuses_wal_checkpoint_when_only_symlink_target_has_sidecars() {
 }
 
 #[test]
+fn scan_skips_only_connection_catalogs_and_locks_for_both_db_names() {
+    let dir = tempdir().unwrap();
+    let mut expected = Vec::new();
+    for db in [
+        memcore::MEMORY_DB_FILENAME,
+        memcore::LEGACY_MEMORY_DB_FILENAME,
+    ] {
+        for suffix in [".connections.json", ".connections.json.lock"] {
+            fs::File::create(dir.path().join(format!("{db}{suffix}"))).unwrap();
+        }
+        for suffix in [
+            "",
+            ".migration-bak.20260707",
+            ".connections.json.bak",
+            ".connections.json.lock.old",
+            ".bak.connections.json",
+        ] {
+            let path = dir.path().join(format!("{db}{suffix}"));
+            fs::File::create(&path).unwrap();
+            expected.push(path);
+        }
+    }
+    expected.sort();
+    assert_eq!(
+        scan::collect_candidates(&[dir.path().to_path_buf()], 0),
+        expected
+    );
+}
+
+#[test]
 fn scan_ignores_own_quarantine_root() {
     let dir = tempdir().unwrap();
     let q = dir.path().join("quarantine");
