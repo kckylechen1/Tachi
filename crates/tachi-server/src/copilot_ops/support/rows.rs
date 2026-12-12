@@ -1,18 +1,5 @@
 use serde_json::{json, Value};
 
-fn non_empty_string_array(value: Option<&Value>) -> Option<Vec<String>> {
-    value
-        .and_then(Value::as_array)
-        .map(|refs| {
-            refs.iter()
-                .filter_map(Value::as_str)
-                .filter(|reference| !reference.trim().is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .filter(|refs| !refs.is_empty())
-}
-
 pub(in crate::copilot_ops) fn compact_layer_rows(
     rows: Vec<Value>,
     limit: usize,
@@ -30,8 +17,19 @@ pub(in crate::copilot_ops) fn compact_layer_rows(
                     row.get(key).cloned().unwrap_or(Value::Null),
                 );
             }
-            if let Some(store) = row.get("store").filter(|value| !value.is_null()) {
-                out.insert("store".to_string(), store.clone());
+            for key in [
+                "store",
+                "revision",
+                "timestamp",
+                "valid_from",
+                "valid_until",
+                "archived",
+                "superseded_by",
+                "references_truncated",
+            ] {
+                if let Some(value) = row.get(key).filter(|value| !value.is_null()) {
+                    out.insert(key.to_string(), value.clone());
+                }
             }
             out.insert(
                 "score".to_string(),
@@ -63,26 +61,10 @@ pub(in crate::copilot_ops) fn compact_layer_rows(
                 }
             }
 
-            let references = non_empty_string_array(row.get("references"))
-                .map(|refs| json!(refs))
-                .or_else(|| {
-                    let typed = metadata
-                        .get("evidence_refs_v1")
-                        .and_then(Value::as_array)
-                        .map(|refs| {
-                            refs.iter()
-                                .filter_map(|value| value.get("ref").and_then(Value::as_str))
-                                .filter(|reference| !reference.trim().is_empty())
-                                .map(str::to_string)
-                                .collect::<Vec<_>>()
-                        })
-                        .filter(|refs| !refs.is_empty());
-                    typed.map(|refs| json!(refs)).or_else(|| {
-                        non_empty_string_array(metadata.get("source_refs")).map(|refs| json!(refs))
-                    })
-                });
-            if let Some(references) = references {
-                out.insert("references".to_string(), references);
+            let references: Vec<_> =
+                crate::shared_defs::evidence_references(row.get("references"), metadata).collect();
+            if !references.is_empty() {
+                out.insert("references".to_string(), json!(references));
             }
 
             Value::Object(out)
