@@ -67,11 +67,11 @@ pub(super) struct Request {
     stage: Option<String>,
 }
 
-fn bounded_string(value: &str, max: usize) -> bool {
+pub(super) fn bounded_string(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }
 
-fn is_digest(value: &str) -> bool {
+pub(super) fn is_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -158,7 +158,7 @@ impl Request {
     }
 }
 
-fn digest(value: &Value) -> String {
+pub(super) fn digest(value: &Value) -> String {
     format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(value).expect("JSON value serializes"))

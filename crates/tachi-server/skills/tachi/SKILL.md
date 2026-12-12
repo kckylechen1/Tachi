@@ -55,6 +55,26 @@ The retired OpenClaw `agent_end` adapter does not capture memories automatically
 call save explicitly. Use checkpoint for a pause/handoff and, when appropriate,
 extract_facts to atomize authorized source material through the configured LLM.
 
+## Read one shared object
+
+In a bound project, start a handoff from a known object with
+`tachi_memory(action="briefing", metadata={"handoff":{"object":{"issue":"org/repo#42"},"context_epoch":"run-7"}})`.
+Use one key. `issue` and `pr` take a repository-qualified number or GitHub URL,
+`commit` a full SHA or GitHub commit URL, `file` an exact recorded path,
+`symbol` an exact entity or keyword, and `id` a project memory ID. This reads
+current structured matches only. Use ordinary search for prose or missing tags.
+Shorthand references share GitHub's number space. Save an explicit `/issues/N`
+or `/pull/N` URL when the object type matters.
+Check `protocol == "handoff_v1"` before interpreting the result.
+
+While retaining this view, send its `manifest` back as `handoff.retained`.
+Replace the view on `snapshot`. On `delta`, apply changed `memories`, keep
+unchanged `work` when omitted, and evict IDs absent from `manifest.entries`.
+The manifest describes the selected window. `more` signals additional matches.
+After context loss, start a new epoch without a receipt. Only an admitted local
+issue reader can get shared task state. `unavailable` replaces any old status.
+Check GitHub separately for current PR, merge or deployment state.
+
 ## Select the smallest useful operation
 
 Discover capabilities by the task's intent; facade counts and names can change.

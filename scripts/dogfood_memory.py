@@ -319,6 +319,131 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                       raw)
         ctx.done()
 
+    @scenario("memory", "object-handoff")
+    def agents_share_one_object_and_only_receive_changes(ctx: Context) -> None:
+        """A new reader knows an issue, no memory IDs or words from the writer."""
+        issue = "atelier/notebook#86"
+        issue_url = "https://github.com/atelier/notebook/issues/86"
+        pr_url = "https://github.com/atelier/notebook/pull/92"
+        sha = "ca" * 20
+        symbol = f"ArchiveCursor{ctx.tag}"
+        filename = f"src/{ctx.tag}/cursor.rs"
+
+        def connect(name):
+            return ctx.connect(**ctx.workspace_headers, **{"X-Tachi-Agent-Identity": f"{name}-{ctx.tag}"})
+
+        writer, reader = connect("writer"), connect("reader")
+
+        def save(client, label, text, refs, scope="project", **fields):
+            ok, saved, raw = client.call(
+                "tachi_memory", action="save", storage_scope=scope, format="json", force=True,
+                path=f"/experience/{ctx.tag}/{label}", text=text, references=refs, **fields,
+            )
+            ctx.require(f"saved {label}", ok and saved.get("id"), raw)
+            return saved["id"]
+
+        first = save(writer, "original", "Advance after the indexer confirms the batch.",
+                     [issue_url, pr_url, f"https://github.com/atelier/notebook/commit/{sha}"],
+                     entities=[symbol], files=[filename])
+        stable = save(writer, "stable", "Keep the archive directory on local storage.", [issue])
+        save(writer, "decoy", f"Unrelated text mentions {issue}, {symbol} and {filename}.",
+             ["other/notebook#86"])
+        outside = save(ctx.connect(), "global", "Shared training rig only. Skip the receipt.", [issue], "global")
+
+        def read(client, obj, retained=None, epoch="one", limit=6):
+            request = {"object": obj, "context_epoch": epoch}
+            if retained is not None:
+                request["retained"] = retained
+            ok, view, raw = client.call("tachi_memory", action="briefing", format="json", top_k=limit,
+                                        metadata={"handoff": request})
+            ctx.require("object briefing returned a project manifest",
+                        ok and view.get("protocol") == "handoff_v1"
+                        and view.get("project") == ctx.bound_project, raw)
+            return view
+
+        def ids(view):
+            return {row["id"] for row in view["memories"]}
+
+        subject = {"issue": issue}
+        snap = read(reader, subject)
+        ctx.check("fresh reader sees only the two structured project matches",
+                  snap["mode"] == "snapshot" and ids(snap) == {first, stable}
+                  and snap["work"]["state"] == "unavailable", snap)
+        miss = read(reader, {"id": outside})
+        ctx.check("an exact ID miss never falls back to global memory",
+                  not ids(miss) and not miss["manifest"]["entries"], miss)
+        prefix = read(reader, subject, limit=1)
+        wider = read(reader, subject, prefix["manifest"])
+        ctx.check("widening the window delivers just the newly visible evidence",
+                  prefix["more"] and len(ids(prefix)) == 1 and not wider["more"]
+                  and ids(wider) == ids(snap) - ids(prefix), wider)
+        for obj in ({"pr": "atelier/notebook#92"}, {"commit": sha}, {"file": filename},
+                    {"symbol": symbol}, {"id": first}):
+            view = read(reader, obj, snap["manifest"])
+            ctx.check(f"{next(iter(obj))} selects one record and resets the issue receipt",
+                      view["mode"] == "snapshot" and ids(view) == {first}, view)
+        same = read(connect("reader"), subject, snap["manifest"])
+        ctx.check("reconnected reader receives no duplicate content",
+                  same["mode"] == "delta" and not same["memories"] and "work" not in same, same)
+        newer = save(writer, "replacement", "Wait for a durable receipt before sealing a segment.",
+                     [issue], supersedes=[first])
+        delta = read(reader, subject, same["manifest"])
+        ctx.check("correction delivers one row and evicts the superseded ID from the view",
+                  ids(delta) == {newer} and set(delta["manifest"]["entries"]) == {stable, newer}
+                  and "work" not in delta, delta)
+        reset = read(reader, subject, delta["manifest"], epoch="after-compaction")
+        ctx.check("lost context receives a fresh snapshot",
+                  reset["mode"] == "snapshot" and ids(reset) == {stable, newer}, reset)
+        ok, _, raw = ctx.connect(**{"X-Tachi-Agent-Identity": f"unbound-{ctx.tag}"}).call(
+            "tachi_memory", action="briefing", project=ctx.bound_project, format="json",
+            metadata={"handoff": {"object": subject, "context_epoch": "one"}},
+        )
+        ctx.check("naming a project alone grants no object binding", not ok, raw)
+
+        def claim(client, ref):
+            expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=10)
+            ok, saved, raw = client.call(
+                "tachi_task", action="claim", issue_ref=ref, claim_role="reviewer",
+                claim_mode="read_only", claim_scope=[filename], expected_head=ctx.head(),
+                lease_expires_at=expiry.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+            ctx.require("reader has a local project claim", ok and saved.get("claim_id"), raw)
+            return saved["claim_id"]
+
+        def release(client, claim_id):
+            ok, _, raw = client.call("tachi_task", action="release", claim_id=claim_id, transition_version=0)
+            ctx.require("existing work claim released", ok, raw)
+
+        owner = claim(writer, issue)
+        peer = connect("peer")
+        alternate = claim(peer, "https://github.com/Atelier/Notebook/issues/86")
+        observer = claim(reader, "atelier/notebook#89")
+        joined = read(reader, subject, delta["manifest"])
+        work = joined.get("work", {})
+        ctx.require("URL and shorthand claims for the same issue share one work item",
+                    not joined["memories"] and work.get("state") == "available"
+                    and {row["claim_id"] for row in work["claims"]} == {owner, alternate}
+                    and work["work_token"] == "atelier/notebook#issue:86"
+                    and work["github"] == "unavailable", joined)
+        unrelated = claim(writer, "atelier/notebook#90")
+        quiet = read(reader, {"issue": issue_url}, joined["manifest"])
+        ctx.check("unrelated issue activity does not resend the selected work",
+                  "work" not in quiet and not quiet["memories"], quiet)
+        release(peer, alternate)
+        changed = read(reader, subject, quiet["manifest"])
+        ctx.check("releasing the URL claim keeps the other owner in the work delta",
+                  not changed["memories"]
+                  and {c["claim_id"]: c["state"] for c in changed["work"]["claims"]}
+                  == {owner: "active", alternate: "released"}, changed)
+        release(reader, observer)
+        revoked = read(reader, subject, changed["manifest"])
+        ctx.check("loss of admission replaces previously visible state",
+                  revoked.get("work") == {"state": "unavailable"}
+                  and all(cid not in json.dumps(revoked) for cid in (owner, alternate)), revoked)
+        release(writer, owner)
+        release(writer, unrelated)
+        ctx.done()
+
     @scenario("memory", "ledger-snapshots")
     def retired_ledger_snapshots_stay_out_of_default_recall(ctx: Context) -> None:
         """#2305 finding 3: retired /cards/* lane mirrors and dated
