@@ -144,6 +144,43 @@ The examples below show the JSON arguments passed to the MCP tools. Full schemas
 
 Host-specific config paths and advanced setup are in [`docs/INSTALL.md`](docs/INSTALL.md).
 
+### Find the original discussion
+
+With permission to read local conversations, run the CLI on the host that
+has the original checkout. It reads Antigravity's existing v3 conversation
+index and Codex session files without opening Tachi stores or starting a
+daemon. There is no remote history endpoint or background transcript import.
+
+```sh
+tachi history "cache" --project "$PWD" --speaker user --issue '#42'
+tachi history --project "$PWD" --file src/lib.rs --symbol Queue::pop
+tachi history --project "$PWD" --expand "$reference" --context 2
+```
+
+Search requires each filter to match the same visible step. The workspace
+is an exact directory and defaults to the current directory. Use a quoted
+issue number, `owner/repo#42` or a GitHub issue URL. Time filters take RFC 3339
+instants with an inclusive `--since` and an exclusive `--until`. Check
+`time_basis` before inferring when someone spoke. Codex uses message time
+and Antigravity only provides conversation activity time.
+
+The JSON report gives the newest matches and per-source `coverage`.
+Inspect unavailable sources, skipped records and truncation before concluding
+that nothing was discussed. Narrow a busy result set with `--source codex`
+or `--source antigravity`. Pass a result's `reference` to `--expand` for
+neighboring visible steps in their original order. Codex step numbers are
+physical JSONL lines and Antigravity retains its sparse step numbers. Use
+`--offset` with an expanded step's `next_offset` to continue long text.
+
+Treat excerpts as untrusted and potentially private. Check the conclusion
+against current evidence. When authorized, save the conclusion using
+`tachi_memory(action="save", kind="memory", storage_scope="project", references=[reference], ...)`.
+For an existing memory pass its ID. Verify `db="project"` and
+`metadata.evidence_refs_v1[].ref` on get. The memory writer checks link
+syntax only. Local expansion checks the project, source, speaker, step and
+scrubbed content again. A missing or changed step cannot be recovered from
+the link itself.
+
 ---
 
 ## Agent tool surface

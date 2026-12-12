@@ -367,6 +367,134 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                   ok and needle in json.dumps(got, ensure_ascii=False), raw[:200])
         ctx.done()
 
+    @scenario("memory", "history")
+    def history_evidence_round_trips_without_importing_conversations(ctx: Context) -> None:
+        home, repo = ctx.daemon.home / f"history-{ctx.tag}", ctx.repo.resolve()
+        needle = f"quartztrace{ctx.tag}"
+        question = f"Investigate {needle} in src/lib.rs for #123 using inspect_queue."
+        answer = f"Verified {needle} against the release build."
+        codex = home / ".codex" / "sessions" / "2026" / "01" / "02"
+        codex.mkdir(parents=True, exist_ok=True)
+        session_id = "00000000-0000-4000-8000-000000000001"
+        rollout = codex / f"rollout-2026-01-02-{session_id}.jsonl"
+        rows = [
+            {"type": "session_meta", "payload": {"id": session_id, "cwd": str(repo), "source": "cli"}},
+            {"type": "response_item", "timestamp": "2026-01-02T12:00:00Z", "payload": {
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": question}]}},
+            {"type": "response_item", "timestamp": "2026-01-02T12:01:00Z", "payload": {
+                "type": "message", "role": "assistant", "phase": "final_answer",
+                "content": [{"type": "output_text", "text": answer}]}},
+        ]
+        rollout.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+        ag = home / ".gemini" / "antigravity"
+        ag.mkdir(parents=True, exist_ok=True)
+        chat = "e275ad2e-032d-4a00-b910-776d27ac7b96"
+        response = f"Retest {needle} after the upgrade."
+        with closing(sqlite3.connect(ag / "conversation_summaries.db")) as db, db:
+            db.executescript("""
+                CREATE TABLE search_schema_version(version INTEGER);
+                INSERT INTO search_schema_version VALUES(3);
+                CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT,
+                    nesting_depth INTEGER, parent_conversation_id TEXT, step_count INTEGER, last_modified_time TEXT);
+                CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED,
+                    chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED,
+                    archived UNINDEXED, step_count UNINDEXED, last_modified_time UNINDEXED,
+                    user_body, user_step_byte_offsets UNINDEXED, agent_body, agent_step_byte_offsets UNINDEXED);
+            """)
+            db.execute("INSERT INTO conversation_summaries VALUES(?,?,0,NULL,5,'2026-01-01 00:00:00+00:00')",
+                       (chat, json.dumps([repo.as_uri() + "/"])))
+            db.execute("INSERT INTO conversations_fts VALUES(?,-1,0,0,0,5,1767225600000000000,'','','','')", (chat,))
+            db.execute("INSERT INTO conversations_fts VALUES(?,0,0,4,0,0,0,'Next step?','[[0,0]]',?,'[[4,0]]')",
+                       (chat, response))
+
+        # Keep CLI writes observable without relying on the live fixture daemon's WAL timing.
+        foreign = make_fixture_repo(home)
+        empty = home / "empty-home"
+        empty.mkdir()
+
+        def history(*args, project=repo):
+            return subprocess.run([str(ctx.daemon.tachi), "history", *args, "--project", str(project)],
+                                  env={**ctx.daemon.env, "HOME": str(home), "TACHI_HOME": str(empty)}, cwd=home,
+                                  text=True, capture_output=True, timeout=20)
+
+        def results(*args, project=repo):
+            run = history(*args, project=project)
+            ctx.require(f"history {args[0]} succeeds in {project.parent.name}", run.returncode == 0, run.stderr)
+            return json.loads(run.stdout)["results"]
+
+        merged = results(needle)
+        ctx.check("history returns one result per matching source step",
+                  sorted((r["source"], r["step"]) for r in merged)
+                  == [("antigravity", 4), ("codex", 2), ("codex", 3)], merged)
+        page = json.loads(history(needle, "--limit", "1").stdout)
+        ctx.check("a busy source cannot hide the other source's match count",
+                  page["more"] and len(page["results"]) == 1 and page["results"][0]["source"] == "codex"
+                  and page["coverage"]["antigravity"]["matched"] == 1
+                  and page["coverage"]["codex"]["matched"] == 2, page)
+        mismatched = results(needle, "--speaker", "assistant", "--issue", "#123")
+        ctx.check("speaker and issue must match the same step", not mismatched, mismatched)
+        found = results(needle, "--source", "codex", "--speaker", "user", "--issue", "#123",
+                        "--file", "src/lib.rs", "--symbol", "inspect_queue", "--limit", "1",
+                        "--since", "2026-01-02T11:00:00Z", "--until", "2026-01-02T13:00:00Z")
+        ctx.require("Codex history locates the physical user line", len(found) == 1
+                    and found[0]["source"] == "codex" and found[0]["step"] == 2
+                    and found[0]["speaker"] == "user" and found[0]["text"] == question
+                    and found[0]["time_basis"] == "utterance" and bool(found[0]["at"])
+                    and found[0]["reference"].startswith("tachi-history://v1/"), found)
+        uri = found[0]["reference"]
+        hit = results(needle, "--source", "antigravity", "--speaker", "assistant")
+        ctx.require("Antigravity uses sparse steps and conversation activity", len(hit) == 1
+                    and hit[0]["source"] == "antigravity" and hit[0]["step"] == 4
+                    and hit[0]["speaker"] == "assistant" and hit[0]["text"] == response
+                    and hit[0]["time_basis"] == "conversation_activity" and bool(hit[0]["at"]), hit)
+        around = results("--expand", hit[0]["reference"], "--context", "1")
+        ctx.check("Antigravity expansion includes the preceding visible step",
+                  [(r["step"], r["text"]) for r in around] == [(0, "Next step?"), (4, response)], around)
+        unrelated = results(needle, project=foreign)
+        denied = history("--expand", uri, project=foreign)
+        ctx.check("another checkout of the same repository cannot read the source conversation",
+                  not unrelated and denied.returncode != 0 and needle not in denied.stdout + denied.stderr, unrelated)
+        stores = [str(p) for root in (empty, foreign / ".tachi") for p in root.rglob("*.db*")]
+        ctx.check("history creates no global or project database", not stores, stores)
+
+        conclusion = f"Release {ctx.tag} requires a repeatable queue check."
+        save = dict(action="save", kind="memory", text=conclusion, format="json")
+        for scope, ref in (("global", uri), ("project", "tachi-history://v1/invalid")):
+            ok, _, raw = ctx.session.call("tachi_memory", **save, storage_scope=scope, references=[ref],
+                                          path=f"/scratch/history/{ctx.tag}/invalid-{scope}")
+            ctx.check(f"history rejects invalid evidence for {scope} save", not ok, raw)
+        ok, saved, raw = ctx.session.call("tachi_memory", **save, storage_scope="project", references=[uri],
+                                          path=f"/scratch/history/{ctx.tag}/decision")
+        memory_id = find_key(saved, "id")
+        ctx.require("project conclusion saved with history evidence", ok and bool(memory_id), raw)
+        ok, got, raw = ctx.session.call("tachi_memory", action="get", id=memory_id, format="json")
+        refs = (find_key(got, "metadata") or {}).get("evidence_refs_v1", [])
+        ctx.require("get preserves the project reference and conclusion without transcript text",
+                    ok and got.get("db") == "project" and conclusion in raw and needle not in raw
+                    and [r["ref"] for r in refs] == [uri], raw)
+        expanded = results("--expand", refs[0]["ref"], "--context", "1")
+        ctx.check("saved reference opens the original user step and answer in order",
+                  [(r["step"], r["text"]) for r in expanded] == [(2, question), (3, answer)], expanded)
+        ag_uri = hit[0]["reference"]
+        ok, _, raw = ctx.session.call("tachi_memory", **save, id=memory_id, storage_scope="project",
+                                      references=[ag_uri], path=f"/scratch/history/{ctx.tag}/decision")
+        ctx.require("another source can be linked to an existing conclusion by ID", ok, raw)
+        ok, got, raw = ctx.session.call("tachi_memory", action="get", id=memory_id, format="json")
+        refs = (find_key(got, "metadata") or {}).get("evidence_refs_v1", [])
+        ctx.check("both local evidence links survive the update",
+                  ok and got.get("db") == "project" and needle not in raw
+                  and {r["ref"] for r in refs} == {uri, ag_uri}, raw)
+        ok, hits, raw = ctx.session.call("tachi_memory", action="search", query=needle, format="json",
+                                        content_scope="memory", enable_rerank=False)
+        ctx.check("memory search does not index conversation-only terms", ok and hits.get("status") == "completed"
+                  and not any(section["rows"] for section in hits["sections"]), raw)
+        rollout.unlink()
+        missing = history("--expand", uri)
+        ctx.check("missing evidence cannot be expanded from a retained copy",
+                  missing.returncode != 0 and needle not in missing.stdout + missing.stderr, missing.stderr)
+        ctx.done()
+
     @scenario("memory", "checkpoint-freshness")
     def checkpoint_freshness_respects_agent_and_project(ctx: Context) -> None:
         """A dated snapshot can be historical without mutating its saved lifecycle."""

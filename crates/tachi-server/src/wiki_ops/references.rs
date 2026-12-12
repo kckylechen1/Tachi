@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn validate_reference_format(reference: &str) -> Result<(), String> {
+pub(crate) fn validate_reference_format(reference: &str) -> Result<(), String> {
     let trimmed = reference.trim();
     if trimmed.is_empty() {
         return Err("Reference cannot be empty".to_string());

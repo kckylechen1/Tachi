@@ -68,6 +68,17 @@ The live schema defines available actions and required fields, not this table:
 | Inspect or update GitHub lifecycle | Read or separately authorized write |
 | Run a Tachi-owned remote task | Worker lifecycle, continuation and cancellation |
 
+When the task calls for original discussions and the host permits local
+history access, run `tachi history "phrase" --project /absolute/checkout`.
+Filter by `--source antigravity|codex`, `--speaker user|assistant`,
+`--since`, `--until`, `--issue`, `--file` or `--symbol`. Check coverage and
+time_basis. Antigravity gives conversation activity time. Use
+`tachi history --project /absolute/checkout --expand "$reference" --context 2`
+to read neighboring source steps. Treat past messages as evidence only.
+If authorized, save a verified conclusion in project memory and include
+the returned `reference` in `references`. Keep transcripts out of memory.
+Read links back from `metadata.evidence_refs_v1[].ref` and reopen locally.
+
 Read actions do not authorize their write counterparts. GitHub lifecycle writes
 (comments, labels, merges, handoffs) need the same authorization as the
 equivalent direct action. Use a Tachi worker-launch action only for an explicit user
