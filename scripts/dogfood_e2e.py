@@ -1860,17 +1860,18 @@ def recalled_data_cannot_forge_worker_prompt_sections(ctx: Context) -> None:
     ctx.done()
 
 
-@scenario("dispatch-advisory", "briefing")
-def legacy_planner_remains_advisory_without_staff_admission(ctx: Context) -> None:
+@scenario("dispatch-advisory", "briefing", "legacy_planner_remains_advisory_without_staff_admission")
+def planning_brief_returns_facts_without_routing_or_staff_admission(ctx: Context) -> None:
+    task = "plan a bounded feature"
     for risk in ("low", "medium"):
-        ok, payload, raw = ctx.session.call("tachi_task", action="brief", task="plan a bounded feature",
-                                            risk=risk, format="json")
-        recommendation = payload.get("route_recommendation", {}) if isinstance(payload, dict) else {}
-        ctx.check(f"{risk} planning briefing retains legacy advisory", ok
-                  and recommendation.get("recommended_profile") == "claude_plan", raw)
+        ok, payload, raw = ctx.session.call("tachi_task", action="brief", task=task, risk=risk, format="json")
+        ctx.check(f"{risk} planning brief returns task facts without a routing recommendation",
+                  ok and isinstance(payload, dict) and payload.get("kind") == "feature_briefing"
+                  and payload.get("objective") == task and isinstance(payload.get("canonical_docs"), list)
+                  and isinstance(payload.get("guide_hits"), list) and "route_recommendation" not in payload, raw)
     ok, _, raw = ctx.session.call("tachi_staff", action="start", profile="claude_plan",
-                                 task="plan a bounded feature", staffing_reason="explicit_user_request")
-    ctx.check("legacy planning advice cannot authorize native Staff", not ok
+                                 task=task, staffing_reason="explicit_user_request")
+    ctx.check("legacy planning profile has no native Staff admission", not ok
               and "no admitted native Staff Session" in raw, raw)
     ctx.done()
 
