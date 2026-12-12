@@ -13,17 +13,17 @@ import shlex
 import stat
 import sys
 
-from tachi_edge_jobs import JOBS, MAX_BYTES, validate_input
+from tachi_edge_jobs import INLINE_JOBS as JOBS, MAX_BYTES, validate_input
 
 WIRE_LIMIT = 90 * 1024  # base64 of 64 KiB plus JSON metadata
 
 
-def _validate(manifest):
+def _validate_manifest(manifest, schema, jobs, limit):
     fields = {
-        "schema": r"tachi\.edge\.v1", "job_id": r"[0-9a-f]{32}",
+        "schema": re.escape(schema), "job_id": r"[0-9a-f]{32}",
         "node": r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}",
         "host": r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}",
-        "job": "|".join(JOBS), "image": r"sha256:[0-9a-f]{64}",
+        "job": "|".join(jobs), "image": r"sha256:[0-9a-f]{64}",
         "input_sha256": r"[0-9a-f]{64}", "head": r"[0-9a-f]{40}",
         "claim_id": r"claim-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}",
     }
@@ -31,9 +31,13 @@ def _validate(manifest):
             or manifest.keys() != fields.keys() | {"byte_size", "transition_version"}
             or any(not isinstance(manifest[k], str) or not re.fullmatch(pattern, manifest[k])
                    for k, pattern in fields.items())
-            or type(manifest["byte_size"]) is not int or not 1 <= manifest["byte_size"] <= MAX_BYTES
+            or type(manifest["byte_size"]) is not int or not 1 <= manifest["byte_size"] <= limit
             or type(manifest["transition_version"]) is not int or manifest["transition_version"] != 1):
         raise ValueError("invalid Edge manifest")
+
+
+def _validate(manifest):
+    _validate_manifest(manifest, "tachi.edge.v1", JOBS, MAX_BYTES)
 
 
 def _verify_input(manifest, payload):
@@ -181,7 +185,7 @@ _PROGRAM = (
     "import asyncio, base64, hashlib, json, os, re, stat, sys\n"
     f"JOBS = {JOBS!r}\nMAX_BYTES = {MAX_BYTES}\nWIRE_LIMIT = {WIRE_LIMIT}\n"
     + "\n".join(inspect.getsource(fn) for fn in (
-        validate_input, _validate, _verify_input, _receipt, _decode, _bounded, _run, _private, _remote,
+        validate_input, _validate_manifest, _validate, _verify_input, _receipt, _decode, _bounded, _run, _private, _remote,
     ))
     + """
 try:
