@@ -2535,7 +2535,7 @@ fn text_groups_only_expected_exclusions_by_scan_root_and_json_keeps_each_path() 
     )
     .unwrap();
     let mut lines = Vec::new();
-    emit_scan_skips(&report.unexamined, |line| lines.push(line));
+    emit_scan_skips(&report, |line| lines.push(line));
     assert_eq!(lines.len(), 6, "{lines:?}");
     for path in [&root, &nested] {
         assert!(lines.contains(&format!(
@@ -2641,7 +2641,45 @@ fn every_examined_unit_lands_in_exactly_one_terminal_bucket() {
     // The run saw units it could not examine ⇒ it did not account for its scope.
     assert!(books.incomplete(), "{books:?}");
 
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut store = open_store(&root);
+    let mut preview = |parent: &Path| {
+        reap_sealed(
+            store.connection_mut(),
+            &opts(parent, false),
+            aged_now(30),
+            &*unheld_probe(),
+        )
+        .unwrap()
+    };
+    let second = root.join("also-locked");
+    std::fs::create_dir(&second).unwrap();
+    std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let broad = preview(&root);
+    let focused = preview(&root.join("a"));
+    for path in [&locked, &second] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(reap_exit_status(&broad).is_err());
+    let mut lines = Vec::new();
+    emit_scan_skips(&broad, |line| lines.push(line));
+    assert_eq!(
+        lines.iter().filter(|line| line.contains("--root")).count(),
+        1
+    );
+    let json = serde_json::to_value(&broad).unwrap();
+    assert_eq!(json["scan"]["unreadable"], 2);
+    for path in [&locked, &second] {
+        assert!(json["unexamined"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skip| skip["path"] == path.to_str().unwrap()
+                && skip["class"] == "incomplete-or-error"));
+    }
+    assert!(!json.to_string().contains("--root"));
+
+    assert!(reap_exit_status(&focused).is_ok());
+    emit_scan_skips(&focused, |line| assert!(!line.contains("--root")));
     let _ = std::fs::remove_dir_all(&root);
 }
 
