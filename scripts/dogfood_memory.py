@@ -432,3 +432,38 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
         ctx.check("checkpoint records the connection identity as attribution",
                   isinstance(provenance, dict) and provenance.get("agent_identity_id") == identity, provenance)
         ctx.done()
+
+    @scenario("memory", "symbol-context")
+    def fresh_reader_selects_decisions_by_symbol(ctx: Context) -> None:
+        symbols = ("LedgerCursor", "ArchiveCursor")
+        path = f"/scratch/symbols/{ctx.tag}"
+        ids = []
+        for library, symbol, operation in (("project", symbols[0], "flush"),
+                                           ("project", symbols[1], "archive"),
+                                           ("global", symbols[0], "inspect")):
+            writer = ctx.session if library == "project" else ctx.connect()
+            ok, saved, raw = writer.call(
+                "tachi_memory", action="save", storage_scope=library, format="json",
+                path=f"{path}/{operation}", text=f"{symbol} requires {operation} before restart.",
+                entities=[symbol],
+            )
+            ctx.require(f"save {library} decision for {symbol}", ok and bool(find_key(saved, "id")), raw)
+            ids.append(find_key(saved, "id"))
+        reader = ctx.connect(**ctx.workspace_headers, **{"X-Tachi-Agent-Identity": f"symbols-{ctx.tag}"})
+        for action in ("search", "ask", "briefing"):
+            for index, symbol in enumerate(symbols):
+                ok, result, raw = reader.call(
+                    "tachi_memory", action=action, query="release blocker", path_prefix=path,
+                    metadata={"context_symbols": [symbol]}, enable_rerank=False, format="json",
+                )
+                ctx.require(f"{action} accepts an explicit code symbol", ok and isinstance(result, dict), raw)
+                if action == "search":
+                    rows = [row for section in result["sections"] for row in section["rows"]]
+                elif action == "ask":
+                    rows = result["thinking"]["key_evidence"]
+                else:
+                    rows = result.get("memories", [])
+                ctx.check(f"{action} selects the {symbol} decision from this project",
+                          bool(rows) and rows[0]["id"] == ids[index]
+                          and all(row["id"] != ids[2] for row in rows), rows)
+        ctx.done()
