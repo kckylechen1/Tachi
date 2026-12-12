@@ -418,6 +418,9 @@ The Mac records only the remote syntax check verdict. Compiler rejection yields
 ### Recovery limits
 
 Submit, fetch and ACK use separate SSH sessions. There is no durable queue.
+The Mac stops the private Hub before each SSH exchange and reopens the same
+Hub home after fetching the receipt. If the CLI exits abruptly during an MCP
+step, allow the Hub to shut down after 10 seconds of inactivity before resuming.
 If submission is uncertain, use `--resume` with the original profile and state.
 It fetches the saved receipt without launching Docker again. Recovery needs
 the same authorized node, host, image, input snapshot, workspace HEAD and

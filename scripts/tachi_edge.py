@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from dogfood_e2e import Daemon, McpSession, free_port, make_fixture_repo
@@ -151,34 +152,46 @@ def run_locked(tachi, root, node, job, source, park, resume):
             if dt.datetime.now(dt.timezone.utc) >= lease.replace(tzinfo=dt.timezone.utc):
                 raise RuntimeError("stale Edge claim")
 
-    def connect(identity):
-        return McpSession(daemon.url, {"X-Tachi-Workspace-Root": str(repo),
-                                      "X-Tachi-Agent-Identity": identity})
+    @contextmanager
+    def hub(*, reopen):
+        daemon = Daemon(tachi, root, free_port(), reopen=reopen)
+        daemon.env["TACHI_DAEMON_IDLE_TIMEOUT_SECS"] = "10"
 
-    if resume:
-        guard()
-    if state.get("phase") not in ("terminal", "acked"):
-        daemon = Daemon(tachi, root, free_port(), reopen=resume)
+        def connect(agent):
+            return McpSession(daemon.url, {"X-Tachi-Workspace-Root": str(repo),
+                                           "X-Tachi-Agent-Identity": agent})
+
         try:
             daemon.start()
-            worker = connect(identity)
-            if not resume:
-                initial = head()
-                claim = transition(worker, "claim", claim_scope=["README.md"], claim_role="verifier",
-                                   claim_mode="read_only", expected_head=initial)["claim_id"]
-                beat = transition(worker, "heartbeat", claim, 0)
-                manifest = make_manifest(grant, job, payload, initial, claim, uuid.uuid4().hex)
-                # Once journaled, only fetch is safe, even when submit loses its response.
-                save("submitted", manifest=manifest, version=1, lease=beat["lease_expires_at"])
-                guard()
-                submit(host, manifest, payload)
-                if park:
-                    print(f"job_id={manifest['job_id']} status=parked v1")
-                    return 0
+            yield connect
+        finally:
+            daemon.stop()
 
-            guard()
-            receipt = fetch(host, manifest)
-            output = verify_result(manifest, payload, receipt)
+    # The private Hub must not hold the singleton lock across SSH. If the
+    # controller dies waiting for the worker, a new controller can resume.
+    if not resume:
+        with hub(reopen=False) as connect:
+            worker = connect(identity)
+            initial = head()
+            claim = transition(worker, "claim", claim_scope=["README.md"], claim_role="verifier",
+                               claim_mode="read_only", expected_head=initial)["claim_id"]
+            beat = transition(worker, "heartbeat", claim, 0)
+        manifest = make_manifest(grant, job, payload, initial, claim, uuid.uuid4().hex)
+        # Once journaled, only fetch is safe, even when submit loses its response.
+        save("submitted", manifest=manifest, version=1, lease=beat["lease_expires_at"])
+        guard()
+        submit(host, manifest, payload)
+        if park:
+            print(f"job_id={manifest['job_id']} status=parked v1")
+            return 0
+
+    if state["phase"] == "submitted":
+        guard()
+        receipt = fetch(host, manifest)
+        output = verify_result(manifest, payload, receipt)
+        guard()
+        with hub(reopen=True) as connect:
+            worker = connect(identity)
             guard()
             claim = manifest["claim_id"]
             beat = transition(worker, "heartbeat", claim, 1)
@@ -204,8 +217,6 @@ def run_locked(tachi, root, node, job, source, park, resume):
             advisory(worker, connect("pilot-observer"), identity, claim,
                      f"Advisory: {task} {status}. {' '.join(refs)}")
             save("terminal", version=3, status=status, eval_id=eval_id)
-        finally:
-            daemon.stop()
 
     guard()
     receipt = json.loads((root / "receipt.json").read_bytes())
