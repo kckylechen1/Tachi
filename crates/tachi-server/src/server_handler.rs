@@ -355,11 +355,7 @@ fn narrow_gated_action_schemas(
                         tachi_hub::facade_action_allowed("tachi_a2a", Some(action), Some(profile))
                     })
                     .collect();
-                narrow_action_enum_property(
-                    tool,
-                    &allowed,
-                    "Required same-host advisory-mailbox action allowed by the active profile.",
-                );
+                narrow_action_enum_property(tool, &allowed, "Local mail or discussion action.");
                 if !allowed.contains(&"respond") {
                     hide_a2a_respond_properties(tool);
                 }
