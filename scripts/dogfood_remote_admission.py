@@ -434,8 +434,8 @@ def _origin_submissions(ctx, origin, origin_config, origin_path, gateway, ca, le
         project = conn.execute("SELECT canonical_project FROM session_claims WHERE claim_id=?",
                                (claim["claim_id"],)).fetchone()[0]
 
-    # This fault proxy owns the enrolled test certificate, forwards to the real
-    # gateway and drops only its response. It is not a production relay model.
+    # The test proxy forwards requests to the real gateway and injects faults
+    # into replies. It owns the test certificate only for this loopback drill.
     control = {"mode": "pass", "bodies": [], "http": 0}
     committed, release = threading.Event(), threading.Event()
 
@@ -493,6 +493,16 @@ def _origin_submissions(ctx, origin, origin_config, origin_path, gateway, ca, le
                 return
             if mode == "wrong_receipt":
                 payload["result"]["task"]["metadata"][_PROVENANCE]["input_digest"] = "f" * 64
+            method = json.loads(body)["method"]
+            if mode == "empty_list" and method == "ListTasks":
+                payload["result"].update(tasks=[], totalSize=0, nextPageToken="")
+            if mode == "missing_get" and method == "GetTask":
+                del payload["result"]
+                payload["error"] = {"code": -32001, "message": "Task not found"}
+            if mode == "changed_history" and method == "GetTask":
+                # Still a valid refusal in isolation. It disagrees with ListTasks.
+                receipts = payload["result"]["metadata"][_PROVENANCE]["receipts"]
+                receipts[-1]["detail"]["reason"] = "policy_denied"
             self.reply(status, payload)
 
     proxy = ThreadingHTTPServer(("127.0.0.1", free_port()), Proxy)
@@ -587,6 +597,43 @@ def _origin_submissions(ctx, origin, origin_config, origin_path, gateway, ca, le
                   and again == exhausted and control["http"] == before
                   and len(control["bodies"][start:]) == 3 and len(set(control["bodies"][start:])) == 1
                   and task_count(pending["idempotency_key"]) == 1, exhausted)
+
+        control["mode"] = "pass"
+        destination_db = gateway.app_home / "global.db"
+        prior = _remote_task_rows(destination_db)
+        [task_id] = [row[0] for row in prior if row[1] == pending["idempotency_key"]]
+        submission_id = pending["submission_id"]
+        canceled = cli("cancel", "--submission", submission_id, success=False)
+        ctx.check("cancel cannot discover a missing task ID or send a cancellation",
+                  canceled.returncode != 0 and control["http"] == before, _output(canceled))
+        for mode in ("empty_list", "missing_get", "changed_history"):
+            control["mode"] = mode
+            offset = len(control["bodies"])
+            unresolved = cli("status", "--submission", submission_id, "--reconcile", success=False)
+            methods = [json.loads(body)["method"] for body in control["bodies"][offset:]]
+            expected = ["ListTasks"] if mode == "empty_list" else ["ListTasks", "GetTask"]
+            snapshot = cli("status", "--submission", submission_id)
+            ctx.check(f"{mode} leaves the exhausted origin unchanged",
+                      unresolved.returncode != 0 and methods == expected and snapshot == exhausted, methods)
+
+        control["mode"] = "pass"
+        offset = len(control["bodies"])
+        reconciled = cli("status", "--submission", submission_id, "--reconcile")
+        calls = [json.loads(body) for body in control["bodies"][offset:]]
+        methods = [call["method"] for call in calls]
+        ctx.check("explicit reconciliation finds the original task after all replies were lost",
+                  methods == ["ListTasks", "GetTask"]
+                  and sum(json.loads(b)["method"] == "SendMessage" for b in control["bodies"][start:]) == 3
+                  and calls[0]["params"].get("includeArtifacts") is False
+                  and calls[-1]["params"]["id"] == task_id
+                  and reconciled["remote_task_id"] == task_id and reconciled["attempts"] == 3
+                  and reconciled["current_state"] == "refused" and not reconciled["retry_allowed"]
+                  and reconciled["remote_receipt"]["metadata"][_PROVENANCE]["input_digest"] == pending["body_digest"]
+                  and _remote_task_rows(destination_db) == prior, methods)
+        before = control["http"]
+        offline = cli("status", "--submission", submission_id)
+        ctx.check("offline status reads the recovered receipt without network I/O",
+                  offline == reconciled and control["http"] == before, offline)
 
         control["mode"] = "wrong_receipt"
         pending, _ = prepare("wrong-receipt")
