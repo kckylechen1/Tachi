@@ -152,9 +152,16 @@ class McpSession:
         if message is None or "error" in message:
             return False, (message or {}).get("error"), json.dumps(message)
         result = message["result"]
-        text = "".join(part.get("text", "") for part in result.get("content", []))
+        content = result.get("content", [])
+        text = "".join(part.get("text", "") for part in content)
+        body = text
+        # Tachi appends the soft warning as a separate block, including on cache hits.
+        if (not result.get("isError") and len(content) == 2
+                and all(part.get("type") == "text" for part in content)
+                and content[1].get("text", "").startswith(f"⚠️ stuck-detection: tool '{tool}' has been called ")):
+            body = content[0].get("text", "")
         try:
-            payload = json.loads(text)
+            payload = json.loads(body)
         except ValueError:
             payload = text
         return not result.get("isError", False), payload, text
@@ -950,20 +957,31 @@ def headerless_recall_reports_partial_coverage(ctx: Context) -> None:
 
     client = ctx.connect()
     query = dict(query=needle, format="json")
-    ok, result, raw = client.call("tachi_memory", action="search", project=str(ctx.repo), **query)
-    ctx.check("registered workspace path recovers the project hit for one read",
-              ok and "indigo sail" in raw and not result.get("coverage_warning"), raw)
-    for action in ("search", "ask", "briefing"):
+
+    def check_partial(action: str, when: str) -> None:
         ok, result, raw = client.call("tachi_memory", action=action, **query)
-        ctx.check(f"{action} reports partial coverage after project is omitted",
-                  ok and result.get("status") == "completed" and result.get("recall_status") == "partial"
-                  and bool(result.get("coverage_warning")) and "indigo sail" not in raw, raw)
+        ctx.check(f"{action} reports partial coverage {when}",
+                  ok and isinstance(result, dict) and result.get("status") == "completed"
+                  and result.get("recall_status") == "partial" and bool(result.get("coverage_warning"))
+                  and "indigo sail" not in raw, raw)
         if action != "briefing":
-            ctx.check(f"{action} retains the global hit", ok and "amber lantern" in raw, raw)
-            ok, result, raw = client.call("tachi_memory", action=action, read_library="global", **query)
-            ctx.check(f"{action} explicit global has no project warning",
-                      ok and "amber lantern" in raw and not result.get("coverage_warning")
-                      and result.get("recall_status") != "partial", raw)
+            ctx.check(f"{action} retains the global hit {when}", ok and "amber lantern" in raw, raw)
+
+    check_partial("search", "before project selection")
+    for kind, project in (("workspace path", str(ctx.repo)), ("project name", ctx.bound_project)):
+        ok, result, raw = client.call("tachi_memory", action="search", project=project, **query)
+        ctx.check(f"registered {kind} recovers the project hit for one read",
+                  ok and isinstance(result, dict) and "indigo sail" in raw
+                  and not result.get("coverage_warning") and result.get("recall_status") != "partial", raw)
+        check_partial("search", f"after omitting the {kind}")
+
+    for action in ("ask", "briefing"):
+        check_partial(action, "after project is omitted")
+    for action in ("search", "ask"):
+        ok, result, raw = client.call("tachi_memory", action=action, read_library="global", **query)
+        ctx.check(f"{action} explicit global has no project warning",
+                  ok and isinstance(result, dict) and "amber lantern" in raw and not result.get("coverage_warning")
+                  and result.get("recall_status") != "partial", raw)
 
     fresh = ctx.repo.parent / f"unregistered-{ctx.tag}"
     fresh.mkdir()
