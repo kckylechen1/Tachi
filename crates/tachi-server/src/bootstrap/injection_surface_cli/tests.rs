@@ -40,10 +40,13 @@ fn write_mode(path: &Path, contents: &str, mode: u32) {
         fs::create_dir_all(parent).unwrap();
     }
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true).mode(mode);
+    opts.write(true).create(true).truncate(true).mode(0o600);
     use std::io::Write;
     let mut file = opts.open(path).unwrap();
     file.write_all(contents.as_bytes()).unwrap();
+    // Creation applies the process umask, but these fixtures need the exact mode.
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .unwrap();
 }
 
 // Portable fixtures only need file contents; permission assertions are Unix-only.

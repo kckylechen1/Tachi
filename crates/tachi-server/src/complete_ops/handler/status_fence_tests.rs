@@ -2,7 +2,7 @@ use super::*;
 use crate::managed_run_control::test_hooks::{install_status_io_hook, StatusIoHookStage};
 use crate::managed_run_control::AnchoredRunStatus;
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -308,8 +308,11 @@ fn status_fence_invalid_lock_and_failed_read_preserve_committed_bytes() {
                 OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .mode(0o644)
+                    .mode(0o600)
                     .open(&leaf)
+                    .unwrap()
+                    // Keep this invalid lock readable by others even under umask 077.
+                    .set_permissions(fs::Permissions::from_mode(0o644))
                     .unwrap();
             }
             "malformed" => fs::write(run.join("status.json"), b"{invalid").unwrap(),
