@@ -233,6 +233,59 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
             daemon.stop()
         ctx.done()
 
+    @scenario("memory", "evidence-references")
+    def fresh_reader_can_trace_memory_evidence(ctx: Context) -> None:
+        needle = f"RelayLatch{ctx.tag}"
+        path = f"/scratch/relay/{ctx.tag}"
+        version_fields = ("revision", "timestamp", "valid_from", "valid_until")
+        refs = ["workshop/relay#42", "https://github.com/workshop/relay/pull/73"]
+        ok, saved, raw = ctx.session.call(
+            "tachi_memory", action="save", storage_scope="project", format="json",
+            path=path, text=f"{needle} closes only after calibration.",
+            references=refs, metadata={"private_note": "do-not-project", "revision": 999},
+            valid_from="2024-01-01T00:00:00Z", valid_until="2099-01-01T00:00:00Z",
+        )
+        record = find_key(saved, "id")
+        ctx.require("writer stores a decision with two evidence links", ok and bool(record), raw)
+        reader = ctx.connect(**ctx.workspace_headers, **{"X-Tachi-Agent-Identity": f"reader-{ctx.tag}"})
+        for action in ("search", "ask", "briefing"):
+            ok, response, raw = reader.call(
+                "tachi_memory", action=action, query=needle, format="json",
+                enable_rerank=False, **({"content_scope": "memory"} if action != "briefing" else {}),
+            )
+            ctx.require(f"{action} returns a response", ok and isinstance(response, dict), raw)
+            if action == "search":
+                rows = [row for section in response["sections"] for row in section["rows"]]
+            elif action == "ask":
+                rows = response["thinking"]["key_evidence"]
+            else:
+                rows = response.get("memories", [])
+            hit = next((row for row in rows if row["id"] == record), None)
+            ctx.require(f"{action} finds the decision in the writer's project",
+                        hit is not None and hit.get("db") == "project", rows)
+            ctx.check(f"{action} carries both exact links without arbitrary metadata",
+                      hit.get("references") == refs and "metadata" not in hit and "do-not-project" not in raw, hit)
+            if action == "search":
+                ok, entry, raw = reader.call("tachi_memory", action="get", id=hit["id"], format="json")
+                ctx.require("the returned ID resolves to the original typed evidence",
+                            ok and entry.get("id") == record and
+                            [ref["ref"] for ref in entry["metadata"]["evidence_refs_v1"]] == refs, raw)
+            ctx.check(f"{action} identifies the same version and validity window as get",
+                      all(hit.get(key) is not None and hit[key] == entry.get(key) for key in version_fields),
+                      {key: (hit.get(key), entry.get(key)) for key in version_fields})
+        correction = f"{needle} also requires the isolation check."
+        ok, updated, raw = ctx.session.call(
+            "tachi_memory", action="save", id=record, path=path, text=correction,
+            storage_scope="project", references=["workshop/relay#74"], format="json",
+        )
+        ctx.require("the writer updates the same record", ok and find_key(updated, "id") == record, raw)
+        ok, current, raw = reader.call("tachi_memory", action="get", id=record, format="json")
+        ctx.check("reader can detect a stale decision and recover the correction",
+                  ok and current.get("text") == correction and current.get("db") == "project"
+                  and isinstance(entry.get("revision"), int) and entry["revision"] != 999
+                  and current.get("revision", -1) > entry["revision"], raw)
+        ctx.done()
+
     @scenario("memory", "temporal-cue")
     def out_of_range_cues_preserve_save_time_validity(ctx: Context) -> None:
         for name, text in [

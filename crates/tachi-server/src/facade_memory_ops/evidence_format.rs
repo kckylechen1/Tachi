@@ -558,6 +558,16 @@ pub(crate) fn evidence_score(row: &Value) -> f64 {
         .unwrap_or(0.0)
 }
 
+fn copy_references(row: &Value, out: &mut serde_json::Map<String, Value>) {
+    if row.get("references_truncated") == Some(&Value::Bool(true)) {
+        out.insert("references_truncated".into(), Value::Bool(true));
+    }
+    crate::shared_defs::add_compact_references(
+        out,
+        crate::shared_defs::evidence_references(row.get("references"), &row["metadata"]),
+    );
+}
+
 pub(crate) fn evidence_ref(row: &Value) -> Value {
     let relevance = row
         .get("relevance")
@@ -586,6 +596,7 @@ pub(crate) fn evidence_ref(row: &Value) -> Value {
     let object = reference
         .as_object_mut()
         .expect("evidence reference is an object");
+    copy_references(row, object);
     for key in [
         "revision",
         "conflicts_with",
@@ -730,6 +741,7 @@ pub(crate) fn slim_memory_rows(value: Value) -> Value {
                 if let Some(store) = row.get("store").filter(|value| !value.is_null()) {
                     slim["store"] = store.clone();
                 }
+                copy_references(&row, slim.as_object_mut().expect("slim row is an object"));
                 for key in [
                     "timestamp",
                     "revision",
@@ -854,10 +866,17 @@ mod tests {
             })
             .collect();
         let ids: Vec<_> = (0..20).map(|i| format!("source-{i}")).collect();
-        let rows = super::slim_memory_rows(serde_json::json!([{
+        let source = serde_json::json!({
             "id": "accumulated", "db": "project", "timestamp": "2026-05-01T12:00:00Z",
-            "source_refs": refs, "source_memory_ids": ids
-        }]));
+            "source_refs": refs, "source_memory_ids": ids,
+            "references": ["org/relay#42"], "references_truncated": true
+        });
+        let evidence = super::evidence_ref(&source);
+        let rows = super::slim_memory_rows(serde_json::json!([source]));
+        for hit in [&rows[0], &evidence] {
+            assert_eq!(hit["references"], serde_json::json!(["org/relay#42"]));
+            assert_eq!(hit["references_truncated"], true);
+        }
         assert_eq!(rows[0]["source_refs"].as_array().unwrap().len(), 8);
         assert_eq!(rows[0]["source_memory_ids"].as_array().unwrap().len(), 8);
         assert_eq!(rows[0]["timestamp"], "2026-05-01T12:00:00Z");

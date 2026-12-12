@@ -1,6 +1,6 @@
 use crate::server_state::{DbScope, MemoryServer};
 use memcore::{MemoryEntry, MemoryStore};
-use serde_json::json;
+use serde_json::{json, Value};
 
 pub(super) const DLQ_MAX_ENTRIES: usize = 200;
 pub(super) const DLQ_TTL_SECS: u64 = 3600;
@@ -181,6 +181,7 @@ pub(super) fn slim_entry_with_enrichment(
         _ => serde_json::Map::new(),
     };
 
+    obj.insert("revision".into(), json!(e.revision));
     obj.insert("embedding_pending".into(), json!(e.vector.is_none()));
     obj.insert("summary_pending".into(), json!(e.summary.is_empty()));
 
@@ -453,6 +454,7 @@ pub(super) fn slim_search_result(
                 obj.insert("source_memory_ids".into(), json!(source_memory_ids));
             }
         }
+        add_compact_references(&mut obj, evidence_references(None, &entry.metadata));
         if let Some(source_refs) = compact_source_refs(entry.metadata.get("source_refs")) {
             obj.insert("source_refs".into(), source_refs);
         }
@@ -493,6 +495,55 @@ pub(super) fn slim_search_result(
         );
     }
     serde_json::Value::Object(obj)
+}
+
+/// Preserve the first usable channel in caller order. Only typed `ref`
+/// strings can replace legacy links. Capture pointers stay in `source_refs`.
+pub(super) fn evidence_references<'a>(
+    normalized: Option<&'a Value>,
+    metadata: &'a Value,
+) -> impl Iterator<Item = &'a str> {
+    [
+        (normalized, false),
+        (metadata.get("evidence_refs_v1"), true),
+        (metadata.get("source_refs"), false),
+    ]
+    .into_iter()
+    .find_map(|(channel, typed)| {
+        let mut links = channel?
+            .as_array()?
+            .iter()
+            .filter_map(move |item| {
+                let link = if typed { item.get("ref")? } else { item };
+                link.as_str().filter(|text| !text.trim().is_empty())
+            })
+            .peekable();
+        links.peek()?;
+        Some(links)
+    })
+    .into_iter()
+    .flatten()
+}
+
+/// Never abbreviate a link into a different target. The full provenance
+/// remains available on the same record via get.
+pub(super) fn add_compact_references<'a>(
+    out: &mut serde_json::Map<String, Value>,
+    links: impl Iterator<Item = &'a str>,
+) {
+    let mut remaining = 1024;
+    let mut references = Vec::new();
+    for link in links {
+        if references.len() == 8 || link.len() > remaining {
+            out.insert("references_truncated".into(), json!(true));
+            break;
+        }
+        remaining -= link.len();
+        references.push(link);
+    }
+    if !references.is_empty() {
+        out.insert("references".into(), json!(references));
+    }
 }
 
 /// Keep provenance navigable on compact recall surfaces without exposing an
@@ -774,6 +825,34 @@ mod slim_search_result_graph_tests {
         assert!(text.ends_with("..."));
         assert!(text.chars().count() <= SEARCH_EVIDENCE_TEXT_MAX_CHARS);
         assert_eq!(row["text_truncated"], jsonval!(true));
+    }
+
+    #[test]
+    fn recall_keeps_complete_evidence_links_and_signals_omitted_targets() {
+        let mut result = hit("bounded-links", "relay decision".into(), 1.0);
+        let mut links = (1..=9)
+            .map(|n| json!({"ref": format!("org/relay#{n}"), "details": "private"}))
+            .collect::<Vec<_>>();
+        result.entry.metadata = json!({
+            "source_refs": [{"ref_type":"turn","ref_id":"turn-1","revision":3}],
+            "evidence_refs_v1": links,
+        });
+        let row = slim_search_result(&result, DbScope::Project, false);
+        assert_eq!(row["references"].as_array().unwrap().len(), 8);
+        assert_eq!(row["references"][7], "org/relay#8");
+        assert_eq!(row["source_refs"][0]["revision"], 3);
+        assert_eq!(row["references_truncated"], true);
+        assert!(!row.to_string().contains("private"));
+
+        links[1] = json!({"ref": format!("/{}", "界".repeat(340))});
+        result.entry.metadata["evidence_refs_v1"] = json!(links);
+        let row = slim_search_result(&result, DbScope::Project, false);
+        assert_eq!(row["references"], json!(["org/relay#1"]));
+        assert_eq!(row["references_truncated"], true);
+        assert_eq!(
+            result.entry.metadata["evidence_refs_v1"][8]["ref"],
+            "org/relay#9"
+        );
     }
 
     fn hit(id: &str, body: String, score: f64) -> SearchResult {
