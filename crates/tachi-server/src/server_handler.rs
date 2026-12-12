@@ -955,7 +955,17 @@ impl MemoryServer {
         context: &RequestContext<RoleServer>,
     ) -> Result<(), rmcp::ErrorData> {
         let identity = http_session_identity(request, context);
-        self.apply_resolved_request_identity(identity, context, RequestWorkspace::Session)
+        self.apply_resolved_request_identity(identity, context, RequestWorkspace::Session)?;
+        self.observe_http_workspace(context, request.capabilities.roots.is_some());
+        Ok(())
+    }
+
+    fn observe_http_workspace(&self, context: &RequestContext<RoleServer>, roots: bool) {
+        if let Some(parts) = context.extensions.get::<axum::http::request::Parts>() {
+            self.agent_runtime_write().http_workspace = Some(
+                crate::session_identity::HttpWorkspaceInputs::observe(&parts.headers, roots),
+            );
+        }
     }
 
     fn clone_for_modern_request(
@@ -980,6 +990,12 @@ impl MemoryServer {
         // would let one peer trip another's loop block.
         let identity_bucket = (identity.agent_identity_id.clone(), identity.client.clone());
         request_server.apply_resolved_request_identity(identity, context, workspace)?;
+        request_server.observe_http_workspace(
+            context,
+            context
+                .client_capabilities()
+                .is_some_and(|caps| caps.roots.is_some()),
+        );
         // Applied only after `apply_resolved_request_identity` succeeded —
         // every identity check passed — so the derived bucket can never
         // short-circuit identity admission. It overrides the header-installed
