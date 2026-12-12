@@ -25,6 +25,13 @@ pub struct HistoryArgs {
         conflicts_with = "expand"
     )]
     pub session_id: Option<String>,
+    /// Search older matches in the cited session. Repeat filters from the previous page.
+    #[arg(
+        long,
+        value_name = "REFERENCE",
+        conflicts_with_all = ["source", "session_id", "by_session", "expand", "context", "offset"]
+    )]
+    pub before_in_session: Option<String>,
     #[arg(long, value_parser = ["user", "assistant"])]
     pub speaker: Option<String>,
     /// Inclusive RFC 3339 instant. Antigravity only records conversation activity.
