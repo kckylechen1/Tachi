@@ -60,7 +60,7 @@ Rules:
 /// Write-side synonym + bilingual keyword expansion for FTS recall (#921).
 /// Used only when `TACHI_WRITE_ENRICH_KEYWORDS` is enabled.
 pub const KEYWORD_ENRICHMENT_PROMPT: &str = r#"Generate synonym and bilingual (Chinese↔English) search keywords for one memory entry to widen FTS recall. Output JSON only:
-{"keywords": ["up to 5 additional short search terms"]}
+{"keywords": ["8-16 short search terms"]}
 
 Rules:
 - Add only precise synonyms or Chinese↔English equivalents that help retrieve the same object, symptom, operation or condition

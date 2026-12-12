@@ -85,20 +85,20 @@ host restriction or authorize writes to another project.
 Before saving, use the context already retrieved to avoid duplicating an existing
 record; search narrowly if duplication is uncertain. Save the new conclusion or
 correction, not a transcript, routine progress, speculation, or an unverified
-agent report. Include the observation date, project, evidence reference, and any
-version or condition that limits applicability. Distinguish a historical result
-from current project state. Use the current facade's correction/supersession
-mechanism when available; never silently rewrite old evidence.
+agent report. Include the observation date, project, evidence and applicable
+version. For a verified source, put the exact issue or PR reference
+(`owner/repo#N`), URL or absolute path in `references`. Use the current
+facade's correction/supersession mechanism when available; never silently
+rewrite old evidence.
 
 Write for a fresh agent without the conversation. Make the verified result
-and its conditions clear in `text`. Preserve the exact issue or PR reference,
-path, symbol, or error code that locates the evidence. If useful, give
-`summary` a standalone statement of the result and scope. In `keywords`,
-pair the object with its observed symptom, operation, or condition using a
-few short terms. Use `entities` for exact names from the source. Add a
-cross-language term only when it helps locate the same concept. Skip guessed
-identifiers, generic tags, repeated prose and full questions. Keep current
-ownership and progress in task records.
+and its conditions clear in `text`. Preserve exact paths, symbols and error
+codes that locate the evidence. If useful, state the result and scope in a
+standalone `summary`. In `keywords`, pair the object with its observed
+symptom, operation, or condition using a few short terms. Use `entities`
+for exact names from the source. Add a cross-language term only when it
+helps locate the same concept. Skip guessed identifiers, generic tags,
+repeated prose and full questions.
 
 Read the save receipt before claiming durability. Retrieve the first saved record
 in a new binding to verify its project and content. An unavailable write is a
@@ -121,9 +121,11 @@ wording once with `read_library="global"` and `content_scope="memory"`,
 omitting `project`. The normal workspace search remains project-first.
 Stop after that follow-up and report missing evidence if no record answers.
 
-Use compact briefing for orientation; fetch a specific record when its full
-content matters. Avoid loading a broad board or model-evaluation matrix merely
-to recall one decision. Verify changing claims against current code or runtime.
+Use compact briefing for orientation. On handoff, start with existing task
+status and evidence pointers. Retrieve a cited memory by ID with `get` and
+check its source and date. Verify current state against code or runtime before
+carrying a historical result forward. Avoid loading a broad board or
+model-evaluation matrix merely to recall one decision.
 
 ## Useful records
 

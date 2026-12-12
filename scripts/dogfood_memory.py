@@ -278,8 +278,12 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
             )
             ctx.require(f"saved {path}", ok and isinstance(saved, dict) and bool(saved.get("id")), raw)
             saved_ids.append(saved["id"])
-        ok, got, raw = ctx.session.call("tachi_memory", action="get", id=saved_ids[1], format="json")
-        ctx.require("project capture keeps the summary, keyword and exact entity",
+        reader = ctx.connect(**ctx.workspace_headers, **{"X-Tachi-Agent-Identity": f"reader-{ctx.tag}"})
+        ok, brief, raw = reader.call("tachi_memory", action="briefing", format="json")
+        ctx.require("fresh reader binds to the writer's project",
+                    ok and bool(ctx.bound_project) and find_key(brief, "session_project") == ctx.bound_project, raw)
+        ok, got, raw = reader.call("tachi_memory", action="get", id=saved_ids[1], format="json")
+        ctx.require("fresh reader gets the summary, keyword and exact entity",
                     ok and isinstance(got, dict) and got.get("id") == saved_ids[1]
                     and got.get("summary") == summary and cue in got.get("keywords", [])
                     and entity in got.get("entities", []), raw)
@@ -303,7 +307,7 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                   and all(row["store"]["kind"] == "legacy_global" for row in global_rows), [r["id"] for r in global_rows])
 
         # Only the keyword contains this term. The English body and summary cannot supply it.
-        matches = lookup(ctx.session, cue)
+        matches = lookup(reader, cue)
         ctx.check("keyword alone recalls the project record",
                   any(row["id"] == saved_ids[1] for row in matches), matches)
         other_root = ctx.daemon.home / f"recall-other-{ctx.tag}"
