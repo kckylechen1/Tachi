@@ -150,7 +150,7 @@ def declaration(manifest, relative, expect):
     return line
 
 
-def prepare_local(project, node, job, source, expect):
+def local_facts(project, node, job, source):
     grant = load_node(node, job)
     relative = project.resolve_input(source)
     source = project.root / relative
@@ -160,7 +160,7 @@ def prepare_local(project, node, job, source, expect):
     else:
         payload = read_input(source, job)
         digest, size = hashlib.sha256(payload).hexdigest(), len(payload)
-    return declaration(job_facts(grant, job, head, digest, size), relative, expect)
+    return dict(job_facts(grant, job, head, digest, size), input=relative)
 
 
 def reconcile_local(root, node, project, expect=None):
@@ -255,22 +255,33 @@ def reconcile_local(root, node, project, expect=None):
 
 
 def run(tachi, root, node, *, job=None, source=None, park=False, resume=False,
-        project_root=None, hub=None, reconcile=False, prepare=False, expect=None):
+        project_root=None, hub=None, reconcile=False, prepare=False, expect=None,
+        require_declaration=None):
     if (project_root is None) != (hub is None) or (project_root is None) == (tachi is None):
         raise ValueError("choose --tachi or both --project-root and --hub")
     if expect is not None and (project_root is None or not (prepare or reconcile)):
         raise ValueError("--expect requires a project --prepare or --reconcile")
+    if require_declaration is not None and (
+            project_root is None or resume or reconcile or prepare or expect is not None
+            or root is None or not job or not source):
+        raise ValueError("--require-declaration requires a new project job")
     os.environ["no_proxy"] = "127.0.0.1"
     # A caller in a Git hook may have exported its own index/worktree.
     for name in list(os.environ):
         if name.startswith("GIT_"):
             del os.environ[name]
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    if prepare:
-        if project_root is None or root is not None or park or resume or reconcile or not job or not source:
-            raise ValueError("expected an offline project job without state")
-        print(prepare_local(Project(project_root, hub), node, job, source, expect))
-        return 0
+    if prepare and (project_root is None or root is not None or park or resume or reconcile
+                    or not job or not source):
+        raise ValueError("expected an offline project job without state")
+    project = pin = None
+    if prepare or require_declaration is not None:
+        project = Project(project_root, hub)
+        pin = local_facts(project, node, job, source)
+        line = declaration(pin, pin["input"], expect if prepare else require_declaration)
+        if prepare:
+            print(line)
+            return 0
     if not resume and not reconcile:
         root.mkdir(mode=0o700)
     info = root.lstat()
@@ -282,14 +293,15 @@ def run(tachi, root, node, *, job=None, source=None, park=False, resume=False,
         raise ValueError("expected an existing controller lock")
     with lock_path.open("r" if reconcile else "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        project = Project(project_root, hub) if project_root is not None else None
+        if project is None and project_root is not None:
+            project = Project(project_root, hub)
         if reconcile:
             print(json.dumps(reconcile_local(root, node, project, expect), sort_keys=True))
             return 0
-        return run_locked(tachi, root, node, job, source, park, resume, project)
+        return run_locked(tachi, root, node, job, source, park, resume, project, pin)
 
 
-def run_locked(tachi, root, node, job, source, park, resume, project):
+def run_locked(tachi, root, node, job, source, park, resume, project, pin):
     journal = root / "state.json"
     snapshot = root / "input.bin"
     output_path = root / "output.bin"
@@ -300,6 +312,7 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
         state.update(phase=phase, **values)
         atomic_write(journal, json.dumps(state, sort_keys=True).encode())
 
+    requested_source = source
     if resume:
         state = json.loads(journal.read_bytes())
         manifest = state["manifest"]
@@ -344,6 +357,14 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
         if project.binding() != state["project"]:
             raise RuntimeError("changed project binding")
         project.check_input(state["input"], digest)
+
+    def check_pin():
+        snapshot_digest, size = file_digest(snapshot) if streaming else file_digest(snapshot, MAX_BYTES)
+        current = job_facts(grant, job, checkout_head(repo), snapshot_digest, size)
+        if (dict(current, input=state["input"]) != pin or load_node(node, job) != grant
+                or project.resolve_input(requested_source) != state["input"] or digest != snapshot_digest):
+            raise RuntimeError("changed project job since declaration check")
+        return pin["head"]
 
     def guard():
         if project:
@@ -391,6 +412,9 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
     if resume and project:
         project.connect(identity)
     if not resume:
+        if pin is not None:
+            project.check_input(state["input"], digest)
+            check_pin()
         with hub(reopen=False) as connect:
             worker = connect(identity)
             scope = dict(claim_scope=["README.md"])
@@ -398,11 +422,14 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
                 state["project"] = project.binding()
                 check_project()
                 scope = dict(claim_scope=[state["input"]], worktree_path=str(repo))
-            initial = checkout_head(repo)
+            initial = check_pin() if pin is not None else checkout_head(repo)
             claim = transition(worker, "claim", claim_role="verifier", claim_mode="read_only",
                                expected_head=initial, **scope)["claim_id"]
             beat = transition(worker, "heartbeat", claim, 0)
         manifest = build_manifest(initial, claim, uuid.uuid4().hex)
+        # Streaming manifests re-read the snapshot after the claim and heartbeat.
+        if pin is not None and not pin.items() <= dict(manifest, input=state["input"]).items():
+            raise RuntimeError("manifest differs from the pinned project job")
         # Once journaled, only fetch is safe, even when submit loses its response.
         save("submitted", manifest=manifest, version=1, lease=beat["lease_expires_at"])
         guard()
@@ -496,6 +523,8 @@ def main():
     recovery.add_argument("--reconcile", action="store_true", help="check local evidence offline and emit JSON")
     recovery.add_argument("--prepare", action="store_true", help="print an offline project job declaration")
     parser.add_argument("--expect", type=Path, help="compare a local declaration during --prepare or --reconcile")
+    parser.add_argument("--require-declaration", type=Path, metavar="FILE",
+                        help="require a matching local declaration for a new project job")
     parser.add_argument("--park", action="store_true")
     args = parser.parse_args()
     if (args.project_root is None) != (args.hub is None):
@@ -506,6 +535,9 @@ def main():
         parser.error("--prepare requires project mode without --state or --park")
     if not args.prepare and not args.state:
         parser.error("--state is required except for --prepare")
+    if args.require_declaration and (not args.project_root or args.resume or args.reconcile
+                                     or args.prepare or args.expect):
+        parser.error("--require-declaration requires a new project job")
     if args.expect and (not args.project_root or not (args.prepare or args.reconcile)):
         parser.error("--expect requires a project --prepare or --reconcile")
     if (args.resume or args.reconcile) and (args.job or args.input or args.park):
@@ -515,7 +547,8 @@ def main():
     try:
         return run(args.tachi, args.state, args.node, job=args.job, source=args.input,
                    park=args.park, resume=args.resume, reconcile=args.reconcile,
-                   project_root=args.project_root, hub=args.hub, prepare=args.prepare, expect=args.expect)
+                   project_root=args.project_root, hub=args.hub, prepare=args.prepare, expect=args.expect,
+                   require_declaration=args.require_declaration)
     except FileJobFailed as error:
         print(f"Edge worker reported terminal failure for {error}. No automatic resubmission.", file=sys.stderr)
         return 2
