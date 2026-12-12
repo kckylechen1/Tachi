@@ -57,9 +57,11 @@ identity receipts, evaluation evidence, or database rollback images are disposab
 
 Only ordinary files directly inside `logs` can be removed after seven days.
 Log directories, symlinks, special entries and future-dated files are retained.
-The logs directory must have clear OS holder evidence from `lsof`; missing or
-inconclusive evidence prevents cleanup. The home, logs directory and each file's
-identity, modification time and size are checked again before unlinking.
+When `lsof` finds open files in the logs directory, the cleaner checks each
+eligible file separately. An open daemon log can coexist with closed rotated
+logs. Missing or inconclusive holder evidence prevents cleanup. Before removal,
+the cleaner repeats the holder check and verifies the home, logs directory and each file's
+identity, modification time and size.
 `--force` enables execution without bypassing those checks. On platforms without
 the supported stable filesystem identity, this mode retains all files.
 

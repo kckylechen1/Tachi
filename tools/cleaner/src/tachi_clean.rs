@@ -89,11 +89,18 @@ fn same_directory(path: &Path, expected: &PathSnapshot) -> bool {
     })
 }
 
-fn holder_refusal(evidence: HolderEvidence) -> Option<String> {
-    match evidence {
+fn holder_refusal(
+    directory: &HolderEvidence,
+    path: &Path,
+    probe: &dyn Fn(&Path) -> HolderEvidence,
+) -> Option<String> {
+    // A positive directory hit may be a sibling. An inconclusive walk is
+    // never evidence of absence, even if a narrower query would succeed.
+    let file = matches!(directory, HolderEvidence::Held(_)).then(|| probe(path));
+    match file.as_ref().unwrap_or(directory) {
         HolderEvidence::Clear => None,
         HolderEvidence::Held(processes) => Some(format!(
-            "logs have open files held by PID(s) {:?}",
+            "log held by PID(s) {:?}",
             processes
                 .iter()
                 .map(|process| process.pid)
@@ -130,7 +137,13 @@ fn plan_tachi_clean(
     now: SystemTime,
     max_age: Duration,
 ) -> TachiCleanReport {
-    plan_tachi_clean_with_probe(home_override, dry_run, now, max_age, &holder::probe_holders)
+    plan_tachi_clean_with_probe(
+        home_override,
+        dry_run,
+        now,
+        max_age,
+        &holder::probe_log_path,
+    )
 }
 
 fn plan_tachi_clean_with_probe(
@@ -175,11 +188,19 @@ fn plan_tachi_clean_with_probe(
         return report;
     }
     let logs = report.home_path.join("logs");
-    if let Some(reason) = holder_refusal(probe(&logs)) {
-        report.warnings.push(reason);
-        return report;
-    }
     collect_age_candidates(&logs, "log", now, max_age, &mut report);
+    if !report.candidates.is_empty() {
+        let directory = probe(&logs);
+        report.candidates.retain(|candidate| {
+            if let Some(reason) = holder_refusal(&directory, &candidate.fs_path, probe) {
+                report
+                    .warnings
+                    .push(format!("retained {}: {reason}", candidate.path));
+                return false;
+            }
+            true
+        });
+    }
 
     if report.candidates.is_empty() {
         report
@@ -260,7 +281,7 @@ fn collect_age_candidates(
 }
 
 fn execute_tachi_clean(report: &mut TachiCleanReport) {
-    execute_tachi_clean_with_probe(report, &holder::probe_holders);
+    execute_tachi_clean_with_probe(report, &holder::probe_log_path);
 }
 
 fn execute_tachi_clean_with_probe(
@@ -288,7 +309,7 @@ fn execute_tachi_clean_with_probe(
             ));
             continue;
         }
-        if let Some(reason) = holder_refusal(probe(&logs)) {
+        if let Some(reason) = holder_refusal(&probe(&logs), path, probe) {
             report
                 .warnings
                 .push(format!("retained {}: {reason}", path.display()));
@@ -577,6 +598,49 @@ mod tests {
             output: OutputFormat::Json,
         })
         .unwrap();
+        assert_eq!(std::fs::read(log).unwrap(), b"old log");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_sibling_does_not_hide_stale_logs_or_authorize_a_late_holder() {
+        let (home, archived) = log_fixture("tachi-clean-busy-home");
+        let active = home.join("logs/tachi.log");
+        let late = home.join("logs/late.log");
+        std::fs::write(&active, b"daemon").unwrap();
+        std::fs::write(&late, b"late").unwrap();
+        let _active_handle = std::fs::File::open(&active).unwrap();
+        let mut plan = plan_tachi_clean(Some(&home), false, SystemTime::now(), Duration::ZERO);
+        assert_eq!(plan.candidates.len(), 2, "{:?}", plan.warnings);
+        assert!(plan.candidates.iter().all(|row| row.fs_path != active));
+        let _late_handle = std::fs::File::open(&late).unwrap();
+        execute_tachi_clean(&mut plan);
+        assert_eq!(plan.removed, vec![archived.display().to_string()]);
+        assert!(!archived.exists());
+        assert_eq!(std::fs::read(&active).unwrap(), b"daemon");
+        assert_eq!(std::fs::read(&late).unwrap(), b"late");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inconclusive_file_probe_in_a_busy_directory_blocks_removal() {
+        let (home, log) = log_fixture("tachi-clean-file-unknown");
+        let mut report = log_plan(&home);
+        execute_tachi_clean_with_probe(&mut report, &|path| {
+            if path == home.join("logs") {
+                HolderEvidence::Held(vec![])
+            } else {
+                assert_eq!(path, log);
+                HolderEvidence::Unknown("cannot inspect file".into())
+            }
+        });
+        assert!(report.removed.is_empty());
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("cannot inspect file")));
         assert_eq!(std::fs::read(log).unwrap(), b"old log");
         std::fs::remove_dir_all(home).unwrap();
     }
