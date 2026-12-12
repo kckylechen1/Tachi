@@ -635,7 +635,12 @@ fn mixed_acronym_does_not_replace_other_explicit_terms_with_a_broad_alias() {
         record_access: false,
         ..Default::default()
     };
-    for query in ["如何修复 RAG reranker", "如何修复 RAG #427"] {
+    for query in [
+        "如何修复 RAG reranker",
+        "如何修复 RAG #427",
+        "如何修复 RAG #7",
+        "如何修复 x/RAG",
+    ] {
         let (candidates, _) =
             collect_candidates(&conn, query, &opts, false, None, false, None).unwrap();
         assert!(!candidates.fts_scores.contains_key("unrelated"), "{query}");
