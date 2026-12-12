@@ -26,6 +26,7 @@ Scenarios run in definition order and may use the shared helpers on Context
 from __future__ import annotations
 
 import argparse
+import atexit
 import datetime as dt
 import hashlib
 import json
@@ -49,6 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
 
+POSIX_CLI = __name__ == "__main__" and os.name == "posix"
 REPO_ORIGIN = "https://github.com/kckylechen1/Tachi.git"
 REPO_SHORT_NAME = "Tachi"
 COMPACT_BRIEF_BUDGET_BYTES = 16 * 1024
@@ -328,6 +330,9 @@ class Daemon:
                 "--no-project-db", "--allow-schema-migration"]
 
     def start(self) -> None:
+        # SIGTERM can interrupt a private scenario's finally before it calls stop().
+        if POSIX_CLI:
+            atexit.register(self.stop, at_exit=True)
         with open(self.log, "w", encoding="utf-8") as log:
             self.process = subprocess.Popen(
                 self.daemon_args(self.port),
@@ -394,7 +399,7 @@ class Daemon:
         if self.discover_owned_port() != self.port:
             raise RuntimeError("the second daemon changed the first process's discovery receipt")
 
-    def stop(self) -> None:
+    def stop(self, *, at_exit: bool = False) -> None:
         if self.process and self.process.poll() is None:
             if os.name == "nt":
                 # This is fixture cleanup, not Staff/task cancellation. The
@@ -408,6 +413,8 @@ class Daemon:
             except subprocess.TimeoutExpired:
                 os.killpg(self.process.pid, signal.SIGKILL)
                 self.process.wait(timeout=5)
+        if POSIX_CLI and not at_exit:
+            atexit.unregister(self.stop)
 
 
 # ── Results ───────────────────────────────────────────────────────────────────
@@ -3597,12 +3604,13 @@ def run_binary(tachi: Path, chosen: list[Scenario], keep: bool) -> Run:
             except (OSError, subprocess.TimeoutExpired) as error:
                 run.checks.append(Check("harness", "daemon stop", "FAIL", str(error)))
         timing["daemon-stop"] = time.monotonic() - mark
-        phases = " ".join(f"{k}={v:.2f}s" for k, v in timing.items())
-        print(f"[timing] phases: {phases} total={time.monotonic() - t_func:.2f}s", flush=True)
         if keep:
             run.checks.append(Check("harness", "temp dir kept", "NOTE", str(root)))
         else:
             shutil.rmtree(root, ignore_errors=True)
+    # A timeout may close stdout before signalling us. Finish cleanup first.
+    phases = " ".join(f"{k}={v:.2f}s" for k, v in timing.items())
+    print(f"[timing] phases: {phases} total={time.monotonic() - t_func:.2f}s", flush=True)
     return run
 
 
@@ -3679,4 +3687,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if POSIX_CLI:
+        # Unwind scenario and harness finally blocks for detached daemon groups.
+        def terminate(signum, frame):
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, terminate)
     sys.exit(main())

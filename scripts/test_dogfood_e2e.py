@@ -2,6 +2,8 @@
 import contextlib
 import io
 import os
+import shlex
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -174,6 +176,61 @@ with HTTPServer(("127.0.0.1", 0), Health) as server:
             finally:
                 daemon.stop()
             self.assertIsNotNone(daemon.process.poll())
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX process groups")
+class PosixTerminationTests(unittest.TestCase):
+    def test_sigterm_stops_detached_daemon_with_closed_stdout(self):
+        # The fake daemon inherits the CLI's bidirectional stdin. EOF also
+        # releases it if the CLI dies without delivering SIGTERM.
+        child = """
+import os, signal, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+if "--daemon" not in sys.argv:
+    sys.exit(0)
+
+def stopped(signum, frame):
+    os.write(0, b"S")
+    sys.exit(0)
+
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        # The harness probes /health only after assigning its Popen handle.
+        assert self.path == "/health"
+        os.write(0, b"R")
+        os.read(0, 1)
+
+signal.signal(signal.SIGTERM, stopped)
+with HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Health) as server:
+    server.timeout = 10
+    server.handle_request()
+"""
+        for keep in (False, True):
+            with self.subTest(keep=keep), tempfile.TemporaryDirectory() as tmp:
+                fake = Path(tmp) / "tachi"
+                fake.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(child)} \"$@\"\n")
+                fake.chmod(0o700)
+                cmd = [sys.executable, dogfood.__file__, "--tachi", str(fake), "--only", "save_get_and_miss"]
+                if keep:
+                    cmd.append("--keep")
+                control, stdin = socket.socketpair()
+                with control, stdin, subprocess.Popen(cmd, env=dict(os.environ, TMPDIR=tmp),
+                                                      stdin=stdin, stdout=subprocess.PIPE) as cli:
+                    stdin.close()
+                    control.settimeout(10)
+                    try:
+                        self.assertEqual(control.recv(1), b"R", "daemon ready")
+                        root, = Path(tmp).glob("tachi-dogfood-*")
+                        self.assertTrue((root / "home").is_dir())
+                        cli.stdout.close()
+                        cli.terminate()
+                        self.assertEqual(cli.wait(timeout=10), 143)
+                        self.assertEqual(control.recv(1), b"S", "daemon received SIGTERM")
+                        self.assertEqual(root.exists(), keep)
+                    finally:
+                        if cli.poll() is None:
+                            cli.kill()
 
 
 if __name__ == "__main__":
