@@ -129,13 +129,16 @@ pub(super) async fn handle_tachi_task_facade(
                 // claim from a project-bound reader (#2161: "missing target
                 // retains genuine legacy claims").
                 let claims = crate::claims_ops::work_claim_board(server)?;
-                let raw = serde_json::to_string(
-                    &json!({"board":"project_work","work_read_model":section,
+                let mut board = json!({"board":"project_work","work_read_model":section,
                             "staff":crate::staffing_ops::presence::task_roster(server, params.project.as_deref(), params.flow_id.as_deref(), params.limit.unwrap_or(20)),
                             "work_claims":claims["work_claims"],
-                            "github_state":claims["github_state"]}),
-                )
-                .map_err(|e| e.to_string())?;
+                            "github_state":claims["github_state"]});
+                crate::a2a_ops::add_board_discussions(
+                    server,
+                    params.project.as_deref(),
+                    &mut board,
+                );
+                let raw = serde_json::to_string(&board).map_err(|e| e.to_string())?;
                 return format_facade_response(
                     "Tachi task board",
                     "board",
@@ -176,6 +179,7 @@ pub(super) async fn handle_tachi_task_facade(
                 }
                 // Unbound callers retain the advisory compatibility view.
             }
+            crate::a2a_ops::add_board_discussions(server, params.project.as_deref(), &mut board);
             serde_json::to_string(&board).map_err(|err| format!("serialize task board: {err}"))
         }
         TachiTaskAction::Claim => {
