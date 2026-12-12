@@ -34,7 +34,10 @@ pub struct HistoryArgs {
     /// Exact identifier or qualified code symbol.
     #[arg(long)]
     pub symbol: Option<String>,
-    /// Newest matching steps to return (default 10).
+    /// Return only the newest matching step per session, with its match count.
+    #[arg(long, conflicts_with = "expand")]
+    pub by_session: bool,
+    /// Maximum matching steps (or sessions with --by-session) to return (default 10).
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=50))]
     pub limit: Option<u8>,
     /// Reopen one local source reference with surrounding visible steps.

@@ -153,6 +153,7 @@ daemon. There is no remote history endpoint or background transcript import.
 
 ```sh
 tachi history "cache" --project "$PWD" --speaker user --issue '#42'
+tachi history "cache" --project "$PWD" --by-session --limit 10
 tachi history --project "$PWD" --file src/lib.rs --symbol Queue::pop
 tachi history --project "$PWD" --expand "$reference" --context 2
 ```
@@ -172,6 +173,15 @@ or `--source antigravity`. Pass a result's `reference` to `--expand` for
 neighboring visible steps in their original order. Codex step numbers are
 physical JSONL lines and Antigravity retains its sparse step numbers. Use
 `--offset` with an expanded step's `next_offset` to continue long text.
+
+If one long conversation fills the page, use `--by-session` to see the
+newest matching step from each conversation across both sources. Grouping
+happens before `--limit`. Each result includes `session_id` and the number
+of matching steps in that session (`session_matches`). The report and each
+available source count matching steps in `matched` and matching conversations
+in `matched_sessions`. In this mode `more` means more matching conversations
+were found than fit on the page. To inspect a result, pass its `reference`
+to a separate `--expand` command.
 
 Codex reads local `.jsonl` and, when `zstd` is installed in `/usr/bin`,
 `/opt/homebrew/bin` or `/usr/local/bin`, `.jsonl.zst` under `.codex/sessions`.

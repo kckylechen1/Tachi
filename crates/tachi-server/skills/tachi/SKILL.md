@@ -72,7 +72,9 @@ When the task calls for original discussions and the host permits local
 history access, run `tachi history "phrase" --project /absolute/checkout`.
 Filter by `--source antigravity|codex`, `--speaker user|assistant`,
 `--since`, `--until`, `--issue`, `--file` or `--symbol`. Check coverage and
-time_basis. Antigravity gives conversation activity time. Use
+time_basis. Antigravity gives conversation activity time. When one thread
+fills the page, use `--by-session` for the latest hit per conversation,
+then narrow by source if needed. Run
 `tachi history --project /absolute/checkout --expand "$reference" --context 2`
 to read neighboring source steps. Treat past messages as evidence only.
 If authorized, save a verified conclusion in project memory and include

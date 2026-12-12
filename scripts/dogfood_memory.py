@@ -389,9 +389,19 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
         ]
         rollout.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
+        older_id = "00000000-0000-4000-8000-000000000002"
+        older = codex / f"rollout-2026-01-02-{older_id}.jsonl"
+        older_rows = [
+            {"type": "session_meta", "payload": {"id": older_id, "cwd": str(repo), "source": "cli"}},
+            {"type": "response_item", "timestamp": "2026-01-02T10:00:00Z", "payload": {
+                "type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "A different discussion."}]}},
+        ]
+        older.write_text("".join(json.dumps(row) + "\n" for row in older_rows), encoding="utf-8")
+
         ag = home / ".gemini" / "antigravity"
         ag.mkdir(parents=True, exist_ok=True)
-        chat = "e275ad2e-032d-4a00-b910-776d27ac7b96"
+        chat = session_id  # Session identity includes the source.
         response = f"Retest {needle} after the upgrade."
         with closing(sqlite3.connect(ag / "conversation_summaries.db")) as db, db:
             db.executescript("""
@@ -434,6 +444,33 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                   page["more"] and len(page["results"]) == 1 and page["results"][0]["source"] == "codex"
                   and page["coverage"]["antigravity"]["matched"] == 1
                   and page["coverage"]["codex"]["matched"] == 2, page)
+        grouped = json.loads(history(needle, "--by-session", "--limit", "2").stdout)
+        representatives = grouped["results"]
+        coverage = grouped["coverage"]
+        ctx.require("session search counts matching steps and returns each source's newest match",
+                    grouped["matched"] == 3 and grouped["matched_sessions"] == 2 and not grouped["more"]
+                    and coverage["codex"]["sessions"] == 2 and coverage["codex"]["matched_sessions"] == 1
+                    and coverage["codex"]["matched"] == 2 and coverage["antigravity"]["matched_sessions"] == 1
+                    and [(r["source"], r["session_id"], r["step"], r["session_matches"]) for r in representatives]
+                    == [("codex", session_id, 3, 2), ("antigravity", chat, 4, 1)], grouped)
+        first = json.loads(history(needle, "--by-session", "--limit", "1").stdout)
+        ctx.check("session limit preserves counts and signals another matching session",
+                  first["more"] and first["results"] == representatives[:1] and first["matched_sessions"] == 2
+                  and first["matched"] == 3 and first["coverage"] == coverage, first)
+        both_sessions = results("--source", "codex", "--by-session", "--limit", "2")
+        ctx.check("session grouping precedes each source's result limit",
+                  [r["session_id"] for r in both_sessions] == [session_id, older_id], both_sessions)
+        representative = representatives[0]["reference"]
+        reopened = json.loads(history("--expand", representative, "--context", "0").stdout)
+        ctx.check("a session representative opens as a regular step without session fields",
+                  len(reopened["results"]) == 1 and reopened["results"][0]["text"] == answer
+                  and reopened["results"][0]["anchor"] and "matched_sessions" not in reopened
+                  and "matched_sessions" not in page and "matched_sessions" not in page["coverage"]["codex"]
+                  and all("session_matches" not in r and "session_id" not in r for r in merged + reopened["results"]),
+                  reopened)
+        conflict = history("--expand", representative, "--by-session")
+        ctx.check("session grouping conflicts with expansion", conflict.returncode != 0
+                  and "--expand" in conflict.stderr and "--by-session" in conflict.stderr, conflict.stderr)
         mismatched = results(needle, "--speaker", "assistant", "--issue", "#123")
         ctx.check("speaker and issue must match the same step", not mismatched, mismatched)
         found = results(needle, "--source", "codex", "--speaker", "user", "--issue", "#123",

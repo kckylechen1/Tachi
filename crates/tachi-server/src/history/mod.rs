@@ -37,6 +37,8 @@ struct Conversation {
 struct Coverage {
     sessions: usize,
     matched: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_sessions: Option<usize>,
     skipped: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     zstd_unavailable: Option<usize>,
@@ -201,6 +203,10 @@ fn issue_pattern(raw: &str) -> Result<String, String> {
 #[derive(Serialize)]
 struct Hit {
     source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_matches: Option<usize>,
     step: u64,
     speaker: Speaker,
     at: Option<String>,
@@ -226,6 +232,8 @@ impl Hit {
         let next_offset = chars.next().map(|_| offset + width);
         Self {
             source,
+            session_id: None,
+            session_matches: None,
             step: step.index,
             speaker: step.speaker,
             at: step.at.map(|t| t.to_string()),
@@ -248,6 +256,8 @@ struct Report {
     contract: &'static str,
     coverage: std::collections::BTreeMap<&'static str, serde_json::Value>,
     matched: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_sessions: Option<usize>,
     more: bool,
     results: Vec<Hit>,
 }
@@ -265,6 +275,7 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
         contract: "tachi.history.v1",
         coverage: Default::default(),
         matched: 0,
+        matched_sessions: args.by_session.then_some(0),
         more: false,
         results: Vec::new(),
     };
@@ -276,6 +287,7 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
         let target = anchor.as_ref().map(|a| a.id);
         let mut hits = Vec::new();
         let mut matched = 0;
+        let mut matched_sessions = 0;
         let mut visit = |mut chat: Conversation| {
             chat.steps.retain_mut(|step| {
                 step.text = crate::memory_search_ops::scrub_generated_memory_text(&step.text);
@@ -310,23 +322,37 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
                 matched += 1;
                 return;
             }
-            for step in &chat.steps {
-                let Some(position) = filter.position(step) else {
-                    continue;
-                };
-                matched += 1;
-                // Bound retained text even when a broad filter matches the whole project.
+            let mut count = 0;
+            let matches = chat.steps.iter().filter_map(|step| {
+                let position = filter.position(step)?;
+                count += 1;
+                Some((step, position))
+            });
+            // Bound retained text even when a broad filter matches the whole project.
+            let mut retain = |step: &Step, position: usize, session_matches: Option<usize>| {
                 let key = (step.at, source, chat.id.clone(), step.index);
                 let i = hits.partition_point(|(k, _)| *k > key);
                 if i < limit {
                     let start = step.text[..position].chars().count().saturating_sub(120);
-                    hits.insert(
-                        i,
-                        (key, Hit::new(source, locate(step), step, start, 720, false)),
-                    );
+                    let mut hit = Hit::new(source, locate(step), step, start, 720, false);
+                    hit.session_id = session_matches.map(|_| chat.id.clone());
+                    hit.session_matches = session_matches;
+                    hits.insert(i, (key, hit));
                     hits.truncate(limit);
                 }
+            };
+            if args.by_session {
+                let newest = matches.max_by_key(|(s, _)| (s.at, s.index));
+                if let Some((step, position)) = newest {
+                    matched_sessions += 1;
+                    retain(step, position, Some(count));
+                }
+            } else {
+                for (step, position) in matches {
+                    retain(step, position, None);
+                }
             }
+            matched += count;
         };
         let coverage = match source {
             "antigravity" => antigravity::scan(
@@ -340,6 +366,10 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
         let status = match coverage {
             Ok(mut counts) => {
                 counts.matched = matched;
+                if let Some(total) = &mut report.matched_sessions {
+                    counts.matched_sessions = Some(matched_sessions);
+                    *total += matched_sessions;
+                }
                 combined.extend(hits);
                 report.matched += matched;
                 serde_json::json!(counts)
@@ -364,7 +394,7 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
             .take(limit)
             .map(|(_, hit)| hit)
             .collect();
-        report.more = report.matched > report.results.len();
+        report.more = report.matched_sessions.unwrap_or(report.matched) > report.results.len();
     }
     Ok(report)
 }
