@@ -161,6 +161,8 @@ class PosixTerminationTests(unittest.TestCase):
         # releases it if the CLI dies without delivering SIGTERM.
         child = """
 import os, signal, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
 if "--daemon" not in sys.argv:
     sys.exit(0)
 
@@ -168,9 +170,17 @@ def stopped(signum, frame):
     os.write(0, b"S")
     sys.exit(0)
 
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        # The harness probes /health only after assigning its Popen handle.
+        assert self.path == "/health"
+        os.write(0, b"R")
+        os.read(0, 1)
+
 signal.signal(signal.SIGTERM, stopped)
-os.write(0, b"R")
-os.read(0, 1)
+with HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Health) as server:
+    server.timeout = 10
+    server.handle_request()
 """
         for keep in (False, True):
             with self.subTest(keep=keep), tempfile.TemporaryDirectory() as tmp:
