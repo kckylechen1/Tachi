@@ -2085,6 +2085,8 @@ pub(crate) struct CandidateReport {
 /// [`ScanAccounting`].
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct ScanSkipReport {
+    #[serde(skip)]
+    outcome: UnitOutcome,
     pub(crate) path: String,
     /// One of sol's four classes (see [`UnitClass`]).
     pub(crate) class: &'static str,
@@ -2282,6 +2284,7 @@ fn run_orphan_reap_uncertified(
             .skips
             .iter()
             .map(|skip| ScanSkipReport {
+                outcome: skip.outcome,
                 path: skip.path.display().to_string(),
                 class: skip.outcome.class().as_str(),
                 reason: skip.reason.clone(),
@@ -3101,6 +3104,38 @@ pub fn emit_destructive_refusal(
     Ok(())
 }
 
+fn emit_scan_skips(skips: &[ScanSkipReport], mut emit: impl FnMut(String)) {
+    let mut counts = BTreeMap::new();
+    for skip in skips {
+        let path = Path::new(&skip.path);
+        let group = match skip.outcome {
+            // The walk starts at depth zero and stops at exactly this depth.
+            // A longest-prefix lookup would misattribute overlapping roots.
+            UnitOutcome::DepthLimited => path
+                .ancestors()
+                .nth(DEFAULT_MAX_DEPTH)
+                .map(|root| (root, "depth_limited")),
+            UnitOutcome::RootDuplicate => Some((path, "roots_duplicate")),
+            _ => None,
+        };
+        if let Some(key) = group {
+            *counts.entry(key).or_insert(0usize) += 1;
+        } else {
+            emit(format!("  {} {} — {}", skip.class, skip.path, skip.reason));
+        }
+    }
+    if !counts.is_empty() {
+        for ((root, category), count) in counts {
+            emit(format!(
+                "  {} {} {category}={count}",
+                UnitClass::ExpectedExclusion.as_str(),
+                root.display()
+            ));
+        }
+        emit("  Use --json for individual excluded paths and reasons.".to_string());
+    }
+}
+
 pub fn emit_reap_report(report: &ReapReport, output: OutputFormat) -> Result<(), String> {
     match output {
         OutputFormat::Json => println!(
@@ -3151,9 +3186,7 @@ pub fn emit_reap_report(report: &ReapReport, output: OutputFormat) -> Result<(),
                 scan.unreadable,
                 scan.balances(),
             );
-            for skip in &report.unexamined {
-                println!("  {} {} — {}", skip.class, skip.path, skip.reason);
-            }
+            emit_scan_skips(&report.unexamined, |line| println!("{line}"));
             if report.incomplete {
                 println!(
                     "  INCOMPLETE: the authorized scope was not fully accounted for; this run \
