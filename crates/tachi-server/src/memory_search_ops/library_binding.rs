@@ -124,7 +124,7 @@ pub(crate) fn library_binding_receipt(
             .map(|path| path.display().to_string())
     });
 
-    json!({
+    let mut binding = json!({
         "global_path": global_path.display().to_string(),
         "project_path": project_path.as_ref().map(|p| p.display().to_string()),
         "single_db_mode": single_db_mode,
@@ -137,7 +137,11 @@ pub(crate) fn library_binding_receipt(
         "workspace_local_db_exists": workspace_local_db_exists,
         "workspace_plan_c_alias": workspace_plan_c_alias,
         "warnings": warnings,
-    })
+    });
+    if let Some(inputs) = server.agent_runtime_read().http_workspace.as_ref() {
+        binding["http"] = json!(inputs);
+    }
+    binding
 }
 
 /// Match the primary library actually selected by WorkspaceRecallPlan. A cwd
