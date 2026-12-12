@@ -417,6 +417,42 @@ Keep the node profile enabled, the original checkout and file unchanged, and
 use the same Hub and state directory when recovering. A private drill state
 cannot be converted into a project evaluation.
 
+### Compare an intended project job across agents
+
+Before either agent submits work, the first agent can record the intended
+input and revision. The second agent selects its own local checkout, profile,
+Hub and input, then compares them offline. After a run, the agent holding the
+state can check the same declaration against the journal and any result.
+
+```sh
+python3 scripts/tachi_edge.py --project-root "$project" --hub "$hub" \
+  --node "$registry/pilot.json" --prepare --job gzip --input "$project/artifact.bin" \
+  > "$work/expected.json"
+python3 scripts/tachi_edge.py --project-root "$project" --hub "$hub" \
+  --node "$registry/pilot.json" --prepare --job gzip --input "$project/artifact.bin" \
+  --expect "$work/expected.json"
+# Once the separately authorized job has stopped, use its original state.
+python3 scripts/tachi_edge.py --project-root "$project" --hub "$hub" \
+  --node "$registry/pilot.json" --state "$work/state" --reconcile \
+  --expect "$work/expected.json"
+```
+
+`--prepare` emits one `tachi.edge.declaration.v1` JSON line (at most 4096
+bytes) containing the job template, node name, image ID, Git HEAD, relative
+input path, SHA-256 and byte count. Share it only where these facts may be
+disclosed. It omits the input bytes, SSH alias, Hub, absolute paths, claim
+and job IDs. The controller checks the local profile and project input.
+It validates the Hub URL without contacting it or creating state.
+
+`--expect` compares all fields with the supplied local UTF-8 JSON file.
+Preparation returns the same declaration on a match. Reconciliation adds
+`expectation=matched` and retains its usual result and next step, including
+a rejection or manual inspection. A mismatch exits 2. Reconciliation then
+reports `local=unverified`. Neither command submits work or reads execution
+parameters from the file. The comparison does not pin a future submission,
+authenticate a project or sender, or establish that a particular run occurred.
+Only use `--expect` with these two offline project commands.
+
 ### Transfer and recovery
 
 `hash-file` and `gzip` stream 1 byte to 512 MiB over SSH. Binary data stays
