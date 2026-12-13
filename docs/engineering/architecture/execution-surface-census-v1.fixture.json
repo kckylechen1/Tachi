@@ -147,8 +147,8 @@
     },
     "profiles": {
       "admin": {
-        "total_input_schema_bytes": 97266,
-        "total_tool_definition_bytes": 113064,
+        "total_input_schema_bytes": 97405,
+        "total_tool_definition_bytes": 113203,
         "visible_tool_count": 39,
         "visible_tools": [
           "archive_memory",
@@ -193,8 +193,8 @@
         ]
       },
       "coordinate": {
-        "total_input_schema_bytes": 39923,
-        "total_tool_definition_bytes": 44347,
+        "total_input_schema_bytes": 40062,
+        "total_tool_definition_bytes": 44486,
         "visible_tool_count": 5,
         "visible_tools": [
           "tachi_a2a",
@@ -205,8 +205,8 @@
         ]
       },
       "delegate": {
-        "total_input_schema_bytes": 39824,
-        "total_tool_definition_bytes": 43648,
+        "total_input_schema_bytes": 39963,
+        "total_tool_definition_bytes": 43787,
         "visible_tool_count": 5,
         "visible_tools": [
           "tachi_a2a",
@@ -217,8 +217,8 @@
         ]
       },
       "standard": {
-        "total_input_schema_bytes": 51182,
-        "total_tool_definition_bytes": 56324,
+        "total_input_schema_bytes": 51321,
+        "total_tool_definition_bytes": 56463,
         "visible_tool_count": 6,
         "visible_tools": [
           "tachi_a2a",
@@ -513,7 +513,7 @@
       },
       "standard": {
         "tachi_a2a": {
-          "input_schema_bytes": 1778,
+          "input_schema_bytes": 1917,
           "property_count": 10,
           "property_names": [
             "action",

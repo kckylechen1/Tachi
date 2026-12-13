@@ -23,8 +23,9 @@ pub enum TachiA2aAction {
 pub struct TachiA2aParams {
     pub action: TachiA2aAction,
 
+    // scripts/dev-install.sh checks the recipient and mailbox limit descriptions in the binary.
     #[serde(default)]
-    #[schemars(description = "respond/send: recipient AgentIdentity id.")]
+    #[schemars(description = "[action=respond/send|required] Stable recipient AgentIdentity id.")]
     pub recipient_agent_identity_id: Option<String>,
 
     #[serde(default)]
@@ -48,7 +49,9 @@ pub struct TachiA2aParams {
     pub ttl_days: Option<u32>,
 
     #[serde(default)]
-    #[schemars(description = "status/receive: 1–100 rows. feed: 1–32.")]
+    #[schemars(
+        description = "[action=status/receive] Row limit, 1..=100; defaults to 20. Status never consumes; receive deliberately consumes. [action=feed] Read 1..=32 posts, default 10."
+    )]
     pub limit: Option<usize>,
 
     #[serde(default)]
