@@ -10,8 +10,8 @@ use crate::scorer::SymbolicQuery;
 use crate::types::MemoryEntry;
 
 use super::{
-    escape_like_pattern, normalize_sqlite_as_of, row_to_entry, serialize_f32, simple_query_input,
-    MEMORY_SELECT_COLUMNS, MEMORY_SELECT_COLUMNS_QUALIFIED,
+    escape_like_pattern, normalize_sqlite_as_of, row_to_entry_indexed, serialize_f32,
+    simple_query_input, MEMORY_SELECT_COLUMNS, MEMORY_SELECT_COLUMNS_QUALIFIED,
 };
 
 /// The internal-row exclusion spliced into a retrieval query, or the empty
@@ -675,7 +675,7 @@ struct SymbolicRowShape<T> {
 const SYMBOLIC_ENTRY_ROWS: SymbolicRowShape<MemoryEntry> = SymbolicRowShape {
     qualified_columns: MEMORY_SELECT_COLUMNS_QUALIFIED,
     unqualified_columns: MEMORY_SELECT_COLUMNS,
-    map_row: row_to_entry,
+    map_row: row_to_entry_indexed,
 };
 
 const SYMBOLIC_ID_ROWS: SymbolicRowShape<String> = SymbolicRowShape {
@@ -938,8 +938,11 @@ fn symbolic_trigram_match_query(terms: &[String]) -> String {
         .join(" OR ")
 }
 
-/// Pre-#1331 full-table LIKE scan. Kept as the path-prefix-only path and as
-/// a fallback when `memories_symbolic_fts` is absent (legacy test fixtures).
+/// Pre-#1331 full-table scan. Kept as the path-prefix-only path and as a
+/// fallback when `memories_symbolic_fts` is absent (legacy test fixtures), and
+/// for queries with a term shorter than three characters. Each row is tested
+/// by [`SymbolicTerms::matches`], which selects exactly the rows the former
+/// per-term `LIKE` did.
 #[allow(clippy::too_many_arguments)]
 fn search_symbolic_via_table_scan<T>(
     conn: &Connection,
@@ -980,16 +983,11 @@ fn search_symbolic_via_table_scan<T>(
     ];
 
     if !terms.is_empty() {
-        let mut term_clauses = Vec::new();
-        for term in terms {
-            let pattern = format!("%{}%", escape_like_pattern(term));
-            params.push(pattern.into());
-            let idx = params.len();
-            term_clauses.push(symbolic_term_match_clause(idx));
-        }
-        sql.push_str(" AND (");
-        sql.push_str(&term_clauses.join(" OR "));
-        sql.push(')');
+        params.push(serde_json::to_string(terms).unwrap_or_default().into());
+        let idx = params.len();
+        sql.push_str(&format!(
+            " AND tachi_symbolic_match(?{idx}, id, path, summary, text, keywords, entities, topic)"
+        ));
     }
 
     if let Some(domain) = domain {
@@ -1011,7 +1009,10 @@ fn search_symbolic_via_table_scan<T>(
         " ORDER BY tachi_symbolic_score(?{relevance_query_idx}, id, path, topic, summary, text, keywords, entities) DESC, julianday(timestamp) DESC, id ASC LIMIT ?{limit_idx}"
     ));
 
-    let mut stmt = conn.prepare(&sql)?;
+    // Fixed text per (projection, surface, gate, terms-present, domain): the
+    // terms travel as one bound parameter, so repeat searches are served from
+    // the statement cache (audit A6).
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), shape.map_row)?;
     let mut out = Vec::new();
     for r in rows {
@@ -1020,22 +1021,263 @@ fn search_symbolic_via_table_scan<T>(
     Ok(out)
 }
 
-/// Client-data key marking a connection on which `tachi_symbolic_score` is
-/// registered. The pointer stored under it is a static sentinel and is never
-/// dereferenced; only its non-null presence is read.
-const SYMBOLIC_SCORE_REGISTERED_KEY: &std::ffi::CStr = c"tachi.symbolic_score_registered";
-static SYMBOLIC_SCORE_REGISTERED_SENTINEL: u8 = 1;
-
-fn symbolic_score_function_registered(conn: &Connection) -> bool {
-    // SAFETY: `conn.handle()` is this live connection's `sqlite3*`, and the
-    // key is a NUL-terminated static string. SQLite only reads the key.
-    !unsafe {
-        rusqlite::ffi::sqlite3_get_clientdata(conn.handle(), SYMBOLIC_SCORE_REGISTERED_KEY.as_ptr())
-    }
-    .is_null()
+/// Terms of one symbolic table-scan query, built once per statement execution.
+struct SymbolicTerms {
+    /// Query terms as written, without LIKE escaping.
+    terms: Vec<Vec<u8>>,
+    /// The `LIKE` patterns the table scan used to bind, one per term:
+    /// `'%' || term || '%'` with `\`, `%` and `_` escaped.
+    patterns: Vec<Vec<u8>>,
+    /// Terms whose first byte is `b`, for each byte `b`; an ASCII letter
+    /// lists both of its cases, like LIKE's ASCII case folding.
+    first: [u32; 256],
+    /// Every term fits [`Self::first`] and none is empty or holds a NUL
+    /// byte, so valid UTF-8 columns can take the single-pass scan.
+    single_pass: bool,
 }
 
-/// Register `tachi_symbolic_score` unless this connection already has it.
+impl SymbolicTerms {
+    /// An argument that is not the JSON list the table scan binds is a bug
+    /// in the caller: fail the query instead of matching no row.
+    fn new(json: &str) -> rusqlite::Result<Self> {
+        let terms: Vec<String> =
+            serde_json::from_str(json).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let patterns = terms
+            .iter()
+            .map(|term| {
+                let mut pattern = Vec::with_capacity(term.len() + 2);
+                pattern.push(b'%');
+                pattern.extend_from_slice(escape_like_pattern(term).as_bytes());
+                pattern.push(b'%');
+                pattern
+            })
+            .collect();
+        let terms: Vec<Vec<u8>> = terms.into_iter().map(String::into_bytes).collect();
+        let mut this = Self {
+            terms,
+            patterns,
+            first: [0; 256],
+            single_pass: true,
+        };
+        this.single_pass = this.terms.len() <= 32
+            && this
+                .terms
+                .iter()
+                .all(|term| !term.is_empty() && !term.contains(&0));
+        if this.single_pass {
+            for (index, term) in this.terms.iter().enumerate() {
+                let lead = term[0];
+                let bit = 1_u32 << index;
+                this.first[usize::from(lead)] |= bit;
+                if lead.is_ascii_alphabetic() {
+                    this.first[usize::from(lead ^ 0x20)] |= bit;
+                }
+            }
+        }
+        Ok(this)
+    }
+
+    /// Whether a term occurs in `column` exactly where
+    /// `column LIKE '%' || term || '%' ESCAPE '\'` holds.
+    fn matches(&self, column: &[u8]) -> bool {
+        if !self.single_pass || std::str::from_utf8(column).is_err() {
+            return self
+                .patterns
+                .iter()
+                .any(|pattern| sqlite_like(pattern, column));
+        }
+        for (index, &byte) in column.iter().enumerate() {
+            if byte == 0 {
+                break;
+            }
+            let mut candidates = self.first[usize::from(byte)];
+            while candidates != 0 {
+                let term = &self.terms[candidates.trailing_zeros() as usize];
+                candidates &= candidates - 1;
+                let head = column[index..].get(..term.len());
+                if head.is_some_and(|head| head.eq_ignore_ascii_case(term)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// `string LIKE pattern ESCAPE '\'` as SQLite evaluates it.
+fn sqlite_like(pattern: &[u8], string: &[u8]) -> bool {
+    sqlite_pattern_compare(c_str(pattern), c_str(string)) == SqliteMatch::Match
+}
+
+/// `bytes` up to its first NUL byte: the C string LIKE reads.
+fn c_str(bytes: &[u8]) -> &[u8] {
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+/// The result of one SQLite `patternCompare` call. `NoWildcardMatch` is also
+/// a miss; a caller that is scanning for the next start position retries only
+/// on `NoMatch`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SqliteMatch {
+    Match,
+    NoMatch,
+    NoWildcardMatch,
+}
+
+/// SQLite's `patternCompare` for `LIKE ... ESCAPE '\'` (3.54.1), transcribed
+/// so that it also holds for bytes that are not valid UTF-8. Both slices are
+/// NUL-free: the end of either is the terminator LIKE reads.
+fn sqlite_pattern_compare(mut pattern: &[u8], mut string: &[u8]) -> SqliteMatch {
+    /// SQLite's `Utf8Read`: the next code point, 0 at the end of the text.
+    fn read(text: &mut &[u8]) -> u32 {
+        let Some((&lead, rest)) = text.split_first() else {
+            return 0;
+        };
+        *text = rest;
+        if lead < 0xC0 {
+            return u32::from(lead);
+        }
+        // `sqlite3Utf8Trans1`: payload bits of each lead byte from 0xC0 on.
+        const PAYLOAD: [u8; 64] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+            0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x00, 0x01, 0x02, 0x03, 0x00, 0x01, 0x00, 0x00,
+        ];
+        let mut code = u32::from(PAYLOAD[usize::from(lead - 0xC0)]);
+        while let Some((&byte, rest)) = text.split_first() {
+            if byte & 0xC0 != 0x80 {
+                break;
+            }
+            code = code.wrapping_shl(6).wrapping_add(u32::from(byte) & 0x3F);
+            *text = rest;
+        }
+        if code < 0x80 || (code & 0xFFFF_F800) == 0xD800 {
+            code = 0xFFFD;
+        }
+        code
+    }
+
+    const WILDCARD: u32 = b'%' as u32;
+    const SINGLE: u32 = b'_' as u32;
+    const ESCAPE: u32 = b'\\' as u32;
+
+    loop {
+        // `zEscaped` is the pattern position right after an escape, which
+        // equals the current position only in the iteration that read it.
+        let mut escaped = false;
+        let mut c = read(&mut pattern);
+        if c == 0 {
+            break;
+        }
+        if c == WILDCARD {
+            let c = loop {
+                match read(&mut pattern) {
+                    WILDCARD => continue,
+                    SINGLE => {
+                        if read(&mut string) == 0 {
+                            return SqliteMatch::NoWildcardMatch;
+                        }
+                    }
+                    c => break c,
+                }
+            };
+            if c == 0 {
+                return SqliteMatch::Match;
+            }
+            // LIKE has no `[...]` sets, so an escape here quotes the next
+            // character: the one the string is searched for.
+            let c = if c == ESCAPE {
+                let c = read(&mut pattern);
+                if c == 0 {
+                    return SqliteMatch::NoWildcardMatch;
+                }
+                c
+            } else {
+                c
+            };
+            if c < 0x80 {
+                let stop = [
+                    (c as u8).to_ascii_uppercase(),
+                    (c as u8).to_ascii_lowercase(),
+                ];
+                while let Some(skip) = string
+                    .iter()
+                    .position(|&byte| byte == stop[0] || byte == stop[1])
+                {
+                    string = &string[skip + 1..];
+                    let outcome = sqlite_pattern_compare(pattern, string);
+                    if outcome != SqliteMatch::NoMatch {
+                        return outcome;
+                    }
+                }
+            } else {
+                while !string.is_empty() {
+                    let found = read(&mut string);
+                    if found != c {
+                        continue;
+                    }
+                    let outcome = sqlite_pattern_compare(pattern, string);
+                    if outcome != SqliteMatch::NoMatch {
+                        return outcome;
+                    }
+                }
+            }
+            return SqliteMatch::NoWildcardMatch;
+        }
+        if c == ESCAPE {
+            c = read(&mut pattern);
+            if c == 0 {
+                return SqliteMatch::NoMatch;
+            }
+            escaped = true;
+        }
+        let found = read(&mut string);
+        if c == found {
+            continue;
+        }
+        // LIKE folds case for ASCII only.
+        if c < 0x80 && found < 0x80 && (c as u8).eq_ignore_ascii_case(&(found as u8)) {
+            continue;
+        }
+        if c == SINGLE && !escaped && found != 0 {
+            continue;
+        }
+        return SqliteMatch::NoMatch;
+    }
+    if string.is_empty() {
+        SqliteMatch::Match
+    } else {
+        SqliteMatch::NoMatch
+    }
+}
+
+/// Argument `index` as the bytes LIKE compares: TEXT and BLOB values keep
+/// their stored bytes and NULL matches nothing. The columns this reads have
+/// TEXT affinity, so no other value class can reach them.
+fn value_bytes<'a>(
+    context: &'a rusqlite::functions::Context<'_>,
+    index: usize,
+) -> Option<&'a [u8]> {
+    match context.get_raw(index) {
+        rusqlite::types::ValueRef::Text(bytes) | rusqlite::types::ValueRef::Blob(bytes) => {
+            Some(bytes)
+        }
+        _ => None,
+    }
+}
+
+/// Client-data key marking a connection on which `tachi_symbolic_score` is
+/// registered.
+const SYMBOLIC_SCORE_REGISTERED_KEY: &std::ffi::CStr = c"tachi.symbolic_score_registered";
+
+/// Register `tachi_symbolic_score` and `tachi_symbolic_match` unless this
+/// connection already has them.
 ///
 /// Store open paths call this once per connection. Symbolic search calls it
 /// again as the fallback for bare connections, and it is then a single
@@ -1043,26 +1285,13 @@ fn symbolic_score_function_registered(conn: &Connection) -> bool {
 /// would expire every prepared statement on the connection (SQLite
 /// redefinition semantics), defeating the statement cache (audit A6).
 pub(crate) fn ensure_symbolic_score_function(conn: &Connection) -> Result<(), MemoryError> {
-    if symbolic_score_function_registered(conn) {
+    if crate::db::common::connection_flag_set(conn, SYMBOLIC_SCORE_REGISTERED_KEY) {
         return Ok(());
     }
     register_symbolic_score_function(conn)?;
-    // SAFETY: as above for handle and key. The value is the address of a
-    // `'static` byte and the destructor is `None`, so SQLite never frees it
-    // and the pointer stays valid for the connection's whole lifetime.
-    //
-    // A failed set (SQLITE_NOMEM) only means a later call registers the
-    // function again, which is the pre-cache behaviour, so it is ignored.
-    let _ = unsafe {
-        rusqlite::ffi::sqlite3_set_clientdata(
-            conn.handle(),
-            SYMBOLIC_SCORE_REGISTERED_KEY.as_ptr(),
-            std::ptr::addr_of!(SYMBOLIC_SCORE_REGISTERED_SENTINEL)
-                .cast_mut()
-                .cast(),
-            None,
-        )
-    };
+    // A failed set only means a later call registers the function again,
+    // which is the pre-cache behaviour, so it is ignored.
+    crate::db::common::set_connection_flag(conn, SYMBOLIC_SCORE_REGISTERED_KEY);
     Ok(())
 }
 
@@ -1098,6 +1327,24 @@ fn register_symbolic_score_function(conn: &Connection) -> Result<(), MemoryError
                 &keywords,
                 &entities,
             ))
+        },
+    )?;
+    // The table-scan half of symbolic retrieval. One pass over each column
+    // answers every term at once, where the `LIKE` OR-chain it replaced
+    // rescanned the row once per term (up to twelve for a Chinese query,
+    // whose single-character terms are all too short for the trigram index).
+    conn.create_scalar_function(
+        "tachi_symbolic_match",
+        8,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let terms = match context.get_aux::<SymbolicTerms>(0)? {
+                Some(terms) => terms,
+                None => context.set_aux(0, SymbolicTerms::new(&context.get::<String>(0)?)?)?,
+            };
+            Ok((1..8).any(|index| {
+                value_bytes(context, index).is_some_and(|column| terms.matches(column))
+            }))
         },
     )?;
     Ok(())
@@ -1158,27 +1405,6 @@ fn symbolic_terms(query: &str) -> Vec<String> {
 /// character is 3 UTF-8 bytes / 1 char).
 fn terms_trigram_match_eligible(terms: &[String]) -> bool {
     !terms.is_empty() && terms.iter().all(|term| term.chars().count() >= 3)
-}
-
-fn symbolic_term_match_clause(parameter_index: usize) -> String {
-    symbolic_term_match_clause_on_alias("", parameter_index)
-}
-
-fn symbolic_term_match_clause_on_alias(alias: &str, parameter_index: usize) -> String {
-    let prefix = if alias.is_empty() {
-        String::new()
-    } else {
-        format!("{alias}.")
-    };
-    format!(
-        "({prefix}id LIKE ?{parameter_index} ESCAPE '\\'
-          OR {prefix}path LIKE ?{parameter_index} ESCAPE '\\'
-          OR {prefix}summary LIKE ?{parameter_index} ESCAPE '\\'
-          OR {prefix}text LIKE ?{parameter_index} ESCAPE '\\'
-          OR {prefix}keywords LIKE ?{parameter_index} ESCAPE '\\'
-          OR {prefix}entities LIKE ?{parameter_index} ESCAPE '\\'
-          OR {prefix}topic LIKE ?{parameter_index} ESCAPE '\\')"
-    )
 }
 
 #[cfg(test)]
@@ -1264,5 +1490,166 @@ mod tests {
     fn the_typo_prefilter_splice_is_store_keyed_only() {
         assert_eq!(wiki_corpus_store_sql_splice(false, Some("/wiki"), true), "");
         assert!(!wiki_corpus_store_sql_splice(true, None, true).is_empty());
+    }
+
+    /// `tachi_symbolic_match` replaced the per-term `LIKE` of the table-scan
+    /// path, so it has to agree with that `LIKE` wherever the two could part
+    /// ways: ASCII case folding, the `ESCAPE` characters, NUL bytes, and
+    /// column bytes that are not valid UTF-8.
+    #[test]
+    fn symbolic_match_agrees_with_the_like_it_replaced() {
+        let conn = Connection::open_in_memory().expect("open memory db");
+        ensure_symbolic_score_function(&conn).expect("register symbolic functions");
+
+        // ASCII in both cases, the LIKE wildcards and escape, NUL, and the
+        // bytes of valid and malformed UTF-8 alike.
+        let alphabet = [
+            b'a', b'A', b'0', b'_', b'%', b'\\', 0x00, b' ', 0xC0, 0x80, 0xC1, 0x81, 0xE4, 0xB8,
+            0xAD, 0xED, 0xA0, 0x80, 0xF0, 0x9F, 0x98, 0xF4, 0x90, 0xBF, 0xFF,
+        ];
+        // Whole characters, so these columns are valid UTF-8 like every
+        // stored row and take the single-pass scan.
+        let pieces = [
+            "a", "A", "0", "_", "%", "\\", " ", "中", "文", "事", "务", "回", "滚", "Σ", "σ", "ς",
+            "é", "É", "😀", "한", "\0",
+        ];
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Malformed lead bytes that `sqlite3Utf8Read` turns into an ASCII or
+        // U+FFFD code point, where LIKE and a byte-wise scan would part ways.
+        let mut columns: Vec<Vec<u8>> = vec![
+            b"a\xc1\x81b".to_vec(),
+            b"\xc1\x81\xc1\x81".to_vec(),
+            b"\xc0\x80\xc1\x81".to_vec(),
+            b"\xed\xa0\x80a".to_vec(),
+            b"\xf4\x90\x80\x80a".to_vec(),
+            "中a文\u{FFFD}".as_bytes().to_vec(),
+            "事务回滚".as_bytes().to_vec(),
+            b"A_a0\\".to_vec(),
+            b"%%__\\\\".to_vec(),
+            b"a\0b".to_vec(),
+        ];
+        columns.extend((0..400).map(|_| {
+            (0..next() % 14)
+                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                .collect()
+        }));
+        columns.extend((0..400).map(|_| {
+            (0..next() % 14)
+                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                .collect::<String>()
+                .into_bytes()
+        }));
+
+        let term_sets: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["a".into()],
+            vec!["A".into()],
+            vec!["a0".into()],
+            vec!["\0".into()],
+            vec!["a\0b".into()],
+            vec!["_".into()],
+            vec!["%".into()],
+            vec!["\\".into()],
+            vec!["\\".into(), "%%".into()],
+            vec!["中".into()],
+            vec!["中".into(), "文".into()],
+            vec!["中文".into()],
+            vec!["\u{FFFD}".into()],
+            vec!["Σ".into()],
+            vec!["σ".into()],
+            vec!["ς".into()],
+            vec!["事务".into(), "回滚".into()],
+            vec![
+                "é".into(),
+                "É".into(),
+                "한".into(),
+                "😀".into(),
+                "0_".into(),
+            ],
+            // Past what the single-pass table holds: only the ported path runs.
+            (0..33).map(|index| format!("t{index}")).collect(),
+        ];
+
+        for affinity in ["TEXT", "BLOB"] {
+            conn.execute_batch(&format!(
+                "DROP TABLE IF EXISTS probe; CREATE TABLE probe (v {affinity})"
+            ))
+            .expect("create probe table");
+            conn.execute("INSERT INTO probe (v) VALUES (NULL)", [])
+                .expect("insert NULL");
+            {
+                // A BLOB stays a BLOB in either column; CAST makes the TEXT
+                // table hold its bytes under the TEXT class, like a damaged
+                // text row would.
+                let insert_sql = if affinity == "TEXT" {
+                    "INSERT INTO probe (v) VALUES (CAST(?1 AS TEXT))"
+                } else {
+                    "INSERT INTO probe (v) VALUES (?1)"
+                };
+                let mut insert = conn.prepare_cached(insert_sql).expect("prepare insert");
+                for column in &columns {
+                    insert.execute([column.as_slice()]).expect("insert column");
+                }
+            }
+
+            let mut like = conn
+                .prepare_cached("SELECT v LIKE ?1 ESCAPE '\\' FROM probe")
+                .expect("prepare LIKE");
+            // The other six columns are NULL so the function, like the
+            // single `LIKE` below, answers from `v` alone.
+            let mut matcher = conn
+                .prepare_cached(
+                    "SELECT tachi_symbolic_match(?1, NULL, NULL, NULL, NULL, NULL, NULL, v) FROM probe",
+                )
+                .expect("prepare matcher");
+
+            // Rows kept on each of the matcher's two paths, and rows dropped
+            // there. All four counts have to be non-zero, or the corpus would
+            // not be telling that path apart from LIKE.
+            let mut outcomes = [0_u32; 4];
+            for terms in &term_sets {
+                let single_pass = terms.len() <= 32
+                    && terms
+                        .iter()
+                        .all(|term| !term.is_empty() && !term.contains('\0'));
+                // The rows the old OR-chain kept: any term's LIKE holds.
+                let mut expected = vec![false; columns.len() + 1];
+                for term in terms {
+                    let pattern = format!("%{}%", escape_like_pattern(term));
+                    let likes = like
+                        .query_map([&pattern], |row| row.get::<_, Option<bool>>(0))
+                        .expect("run LIKE");
+                    for (slot, like) in expected.iter_mut().zip(likes) {
+                        *slot |= like.expect("LIKE row").unwrap_or(false);
+                    }
+                }
+                let json = serde_json::to_string(terms).expect("serialize terms");
+                let matched = matcher
+                    .query_map([&json], |row| row.get::<_, bool>(0))
+                    .expect("run matcher");
+                for (index, (like, matched)) in expected.into_iter().zip(matched).enumerate() {
+                    assert_eq!(
+                        like,
+                        matched.expect("matcher row"),
+                        "{affinity} column {index} ({:?}), terms {terms:?}",
+                        columns.get(index.wrapping_sub(1)),
+                    );
+                    if let Some(column) = index.checked_sub(1).map(|index| &columns[index]) {
+                        let ported = !single_pass || std::str::from_utf8(column).is_err();
+                        outcomes[usize::from(ported) * 2 + usize::from(like)] += 1;
+                    }
+                }
+            }
+            assert!(
+                outcomes.iter().all(|&count| count > 0),
+                "{affinity}: {outcomes:?}"
+            );
+        }
     }
 }

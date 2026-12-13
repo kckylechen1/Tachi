@@ -449,3 +449,183 @@ fn repeated_query_term_does_not_leak_boost_via_nondedup_count() {
         symbolic * non_dedup as f64
     );
 }
+
+// ─── lexical-overlap query-token hits ──────────────────────────────────────
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) as usize
+    }
+}
+
+/// The pre-streaming stemmer, which mutated an owned `String`; kept only as
+/// the reference [`soft_stem`] is compared against.
+fn soft_stem_reference(token: &str) -> String {
+    let mut s = token.to_ascii_lowercase();
+    if !s.chars().all(|c| c.is_ascii_alphabetic()) {
+        return s;
+    }
+    for _ in 0..2 {
+        let before = s.clone();
+        if s.len() > 5 && s.ends_with("tion") {
+            s.truncate(s.len() - 4);
+        } else if s.len() > 5 && s.ends_with("ing") {
+            s.truncate(s.len() - 3);
+        } else if s.len() > 5 && s.ends_with("ies") {
+            s.truncate(s.len() - 3);
+            s.push('y');
+        } else if s.len() > 4 && (s.ends_with("ed") || s.ends_with("es")) {
+            s.truncate(s.len() - 2);
+        } else if s.len() > 5 && s.ends_with("ure") {
+            s.truncate(s.len() - 3);
+        } else if s.len() > 3 && s.ends_with('s') {
+            s.truncate(s.len() - 1);
+        }
+        if s == before {
+            break;
+        }
+    }
+    s
+}
+
+/// The pre-streaming token set (whole text tokenized into owned tokens,
+/// then stemmed), as the reference for [`soft_token_set`] and
+/// [`query_token_hits`].
+fn soft_token_set_reference(text: &str) -> HashSet<String> {
+    crate::scorer::tokenize(text)
+        .into_iter()
+        .map(|token| soft_stem_reference(&token))
+        .filter(|token| token.chars().count() >= 2)
+        .collect()
+}
+
+#[test]
+fn soft_stem_matches_the_owned_reference() {
+    let suffixes = [
+        "", "s", "es", "ed", "ing", "tion", "ies", "ure", "sses", "sies", "tings", "ures", "edes",
+        "ied", "sxs", "g",
+    ];
+    let mut rng = Lcg(0x005e_edb2_1ea7);
+    for _ in 0..20_000 {
+        let stem: String = (0..rng.next() % 10 + 1)
+            .map(|_| char::from(b'a' + (rng.next() % 26) as u8))
+            .collect();
+        let mut token = format!("{stem}{}", suffixes[rng.next() % suffixes.len()]);
+        match rng.next() % 10 {
+            0 => token.push('7'),
+            1 => token.push('é'),
+            _ => {}
+        }
+        assert_eq!(soft_stem(&token), soft_stem_reference(&token), "{token:?}");
+    }
+}
+
+/// `query_token_hits` keeps only the tokens that are query tokens. It has to
+/// report the intersection the former per-candidate `HashSet` did, with the
+/// same document frequencies.
+#[test]
+fn query_token_hits_match_the_set_reference() {
+    let words = [
+        "run",
+        "running",
+        "runner",
+        "migrations",
+        "migrate",
+        "db",
+        "数据库",
+        "事务",
+        "isolation",
+        "level",
+        "队列",
+        "worker",
+        "queue",
+        "indexing",
+        "indexed",
+        "class",
+        "classes",
+        "energy",
+        "energies",
+        "a",
+        "x1",
+        "日本語",
+        "failure",
+        "failing",
+        "sides",
+        "side",
+        "útil",
+    ];
+    let mut rng = Lcg(0x1e71_0ca1_5ca7);
+    let text = |rng: &mut Lcg, max_pieces: usize| -> String {
+        (0..rng.next() % (max_pieces + 1))
+            .map(|_| words[rng.next() % words.len()])
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let (mut hit_entries, mut cases) = (0, 0);
+    for case in 0..3_000 {
+        let query = text(&mut rng, 10);
+        let entries: Vec<MemoryEntry> = (0..rng.next() % 6 + 1)
+            .map(|index| {
+                let mut entry = entry(&format!("e{index}"), "/notes", "fact", 0.5);
+                entry.summary = text(&mut rng, 5);
+                entry.text = text(&mut rng, 12);
+                entry.keywords = (0..rng.next() % 3).map(|_| text(&mut rng, 3)).collect();
+                entry
+            })
+            .collect();
+        let expected_query: HashSet<String> = soft_token_set_reference(&query);
+        let q_tokens = soft_token_set(&query);
+        assert_eq!(
+            q_tokens.iter().cloned().collect::<HashSet<_>>(),
+            expected_query,
+            "case {case}"
+        );
+        let candidates: Vec<&MemoryEntry> = entries.iter().collect();
+        let hits = query_token_hits(&q_tokens, candidates.iter().copied());
+        let mut expected_frequency: HashMap<String, usize> = HashMap::new();
+        for (position, candidate) in candidates.iter().enumerate() {
+            let candidate_tokens = soft_token_set_reference(&lexical_overlap_bag_text(candidate));
+            let expected: HashSet<&str> = expected_query
+                .intersection(&candidate_tokens)
+                .map(String::as_str)
+                .collect();
+            let got: HashSet<&str> = hits
+                .tokens(position)
+                .map(|bit| q_tokens[bit].as_str())
+                .collect();
+            assert_eq!(got, expected, "case {case} candidate {position}");
+            for token in &expected {
+                *expected_frequency.entry((*token).to_string()).or_default() += 1;
+            }
+            hit_entries += usize::from(!expected.is_empty());
+        }
+        cases += 1;
+        for (bit, token) in q_tokens.iter().enumerate() {
+            assert_eq!(
+                hits.document_frequency[bit],
+                expected_frequency.get(token).copied().unwrap_or(0),
+                "case {case} token {token}"
+            );
+        }
+    }
+    assert!(hit_entries > 500, "cases={cases} hit_entries={hit_entries}");
+
+    // Past one 64-bit word of query tokens.
+    let query = (0..80)
+        .map(|index| format!("w{index}q"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let q_tokens = soft_token_set(&query);
+    assert_eq!(q_tokens.len(), 80);
+    let mut candidate = entry("wide", "/notes", "fact", 0.5);
+    candidate.text = "w3q w40q w79q w3q".to_string();
+    let hits = query_token_hits(&q_tokens, std::iter::once(&candidate));
+    assert_eq!(hits.tokens(0).collect::<Vec<_>>(), [3, 40, 79]);
+    assert_eq!(hits.document_frequency.iter().sum::<usize>(), 3);
+}

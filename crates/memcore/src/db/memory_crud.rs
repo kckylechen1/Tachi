@@ -5,12 +5,13 @@ use crate::error::MemoryError;
 use crate::types::{default_retention_for, MemoryCategory, MemoryEntry, MemoryScope, MemorySource};
 
 use super::common::{
-    escape_like_pattern, normalize_sqlite_as_of, normalize_utc_iso, now_utc_iso, row_to_entry,
+    escape_like_pattern, normalize_sqlite_as_of, normalize_utc_iso, now_utc_iso,
+    row_to_entry_indexed,
 };
 use super::sqlite_vec::serialize_f32;
 
-pub(crate) use super::fts_projection::sync_memories_fts;
 pub use super::fts_projection::{delete_memories_symbolic_fts, sync_memories_symbolic_fts};
+pub(crate) use super::fts_projection::{sync_inserted_memory_fts, sync_memories_fts};
 
 mod access;
 mod delete;
@@ -117,7 +118,7 @@ fn simple_query_input(query: &str) -> String {
     out
 }
 
-/// 28 columns. `row_to_entry` reads them by name, but
+/// 28 columns. [`row_to_entry_indexed`] reads them by position, and
 /// `memory_crud::read::get_many_with_vectors` appends `v.embedding` after this
 /// list and reads it **by ordinal** — see [`MEMORY_EMBEDDING_COLUMN_INDEX`].
 pub(crate) const MEMORY_SELECT_COLUMNS: &str = "id,path,summary,text,importance,timestamp,valid_from,valid_until,category,topic,keywords,'[]' AS persons,entities,'' AS location,source,scope,archived,access_count,scored_count,last_access,last_use_at,revision,metadata,retention_policy,domain,recall_count,query_diversity,tier";
@@ -2393,7 +2394,8 @@ fn insert_if_absent_with_reference_mutations_within_tx(
     let kws = entry.keywords.join(" ");
     let mut entities = entry.entities.clone();
     crate::types::fold_person_names_into_entities(&mut entities, entry.persons.clone());
-    sync_memories_fts(
+    // `ON CONFLICT DO NOTHING` wrote the row, so nothing of this id is stored.
+    sync_inserted_memory_fts(
         tx,
         &entry.id,
         &path,
@@ -2676,7 +2678,7 @@ fn upsert_prepared_within_tx(
         .transpose()?;
     let write_time_utc = now_utc_iso();
 
-    let (path, metadata_json, body_changed) =
+    let (path, metadata_json, body_changed, row_existed) =
         update::prepare_upsert_metadata(tx, entry, &path, &clean_text)?;
     let kws_json = serde_json::to_string(&entry.keywords)?;
     let e_json = canonical_entities_json(entry)?;
@@ -2798,15 +2800,27 @@ fn upsert_prepared_within_tx(
     let mut ents_vec = entry.entities.clone();
     crate::types::fold_person_names_into_entities(&mut ents_vec, entry.persons.clone());
     let ents = ents_vec.join(" ");
-    sync_memories_fts(
-        tx,
-        &entry.id,
-        &path,
-        &clean_summary,
-        &clean_text,
-        &kws,
-        &ents,
-    )?;
+    if row_existed {
+        sync_memories_fts(
+            tx,
+            &entry.id,
+            &path,
+            &clean_summary,
+            &clean_text,
+            &kws,
+            &ents,
+        )?;
+    } else {
+        sync_inserted_memory_fts(
+            tx,
+            &entry.id,
+            &path,
+            &clean_summary,
+            &clean_text,
+            &kws,
+            &ents,
+        )?;
+    }
 
     if let Some(vec) = &entry.vector {
         if vec_available {

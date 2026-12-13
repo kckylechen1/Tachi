@@ -39,6 +39,7 @@ pub mod foundry_jobs;
 mod fts_projection;
 #[cfg(test)]
 pub(crate) use fts_projection::acquire_fts_sync_lock;
+pub(crate) use fts_projection::mark_fts_orphans_purged;
 mod gc_candidates;
 mod graph;
 #[cfg(feature = "admin")]
@@ -113,6 +114,7 @@ mod virtual_capability;
 pub use agent_state::{get_agent_known_revisions, update_agent_known_state};
 pub use anchor::{anchor_id, anchor_path, ensure_anchor, AnchorKind};
 pub use audit::{audit_log_insert, audit_log_list};
+pub(crate) use common::row_to_entry_indexed;
 pub(crate) use common::{escape_like_pattern, normalize_sqlite_as_of};
 pub use common::{normalize_utc_iso, normalize_utc_iso_or_now, now_utc_iso, row_to_entry};
 pub use daily_pipeline::{

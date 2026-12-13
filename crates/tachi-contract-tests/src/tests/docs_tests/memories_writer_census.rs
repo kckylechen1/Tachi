@@ -405,15 +405,19 @@ fn sets_indexed_column(update_sql: &str) -> bool {
 fn function_syncs_both_fts(fn_source: &str) -> bool {
     // `sync_memories_fts` itself refreshes lexical then calls
     // `sync_memories_symbolic_fts` — one call covers both projections.
-    // Match the bare helper name carefully so
-    // `sync_memories_symbolic_fts` does not count as the dual helper.
+    // `sync_inserted_memory_fts` is its fresh-row form and covers both the
+    // same way. Match the bare helper names carefully so
+    // `sync_memories_symbolic_fts` does not count as a dual helper.
+    fn is_dual_helper(code: &str) -> bool {
+        (code.contains("sync_memories_fts") || code.contains("sync_inserted_memory_fts"))
+            && !code.contains("sync_memories_symbolic_fts")
+            && !code.contains("fn sync_")
+    }
     let has_dual_helper = fn_source.contains("sync_memories_fts(")
-        || fn_source.lines().any(|line| {
-            let code = code_before_line_comment(line);
-            code.contains("sync_memories_fts")
-                && !code.contains("sync_memories_symbolic_fts")
-                && !code.contains("fn sync_memories_fts")
-        });
+        || fn_source.contains("sync_inserted_memory_fts(")
+        || fn_source
+            .lines()
+            .any(|line| is_dual_helper(code_before_line_comment(line)));
     if has_dual_helper {
         return true;
     }

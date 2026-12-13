@@ -853,6 +853,110 @@ mod symbolic_query_differential {
         );
     }
 
+    /// `for_each_token` skips the lowering when it believes `to_lowercase`
+    /// leaves the text alone. That belief once rested on the `Uppercase`
+    /// property, which titlecase letters lack although `to_lowercase`
+    /// rewrites them.
+    #[test]
+    fn tokens_match_tokenize_for_letters_rewritten_without_uppercase_property() {
+        use super::super::text::for_each_token;
+        for text in ["ǅemal ǈ ǋ ǲ", "ὈΔΥΣΣΕΎΣ ᾈ ᾏ ᾼ ῌ ῼ", "İstanbul ǅemal-ᾈ 中文"]
+        {
+            let mut tokens = Vec::new();
+            for_each_token(text, |token| {
+                tokens.push(token.to_owned());
+                true
+            });
+            assert_eq!(tokens, tokenize(text), "{text:?}");
+        }
+    }
+
+    /// `for_each_token` clears every CJK character without a mapping lookup,
+    /// which is only exact while none of them is cased.
+    #[test]
+    fn cjk_characters_are_uncased() {
+        for code in 0u32..=0x10FFFF {
+            let Some(ch) = char::from_u32(code) else {
+                continue;
+            };
+            if !crate::noise::is_cjk(ch) {
+                continue;
+            }
+            let mut lower = ch.to_lowercase();
+            assert_eq!(
+                (lower.next(), lower.next()),
+                (Some(ch), None),
+                "U+{code:04X}"
+            );
+        }
+    }
+
+    /// `json_string_elements` borrows what `serde_json` would decode, or
+    /// reports an escape it cannot resolve; an invalid document is no
+    /// elements on both paths.
+    #[test]
+    fn json_string_elements_agree_with_decoding() {
+        use super::super::text::json_string_elements;
+        let pieces = [
+            "", "a", "中文", "x y", "\"", "\\", "\\n", "\u{1}", "/", "é", "𝄞", "\n", ",", "]",
+        ];
+        let mut rng = Lcg(0x51a5_0b00_4a50);
+        let (mut valid, mut escaped, mut invalid) = (0, 0, 0);
+        for case in 0..20_000 {
+            let mut doc = String::new();
+            if rng.next().is_multiple_of(8) {
+                doc.push(' ');
+            }
+            if !rng.next().is_multiple_of(16) {
+                doc.push('[');
+                for _ in 0..rng.next() % 5 {
+                    if rng.next().is_multiple_of(6) {
+                        doc.push('\n');
+                    }
+                    if rng.next().is_multiple_of(16) {
+                        doc.push(',');
+                    } else if rng.next().is_multiple_of(20) {
+                        doc.push_str("42");
+                    } else {
+                        doc.push('"');
+                        doc.push_str(pieces[rng.next() % pieces.len()]);
+                        doc.push('"');
+                    }
+                }
+                if !rng.next().is_multiple_of(12) {
+                    doc.push(']');
+                }
+            }
+            if rng.next().is_multiple_of(8) {
+                doc.push_str(" x");
+            }
+            let decoded = serde_json::from_str::<Vec<String>>(&doc);
+            match (json_string_elements(&doc), decoded) {
+                (Err(()), _) => {
+                    assert!(doc.contains('\\'), "case {case} {doc:?}");
+                    escaped += 1;
+                }
+                (Ok(elements), Ok(values)) => {
+                    assert_eq!(elements, values, "case {case} {doc:?}");
+                    valid += 1;
+                }
+                (Ok(elements), Err(_)) => {
+                    assert!(
+                        elements.is_empty(),
+                        "case {case} {doc:?} bytes={:?} elements={:?}",
+                        doc.as_bytes(),
+                        elements
+                    );
+                    invalid += 1;
+                }
+            }
+        }
+        assert!(
+            valid > 4_000 && escaped > 1_000 && invalid > 5_000,
+            "valid={valid} escaped={escaped} invalid={invalid}"
+        );
+    }
+
     #[test]
     fn stored_scorer_keeps_invalid_json_fallback() {
         let query = SymbolicQuery::new("alpha beta");

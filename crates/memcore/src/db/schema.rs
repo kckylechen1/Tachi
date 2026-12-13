@@ -83,6 +83,7 @@ fn init_schema_for_profile(
         }
     }
     tx.commit()?;
+    super::fts_projection::mark_fts_orphans_purged(conn);
     Ok(())
 }
 
@@ -1471,6 +1472,8 @@ fn init_schema_with_label_mut_inner(
     test_hooks::pause_after_schema_stamp_before_commit(&tx);
     funnel.check_before_commit(&tx)?;
     tx.commit()?;
+    // The orphan pass of `ensure_fts_backfilled` is durable from here on.
+    super::fts_projection::mark_fts_orphans_purged(conn);
     #[cfg(test)]
     test_hooks::run_window_hook(test_hooks::Window::AfterSchemaCommit, current_db_path);
 

@@ -294,6 +294,15 @@ fn accumulated_enrichment_status(enrichment: &Map<String, Value>, new: [bool; 3]
 }
 
 fn body_changed(tx: &Transaction<'_>, id: &str, clean_text: &str) -> Result<bool, MemoryError> {
+    Ok(stored_body_state(tx, id, clean_text)?.0)
+}
+
+/// `(body differs from the stored one, the row is stored)`.
+fn stored_body_state(
+    tx: &Transaction<'_>,
+    id: &str,
+    clean_text: &str,
+) -> Result<(bool, bool), MemoryError> {
     let same_text: Option<bool> = tx
         .query_row(
             "SELECT text IS ?2 COLLATE BINARY FROM memories WHERE id = ?1",
@@ -301,7 +310,7 @@ fn body_changed(tx: &Transaction<'_>, id: &str, clean_text: &str) -> Result<bool
             |row| row.get(0),
         )
         .optional()?;
-    Ok(same_text == Some(false))
+    Ok((same_text == Some(false), same_text.is_some()))
 }
 
 /// Completed stages describe the stored body. Preserve historical receipts,
@@ -332,17 +341,24 @@ fn invalidate_changed_body_completion(
     Ok(())
 }
 
+/// `(path, metadata JSON, body_changed, row_existed)`; `row_existed` is false
+/// when no memory with `entry.id` is stored yet.
 pub(super) fn prepare_upsert_metadata(
     tx: &Transaction<'_>,
     entry: &crate::MemoryEntry,
     path: &str,
     clean_text: &str,
-) -> Result<(String, String, bool), MemoryError> {
-    let body_changed = body_changed(tx, &entry.id, clean_text)?;
+) -> Result<(String, String, bool, bool), MemoryError> {
+    let (body_changed, row_existed) = stored_body_state(tx, &entry.id, clean_text)?;
     let mut metadata = entry.metadata.clone();
     invalidate_changed_body_completion(&mut metadata, body_changed)?;
     let path = crate::types::apply_location_relocation(path, &entry.location, &mut metadata);
-    Ok((path, serde_json::to_string(&metadata)?, body_changed))
+    Ok((
+        path,
+        serde_json::to_string(&metadata)?,
+        body_changed,
+        row_existed,
+    ))
 }
 
 pub(super) fn saved_upsert_metadata(

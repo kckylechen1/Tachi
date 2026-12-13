@@ -1237,6 +1237,9 @@ impl MemoryStore {
             identity.profile,
         )?;
         db::install_authority_row_guards(&conn, &reserved_reference_write)?;
+        // The initializing transaction this reopen follows committed the FTS
+        // orphan pass of this very file.
+        db::mark_fts_orphans_purged(&conn);
         let vec_available = db::try_load_sqlite_vec(&conn);
         let opened_physical_db_identity =
             validate_physical_db_identity_across_open(&conn, db_path, Some(before_reopen))?;

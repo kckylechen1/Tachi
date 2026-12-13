@@ -50,6 +50,62 @@ pub(crate) fn sync_memories_fts(
     // stampede that tokenizer while preserving the same SQL effects.
     let _fts_guard = acquire_fts_sync_lock();
     tx.execute("DELETE FROM memories_fts WHERE id = ?1", params![id])?;
+    project_memory_fts(
+        tx,
+        id,
+        path,
+        summary,
+        text,
+        keywords_joined,
+        entities_joined,
+    )
+}
+
+/// [`sync_memories_fts`] for a memory row this transaction has just inserted.
+/// Nothing of that id existed before, so on a connection that purged orphan
+/// projection rows ([`mark_fts_orphans_purged`]) both DELETEs would remove
+/// nothing. They are far from free: `memories_fts.id` is UNINDEXED, so its
+/// DELETE scans the whole table and every insert grew with the store.
+pub(crate) fn sync_inserted_memory_fts(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    path: &str,
+    summary: &str,
+    text: &str,
+    keywords_joined: &str,
+    entities_joined: &str,
+) -> Result<(), MemoryError> {
+    let _fts_guard = acquire_fts_sync_lock();
+    let purged = super::common::connection_flag_set(tx, FTS_ORPHANS_PURGED_KEY);
+    if !purged {
+        tx.execute("DELETE FROM memories_fts WHERE id = ?1", params![id])?;
+    }
+    insert_lexical_fts(
+        tx,
+        id,
+        path,
+        summary,
+        text,
+        keywords_joined,
+        entities_joined,
+    )?;
+    if purged {
+        insert_symbolic_fts_if_present(tx, id)
+    } else {
+        sync_memories_symbolic_fts(tx, id)
+    }
+}
+
+/// Both FTS projections of the live `memories` row `id`.
+fn project_memory_fts(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    path: &str,
+    summary: &str,
+    text: &str,
+    keywords_joined: &str,
+    entities_joined: &str,
+) -> Result<(), MemoryError> {
     insert_lexical_fts(
         tx,
         id,
@@ -61,8 +117,20 @@ pub(crate) fn sync_memories_fts(
     )?;
     // Symbolic trigram index stores raw memories column bytes (JSON tags
     // included) so LIKE eligibility matches a table scan (#1331).
-    sync_memories_symbolic_fts(tx, id)?;
-    Ok(())
+    sync_memories_symbolic_fts(tx, id)
+}
+
+/// Client-data key for a connection whose FTS projections hold no row for an
+/// absent memory. Set only once the schema-init transaction that ran the
+/// orphan pass has committed (also on the reopen that follows a fresh file's
+/// init). It then holds for the connection's life: every `memories` writer
+/// pairs its row delete with the projection deletes (#1335;
+/// `memories_writer_census`), so an orphan can only come from outside.
+const FTS_ORPHANS_PURGED_KEY: &std::ffi::CStr = c"tachi.fts_orphans_purged";
+
+/// See [`FTS_ORPHANS_PURGED_KEY`].
+pub(crate) fn mark_fts_orphans_purged(conn: &Connection) {
+    super::common::set_connection_flag(conn, FTS_ORPHANS_PURGED_KEY);
 }
 
 /// Refresh one row in `memories_symbolic_fts` from the live `memories` row.
@@ -74,21 +142,34 @@ pub fn sync_memories_symbolic_fts(
     conn: &rusqlite::Connection,
     id: &str,
 ) -> Result<(), MemoryError> {
-    let exists: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories_symbolic_fts'",
-            [],
-            |_| Ok(true),
-        )
-        .unwrap_or(false);
-    if !exists {
+    if !symbolic_fts_present(conn) {
         return Ok(());
     }
     conn.execute(
         "DELETE FROM memories_symbolic_fts WHERE id = ?1",
         params![id],
     )?;
-    insert_symbolic_fts(conn, id)?;
+    insert_symbolic_fts(conn, id)
+}
+
+fn symbolic_fts_present(conn: &rusqlite::Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories_symbolic_fts'",
+        [],
+        |_| Ok(true),
+    )
+    .unwrap_or(false)
+}
+
+/// [`insert_symbolic_fts`] under the same absence rule as
+/// [`sync_memories_symbolic_fts`].
+fn insert_symbolic_fts_if_present(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> Result<(), MemoryError> {
+    if symbolic_fts_present(conn) {
+        insert_symbolic_fts(conn, id)?;
+    }
     Ok(())
 }
 
@@ -148,14 +229,7 @@ pub fn delete_memories_symbolic_fts(
     conn: &rusqlite::Connection,
     id: &str,
 ) -> Result<(), MemoryError> {
-    let exists: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories_symbolic_fts'",
-            [],
-            |_| Ok(true),
-        )
-        .unwrap_or(false);
-    if !exists {
+    if !symbolic_fts_present(conn) {
         return Ok(());
     }
     conn.execute(

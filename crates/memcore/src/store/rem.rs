@@ -81,7 +81,7 @@ impl MemoryStore {
         ))?;
         let rows = stmt.query_map(
             rusqlite::params![after_timestamp, after_id, limit as i64],
-            db::row_to_entry,
+            db::row_to_entry_indexed,
         )?;
         let mut entries = Vec::new();
         for row in rows {

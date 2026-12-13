@@ -608,7 +608,7 @@ impl MemoryStore {
                     db::MEMORY_SELECT_COLUMNS
                 ),
                 [rowid],
-                db::row_to_entry,
+                db::row_to_entry_indexed,
             )?;
             result.entries.push(entry);
         }
