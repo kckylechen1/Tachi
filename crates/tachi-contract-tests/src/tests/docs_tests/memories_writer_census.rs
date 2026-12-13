@@ -445,18 +445,46 @@ fn code_only(source: &str) -> String {
         }
         bytes.len()
     }
-    /// Length of the raw string whose `r` is `bytes[0]`, `r#"…"#` included.
-    fn raw_string_len(bytes: &[u8]) -> Option<usize> {
+    /// The number of `#` in the raw string whose `r` is `bytes[0]`; `None`
+    /// when no quote follows them, as for the raw identifier `r#type`.
+    fn raw_string_hashes(bytes: &[u8]) -> Option<usize> {
         let hashes = bytes[1..].iter().take_while(|&&byte| byte == b'#').count();
-        if *bytes.get(1 + hashes)? != b'"' {
-            return None;
-        }
-        let close: Vec<u8> = std::iter::once(b'"')
-            .chain(std::iter::repeat_n(b'#', hashes))
-            .collect();
+        (bytes.get(1 + hashes) == Some(&b'"')).then_some(hashes)
+    }
+    /// Length of the raw string whose `r` is `bytes[0]` and that has `hashes`
+    /// of them. One that never closes runs to the end: the source was cut
+    /// inside it, and nothing past the cut is code.
+    fn raw_string_len(bytes: &[u8], hashes: usize) -> usize {
+        let mut close = vec![b'"'];
+        close.extend(std::iter::repeat_n(b'#', hashes));
         (2 + hashes..bytes.len())
             .find(|&index| bytes[index..].starts_with(&close))
-            .map(|index| index + close.len())
+            .map_or(bytes.len(), |index| index + close.len())
+    }
+    /// Length of the character literal that starts at `bytes[0]`, escaped
+    /// and multibyte characters included; 0 for a lifetime or a label.
+    fn char_literal_len(bytes: &[u8]) -> usize {
+        if bytes.get(1) == Some(&b'\\') {
+            // The escaped character may be a quote itself: `'\''`.
+            let escaped_quote = usize::from(bytes.get(2) == Some(&b'\''));
+            return bytes[2 + escaped_quote..]
+                .iter()
+                .position(|&byte| byte == b'\'')
+                .map_or(bytes.len(), |at| at + 3 + escaped_quote);
+        }
+        // Width of the UTF-8 scalar after the quote.
+        let width = match bytes.get(1) {
+            Some(0x00..=0x7F) => 1,
+            Some(0xC0..=0xDF) => 2,
+            Some(0xE0..=0xEF) => 3,
+            Some(0xF0..=0xF7) => 4,
+            _ => return 0,
+        };
+        if bytes.get(1 + width) == Some(&b'\'') {
+            2 + width
+        } else {
+            0
+        }
     }
 
     let bytes = source.as_bytes();
@@ -473,20 +501,19 @@ fn code_only(source: &str) -> String {
                 .unwrap_or(rest.len()),
             b'/' if rest.starts_with(b"/*") => block_comment_len(rest),
             b'"' => string_len(rest),
-            // A character literal with an escape, such as `'\''` or '\u{27}'.
-            b'\'' if rest.get(1) == Some(&b'\\') => {
-                let escaped_quote = usize::from(rest.get(2) == Some(&b'\''));
-                rest[2 + escaped_quote..]
-                    .iter()
-                    .position(|&byte| byte == b'\'')
-                    .map_or(rest.len(), |at| at + 3 + escaped_quote)
-            }
-            // A one-byte character literal, '"' above all.
-            b'\'' if rest.get(2) == Some(&b'\'') => 3,
-            b'r' if !after_identifier => raw_string_len(rest).unwrap_or(1),
+            b'\'' => char_literal_len(rest),
+            // A lone `r` is code: blanking it would split an identifier such
+            // as `rsync_…` into a call of `sync_…`.
+            b'r' if !after_identifier => match raw_string_hashes(rest) {
+                Some(hashes) => raw_string_len(rest, hashes),
+                None => 0,
+            },
             // A raw string with a byte or C prefix: `br##"…"##`, `cr#"…"#`.
             b'b' | b'c' if !after_identifier && rest.get(1) == Some(&b'r') => {
-                raw_string_len(&rest[1..]).map_or(1, |len| len + 1)
+                match raw_string_hashes(&rest[1..]) {
+                    Some(hashes) => raw_string_len(&rest[1..], hashes) + 1,
+                    None => 0,
+                }
             }
             _ => 0,
         };
@@ -510,7 +537,7 @@ fn function_syncs_both_fts(fn_source: &str) -> bool {
     // carefully so `sync_memories_symbolic_fts` does not count as a dual
     // helper.
     fn calls(code: &str, name: &str) -> bool {
-        let is_identifier = |character: char| character.is_ascii_alphanumeric() || character == '_';
+        let is_identifier = |character: char| character.is_alphanumeric() || character == '_';
         code.match_indices(name).any(|(at, _)| {
             !code[..at].ends_with(is_identifier)
                 && !code[at + name.len()..].starts_with(is_identifier)
@@ -674,8 +701,8 @@ mod tests {
 }
 
 /// The fresh-row helper counts only as a call in code. Anything else that
-/// spells its name, in a comment or a literal, would let a writer that
-/// deletes `memories` rows pass without projecting the delete.
+/// spells its name, in a comment, a literal or a longer identifier, would let
+/// a writer that deletes `memories` rows pass without projecting the delete.
 #[test]
 fn fresh_row_helper_syncs_only_as_a_call() {
     const DELETE: &str = r#"tx.execute("DELETE FROM memories WHERE id = ?1", [])?;"#;
@@ -701,6 +728,10 @@ fn fresh_row_helper_syncs_only_as_a_call() {
         "let flag = '中'; let _ = \"sync_inserted_memory_fts(tx)\";",
         "let _ = \"sync_memories_fts(tx);\";",
         "/* sync_memories_fts(tx); */",
+        "rsync_inserted_memory_fts(tx)?;",
+        "中sync_inserted_memory_fts(tx)?;",
+        "let flags = ['中', '\"']; let _ = \"sync_inserted_memory_fts(tx)\";",
+        "let s = r#\"head\n\" sync_inserted_memory_fts(tx) }\n",
     ] {
         assert!(
             !function_syncs_both_fts(&format!("{DELETE}\n{body}")),
@@ -715,6 +746,7 @@ fn fresh_row_helper_syncs_only_as_a_call() {
         "let quote = '\"'; sync_inserted_memory_fts(tx)?;",
         "let quote = '\\''; sync_inserted_memory_fts(tx)?;",
         "let flag = '中'; sync_inserted_memory_fts(tx)?;",
+        "let flags = ['中', '\"']; sync_inserted_memory_fts(tx)?;",
         "let raw = r#\"a \" b\"#; sync_inserted_memory_fts(tx)?;",
         "/* a comment */ sync_inserted_memory_fts(tx)?;",
         "let boxed: Box<dyn Fn(&str) + 'static> = Box::new(|tx| sync_inserted_memory_fts(tx));",
@@ -723,6 +755,56 @@ fn fresh_row_helper_syncs_only_as_a_call() {
             function_syncs_both_fts(&format!("{DELETE}\n{body}")),
             "rejected a call: {body:?}"
         );
+    }
+}
+
+/// `code_only` blanks every comment and literal and leaves the rest as it is:
+/// code, lifetimes, labels and raw identifiers. What is left of each source,
+/// with its whitespace collapsed, is the second element.
+#[test]
+fn code_only_blanks_literals_and_comments_and_keeps_the_rest() {
+    for (source, kept) in [
+        (
+            "fn f<'a>(x: &'a str) { 'retry: loop { break 'retry; } }",
+            "fn f<'a>(x: &'a str) { 'retry: loop { break 'retry; } }",
+        ),
+        ("let r#type = 1;", "let r#type = 1;"),
+        (
+            "let x = 1; // c\n/* a /* b */ c */ let y = 2;",
+            "let x = 1; let y = 2;",
+        ),
+        (
+            "let a = \"s\\\" q\"; let b = r#\"a \" b\"#; let c = br##\"x\"##; let d = cr#\"y\"#;",
+            "let a = ; let b = ; let c = ; let d = ;",
+        ),
+        (
+            "let q = '\"'; let e = '\\''; let u = '\\u{27}'; let z = '中';",
+            "let q = ; let e = ; let u = ; let z = ;",
+        ),
+        // One that never closes runs to the end of the source.
+        ("let a = 1; \"unterminated", "let a = 1;"),
+        ("let a = 1; r#\"cut \" here", "let a = 1;"),
+        ("let a = 1; /* cut", "let a = 1;"),
+    ] {
+        let code = code_only(source);
+        assert_eq!(
+            code.split_whitespace().collect::<Vec<_>>().join(" "),
+            kept,
+            "{source:?}"
+        );
+        assert_eq!(code.len(), source.len(), "{source:?}");
+        for (code_byte, source_byte) in code.bytes().zip(source.bytes()) {
+            assert!(
+                code_byte == b' ' || code_byte == source_byte,
+                "{source:?}: changed {:?} into {:?}",
+                source_byte as char,
+                code_byte as char
+            );
+            assert!(
+                code_byte != b'\n' || source_byte == b'\n',
+                "{source:?}: a newline was added"
+            );
+        }
     }
 }
 

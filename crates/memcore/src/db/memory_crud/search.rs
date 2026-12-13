@@ -1324,7 +1324,7 @@ fn sqlite_pattern_compare(mut pattern: &[u8], mut string: &[u8], fold_ascii: boo
 /// TEXT affinity, so no other value class can reach them. A BLOB in a
 /// database whose encoding is not UTF-8 is the one value LIKE would read
 /// differently (in that encoding). Tachi creates UTF-8 databases and its
-/// typed writes store TEXT; a writer that copies stored values unchanged,
+/// typed writes store TEXT; a writer that re-inserts a stored row's values,
 /// such as the quarantine restore, carries such a value only if one was
 /// already stored.
 fn value_bytes<'a>(
