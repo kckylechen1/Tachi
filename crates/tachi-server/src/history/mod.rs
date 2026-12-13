@@ -55,6 +55,10 @@ struct Anchor<'a> {
     step: u64,
 }
 
+fn canonical_session_id(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+}
+
 fn parse(reference: &str) -> Option<Anchor<'_>> {
     let mut fields = reference.strip_prefix(PREFIX)?.split('/');
     let source = fields.next()?;
@@ -64,7 +68,7 @@ fn parse(reference: &str) -> Option<Anchor<'_>> {
     let index = step.parse::<u64>().ok()?;
     if fields.next().is_some()
         || !SOURCES.contains(&source)
-        || uuid::Uuid::parse_str(id).ok()?.to_string() != id
+        || !canonical_session_id(id)
         || index.to_string() != step
         || (source == "codex" && index < 2)
         || digest.len() != 64
@@ -268,7 +272,23 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
         .as_deref()
         .map(|r| parse(r).ok_or("invalid history reference"))
         .transpose()?;
-    let selected = anchor.as_ref().map(|a| a.source).or(args.source.as_deref());
+    let (selected, target) = if let Some(id) = args.session_id.as_deref() {
+        if anchor.is_some() {
+            return Err("--session-id conflicts with --expand".into());
+        }
+        let source = args
+            .source
+            .as_deref()
+            .ok_or("--session-id requires --source")?;
+        if !canonical_session_id(id) {
+            return Err("--session-id must be a lowercase, hyphenated UUID".into());
+        }
+        (Some(source), Some(id))
+    } else if let Some(a) = &anchor {
+        (Some(a.source), Some(a.id))
+    } else {
+        (args.source.as_deref(), None)
+    };
     let filter = Filter::new(args)?;
     let limit = usize::from(args.limit.unwrap_or(10));
     let mut report = Report {
@@ -284,7 +304,6 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
         if selected.is_some_and(|s| s != source) {
             continue;
         }
-        let target = anchor.as_ref().map(|a| a.id);
         let mut hits = Vec::new();
         let mut matched = 0;
         let mut matched_sessions = 0;

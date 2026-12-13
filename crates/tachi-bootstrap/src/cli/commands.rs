@@ -17,6 +17,14 @@ pub struct HistoryArgs {
     /// Limit to one source. By default search both installed readers.
     #[arg(long, value_parser = ["antigravity", "codex"])]
     pub source: Option<String>,
+    /// Search one session from --source using its lowercase, hyphenated UUID.
+    #[arg(
+        long,
+        value_name = "UUID",
+        requires = "source",
+        conflicts_with = "expand"
+    )]
+    pub session_id: Option<String>,
     #[arg(long, value_parser = ["user", "assistant"])]
     pub speaker: Option<String>,
     /// Inclusive RFC 3339 instant. Antigravity only records conversation activity.
