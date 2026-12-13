@@ -71,7 +71,7 @@ fn is_ordinary_active_entry(entry: &MemoryEntry) -> bool {
     is_ordinary_active_entry_at(entry, jiff::Timestamp::now())
 }
 
-fn is_ordinary_active_entry_at(entry: &MemoryEntry, now: jiff::Timestamp) -> bool {
+pub(crate) fn is_ordinary_active_entry_at(entry: &MemoryEntry, now: jiff::Timestamp) -> bool {
     entry.revision > 0
         && !entry.archived
         && entry_is_current_at(entry, now)

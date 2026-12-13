@@ -324,6 +324,20 @@ impl MemoryServer {
         let Some(args) = arguments.as_mut() else {
             return Ok(None);
         };
+        // Handoffs require a transport or roots binding. An object, explicit
+        // project or file hint must never mint that binding.
+        if tool_name == "tachi_memory"
+            && args
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|action| action.eq_ignore_ascii_case("briefing"))
+            && args
+                .get("metadata")
+                .and_then(|m| m.get("handoff"))
+                .is_some()
+        {
+            return Ok(None);
+        }
         let invalid = |message| rmcp::ErrorData::invalid_params(message, None);
         if !self.has_admitted_agent_identity() {
             // Unbound recall may name an existing library by directory. Keep
@@ -501,6 +515,7 @@ impl MemoryServer {
         // that still share the process-global RateLimiter.
         runtime.rate_limit_session_id = uuid::Uuid::new_v4().to_string();
         runtime.presence_session_id = uuid::Uuid::new_v4().to_string();
+        runtime.http_workspace = None;
         runtime.presence_client_label = None;
         runtime.presence_report = None;
         runtime.presence_report_error = None;

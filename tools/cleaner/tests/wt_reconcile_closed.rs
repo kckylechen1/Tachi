@@ -93,7 +93,8 @@ impl StubStore {
             for dir in ["home", "config", "tmp", "templates", "repo", "worktrees"] {
                 fs::create_dir_all(root.join(dir)).unwrap();
             }
-            fs::write(root.join("gitconfig"), "").unwrap();
+            // Keep Git maintenance in the foreground so origin.git is stable when copied.
+            fs::write(root.join("gitconfig"), "[gc]\n\tautoDetach = false\n").unwrap();
             let run_git = |cwd: &Path, args: &[&str]| -> Output {
                 let mut cmd = Command::new("/usr/bin/git");
                 cmd.env_clear()

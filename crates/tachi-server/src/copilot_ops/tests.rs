@@ -35,13 +35,24 @@ fn compact_layer_rows_prefers_normalized_typed_references() {
 fn compact_layer_rows_prefers_typed_metadata_when_both_channels_exist() {
     let rows = vec![json!({
         "id": "both-row",
+        "revision": 7,
+        "timestamp": "2026-08-01T00:00:00Z",
+        "valid_until": "2026-10-01T00:00:00Z",
+        "superseded_by": "newer-row",
         "metadata": {
+            "revision": 99,
+            "valid_from": "fabricated",
             "source_refs": ["#legacy"],
             "evidence_refs_v1": [{"ref": "#typed"}, {"ref": "docs/typed.md"}]
         }
     })];
     let compact = compact_layer_rows(rows, 1, Some("wiki"), None);
     assert_eq!(compact[0]["references"], json!(["#typed", "docs/typed.md"]));
+    assert_eq!(compact[0]["revision"], 7);
+    assert_eq!(compact[0]["timestamp"], "2026-08-01T00:00:00Z");
+    assert_eq!(compact[0]["valid_until"], "2026-10-01T00:00:00Z");
+    assert_eq!(compact[0]["superseded_by"], "newer-row");
+    assert!(compact[0].get("valid_from").is_none());
 }
 
 #[test]

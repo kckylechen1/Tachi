@@ -1,6 +1,7 @@
 """Regression checks for the dogfood release-comparison exit status."""
 import contextlib
 import io
+import json
 import os
 import shlex
 import socket
@@ -15,6 +16,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dogfood_e2e as dogfood
 
 
+@unittest.skipUnless(os.name == "posix", "native peer fixtures use POSIX file replacement")
+class NativeTurnTests(unittest.TestCase):
+    def test_open_turn_reader_keeps_its_snapshot_when_the_peer_publishes(self):
+        for peer, method, field in (("native_codex_app_server.py", "turn/start", "input"),
+                                    ("native_acp_worker.py", "session/prompt", "prompt")):
+            with self.subTest(peer=peer), tempfile.TemporaryDirectory() as home:
+                turn = Path(home) / "turn.json"
+                previous = {"turn": 1, "prompt": "previous message"}
+                turn.write_text(json.dumps(previous))
+                # Both peers exit at [crash] just after publishing, before requesting permission.
+                prompt = "[crash] next message"
+                request = {"id": 1, "method": method, "params": {field: [{"text": prompt}]}}
+                with turn.open() as reader:
+                    result = subprocess.run(
+                        [sys.executable, Path(__file__).parent / "fixtures" / peer],
+                        input=json.dumps(request) + "\n", capture_output=True, text=True,
+                        env={**os.environ, "HOME": home}, cwd=home, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 17, result.stderr)
+                    self.assertEqual(json.load(reader), previous)
+                self.assertEqual(json.loads(turn.read_text())["prompt"], prompt)
+
+
 class McpSessionTests(unittest.TestCase):
     warning = "⚠️ stuck-detection: tool 'tachi_memory' has been called 3 times with identical arguments within 60s."
 
@@ -22,6 +46,35 @@ class McpSessionTests(unittest.TestCase):
         result = {"content": [{"type": "text", "text": text} for text in texts], "isError": error}
         with patch.object(dogfood.McpSession, "_post", return_value=({"result": result}, {})):
             return dogfood.McpSession("unused").call("tachi_memory", action="search")
+
+    def initialize_failure(self, response):
+        session = dogfood.McpSession.__new__(dogfood.McpSession)
+        with patch.object(session, "_post", return_value=(response, {"Mcp-Session-Id": "private-id"})) as post:
+            with self.assertRaises(RuntimeError) as raised:
+                session.__init__("unused")
+            post.assert_called_once()
+            self.assertEqual(post.call_args.args[0]["method"], "initialize")
+            self.assertIsNone(session.session_id)
+            return str(raised.exception)
+
+    def test_initialize_rejection_reports_only_code_and_local_hint(self):
+        for binding, hint in (
+            ("project", "set X-Tachi-Project to a registered project name"),
+            ("X-Tachi-Workspace-Root", "set X-Tachi-Workspace-Root to an absolute path visible to the daemon"),
+            ("other", "request rejected"),
+        ):
+            with self.subTest(binding=binding):
+                error = {"code": -32602, "data": "private-data",
+                         "message": f"invalid HTTP direct-connect {binding} binding: /private/path"}
+                self.assertEqual(self.initialize_failure({"error": error}),
+                                 f"MCP initialize failed (-32602): {hint}")
+
+    def test_initialize_rejects_invalid_response_even_with_session_header(self):
+        for response in (None, {"result": []}, {"result": {}, "error": {"code": "private-code"}}):
+            with self.subTest(response=response):
+                message = self.initialize_failure(response)
+                self.assertIn("MCP initialize failed", message)
+                self.assertNotIn("private", message)
 
     def test_stuck_warning_preserves_payload_and_raw_text(self):
         body = '{"recall_status":"partial"}'

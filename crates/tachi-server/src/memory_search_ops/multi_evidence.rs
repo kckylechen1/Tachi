@@ -76,13 +76,13 @@ pub(crate) fn infer_conversation_scope(rows: &[Value], probe: usize) -> Option<S
         }
         *counts.entry(key).or_insert(0) += 1;
     }
-    let (key, count) = counts.into_iter().max_by_key(|(_, c)| *c)?;
-    // ≥50% of probed hits share the key.
-    if count * 2 >= probe {
-        Some(key)
-    } else {
-        None
-    }
+    // Exactly one directory must cover at least half the probe. A tie
+    // conveys no preference and must not depend on HashMap iteration order.
+    let mut leaders = counts
+        .into_iter()
+        .filter(|(_, count)| *count >= probe.div_ceil(2));
+    let (key, _) = leaders.next()?;
+    leaders.next().is_none().then_some(key)
 }
 
 fn in_scope(path: &str, scope: &str) -> bool {
@@ -444,6 +444,38 @@ mod tests {
         assert_eq!(rows[0]["id"], json!("a"));
         assert_eq!(rows[1]["id"], json!("a-dup"));
         assert!(rows[0].get("pack_rank").is_none());
+    }
+
+    #[test]
+    fn auto_scope_requires_a_unique_leader_at_half_the_hits() {
+        let opts = MultiEvidencePackOpts {
+            top_k: 4,
+            enabled: true,
+            auto_conversation_scope: true,
+            explicit_scope: None,
+        };
+        let mut tied = vec![
+            hit("/notes/A/first", "a1"),
+            hit("/notes/B/first", "b1"),
+            hit("/notes/A/second", "a2"),
+            hit("/notes/B/second", "b2"),
+        ];
+        let mut unique = tied.clone();
+        unique[3] = hit("/notes/C/first", "c1");
+
+        assert_eq!(infer_conversation_scope(&tied, 4), None);
+        apply_multi_evidence_pack(&mut tied, &opts);
+        let ids: Vec<_> = tied.iter().map(|row| row["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["a1", "b1", "a2", "b2"]);
+        assert!(tied.iter().all(|row| row.get("scope_applied").is_none()));
+
+        assert_eq!(
+            infer_conversation_scope(&unique, 4).as_deref(),
+            Some("/notes/A")
+        );
+        apply_multi_evidence_pack(&mut unique, &opts);
+        assert_eq!(unique[1]["id"], "a2");
+        assert_eq!(unique[1]["scope_applied"], "/notes/A");
     }
 
     #[test]

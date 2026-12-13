@@ -97,12 +97,17 @@ pub(crate) struct CjkLexicalEvidence {
     pairs: HashSet<String>,
     phrases: HashSet<String>,
     other: SymbolicQuery,
+    aliases: Vec<SymbolicQuery>,
 }
 
 impl CjkLexicalEvidence {
-    pub(crate) fn new(query: &str, expanded_query: &str) -> Self {
+    pub(crate) fn new<I: Iterator<Item = &'static [&'static str]>>(
+        query: &str,
+        expanded: &SymbolicQuery,
+        aliases_for: impl Fn(&str) -> I,
+    ) -> Self {
         let chars: Vec<char> = query.chars().collect();
-        let pairs = chars
+        let pairs: HashSet<String> = chars
             .windows(2)
             .filter(|pair| pair[0] != pair[1] && is_cjk(pair[0]) && is_cjk(pair[1]))
             .map(|pair| pair.iter().collect())
@@ -112,20 +117,53 @@ impl CjkLexicalEvidence {
             .filter(|span| span.iter().all(|c| is_cjk(*c)) && span.iter().any(|c| *c != span[0]))
             .map(|span| span.iter().collect())
             .collect();
-        let other = tokenize(expanded_query)
-            .into_iter()
-            .filter(|token| !token.chars().any(is_cjk))
+        // Keep literal terms and single-token synonyms independent. A
+        // truncated multiword alias must not leave a standalone fragment.
+        let mut aliases = Vec::new();
+        let mut fragments = HashSet::new();
+        if !pairs.is_empty() {
+            let literal = SymbolicQuery::new(query);
+            let mut independent = HashSet::new();
+            for token in &literal.tokens {
+                for parts in aliases_for(token) {
+                    if let [word] = parts {
+                        independent.insert(*word);
+                        continue;
+                    }
+                    fragments.extend(parts.iter().copied());
+                    // The expansion budget can end mid-group. Check the full
+                    // alias for evidence without adding any scoring terms.
+                    if parts.iter().any(|part| expanded.position(part).is_some()) {
+                        aliases.push(SymbolicQuery::new(&parts.join(" ")));
+                    }
+                }
+            }
+            fragments
+                .retain(|word| literal.position(word).is_none() && !independent.contains(word));
+        }
+        let other = expanded
+            .tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|token| !token.chars().any(is_cjk) && !fragments.contains(token))
             .collect::<Vec<_>>()
             .join(" ");
         Self {
             pairs,
             phrases,
             other: SymbolicQuery::new(&other),
+            aliases,
         }
     }
 
     pub(crate) fn matches(&self, entry: &MemoryEntry) -> bool {
-        if self.pairs.is_empty() || self.other.score_entry(entry) > 0.0 {
+        if self.pairs.is_empty()
+            || self.other.score_entry(entry) > 0.0
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.score_entry(entry) == 1.0)
+        {
             return true;
         }
         let fields: Vec<&str> = [
@@ -343,6 +381,25 @@ impl SymbolicQuery {
         Self { tokens, index }
     }
 
+    /// Keep the marker intact in the SQL pre-cap scorer and final ranker.
+    /// Ordinary tokenization never produces a token beginning with '#'.
+    pub(crate) fn for_retrieval(query: &str) -> Self {
+        match crate::noise::short_number_reference(query) {
+            Some(reference) => Self {
+                tokens: vec![reference.to_string()],
+                index: None,
+            },
+            None => Self::new(query),
+        }
+    }
+
+    pub(crate) fn number_reference(&self) -> Option<&str> {
+        self.tokens
+            .first()
+            .map(String::as_str)
+            .filter(|t| t.starts_with('#'))
+    }
+
     /// Number of distinct query tokens: the score's denominator.
     pub(crate) fn distinct_token_count(&self) -> usize {
         self.tokens.len()
@@ -375,6 +432,22 @@ impl SymbolicQuery {
         keywords: impl IntoIterator<Item = &'k str>,
         entities: impl IntoIterator<Item = &'e str>,
     ) -> f64 {
+        if let Some(reference) = self.number_reference() {
+            // A project name may precede '#'. Keep a Han suffix or punctuation,
+            // but reject a longer number and ASCII identifier continuations.
+            let matches = |field: &str| {
+                field.match_indices(reference).any(|(i, _)| {
+                    field
+                        .as_bytes()
+                        .get(i + reference.len())
+                        .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+                })
+            };
+            let found = fields.iter().copied().any(matches)
+                || keywords.into_iter().any(matches)
+                || entities.into_iter().any(matches);
+            return f64::from(found);
+        }
         let total = self.tokens.len();
         if total == 0 {
             return 0.0;

@@ -390,6 +390,35 @@ future dispatch and resume through its registered path, run
 `python3 scripts/tachi_edge_nodes.py disable --registry "$registry" --name pilot`.
 This does not cancel running work or revoke independent profile copies.
 
+### Borrow a verifier until a deadline
+
+For a temporary node, start with the verifier profile below. Change `schema`
+to `tachi.edge.node.v2` and add one required field, for example
+`"expires_at": "2027-03-04T12:00:00Z"`. Choose your own deadline in UTC,
+to the second, allowing time to retrieve and acknowledge the result.
+The original `tachi.edge.node.v1` profile keeps its exact fields and has
+no automatic expiry. Both versions use the same fixed verifier jobs.
+
+At or after the deadline on the controller clock, registration fails.
+The registered copy remains visible and can still be disabled. Only v2
+list entries include `expired`. An expired profile keeps its stored
+`enabled` value and shows `online: null` even with `--probe`. No SSH
+probe starts for that entry.
+
+Expiry applies to the selected local profile, independently of the Hub
+claim lease. The controller checks it when preparing, claiming, submitting,
+resuming, renewing, fetching, completing and acknowledging a job. An action
+already started may finish, including release after successful completion.
+Expiry cannot cancel a running container or revoke a separate profile.
+
+If a check fails, preserve the original state. An expired profile blocks
+`--resume` even for a parked job. As with a disabled profile, `--reconcile`
+exits 2 with `local=unverified` and `next_step=manual_reconciliation`.
+A claim may remain open or an output may still await ACK. To resume, the
+operator needs a current grant matching the original node, host, template
+and image, plus the usual recovery checks below. A declaration or advisory
+message cannot renew the grant. Never resubmit just because it expired.
+
 ### Dispatch from a real checkout
 
 Use the existing local Hub's loopback URL, the actual Git root and a regular
@@ -417,6 +446,70 @@ Keep the node profile enabled, the original checkout and file unchanged, and
 use the same Hub and state directory when recovering. A private drill state
 cannot be converted into a project evaluation.
 
+### Compare an intended project job across agents
+
+Before either agent submits work, the first agent can record the intended
+input and revision. The second agent selects its own local checkout, profile,
+Hub and input, then compares them offline. After a run, the agent holding the
+state can check the same declaration against the journal and any result.
+
+```sh
+python3 scripts/tachi_edge.py --project-root "$project" --hub "$hub" \
+  --node "$registry/pilot.json" --prepare --job gzip --input "$project/artifact.bin" \
+  > "$work/expected.json"
+python3 scripts/tachi_edge.py --project-root "$project" --hub "$hub" \
+  --node "$registry/pilot.json" --prepare --job gzip --input "$project/artifact.bin" \
+  --expect "$work/expected.json"
+# Once the separately authorized job has stopped, use its original state.
+python3 scripts/tachi_edge.py --project-root "$project" --hub "$hub" \
+  --node "$registry/pilot.json" --state "$work/state" --reconcile \
+  --expect "$work/expected.json"
+```
+
+`--prepare` emits one `tachi.edge.declaration.v1` JSON line (at most 4096
+bytes) containing the job template, node name, image ID, Git HEAD, relative
+input path, SHA-256 and byte count. Share it only where these facts may be
+disclosed. It omits the input bytes, SSH alias, Hub, absolute paths, claim
+and job IDs. The controller checks the local profile and project input.
+It validates the Hub URL without contacting it or creating state.
+
+`--expect` compares all fields with the supplied local UTF-8 JSON file.
+Preparation returns the same declaration on a match. Reconciliation adds
+`expectation=matched` and retains its usual result and next step, including
+a rejection or manual inspection. A mismatch exits 2. Reconciliation then
+reports `local=unverified`. Neither command submits work or reads execution
+parameters from the file. The comparison does not pin a future submission,
+authenticate a project or sender, or establish that a particular run occurred.
+Only use `--expect` with these two offline project commands.
+
+### Require a match when submitting a new project job
+
+An input or checkout can change after an offline comparison. If you have
+authority to start a new job, add `--require-declaration FILE` to that
+submission. Choose the project, Hub, node profile, job and input locally.
+Use a fresh state path. The following command starts work on a match.
+
+```sh
+python3 scripts/tachi_edge.py --project-root "$project" --hub "$hub" \
+  --node "$registry/pilot.json" --state "$work/checked" \
+  --job gzip --input "$project/artifact.bin" \
+  --require-declaration "$work/expected.json" --park
+```
+
+The controller reads the declaration once. An invalid file or an initial
+mismatch exits 2 before state creation or Hub contact. The controller checks
+the local snapshot, source, checkout and enabled grant before contacting the
+Hub and again before claiming work. The manifest must match the facts already
+checked. The file supplies no execution parameters or authority. Independently
+verify the project, Hub and SSH destination. The declaration omits all three.
+
+These checks cannot make local files and a Hub claim change atomically. A late
+failure can leave private state or an outstanding claim. Inspect the original
+job before taking further action. Use `--resume` on the original state for
+normal recovery and `--reconcile --expect FILE` to compare recorded evidence
+offline. Omit `--require-declaration` for both, for `--prepare` and for private
+Hub drills. Matching the same declaration again does not prevent a second job.
+
 ### Transfer and recovery
 
 `hash-file` and `gzip` stream 1 byte to 512 MiB over SSH. Binary data stays
@@ -440,6 +533,40 @@ worker removes bulk files and leaves its failure marker for inspection. An
 interrupted upload needs a fresh submission only after reconciliation. There
 is no byte-offset resume or automatic takeover. A successful ACK removes
 the remote result. A lost ACK response can be retried with `--resume`.
+
+### Offline reconciliation
+
+With the controller stopped, replace `--resume` with `--reconcile` on the
+same command (including the original mode, node and state directory). This
+takes the existing lock and checks the enabled profile, snapshot, checkout
+HEAD, claim version and any saved receipt and output. In project mode it also
+compares the recorded checkout and Hub URL and checks the current input.
+It never starts or calls a Hub, contacts the worker, renews, fetches, releases,
+acknowledges or edits the journal. Both worker protocols lack a status query.
+
+The JSON report (`tachi.edge.reconciliation.v1`) distinguishes local consistency
+from remote or Hub confirmation. The lease timestamp and any evaluation ID
+are journal records. A submitted job may never have reached the worker.
+Exit 0 means a report is available, including for expired claim leases or ambiguous completions.
+Read `next_step` before acting.
+
+- `resume_original` permits trying the existing `--resume` checks while the
+  lease is live. If the worker already reported failure, preserve the state
+  for manual inspection. An output without a receipt is unverified.
+- `manual_reconciliation` covers an expired pending claim, exhausted renewals
+  or `completing`, even with a valid receipt. At 59 renewals a file job needs
+  more than 600 seconds left to fetch. Otherwise the pre-fetch heartbeat
+  would exhaust the budget. A `completing` journal must have `output.bin`
+  even if the controller stopped before saving the receipt. Missing output
+  returns exit 2. Check the original job and Hub evaluation using the job
+  and claim IDs. Never infer a new grant.
+- `resume_ack` allows retrying the original terminal ACK via `--resume`.
+  The claim was already released according to the journal. `none` means the
+  journal already records ACK.
+
+A busy, missing or inconsistent local state returns exit 2 with
+`local=unverified`. Preserve it for inspection. Local consistency cannot
+authenticate a rewritten journal or confirm current worker or Hub state.
 
 ## Opt-in Docker Edge pilot
 

@@ -109,7 +109,7 @@ pub fn graph_spreading_activation_with_seed_weights(
         if frontier.is_empty() {
             break;
         }
-        let mut propagated_by_target = HashMap::<String, f64>::new();
+        let mut propagated_by_target = HashMap::<&String, Vec<f64>>::new();
         for edge in edges {
             for (source, target) in [
                 (&edge.source_id, &edge.target_id),
@@ -134,25 +134,33 @@ pub fn graph_spreading_activation_with_seed_weights(
                     continue;
                 }
                 propagated_by_target
-                    .entry(target.clone())
-                    .and_modify(|acc| *acc = 1.0 - (1.0 - *acc) * (1.0 - propagated))
-                    .or_insert(propagated);
+                    .entry(target)
+                    .or_default()
+                    .push(propagated);
             }
         }
 
         frontier = HashMap::new();
-        for (id, propagated) in propagated_by_target {
+        for (id, mut contributions) in propagated_by_target {
+            // Fix rounding order for equal contribution sets without reordering BFS edges.
+            contributions.sort_unstable_by(f64::total_cmp);
+            let Some(propagated) = contributions
+                .into_iter()
+                .reduce(|acc, value| 1.0 - (1.0 - acc) * (1.0 - value))
+            else {
+                continue;
+            };
             let propagated = propagated.clamp(0.0, 1.0);
             if propagated <= 0.0 {
                 continue;
             }
-            let current = activation.get(&id).copied().unwrap_or(0.0);
+            let current = activation.get(id).copied().unwrap_or(0.0);
             // Converging graph paths should reinforce each other without letting
             // dense local clusters exceed a normalized activation ceiling.
             let combined = 1.0 - (1.0 - current) * (1.0 - propagated);
             if combined > current {
                 activation.insert(id.clone(), combined);
-                frontier.insert(id, propagated);
+                frontier.insert(id.clone(), propagated);
             }
         }
     }

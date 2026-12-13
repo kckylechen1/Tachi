@@ -9,6 +9,7 @@ mod checkpoint_ops;
 pub(crate) mod consolidate_ops;
 mod current_work_anchor;
 mod evidence_format;
+mod handoff;
 mod knowledge_context;
 mod readiness_ops;
 
@@ -64,6 +65,7 @@ pub(crate) async fn handle_tachi_memory(
     if action == "ask" && params.synthesize {
         return Err("action='ask' returns evidence only; synthesize=true is retired. Omit synthesize and compose the answer in the host harness.".to_string());
     }
+    let context_symbols = params.retrieval_context_symbols()?;
     if should_forward_facade_read(&action) {
         if let Some(body) =
             crate::cli_client::maybe_forward_server_read(server, "tachi_memory", &params).await?
@@ -73,105 +75,9 @@ pub(crate) async fn handle_tachi_memory(
     }
 
     match action.as_str() {
-        "search" => {
-            let query = params
-                .query
-                .clone()
-                .ok_or_else(|| "query is required when action='search'".to_string())?;
-            let top_k = crate::clamp_facade_top_k(params.top_k);
-            let search_params = TachiSearchParams {
-                conversation_scope: params.conversation_scope.clone(),
-                auto_conversation_scope: params.auto_conversation_scope,
-                multi_evidence_pack: params.multi_evidence_pack,
-                query,
-                scope: params.scope.clone().unwrap_or_else(|| "all".to_string()),
-                top_k,
-                path_prefix: params.path_prefix.clone(),
-                project: params.project.clone(),
-                read_library: params.read_library,
-                project_explicit: params.project_explicit,
-                domain: params.domain.clone(),
-                file_context: params.file_context.clone(),
-                error_context: params.error_context.clone(),
-                context_symbols: Vec::new(),
-                agent_role: params.agent_role.clone(),
-                category: params.category.clone(),
-                include_archived: params.include_archived,
-                include_training: params.include_training,
-                enable_rerank: params.enable_rerank,
-                as_of: params.as_of.clone(),
-                include_superseded: params.include_superseded,
-                include_test: params.include_test,
-            };
-            if wants_json(params.format.as_deref()) || wants_full_format(params.format.as_deref()) {
-                let (sections, scope_remapped, scope, _) =
-                    crate::facade_search_ops::collect_tachi_search_sections_detailed(
-                        server,
-                        &search_params,
-                        None,
-                        wants_full_format(params.format.as_deref()),
-                    )
-                    .await;
-                let sections = sections
-                    .into_iter()
-                    .map(|(name, rows)| json_search_section(name, rows))
-                    .collect::<Vec<_>>();
-                let binding = crate::memory_search_ops::library_binding_receipt(
-                    server,
-                    search_params.project.as_deref(),
-                );
-                // A binding receipt is a diagnostic, not a result. This
-                // workspace never enables serde_json's `preserve_order`, so a
-                // response `Map` is a `BTreeMap` and `"binding"` sorts ahead
-                // of `"sections"` by key name alone — an unconditional
-                // 15-line receipt therefore buried the answer to every
-                // successful search under a wall of paths. Keep the one-line
-                // provenance summary always, and attach the full receipt only
-                // when it is load-bearing:
-                //   * the receipt itself has news (warned posture / unscoped
-                //     global-only) — `binding_receipt_is_notable`,
-                //   * `scope` was not honored as asked, or
-                //   * nothing came back at all, which is the exact "there is
-                //     no memory" moment the #898 receipts were built for.
-                let empty_results = sections.iter().all(|section| {
-                    section
-                        .get("rows")
-                        .and_then(serde_json::Value::as_array)
-                        .is_none_or(|rows| rows.is_empty())
-                });
-                let incomplete = sections
-                    .iter()
-                    .any(|section| section.get("error").is_some());
-                let mut response = serde_json::Map::new();
-                response.insert(
-                    "status".to_string(),
-                    json!(if incomplete { "partial" } else { "completed" }),
-                );
-                if crate::memory_search_ops::project_recall_missing(
-                    server,
-                    search_params.project.as_deref(),
-                    search_params.read_library,
-                ) {
-                    crate::memory_search_ops::mark_partial_recall(&mut response);
-                }
-                response.insert("query".to_string(), json!(search_params.query));
-                response.insert("scope".to_string(), json!(scope));
-                response.insert("scope_remapped".to_string(), json!(scope_remapped));
-                response.insert("sections".to_string(), serde_json::Value::Array(sections));
-                response.insert(
-                    "binding_summary".to_string(),
-                    json!(crate::memory_search_ops::binding_summary_line(&binding)),
-                );
-                if scope_remapped
-                    || empty_results
-                    || crate::memory_search_ops::binding_receipt_is_notable(&binding)
-                {
-                    response.insert("binding".to_string(), binding);
-                }
-                return json_string(&serde_json::Value::Object(response));
-            }
-            crate::facade_search_ops::handle_tachi_search(server, search_params).await
-        }
+        "search" => search_facade(server, params, None, context_symbols)
+            .await
+            .map(|(body, _)| body),
         "get" => {
             let id = params
                 .id
@@ -286,10 +192,10 @@ pub(crate) async fn handle_tachi_memory(
             }
             Ok(format_extract_result(&body))
         }
-        "briefing" => briefing_ops::handle_memory_briefing(server, &params).await,
+        "briefing" => briefing_ops::handle_memory_briefing(server, &params, context_symbols).await,
         "checkpoint" => checkpoint_ops::handle_memory_checkpoint(server, params).await,
         "alerts" => readiness_ops::handle_memory_alerts(server, &params).await,
-        "ask" => readiness_ops::handle_memory_ask(server, &params).await,
+        "ask" => readiness_ops::handle_memory_ask(server, &params, context_symbols).await,
         "consolidate" => consolidate_ops::handle_memory_consolidate(server, &params).await,
         _ => Err(action
             .parse::<TachiMemoryAction>()
@@ -297,8 +203,8 @@ pub(crate) async fn handle_tachi_memory(
     }
 }
 
-/// MCP tool entry point that keeps the established text payload byte-for-byte
-/// and adds query-issued ResourceLinks only for eligible project-memory hits.
+/// MCP and plain calls use the same search text. Only eligible MCP reads
+/// receive additional project-memory ResourceLinks.
 pub(crate) async fn handle_tachi_memory_with_resources(
     server: &MemoryServer,
     mut params: TachiMemoryParams,
@@ -310,6 +216,7 @@ pub(crate) async fn handle_tachi_memory_with_resources(
             .await
             .map(|body| (body, Vec::new()));
     }
+    let context_symbols = params.retrieval_context_symbols()?;
     if should_forward_facade_read("search") {
         if let Some(body) =
             crate::cli_client::maybe_forward_server_read(server, "tachi_memory", &params).await?
@@ -317,6 +224,15 @@ pub(crate) async fn handle_tachi_memory_with_resources(
             return Ok((body, Vec::new()));
         }
     }
+    search_facade(server, params, bound_project, context_symbols).await
+}
+
+async fn search_facade(
+    server: &MemoryServer,
+    params: TachiMemoryParams,
+    bound_project: Option<&str>,
+    context_symbols: Vec<String>,
+) -> Result<(String, Vec<rmcp::model::Resource>), String> {
     let query = params
         .query
         .clone()
@@ -335,7 +251,7 @@ pub(crate) async fn handle_tachi_memory_with_resources(
         domain: params.domain.clone(),
         file_context: params.file_context.clone(),
         error_context: params.error_context.clone(),
-        context_symbols: Vec::new(),
+        context_symbols,
         agent_role: params.agent_role.clone(),
         category: params.category.clone(),
         include_archived: params.include_archived,
@@ -346,14 +262,19 @@ pub(crate) async fn handle_tachi_memory_with_resources(
         include_test: params.include_test,
     };
     if wants_json(params.format.as_deref()) || wants_full_format(params.format.as_deref()) {
-        let (sections, scope_remapped, scope, links) =
-            crate::facade_search_ops::collect_tachi_search_sections_detailed(
-                server,
-                &search_params,
-                bound_project,
-                wants_full_format(params.format.as_deref()),
-            )
-            .await;
+        let crate::facade_search_ops::SearchSections {
+            sections,
+            scope_remapped,
+            scope,
+            links,
+            library_coverage,
+        } = crate::facade_search_ops::collect_tachi_search_sections_detailed(
+            server,
+            &search_params,
+            bound_project,
+            wants_full_format(params.format.as_deref()),
+        )
+        .await;
         let sections = sections
             .into_iter()
             .map(|(name, rows)| json_search_section(name, rows))
@@ -362,6 +283,8 @@ pub(crate) async fn handle_tachi_memory_with_resources(
             server,
             search_params.project.as_deref(),
         );
+        // Keep ordinary hits compact. Attach the full receipt for empty
+        // results, remapped scopes or an unusual binding.
         let empty_results = sections.iter().all(|section| {
             section
                 .get("rows")
@@ -386,6 +309,9 @@ pub(crate) async fn handle_tachi_memory_with_resources(
             search_params.read_library,
         ) {
             crate::memory_search_ops::mark_partial_recall(&mut response);
+        }
+        if let Some(coverage) = library_coverage {
+            response.insert("library_coverage".to_string(), coverage);
         }
         response.insert("query".to_string(), json!(search_params.query));
         response.insert("scope".to_string(), json!(scope));

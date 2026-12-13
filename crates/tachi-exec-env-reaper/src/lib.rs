@@ -3104,9 +3104,9 @@ pub fn emit_destructive_refusal(
     Ok(())
 }
 
-fn emit_scan_skips(skips: &[ScanSkipReport], mut emit: impl FnMut(String)) {
+fn emit_scan_skips(report: &ReapReport, mut emit: impl FnMut(String)) {
     let mut counts = BTreeMap::new();
-    for skip in skips {
+    for skip in &report.unexamined {
         let path = Path::new(&skip.path);
         let group = match skip.outcome {
             // The walk starts at depth zero and stops at exactly this depth.
@@ -3133,6 +3133,13 @@ fn emit_scan_skips(skips: &[ScanSkipReport], mut emit: impl FnMut(String)) {
             ));
         }
         emit("  Use --json for individual excluded paths and reasons.".to_string());
+    }
+    if report.scan.unreadable > 0 {
+        emit(
+            "  Run tachi clean orphans separately with one or more --root <existing-parent> \
+             options. Success covers only those roots and excludes other paths from this scan."
+                .to_string(),
+        );
     }
 }
 
@@ -3186,7 +3193,7 @@ pub fn emit_reap_report(report: &ReapReport, output: OutputFormat) -> Result<(),
                 scan.unreadable,
                 scan.balances(),
             );
-            emit_scan_skips(&report.unexamined, |line| println!("{line}"));
+            emit_scan_skips(report, |line| println!("{line}"));
             if report.incomplete {
                 println!(
                     "  INCOMPLETE: the authorized scope was not fully accounted for; this run \

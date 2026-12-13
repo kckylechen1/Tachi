@@ -7,8 +7,7 @@ use super::cache::{
 use super::cache::{run_recall_cache_race_hook, RecallCacheRacePoint};
 use super::rows::{
     auto_query_embedding_would_run_with_named_project_reads, memory_query_skip_reason,
-    query_with_context_symbols, search_memory_rows_with_named_project_reads,
-    search_memory_rows_with_resources,
+    search_memory_rows_with_named_project_reads, search_memory_rows_with_resources,
 };
 use crate::agent_markdown::{format_search_memory_markdown, wants_explicit_json};
 use crate::memory_search_ops::{
@@ -78,12 +77,11 @@ async fn handle_search_memory_inner_entry(
 
 async fn handle_search_memory_inner(
     server: &MemoryServer,
-    mut params: SearchMemoryParams,
+    params: SearchMemoryParams,
     project_only: bool,
     record_access: bool,
     resource_project: Option<String>,
 ) -> Result<(String, Vec<rmcp::model::Resource>), String> {
-    params.query = query_with_context_symbols(&params.query, &params.context_symbols);
     if let Some(reason) = memory_query_skip_reason(&params) {
         let skipped = serde_json::json!({
             "status": "skipped",
@@ -97,6 +95,7 @@ async fn handle_search_memory_inner(
         )
         .map(|body| (body, Vec::new()));
     }
+    let params = local_reference_policy(params);
     let top_k = params.normalized_top_k();
 
     // ── Recall-cache read short-circuit ──────────────────────────────────
@@ -353,6 +352,13 @@ async fn handle_search_memory_inner(
         .map(|body| (body, resource_links))
 }
 
+fn local_reference_policy(mut params: SearchMemoryParams) -> SearchMemoryParams {
+    if super::rows::literal_reference(&params) {
+        params.enable_rerank = false;
+    }
+    params
+}
+
 fn parse_resource_link_id(uri: &str) -> Option<String> {
     crate::memory_resources::parse_resource_uri(uri).map(|reference| reference.id)
 }
@@ -366,6 +372,7 @@ pub(crate) async fn search_memory_in_store(
     record_access: bool,
     resource_project: Option<String>,
 ) -> Result<(Vec<serde_json::Value>, Vec<rmcp::model::Resource>), String> {
+    let params = local_reference_policy(params);
     let top_k = params.normalized_top_k();
     let mut search_params = params.clone();
     expand_search_params_for_rerank(&mut search_params, top_k);

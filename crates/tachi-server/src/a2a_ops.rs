@@ -1,3 +1,5 @@
+mod feed;
+
 use memcore::{A2aInsertOutcome, NewA2aEnvelope};
 use sha2::{Digest, Sha256};
 use tachi_params::{TachiA2aAction, TachiA2aParams};
@@ -41,23 +43,8 @@ pub(crate) fn project_key(server: &MemoryServer) -> Result<Option<String>, Strin
         .transpose()
 }
 
-fn respond(server: &MemoryServer, params: TachiA2aParams) -> Result<String, String> {
-    if params.limit.is_some() {
-        return Err("limit is valid only for action=status/receive".into());
-    }
-    let send = params.action == TachiA2aAction::Send;
-    let project = if send {
-        Some(project_key(server)?.ok_or("send requires a project-bound connection")?)
-    } else {
-        None
-    };
-    let (issuer_agent_identity_id, issuer_connection_id) = current_local_issuer(server)?;
-    let recipient_agent_identity_id = required(
-        params.recipient_agent_identity_id,
-        "recipient_agent_identity_id",
-    )?;
-    let subject_ref = required(params.subject_ref, "subject_ref")?;
-    let raw_text = required(params.text, "text")?;
+fn advisory_text(text: Option<String>) -> Result<String, String> {
+    let raw_text = required(text, "text")?;
     if raw_text.len() > memcore::db::a2a::MAX_A2A_TURN_RESPONSE_BYTES {
         return Err(format!(
             "turn_response/v1 text exceeds {} bytes",
@@ -79,16 +66,39 @@ fn respond(server: &MemoryServer, params: TachiA2aParams) -> Result<String, Stri
             memcore::db::a2a::MAX_A2A_TURN_RESPONSE_BYTES
         ));
     }
+    Ok(safe_text)
+}
+
+fn valid_key(key: &str) -> bool {
+    key.len() <= 128
+        && !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+}
+
+fn respond(server: &MemoryServer, params: TachiA2aParams) -> Result<String, String> {
+    if params.limit.is_some() {
+        return Err("limit is valid only for action=status/receive".into());
+    }
+    let send = params.action == TachiA2aAction::Send;
+    let project = if send {
+        Some(project_key(server)?.ok_or("send requires a project-bound connection")?)
+    } else {
+        None
+    };
+    let (issuer_agent_identity_id, issuer_connection_id) = current_local_issuer(server)?;
+    let recipient_agent_identity_id = required(
+        params.recipient_agent_identity_id,
+        "recipient_agent_identity_id",
+    )?;
+    let subject_ref = required(params.subject_ref, "subject_ref")?;
+    let safe_text = advisory_text(params.text)?;
     let idempotency_key = required(params.idempotency_key, "idempotency_key")?;
     if send && params.ttl_days.is_none() {
         return Err("ttl_days is required for action=send".into());
     }
-    if send
-        && (idempotency_key.len() > 128
-            || !idempotency_key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b)))
-    {
+    if send && !valid_key(&idempotency_key) {
         return Err(
             "send idempotency_key must be an opaque ASCII identifier, at most 128 bytes".into(),
         );
@@ -224,11 +234,158 @@ fn receive(server: &MemoryServer, params: TachiA2aParams) -> Result<String, Stri
         "consumption_basis":"delivery_adapter_intake", "grants_authority":false})).map_err(|e| e.to_string())
 }
 
+fn discussion_actor(
+    server: &MemoryServer,
+) -> Result<(memcore::A2aTransitionActor, String), String> {
+    let project = project_key(server)?.ok_or("discussion requires a bound project")?;
+    let (agent_identity_id, connection_id) = current_local_issuer(server)?;
+    Ok((
+        memcore::A2aTransitionActor {
+            agent_identity_id,
+            connection_id,
+        },
+        project,
+    ))
+}
+
+// Show activity, never free-form post bodies, when an agent inspects its work.
+// The public commons is separate and is always an explicit read.
+pub(crate) fn add_board_discussions(
+    server: &MemoryServer,
+    requested_project: Option<&str>,
+    board: &mut serde_json::Value,
+) {
+    if requested_project.is_some_and(|p| server.session_project().as_deref() != Some(p.trim())) {
+        return;
+    }
+    let profile = server.active_tool_profile();
+    if !tachi_hub::tool_visible(
+        "tachi_a2a",
+        profile,
+        crate::server_handler::current_exposed_tool_patterns().as_deref(),
+    ) || !tachi_hub::facade_action_allowed("tachi_a2a", Some("feed"), profile)
+    {
+        return;
+    }
+    let Ok((actor, project)) = discussion_actor(server) else {
+        return;
+    };
+    let Ok(page) = server
+        .with_global_store_read(|store| feed::read(store, &actor, &project, false, None, None, 1))
+    else {
+        return;
+    };
+    if let Some(latest) = page["posts"].get(0) {
+        board["discussions"] = serde_json::json!({
+            "latest_seq":latest["seq"], "latest_thread_id":latest["thread_id"],
+            "updated_at":latest["created_at"],"open":{"tool":"tachi_a2a","action":"feed"},
+            "grants_authority":false
+        });
+    }
+}
+
+fn subject_allowed(raw: &str) -> bool {
+    let Some((kind, value)) = raw.split_once(':') else {
+        return false;
+    };
+    match kind {
+        "memory" | "flow" => valid_key(value),
+        "issue" => {
+            value.len() <= 160
+                && value.split_once('#').is_some_and(|(repo, number)| {
+                    repo.split_once('/').is_some_and(|(owner, name)| {
+                        [owner, name].iter().all(|part| {
+                            valid_key(part) && !part.contains('/') && !matches!(*part, "." | "..")
+                        })
+                    }) && number.bytes().all(|c| c.is_ascii_digit())
+                        && number.parse::<u64>().is_ok_and(|id| id > 0)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn discussion(server: &MemoryServer, params: TachiA2aParams) -> Result<String, String> {
+    use TachiA2aAction::{Feed, Post, Reply};
+    let (actor, project) = discussion_actor(server)?;
+    let shared = params.shared.unwrap_or(false);
+    if params.recipient_agent_identity_id.is_some() || params.ttl_days.is_some() {
+        return Err("discussions do not accept mail recipients or expiry".into());
+    }
+    let thread = params.thread_id.as_deref();
+    if thread.is_some_and(|id| uuid::Uuid::parse_str(id).is_err()) {
+        return Err("invalid thread_id".into());
+    }
+    let mut result = match params.action {
+        Feed => {
+            let limit = params.limit.unwrap_or(10);
+            if !(1..=32).contains(&limit)
+                || params.text.is_some()
+                || params.idempotency_key.is_some()
+                || params.subject_ref.is_some()
+            {
+                return Err("feed accepts only thread_id, shared, after and limit (1..=32)".into());
+            }
+            server.with_global_store_read(|store| {
+                feed::read(store, &actor, &project, shared, thread, params.after, limit)
+            })?
+        }
+        Post | Reply => {
+            if (params.action == Reply) != thread.is_some()
+                || params.after.is_some()
+                || params.limit.is_some()
+            {
+                return Err("only reply requires thread_id; after and limit are read-only".into());
+            }
+            if let Some(subject) = params.subject_ref.as_deref() {
+                if params.action != Post
+                    || shared
+                    || !subject_allowed(subject)
+                    || crate::memory_search_ops::scrub_secrets(subject).1 > 0
+                {
+                    return Err(
+                        "a project post may reference a memory, flow or qualified issue".into(),
+                    );
+                }
+            }
+            let text = advisory_text(params.text)?;
+            if text.to_ascii_lowercase().contains("<think") {
+                return Err("incomplete hidden reasoning block".into());
+            }
+            let key = required(params.idempotency_key, "idempotency_key")?;
+            if !valid_key(&key) {
+                return Err("invalid post idempotency_key".into());
+            }
+            let input = feed::NewPost {
+                key: &key,
+                text: &text,
+                subject_ref: params.subject_ref.as_deref(),
+                thread_id: thread,
+            };
+            server
+                .with_global_store(|store| feed::publish(store, &actor, &project, shared, input))?
+        }
+        _ => unreachable!(),
+    };
+    result["contract"] = serde_json::json!("tachi.discussions.v1");
+    result["action"] = serde_json::json!(params.action);
+    result["audience"] = serde_json::json!(if shared { "commons" } else { "project" });
+    result["status"] = serde_json::json!("completed");
+    result["grants_authority"] = serde_json::json!(false);
+    Ok(result.to_string())
+}
+
 pub(crate) fn handle_tachi_a2a(
     server: &MemoryServer,
     params: TachiA2aParams,
 ) -> Result<String, String> {
     match params.action {
+        TachiA2aAction::Post | TachiA2aAction::Reply | TachiA2aAction::Feed => {
+            discussion(server, params)
+        }
+        _ if params.thread_id.is_some() || params.after.is_some() || params.shared.is_some() => {
+            Err("mail actions do not accept discussion fields".into())
+        }
         TachiA2aAction::Respond | TachiA2aAction::Send => respond(server, params),
         TachiA2aAction::Status => status(server, params),
         TachiA2aAction::Receive => receive(server, params),
@@ -249,6 +406,9 @@ mod tests {
             idempotency_key: Some(key.to_string()),
             ttl_days: None,
             limit: None,
+            thread_id: None,
+            after: None,
+            shared: None,
         }
     }
 
@@ -261,6 +421,9 @@ mod tests {
             idempotency_key: None,
             ttl_days: None,
             limit: None,
+            thread_id: None,
+            after: None,
+            shared: None,
         }
     }
 

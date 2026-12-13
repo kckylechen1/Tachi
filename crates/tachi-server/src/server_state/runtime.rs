@@ -10,6 +10,7 @@ pub(crate) struct AgentRuntime {
     pub(crate) agent_profile: Option<AgentProfile>,
     pub(crate) tool_profile: Option<ToolProfile>,
     pub(crate) session_client: Option<String>,
+    pub(crate) http_workspace: Option<crate::session_identity::HttpWorkspaceInputs>,
     /// MCP clientInfo display label only; never session identity or admission.
     pub(crate) presence_client_label: Option<String>,
     /// Advisory session key, independent of admission and rate-limit buckets.
@@ -131,6 +132,7 @@ mod debug_tests {
             agent_profile: None,
             tool_profile: None,
             session_client: Some("claude-code".to_string()),
+            http_workspace: None,
             presence_client_label: None,
             presence_session_id: "session-1".to_string(),
             presence_report_error: None,

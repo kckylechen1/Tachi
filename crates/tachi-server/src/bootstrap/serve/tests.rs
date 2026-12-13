@@ -2317,10 +2317,12 @@ fn startup_fixes_the_operators_configuration_before_anything_is_loaded() {
             forget_operator_sources_for_test();
         }
     }
+    // The fixture holds the process environment lock. Keep both resets inside
+    // it so a concurrent daemon startup cannot freeze a different test home.
+    let fixture = HostProfileEnvFixture::new();
     let _forget = Forget;
     forget_operator_sources_for_test();
 
-    let fixture = HostProfileEnvFixture::new();
     let _restore_tachi_home = RestoreEnv("TACHI_HOME", std::env::var_os("TACHI_HOME"));
     let _restore_sigil_home = RestoreEnv("SIGIL_HOME", std::env::var_os("SIGIL_HOME"));
     let _restore_app_home = RestoreEnv("TACHI_APP_HOME", std::env::var_os("TACHI_APP_HOME"));

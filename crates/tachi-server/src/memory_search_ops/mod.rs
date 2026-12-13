@@ -61,6 +61,7 @@ pub(crate) fn scrub_generated_memory_text(text: &str) -> String {
 pub(crate) use search_memory::handle_find_similar_memory;
 pub(crate) use search_memory::handle_search_memory;
 pub(crate) use search_memory::handle_search_memory_with_access;
+pub(crate) use search_memory::literal_reference;
 pub(crate) use search_memory::memory_query_skip_reason;
 #[cfg(test)]
 pub(crate) use search_memory::recall_blocking_seats_for_test;
@@ -69,7 +70,8 @@ pub(crate) use search_memory::search_memory_in_store;
 pub(crate) use search_memory::search_memory_rows;
 pub(crate) use search_memory::search_memory_rows_with_recall_config;
 pub(crate) use search_memory::{
-    annotate_wiki_exact_token_matches, search_wiki_store_candidates, WikiStoreSearchCandidate,
+    annotate_wiki_exact_token_matches, handoff_entries, search_wiki_store_candidates,
+    HandoffObject, WikiStoreSearchCandidate,
 };
 pub(crate) use search_memory::{
     invalidate_recall_cache_after_background_write, invalidate_recall_cache_after_write,

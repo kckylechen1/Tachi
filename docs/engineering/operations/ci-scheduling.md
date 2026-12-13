@@ -17,9 +17,9 @@ bindings package (`crates/memory-node`) and its manual build/publish workflow
 were retired 2026-11-18 (owner adjudication; #2143).
 
 Since 2026-10-22 (owner decision) the main ruleset requires only `acceptance`,
-and there is no Linux conformance workflow: the former `Linux acceptance`
-check and its self-hosted seat (`tachi-conformance`) are removed. Linux-only
-`cfg` paths are therefore not compiled or tested in CI.
+and the former `Linux acceptance` check and its self-hosted seat
+(`tachi-conformance`) are retired. Full CI includes an observational
+Linux Rust job.
 
 Each Rust job owns its workspace target, with two build jobs and four test
 threads. Dev/test debug symbols are disabled to fit standard runner storage;
@@ -66,6 +66,64 @@ workspace tests and doc tests on `ubuntu-24.04` under the same owner
 admission and applicability as `rust`; the macOS `rust` job remains the
 gate, and the Linux outcome appears in the receipt in the same
 `observational_*_excluded` form.
+
+## Optional admission for an external Lander
+
+`scripts/tachi_ci_queue.py` plans one pass for a single repository and its
+`main` branch on the Lander host (Linux, Python 3.10+, local flock). It runs
+no candidate code and has no GitHub client. The Tachi repository's own
+Actions runners, required checks and deployment process are unchanged.
+
+The trusted poller provides a complete open-PR snapshot on stdin. Each row
+contains seven space-separated fields in this order.
+
+```text
+PR HEAD_SHA SOURCE_REF TARGET_REF DRAFT MERGE_ELIGIBLE COMPARISON_SHA
+```
+
+Use lowercase `true`/`false` and full Git object IDs. The poller checks
+pagination and derives eligibility from current repository policy. A confirmed
+empty list produces no rows. The live main tip must come from an independent
+ref lookup. A PR's comparison point can lag main.
+
+```bash
+python3 -I scripts/tachi_ci_queue.py --repo "$repo" --base "$main_tip" \
+  --slots 2 --docs-lane 0 < "$snapshot"
+```
+
+Preview prints `tachi.ci.queue.v1` JSON without saving it. A compatible
+poller holds `~/accept-poller/lock` on fd 8 across `--publish`, validation
+and worker reservation. This mode atomically replaces
+`~/accept-poller/tachi-queue.json` and prints only `PR HEAD_SHA final|verify`
+assignments. Failed planning must stop dispatch. A successful empty answer
+also launches nothing.
+
+- `items` keys work by repository, target, PR and full head. Use the attempt
+  when consuming a handoff. Read `owner` to route review and code findings
+  to the author, or infrastructure failures and ambiguous evidence to the
+  operator. Terminal review receipts remain blocked. Repair and retry
+  budgets stay with the worker.
+- `active` reports held PR locks, including jobs absent from the current
+  snapshot. `retired` reports replaced and missing heads since the previous
+  publication. No worker is killed. A lock with unknown metadata reserves a
+  final lane. Real CI slot locks also reduce the available capacity.
+- `dispatch` caps all workers at the configured slot count and allows at most
+  one final candidate. An outstanding merge reserves that lane until
+  reconciled. Other lanes can verify held or otherwise ineligible-to-merge
+  work. A worker must never promote a verify assignment to merge.
+- Reuse candidates on current main take priority. Otherwise the first observed
+  eligible time wins, with retries behind untouched work on a tie. A main
+  change preserves queue age. A new head starts over. The view is advisory
+  and bounded to one snapshot and its immediate retirements. Recovery
+  recomputes eligibility from GitHub, held locks and per-head receipts in
+  `~/hv-receipts`.
+
+The worker still has to verify the exact head, base, tree and required
+review, recheck live authorization, and serialize any merge itself.
+A receipt can wake the poller. Pass `--wake` on these calls to reconcile
+the full snapshot and fill available slots without consuming environment,
+review or merge retries before the next regular pass. A receipt never
+grants permission to merge.
 
 ## CI applicability
 
@@ -165,6 +223,78 @@ Rollout order: merge this change first so `main` runs full checks, then turn
 off strict up-to-date in the ruleset. Never relax the ruleset while `main`
 still skips applicable required jobs. `workflow_dispatch` remains a full lane, and
 deployment and release verification obligations are unchanged.
+
+## Hand off a PR to a local observer
+
+`scripts/tachi_ci_handoff.py` runs on macOS or Linux with Python 3.10+
+and an authenticated GitHub CLI (tested with 2.107). It reads same-repository
+GitHub.com PRs using Tachi's `main`, `ci.yml` and `acceptance` profile.
+It writes only to a private local state directory. The existing repair
+sidecar and merge owner keep their roles.
+
+From the repository root, register the PR number, full head SHA and any
+upstream PR numbers. Omit `--after` for a root PR. The submitting agent
+can exit once the coordinator has the submission.
+
+```sh
+state="$HOME/.tachi-ci"
+repo=kckylechen1/Tachi
+tachi_ci_handoff() {
+  python3 scripts/tachi_ci_handoff.py --state "$state" --repo "$repo" --pr "$pr" "$@"
+}
+tachi_ci_handoff submit --head "$head" --after "$parent"
+tachi_ci_handoff status
+```
+
+On the coordinator, use the same variables and function to consume IDs
+from the [GitHub CLI event stream](https://cli.github.com/manual/gh_event_listen).
+The pipeline runs in the foreground. No service is installed.
+
+```sh
+gh event listen --resource "https://github.com/$repo/pull/$pr" --follow \
+  --event com.github.pull_request.head.changed.v1,com.github.pull_request.state.changed.v1,com.github.pull_request.check_suite.status.changed.v1 \
+  --jq '.id' | tachi_ci_handoff notify github
+```
+
+Run `tachi_ci_handoff reconcile` once after attachment or reconnection to cover the
+gap before events start. Refresh dependent PRs after an upstream merge.
+Omit `--pr` on the underlying script for a repository-wide offline `status`
+or a single `reconcile` pass over unfinished submissions. Output is one JSON
+object per PR. A nonzero exit means the input or readback needs attention.
+
+A producer can also report a push or CI attempt using its saved receipt.
+The existing DGX2 sidecar does not emit these commands yet.
+
+```sh
+tachi_ci_handoff notify pi --receipt "$repair_id" --previous-head "$head" --head "$new_head"
+tachi_ci_handoff notify ci --receipt "$delivery_id" --head "$new_head" --run "$run" --attempt "$attempt"
+```
+
+- A receipt only wakes a registered PR. Reusing an ID with different fields
+  from the same source fails. Replays reuse the last completed observation
+  unless a readback was interrupted. Each source can record 4,096 IDs per PR.
+  Reconcile explicitly if the limit is reached.
+- `observed.pr_base` is the PR comparison point and `observed.base` is the
+  open target branch tip. On success, `observed.ci.base`, checkout and tree
+  come from the acceptance job's `candidate_identity.py` record. A workflow
+  link can change after a push or retarget. Missing identity, ambiguous jobs
+  and incomplete pages leave no positive decision.
+- `needs_triage` distinguishes a runner acquisition failure and a timeout
+  using the required job's annotations. A red observer can coexist with a
+  passing `acceptance`. Any matching attempt in progress returns to
+  `waiting_ci`, including a rerun of an older workflow. When several
+  runs finish, the latest GitHub Actions check must identify one job
+  in a matching suite.
+- After independent review, run
+  `tachi_ci_handoff review --head "$reviewed_head" --base "$reviewed_main"`.
+  This records the exact pair locally. A change invalidates the marker.
+  Review the integration delta when main moves past the tested base.
+  A tested base outside main's history requires applicable CI even if
+  the current pair has been reviewed.
+- `needs_authorization` and `auto_merge_observed` describe the handoff.
+  The observer cannot authorize a repair, approve, merge or deploy. Only a
+  merged PR into main with a merge SHA yields `merged_observed`. Record the
+  review evidence in the PR as usual.
 
 ## No self-hosted seats
 

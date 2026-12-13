@@ -93,6 +93,17 @@ managed-execution state.
   chooses SOPs, tool order, or profiles, and does not write routing-consultation
   records. Its now-unreachable recommendation front end is removed; agent-eval
   route projection, historical recommendation facts, and Staff risk checks remain.
+- On `tachi_memory` search, ask, and briefing, callers can supply
+  `metadata.context_symbols` alongside a query, for example
+  `{"action":"search","query":"release blocker","metadata":{"context_symbols":["LedgerCursor"]}}`.
+  Choose identifiers safe to send to the query's retrieval providers. The server
+  collects none automatically. The optional array accepts up to 32 nonblank
+  strings without control characters, each at most 128 UTF-8 bytes and at most
+  1024 bytes combined before trimming and deduplication. The existing recall
+  path prefixes missing symbols for ordinary queries and preserves exact ID-like
+  queries. Hints do not change library selection, issue anchors, runtime facts,
+  or the echoed query. Briefing can also include `metadata.knowledge_context`.
+  Save continues to treat the same key as ordinary stored metadata.
 - `tachi_memory(action="ask")` returns evidence and grounding metadata. It rejects
   `synthesize=true` before daemon forwarding. The `thinking` object retains
   evidence quality, conflicts, history, and anchor coverage, without prescribed
