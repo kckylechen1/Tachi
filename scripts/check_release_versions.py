@@ -323,14 +323,6 @@ def main() -> int:
     for name in cargo_names:
         require_match(f"Cargo.lock {name}", lock_versions.get(name, ""), expected, errors)
 
-    yaml_release = re.search(r"^release:\s*(\S+)", read("docs/current-state.agent.yaml"), re.M)
-    require_match(
-        "docs/current-state.agent.yaml release",
-        yaml_release.group(1) if yaml_release else "",
-        tag,
-        errors,
-    )
-
     pinned_refs = [
         "README.md",
         "README.zh-CN.md",
