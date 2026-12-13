@@ -19,7 +19,7 @@ use crate::{
 
 use super::{
     decay_policy,
-    expansion::symbolic_query_with_expansion,
+    expansion::{expansion_groups, symbolic_query_with_expansion},
     filtering::{is_search_noise_entry, newest_by_shared_entity, quality_multiplier, valid_at},
     recall_config, resolve_weights, ChannelPhaseReceipt, RankPhaseReceipt, SearchOptions,
     TypoFallbackAttribution,
@@ -75,7 +75,7 @@ impl SymbolicEvidenceQuery {
         // retained only for deciding whether this was a rich query.
         let minimum_coverage =
             required_symbolic_matches / expanded.distinct_token_count().max(1) as f64;
-        let lexical = CjkLexicalEvidence::new(query, &expanded_text);
+        let lexical = CjkLexicalEvidence::new(query, &expanded, expansion_groups);
         Self {
             expanded_text,
             expanded,
