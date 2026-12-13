@@ -13,7 +13,6 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde_json::{json, Value};
 use std::error::Error;
-use std::fs::File;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
@@ -159,7 +158,28 @@ fn init_logging() {
         .try_init();
 }
 
-pub(super) fn acquire_gateway_supervisor_lock(home: &Path) -> std::io::Result<File> {
+#[derive(Debug)]
+pub(super) struct GatewaySupervisorLock {
+    #[cfg(unix)]
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for GatewaySupervisorLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
+        // A forked child can retain the open file description until exec.
+        // SAFETY: this guard owns the locked descriptor throughout the call.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+pub(super) fn acquire_gateway_supervisor_lock(
+    home: &Path,
+) -> std::io::Result<GatewaySupervisorLock> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -176,7 +196,7 @@ pub(super) fn acquire_gateway_supervisor_lock(home: &Path) -> std::io::Result<Fi
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(lock)
+        Ok(GatewaySupervisorLock { file: lock })
     }
     #[cfg(not(unix))]
     {
@@ -191,7 +211,7 @@ pub(super) fn acquire_gateway_supervisor_lock(home: &Path) -> std::io::Result<Fi
 pub(super) async fn serve(
     config: GatewayConfig,
     server: crate::MemoryServer,
-    _supervisor_lock: File,
+    _supervisor_lock: GatewaySupervisorLock,
 ) -> Result<(), Box<dyn Error>> {
     init_logging();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
@@ -563,7 +583,18 @@ mod tests {
                 .kind(),
             ErrorKind::WouldBlock
         );
+        // Model a child retaining the open file description between fork and exec.
+        let inherited = lock.file.try_clone().unwrap();
         drop(lock);
+        let next = acquire_gateway_supervisor_lock(home.path()).unwrap();
+        drop(inherited);
+        assert_eq!(
+            acquire_gateway_supervisor_lock(home.path())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+        drop(next);
         assert!(acquire_gateway_supervisor_lock(home.path()).is_ok());
     }
 

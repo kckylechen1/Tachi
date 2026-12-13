@@ -1,4 +1,4 @@
-"""Real Git fixtures for source identity (no Cargo or network)."""
+"""Offline Git and Cargo fixtures for source identity."""
 import json
 from pathlib import Path
 import subprocess
@@ -20,6 +20,34 @@ class CandidateIdentityTests(unittest.TestCase):
         git(self.repo, 'add', 'source')
         git(self.repo, 'commit', '-qm', 'initial')
         self.first = git(self.repo, 'rev-parse', 'HEAD')
+
+    def test_shared_target_tracks_the_worktree_that_invoked_cargo(self):
+        root = Path(__file__).resolve().parents[1]
+        (self.repo / '.cargo').mkdir()
+        for source, dest in [('.cargo/config.toml', '.cargo/config.toml'),
+                             ('crates/tachi-bootstrap/build.rs', 'build.rs')]:
+            (self.repo / dest).write_bytes((root / source).read_bytes())
+        (self.repo / 'Cargo.toml').write_text(
+            '[package]\nname="stamp-probe"\nversion="0.1.0"\nedition="2021"\n')
+        (self.repo / 'src').mkdir()
+        (self.repo / 'src/main.rs').write_text('fn main() { println!("{}", env!("GIT_SHA")) }')
+        git(self.repo, 'add', '.cargo/config.toml', 'build.rs', 'Cargo.toml', 'src/main.rs')
+        git(self.repo, 'commit', '-qm', 'build probe')
+        with tempfile.TemporaryDirectory() as temp:
+            # Both checkouts must be linked: the primary checkout keeps its
+            # Git metadata under the source tree, masking the stale fingerprint.
+            base = Path(temp).resolve()
+            first, other, target = base / 'first', base / 'other', base / 'target'
+            for worktree in (first, other):
+                git(self.repo, 'worktree', 'add', '--detach', str(worktree), 'HEAD')
+            git(other, 'commit', '--allow-empty', '-qm', 'linked commit')
+            for worktree in (first, other, first):
+                result = subprocess.run(
+                    ['cargo', 'run', '--offline', '--quiet', '--target-dir', str(target)],
+                    cwd=worktree, text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), git(worktree, 'rev-parse', 'HEAD'))
 
     def test_equal_content_different_commit_is_not_acceptance(self):
         git(self.repo, 'commit', '--allow-empty', '-qm', 'metadata only')

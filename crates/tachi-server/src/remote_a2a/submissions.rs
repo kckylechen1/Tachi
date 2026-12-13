@@ -154,9 +154,10 @@ pub(super) async fn run(
             reconcile,
         } => {
             if *reconcile {
-                let (submission, output) =
-                    reconcile_via_get_task(server, authority, config, path, &actor, submission)
-                        .await?;
+                let (submission, output) = reconcile_via_get_task(
+                    server, authority, config, path, &actor, submission, true,
+                )
+                .await?;
                 review_output = output;
                 submission
             } else {
@@ -208,7 +209,7 @@ async fn resume(
         if matches!(current.current_state.as_str(), "submitted" | "working")
             && current.remote_task_id.is_some()
         {
-            return reconcile_via_get_task(server, authority, original, path, actor, id)
+            return reconcile_via_get_task(server, authority, original, path, actor, id, false)
                 .await
                 .map(|(submission, _)| submission);
         }
@@ -464,16 +465,10 @@ async fn reconcile_via_get_task(
     path: &Path,
     actor: &A2aTransitionActor,
     id: &str,
+    discover: bool,
 ) -> Result<(RemoteSubmission, Option<String>), Box<dyn Error>> {
     task_rpc_and_reconcile(
-        server,
-        authority,
-        original,
-        path,
-        actor,
-        id,
-        "GetTask",
-        |task_id| json!({"id": task_id, "historyLength": 0}),
+        server, authority, original, path, actor, id, "GetTask", discover,
     )
     .await
 }
@@ -494,43 +489,29 @@ async fn cancel_via_rpc(
         actor,
         id,
         "CancelTask",
-        |task_id| json!({"id": task_id}),
+        false,
     )
     .await
     .map(|(submission, _)| submission)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn task_rpc_and_reconcile(
-    server: &crate::MemoryServer,
+fn checked_peer<'a>(
     authority: &crate::MemoryServer,
-    original: &GatewayConfig,
-    path: &Path,
-    actor: &A2aTransitionActor,
-    id: &str,
-    method: &str,
-    params_fn: impl FnOnce(&str) -> Value,
-) -> Result<(RemoteSubmission, Option<String>), Box<dyn Error>> {
-    let current = read(server, actor, id)?;
-    let task_id = current
-        .remote_task_id
-        .as_deref()
-        .ok_or("remote submission has no remote_task_id to reconcile")?;
-    let config = reload(path, original)?;
-    let bound = if let Some(body) = current.body.as_deref() {
+    config: &'a GatewayConfig,
+    current: &RemoteSubmission,
+) -> Result<&'a Peer, Box<dyn Error>> {
+    let bound = &current.binding;
+    if let Some(body) = current.body.as_deref() {
         let job = profile::parse_job(body.as_bytes())
             .map_err(|_| "frozen remote submission profile is invalid")?;
-        let current_bound = binding(&config, &job)?;
+        let current_bound = binding(config, &job)?;
         if current_bound != current.binding {
             return Err(
                 "operator binding changed; cannot reconcile against a different binding".into(),
             );
         }
-        current_bound
-    } else {
-        current.binding.clone()
-    };
-    let peer = peer(&config, &bound.destination)?;
+    }
+    let peer = peer(config, &bound.destination)?;
     if config.issuer_id != bound.issuer_id
         || config.trust_domain != current.trust_domain
         || peer.host_id != bound.destination_host_id
@@ -547,15 +528,30 @@ async fn task_rpc_and_reconcile(
     if !grant_active {
         return Err("operator outbound repository/job grant is no longer active".into());
     }
-    require_gateway_key(authority, &bound)?;
+    require_gateway_key(authority, bound)?;
+    Ok(peer)
+}
+
+async fn post_task_rpc(
+    authority: &crate::MemoryServer,
+    original: &GatewayConfig,
+    path: &Path,
+    current: &RemoteSubmission,
+    method: &str,
+    params: Value,
+) -> Result<Value, Box<dyn Error>> {
+    let config = reload(path, original)?;
+    let peer = checked_peer(authority, &config, current)?;
+    let bound = &current.binding;
     let client = transport::pinned_client(&config, peer)?;
     transport::probe_with_client(&config, peer, &client).await?;
+    checked_peer(authority, &reload(path, original)?, current)?;
     let rpc_id = format!("reconcile-{}", uuid::Uuid::new_v4());
     let req_bytes = serde_json::to_vec(&json!({
         "jsonrpc": "2.0",
         "id": rpc_id,
         "method": method,
-        "params": params_fn(task_id)
+        "params": params
     }))?;
     let url = url::Url::parse(&bound.endpoint)?.join("/rpc")?;
     let include_review = method == "GetTask" && bound.job == "review_revision";
@@ -577,7 +573,9 @@ async fn task_rpc_and_reconcile(
     }
     // An escaped control character can take six JSON bytes. The lifecycle
     // snapshot still has its own 16 KiB limit after separating the artifact.
-    let limit = if include_review {
+    let limit = if method == "ListTasks" {
+        PAGE_SIZE * MAX_RECEIPT_BYTES + 512
+    } else if include_review {
         MAX_RECEIPT_BYTES + 6 * a2a::MAX_REMOTE_REVIEW_BYTES + 512
     } else {
         MAX_RECEIPT_BYTES
@@ -593,28 +591,181 @@ async fn task_rpc_and_reconcile(
     {
         return Err(format!("destination {method} response failed RPC envelope checks").into());
     }
-    let task = &mut parsed["result"];
+    Ok(parsed["result"].take())
+}
+
+const PAGE_SIZE: usize = 100;
+const MAX_PAGES: usize = a2a::MAX_RETAINED_REMOTE_TASKS_PER_PEER as usize / PAGE_SIZE;
+
+#[derive(Default)]
+struct TaskDiscovery {
+    seen: std::collections::HashSet<String>,
+    cursor: String,
+}
+
+impl TaskDiscovery {
+    fn params(&self) -> Value {
+        let mut params =
+            json!({"pageSize": PAGE_SIZE, "historyLength": 0, "includeArtifacts": false});
+        if !self.cursor.is_empty() {
+            params["pageToken"] = json!(self.cursor);
+        }
+        params
+    }
+
+    fn accept_page(
+        &mut self,
+        page: &Value,
+        current: &RemoteSubmission,
+    ) -> Result<Option<Value>, &'static str> {
+        const INVALID: &str = "invalid destination ListTasks page";
+        let tasks = page["tasks"].as_array().ok_or(INVALID)?;
+        let total =
+            usize::try_from(page["totalSize"].as_u64().ok_or(INVALID)?).map_err(|_| INVALID)?;
+        let cursor = page["nextPageToken"].as_str().ok_or(INVALID)?;
+        // Total includes scrubbed tombstones and may grow ahead of the cursor.
+        // The retained-body quota bounds scan work, not the directory size.
+        let count = self.seen.len() + tasks.len();
+        if !keys(page, &["tasks", "pageSize", "totalSize", "nextPageToken"])
+            || page["pageSize"] != PAGE_SIZE
+            || tasks.len() > PAGE_SIZE
+            || total < count
+            || (self.seen.is_empty() && cursor.is_empty() && total != count)
+            || (!self.seen.is_empty() && tasks.is_empty())
+            || (!cursor.is_empty() && (tasks.len() != PAGE_SIZE || total == count))
+        {
+            return Err(INVALID);
+        }
+        let mut matched = None;
+        for task in tasks {
+            let id = task["id"].as_str().ok_or(INVALID)?;
+            let provenance = task_provenance(task).ok_or(INVALID)?;
+            let digest = provenance["input_digest"].as_str().ok_or(INVALID)?;
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || !self.seen.insert(id.to_owned())
+                || serde_json::to_vec(task).map_err(|_| INVALID)?.len() > MAX_RECEIPT_BYTES
+            {
+                return Err(INVALID);
+            }
+            if digest == current.body_digest {
+                if matched.is_some() || validate_task_snapshot(task, current).is_none() {
+                    return Err("ambiguous or invalid destination ListTasks match");
+                }
+                matched = Some(task.clone());
+            }
+        }
+        // A frozen digest includes the origin's unique idempotency key.
+        // Check the entire matching page before accepting a candidate.
+        if !cursor.is_empty() && tasks.last().ok_or(INVALID)?["id"] != cursor {
+            return Err(INVALID);
+        }
+        if matched.is_none() && cursor.is_empty() {
+            return Err("no matching destination task found");
+        }
+        self.cursor = cursor.to_owned();
+        Ok(matched)
+    }
+}
+
+async fn discover_task(
+    authority: &crate::MemoryServer,
+    original: &GatewayConfig,
+    path: &Path,
+    current: &RemoteSubmission,
+) -> Result<Value, Box<dyn Error>> {
+    let mut discovery = TaskDiscovery::default();
+    for _ in 0..MAX_PAGES {
+        let page = post_task_rpc(
+            authority,
+            original,
+            path,
+            current,
+            "ListTasks",
+            discovery.params(),
+        )
+        .await
+        .map_err(|_| "destination ListTasks lookup failed")?;
+        if let Some(task) = discovery.accept_page(&page, current)? {
+            return Ok(task);
+        }
+    }
+    Err("destination ListTasks page budget exhausted".into())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn task_rpc_and_reconcile(
+    server: &crate::MemoryServer,
+    authority: &crate::MemoryServer,
+    original: &GatewayConfig,
+    path: &Path,
+    actor: &A2aTransitionActor,
+    id: &str,
+    method: &str,
+    discover: bool,
+) -> Result<(RemoteSubmission, Option<String>), Box<dyn Error>> {
+    let current = read(server, actor, id)?;
+    let listed = if discover
+        && method == "GetTask"
+        && current.remote_task_id.is_none()
+        && current.current_state == "unknown"
+        && current.attempts > 0
+    {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let snapshot =
+            tokio::time::timeout_at(deadline, discover_task(authority, original, path, &current))
+                .await
+                .map_err(|_| "destination ListTasks lookup timed out")??;
+        if tokio::time::Instant::now() >= deadline {
+            return Err("destination ListTasks lookup timed out".into());
+        }
+        Some(snapshot)
+    } else {
+        None
+    };
+    let task_id = current
+        .remote_task_id
+        .as_deref()
+        .or_else(|| listed.as_ref()?.get("id")?.as_str())
+        .ok_or("remote submission has no remote_task_id to reconcile")?;
+    let params = if method == "GetTask" {
+        json!({"id": task_id, "historyLength": 0})
+    } else {
+        json!({"id": task_id})
+    };
+    let mut task = post_task_rpc(authority, original, path, &current, method, params).await?;
+    let include_review = method == "GetTask" && current.binding.job == "review_revision";
     let artifacts = task
         .as_object_mut()
         .and_then(|object| object.remove("artifacts"));
-    if serde_json::to_vec(task)?.len() > MAX_RECEIPT_BYTES {
+    if serde_json::to_vec(&task)?.len() > MAX_RECEIPT_BYTES {
         return Err("destination receipt exceeds the snapshot limit".into());
     }
-    let state = validate_task_snapshot(task, &current).ok_or_else(|| {
+    let state = validate_task_snapshot(&task, &current).ok_or_else(|| {
         format!("destination {method} snapshot failed provenance/lifecycle validation")
     })?;
     let returned_id = task["id"]
         .as_str()
         .ok_or_else(|| format!("destination {method} snapshot missing task id"))?;
+    if returned_id != task_id {
+        return Err("destination returned a different task ID".into());
+    }
+    if let Some(prior) = &listed {
+        a2a::verify_append_only_provenance(task_id, prior, &task)
+            .map_err(|_| "destination task conflicts with listed history")?;
+    }
     let review = match artifacts {
         Some(artifacts) if include_review && state == "completed" => Some(
-            verified_review_output(artifacts, task).ok_or("invalid destination review artifact")?,
+            verified_review_output(artifacts, &task)
+                .ok_or("invalid destination review artifact")?,
         ),
         Some(_) => return Err("unexpected destination review artifact".into()),
         None => None,
     };
     let submission = server.with_global_store(|store| {
-        a2a::reconcile_remote_submission(store.connection(), actor, id, state, returned_id, task)
+        a2a::reconcile_remote_submission(store.connection(), actor, id, state, returned_id, &task)
             .map_err(|error| error.to_string())
     })?;
     Ok((submission, review))
@@ -690,12 +841,13 @@ fn valid_refusal(task: &Value, submission: &RemoteSubmission) -> bool {
     validate_task_snapshot(task, submission) == Some("refused")
 }
 
-fn validate_task_snapshot(task: &Value, submission: &RemoteSubmission) -> Option<&'static str> {
-    let token = |value: &Value| {
-        value
-            .as_str()
-            .is_some_and(|text| profile::opaque_token(text, 128))
-    };
+fn token(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|text| profile::opaque_token(text, 128))
+}
+
+fn task_provenance(task: &Value) -> Option<&Value> {
     if !keys(task, &["id", "contextId", "status", "metadata"])
         || !token(&task["id"])
         || task["contextId"] != format!("context:{}", task["id"].as_str().unwrap())
@@ -705,7 +857,6 @@ fn validate_task_snapshot(task: &Value, submission: &RemoteSubmission) -> Option
         return None;
     }
     let provenance = &task["metadata"][PROVENANCE];
-    let binding = &submission.binding;
     if !keys(
         provenance,
         &[
@@ -728,7 +879,16 @@ fn validate_task_snapshot(task: &Value, submission: &RemoteSubmission) -> Option
         ],
     ) || provenance["schema_version"] != "tachi.remote_receipt.v1"
         || provenance["task_id"] != task["id"]
-        || provenance["input_digest"] != submission.body_digest
+    {
+        return None;
+    }
+    Some(provenance)
+}
+
+fn validate_task_snapshot(task: &Value, submission: &RemoteSubmission) -> Option<&'static str> {
+    let provenance = task_provenance(task)?;
+    let binding = &submission.binding;
+    if provenance["input_digest"] != submission.body_digest
         || provenance["origin"] != submission.origin
         || !token(&provenance["origin_admission_ref"])
         || provenance["destination"] != binding.destination

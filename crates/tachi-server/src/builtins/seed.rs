@@ -116,15 +116,22 @@ fn builtin_capabilities() -> Result<Vec<HubCapability>, String> {
 pub(crate) fn seed_builtin_capabilities(server: &MemoryServer) -> Result<(), String> {
     let caps = builtin_capabilities()?;
     let inserted_or_updated = server.with_global_store(|store| {
-        let tx = store
-            .connection()
-            .unchecked_transaction()
-            .map_err(|e| format!("begin builtin capability seed transaction: {e}"))?;
-        store
-            .hub_set_review(RETIRED_TRAJECTORY_DISTILLER_ID, "rejected", Some(false))
-            .map_err(|e| {
-                format!("retire removed builtin capability {RETIRED_TRAJECTORY_DISTILLER_ID}: {e}")
-            })?;
+        // Reserve the writer before reading to avoid a deferred transaction upgrade.
+        let tx = rusqlite::Transaction::new_unchecked(
+            store.connection(),
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|e| format!("begin builtin capability seed transaction: {e}"))?;
+        let retired_id = RETIRED_TRAJECTORY_DISTILLER_ID;
+        if store
+            .hub_get(retired_id)
+            .map_err(|e| format!("lookup removed builtin capability {retired_id}: {e}"))?
+            .is_some_and(|cap| cap.enabled || cap.review_status != "rejected")
+        {
+            store
+                .hub_set_review(retired_id, "rejected", Some(false))
+                .map_err(|e| format!("retire removed builtin capability {retired_id}: {e}"))?;
+        }
         let mut changed = Vec::new();
         for cap in &caps {
             let existing = store

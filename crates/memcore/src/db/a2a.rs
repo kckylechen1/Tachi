@@ -42,7 +42,8 @@ mod submissions;
 pub use submissions::{
     finish_remote_submission, prepare_remote_submission, read_remote_submission,
     reconcile_remote_submission, remote_submission_attempt_is_current, reserve_remote_submission,
-    RemoteSubmission, RemoteSubmissionAttempt, RemoteSubmissionBinding, RemoteSubmissionResult,
+    verify_append_only_provenance, RemoteSubmission, RemoteSubmissionAttempt,
+    RemoteSubmissionBinding, RemoteSubmissionResult,
 };
 
 pub const A2A_COORDINATION_KIND: &str = "coordination/v1";

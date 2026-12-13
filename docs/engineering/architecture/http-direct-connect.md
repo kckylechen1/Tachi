@@ -79,10 +79,28 @@ selects an existing named library without requiring a generated hash alias.
 
 Antigravity IDE and CLI use `.agents/mcp_config.json` in the workspace and
 `~/.gemini/config/mcp_config.json` globally. The installer emits their native
-`serverUrl` and `headers` format (`--agent antigravity`). See the
-[official configuration reference](https://antigravity.google/docs/mcp).
-Project installation supplies workspace context automatically; a global entry
-alone does not prove that a particular client sends its current workspace.
+`serverUrl` and `headers` format (`--agent antigravity`). The
+[CLI management commands](https://antigravity.google/docs/cli/mcp/)
+operate on the global file. In agy 1.5.18, `agy mcp list` omitted a
+workspace-only server and showed the global URL when both files defined
+`tachi`. That listing cannot tell you which entry a running client used.
+
+In [Antigravity App](https://antigravity.google/docs/mcp/), open
+**Customizations → Installed** and select **Copy Config File Path** in the
+**MCP Servers** section to locate the file managed by the app.
+Antigravity App 2.39.0's desktop `language_server` was observed opening both
+`~/.gemini/config/mcp_config.json` and `~/.gemini/antigravity/mcp_config.json`.
+File opens establish neither precedence nor which entry the app used. Replaying
+an unscoped user entry sends no workspace header. The generated project entry
+sends a fixed workspace header. Neither replay proves that the app supplies
+dynamic workspace context.
+
+Run the installer in dry-run mode from the affected checkout with
+`--agent antigravity` or `--agent cursor`. It warns when an unscoped user entry
+may shadow a same-name project entry or a workspace placeholder may be unresolved.
+For Cursor, if `${workspaceFolder}` reaches Tachi literally, use an absolute
+workspace path in the project's `.cursor/mcp.json`. Rename a conflicting user
+entry if needed, reconnect, then [check project recall](#recovering-missing-project-recall).
 
 ## Automatic workspace selection
 
@@ -116,6 +134,34 @@ Antigravity's documented project configuration is supported; automatic Roots or
 dynamic workspace reporting by its global configuration requires a real-client
 check. Memory resource reads retain their explicit project/workspace context
 requirement. Model-supplied `cwd` in task reporting remains advisory.
+
+### Recovering missing project recall
+
+In the affected client, call `tachi_memory` twice without `project`. Replace
+the sample query with a distinctive phrase from a known project-only record.
+
+1. Send `{"action":"briefing","format":"json"}` and check `binding.session_project`.
+2. Send `{"action":"search","scope":"memory","query":"release signal","format":"json"}`
+   and check for that record and any coverage warning.
+
+A successful `search`, `ask` or `briefing` can return `status="completed"` with
+`recall_status="partial"` and a top-level `coverage_warning` when project memory
+was skipped, even with global hits. For an intentionally global search or ask,
+set `read_library="global"`. Otherwise repeat the same search with the
+registered name in `project`, then omit it again. If the record appears only
+on the explicit read and the warning returns, the library is reachable but
+the client still lacks automatic project context.
+
+On an anonymous, unbound HTTP connection, you can also pass a registered
+workspace's absolute directory in the same argument, for example
+`{"action":"search","scope":"memory","query":"release signal","format":"json","project":"/absolute/workspace"}`.
+This fallback selects a library for one read, rejects unregistered directories
+and leaves the session unbound for project writes. Connections with an admitted
+identity retain their existing path resolution and write rules.
+
+With repeated identical calls, Tachi can append a `stuck-detection` warning
+as a separate MCP text block. Parse the JSON block on its own and keep the
+warning visible.
 
 ## Server-provided usage skill
 
@@ -608,8 +654,8 @@ Claude Code's `.mcp.json`). `X-Tachi-Workspace-Root` is the actual local caller
 workspace; the daemon resolves its existing project identity. An explicit
 `X-Tachi-Project` may instead use the registered key Tachi reports. Do not guess
 a hash or persist one workspace's root into a general user-wide configuration.
-A user-wide unbound configuration stays global-only until its host supplies a
-workspace per connection. See INSTALL.md.
+A user-wide unbound configuration needs host context or an explicit project
+read selector to include project memory. See INSTALL.md.
 
 A modern (`2026-07-28`) client that sends none of `X-Tachi-Agent-Identity`
 or `X-Tachi-Rate-Limit-Session` gets a per-request rate-limit bucket, so

@@ -491,7 +491,10 @@ fn receipt_revision(receipt: &Value) -> Result<i64, MemoryError> {
         .ok_or_else(|| invalid("reconciled receipt is missing a valid revision"))
 }
 
-fn verify_append_only_provenance(
+/// Compare two independently validated task snapshots. The new snapshot must
+/// identify the requested task, preserve immutable provenance, and retain the
+/// old receipt sequence as a prefix. Callers validate binding and lifecycle.
+pub fn verify_append_only_provenance(
     task_id: &str,
     old_receipt: &Value,
     new_receipt: &Value,

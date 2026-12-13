@@ -638,6 +638,11 @@ async fn handle_memory_briefing_inner(
 
     let binding =
         crate::memory_search_ops::library_binding_receipt(server, params.project.as_deref());
+    let missing = crate::memory_search_ops::project_recall_missing(
+        server,
+        named_project.as_deref(),
+        params.read_library,
+    );
     // Surface binding warnings inside health so compact agents cannot miss them.
     // Ensure `warnings` exists even if health summary shape drifts (Gemini #900).
     if let Some(health_obj) = health_summary.as_object_mut() {
@@ -668,6 +673,9 @@ async fn handle_memory_briefing_inner(
         if compact {
             let mut response = Map::new();
             response.insert("status".to_string(), json!("completed"));
+            if missing {
+                crate::memory_search_ops::mark_partial_recall(&mut response);
+            }
             response.insert("readiness".to_string(), readiness);
             if let Some(reason) = empty_reason {
                 response.insert("empty_reason".to_string(), json!(reason));
@@ -729,6 +737,11 @@ async fn handle_memory_briefing_inner(
                 "verification": verification_cap,
             },
         });
+        if missing {
+            crate::memory_search_ops::mark_partial_recall(
+                response.as_object_mut().expect("briefing object"),
+            );
+        }
         if let Some(knowledge) = knowledge {
             response["knowledge"] = knowledge.packet;
         }
@@ -753,6 +766,15 @@ async fn handle_memory_briefing_inner(
     );
     // Insert binding receipt after the project-focus line so unscoped sessions are obvious.
     let mut binding_md = crate::memory_search_ops::format_binding_markdown(&binding);
+    if missing {
+        binding_md.insert_str(
+            0,
+            &format!(
+                "recall_status: partial — {}\n",
+                crate::memory_search_ops::PROJECT_RECALL_WARNING
+            ),
+        );
+    }
     if let Some(line) = readiness_markdown(&readiness) {
         binding_md.push_str(&format!("\n{line}"));
     }

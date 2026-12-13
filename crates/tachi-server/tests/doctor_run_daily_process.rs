@@ -962,3 +962,42 @@ fn packaged_doctor_run_daily_cancellation_releases_db_without_success_claim() {
         .expect("release test lock");
     assert_db_reopenable(&global_db);
 }
+
+#[test]
+fn immutable_doctor_reads_existing_vec_table() {
+    let _guard = process_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("global");
+    std::fs::create_dir(&root).unwrap();
+    let db = root.join(memcore::MEMORY_DB_FILENAME);
+    // Seeding registers sqlite-vec in this process. Doctor must do so independently.
+    drop(memcore::MemoryStore::open(db.to_str().unwrap()).unwrap());
+    let snapshot = || {
+        std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), std::fs::read(entry.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = snapshot();
+    let output = Command::new(env!("CARGO_BIN_EXE_tachi-server"))
+        .current_dir(home.path())
+        .env_clear()
+        .env("HOME", home.path())
+        .env("TACHI_HOME", home.path())
+        .arg("--global-db")
+        .arg(&db)
+        .args(["--no-project-db", "doctor", "--roots"])
+        .arg(&root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let report = parse_one_terminal_json(&output.stdout, &output.stderr);
+    let finding = &report["findings"][0];
+    assert_eq!(finding["classification"], "healthy", "{finding}");
+    assert_eq!(finding["vec_rowid_count"], 0);
+    assert!(output.status.success(), "{output:?}");
+    assert!(snapshot() == before, "doctor changed the store directory");
+}

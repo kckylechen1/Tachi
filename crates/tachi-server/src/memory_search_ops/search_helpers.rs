@@ -18,41 +18,43 @@ pub(crate) fn normalize_search_relevance(results: &mut [(memcore::SearchResult, 
 }
 
 pub(crate) fn dedup_search_results(
-    results: Vec<(memcore::SearchResult, DbScope)>,
+    mut results: Vec<(memcore::SearchResult, DbScope)>,
     top_k: usize,
 ) -> Vec<(memcore::SearchResult, DbScope)> {
-    let mut by_subject: HashMap<String, (memcore::SearchResult, DbScope)> = HashMap::new();
-    let mut passthrough = Vec::new();
+    // Preserve the caller's tie-breaks, including each winner's own input position.
+    let mut by_subject: HashMap<String, usize> = HashMap::new();
+    let mut keep = vec![true; results.len()];
 
-    for (result, db_scope) in results {
+    for (index, (result, _)) in results.iter().enumerate() {
         let Some(key) = dedup_subject_key(&result.entry) else {
-            passthrough.push((result, db_scope));
             continue;
         };
         match by_subject.entry(key) {
             Entry::Vacant(slot) => {
-                slot.insert((result, db_scope));
+                slot.insert(index);
             }
             Entry::Occupied(mut slot) => {
-                if should_replace_dedup_result(&result, &slot.get().0) {
-                    slot.insert((result, db_scope));
+                let current = *slot.get();
+                if should_replace_dedup_result(result, &results[current].0) {
+                    keep[current] = false;
+                    slot.insert(index);
+                } else {
+                    keep[index] = false;
                 }
             }
         }
     }
 
-    let mut out = by_subject
-        .into_values()
-        .chain(passthrough)
-        .collect::<Vec<_>>();
-    out.sort_by(|a, b| {
+    let mut keep = keep.into_iter();
+    results.retain(|_| keep.next().expect("one flag per search result"));
+    results.sort_by(|a, b| {
         b.0.score
             .final_score
             .partial_cmp(&a.0.score.final_score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    out.truncate(top_k.saturating_mul(3).max(top_k).max(1));
-    out
+    results.truncate(top_k.saturating_mul(3).max(top_k).max(1));
+    results
 }
 
 pub(crate) fn should_replace_dedup_result(

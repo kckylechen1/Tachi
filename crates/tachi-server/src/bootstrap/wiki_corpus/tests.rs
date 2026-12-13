@@ -430,6 +430,47 @@ fn valid_shared_requires_bounded_typed_applicability() {
 }
 
 #[test]
+fn wiki_recall_diagnostics_preserve_the_v1_migration_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("legacy.db");
+    let target = directory.path().join("shared.db");
+    let mut marked = shared_metadata();
+    marked["synthetic_fixture"] = json!(true);
+    let mut ambiguous = shared_metadata();
+    ambiguous["wiki_title"] = json!("test-batch-A");
+    let mut lesson = shared_metadata();
+    lesson["wiki_title"] = json!("Lessons from a failed test run");
+    lesson["synthetic_fixture"] = json!("true");
+    create_current_fixture(
+        &source,
+        &[
+            fixture_entry("declared", "/wiki/general/probe", marked),
+            fixture_entry("ambiguous", "/wiki/general/test-batch", ambiguous),
+            fixture_entry("lesson", "/wiki/general/test-fixtures", lesson),
+        ],
+    );
+    create_current_fixture(&target, &[]);
+    let mut scans = vec![
+        fixture_scan(LogicalStore::LegacyGlobal, &source),
+        fixture_scan(LogicalStore::SharedWiki, &target),
+    ];
+    classify_scans(&mut scans);
+    let original_plan = build_plan(&scans).unwrap();
+    assert_eq!(original_plan.items.len(), 3);
+    refresh_report(&mut scans[0]);
+    let rows = &scans[0].report.rows;
+    let reasons = |id: &str| &rows.iter().find(|row| row.id == id).unwrap().reasons;
+    assert!(reasons("declared")
+        .iter()
+        .any(|r| r == "recall_excludes_synthetic_fixture"));
+    assert!(reasons("ambiguous")
+        .iter()
+        .any(|r| r == "possible_unmarked_fixture_check_title_and_path"));
+    assert!(!reasons("lesson").iter().any(|r| r.contains("fixture")));
+    validate_plan(&scans, &original_plan).unwrap();
+}
+
+#[test]
 fn production_copy_only_completion_is_honest_and_idempotent() {
     let directory = tempfile::tempdir().unwrap();
     let source_path = directory.path().join("legacy.db");

@@ -10,6 +10,7 @@ import copy
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -20,6 +21,7 @@ AGENT_TARGETS = {
     "antigravity": {
         "path": Path("~/.gemini/config/mcp_config.json"),
         "project_path": Path(".agents/mcp_config.json"),
+        "inspect_only": [Path("~/.gemini/antigravity/mcp_config.json")],
         "server_key": "tachi",
     },
     "claude-code": {
@@ -237,6 +239,61 @@ def merge_entry(existing, desired):
     return merged
 
 
+def diagnose_bindings(agent, workspace, scope, current, planned):
+    target = AGENT_TARGETS[agent]
+    if "project_path" not in target:
+        return
+    # For user installs cwd is diagnostic context only, never a binding.
+    try:
+        root = workspace or discover_workspace_root(Path.cwd())
+        user_paths = [p.expanduser() for p in (target["path"], *target.get("inspect_only", []))]
+    except (OSError, RuntimeError):
+        print(f"[warn] {agent}: cannot locate companion MCP configs; check workspace and HOME", file=sys.stderr)
+        return
+    local = root / target["project_path"]
+    key = target["server_key"]
+    path = local if scope == "project" else user_paths[0]
+    entries = {path: current}
+    for other in (local, *user_paths):
+        try:
+            if other == path or not other.is_file():
+                continue
+            entries[other] = read_json(other).get("mcpServers", {}).get(key)
+        except (OSError, RuntimeError, AttributeError):
+            print(f"[warn] {agent}: cannot inspect {other}; check its MCP JSON", file=sys.stderr)
+
+    def binding(entry):
+        headers = entry.get("headers") if isinstance(entry, dict) else None
+        if not isinstance(headers, dict):
+            return {}
+        return {k.lower(): v.strip() for k, v in headers.items() if isinstance(v, str)}
+
+    workspace_header = "x-tachi-workspace-root"
+    for source, entry in entries.items():
+        if re.search(r"\$\{[^}]+\}", binding(entry).get(workspace_header, "")):
+            print(f"[warn] {agent}: {source} mcpServers.{key} has a possibly unexpanded "
+                  f"{workspace_header} placeholder; use a literal absolute path in the workspace config",
+                  file=sys.stderr)
+
+    def scoped(entry):
+        headers = binding(entry)
+        return bool(headers.get(workspace_header) or headers.get("x-tachi-project"))
+
+    def conflicts(user):
+        entry = entries.get(user)
+        return isinstance(entry, dict) and not scoped(entry) and scoped(entries.get(local))
+
+    existing = {user for user in user_paths if conflicts(user)}
+    entries[path] = planned
+    for user in user_paths:
+        if user == local or not (user in existing or conflicts(user)):
+            continue
+        phase = "current" if user in existing else "planned"
+        print(f"[warn] {agent}: possible shadowing ({phase}): unscoped mcpServers.{key} "
+              f"in {user} may override the same name in {local}; verify the active binding "
+              "or rename the user entry", file=sys.stderr)
+
+
 def backup_file(path):
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup = path.with_suffix(path.suffix + f".bak.{stamp}")
@@ -315,6 +372,7 @@ def main(argv=None):
         else:
             path = expand(target["path"])
         if not path.exists() and args.config_scope == "user":
+            diagnose_bindings(agent_name, workspace, args.config_scope, None, None)
             missing += 1
             print(f"[skip] {agent_name}: config not found at {path}")
             continue
@@ -331,6 +389,7 @@ def main(argv=None):
 
             server_key = target["server_key"]
             mcp_servers = cfg["mcpServers"]
+            current_entry = mcp_servers.get(server_key)
 
             # Backward compatibility: migrate legacy key (e.g. antigravity "memory") to "tachi".
             migrated_from = None
@@ -349,6 +408,7 @@ def main(argv=None):
             )
             existing_entry = mcp_servers.get(server_key, {})
             merged_entry = merge_entry(existing_entry, desired_entry)
+            diagnose_bindings(agent_name, workspace, args.config_scope, current_entry, merged_entry)
             entry_changed = existing_entry != merged_entry
             removed_keys = []
 

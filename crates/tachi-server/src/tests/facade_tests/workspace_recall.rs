@@ -84,6 +84,7 @@ async fn workspace_recall_all_stops_across_content_legs_before_global_and_shared
 
     let response = recall(&server, query, "all", None).await;
     assert_eq!(response["status"], "completed", "{response}");
+    assert!(response.get("recall_status").is_none(), "{response}");
     assert_eq!(ids(&response), vec!["workspace-memory"], "{response}");
     assert_eq!(
         rows(&response)[0]["store"],
@@ -364,6 +365,7 @@ async fn workspace_recall_explicit_project_does_not_expand_even_on_empty() {
     assert_eq!(response["status"], "completed", "{response}");
     assert!(rows(&response).is_empty(), "{response}");
 
+    assert!(response.get("recall_status").is_none(), "{response}");
     let missing = recall(&server, query, "memory", Some("unknown-explicit")).await;
     assert_eq!(missing["status"], "partial", "{missing}");
     assert!(rows(&missing).is_empty());
@@ -588,8 +590,83 @@ async fn workspace_recall_does_not_discover_unconfigured_projects_from_query_tex
     );
     let response = recall(&server, &format!("{query} {project}"), "memory", None).await;
     assert_eq!(response["status"], "completed", "{response}");
+    assert_eq!(response["recall_status"], "partial", "{response}");
     assert!(
         rows(&response).is_empty(),
         "query text must not grant a project a fallback slot: {response}"
     );
+}
+
+#[tokio::test]
+async fn workspace_recall_unbound_exposes_partial_coverage_even_with_global_and_wiki_hits() {
+    use crate::facade_memory_ops::{handle_tachi_memory, handle_tachi_memory_with_resources};
+
+    let server = make_server();
+    let query = "UnboundCoverageNeedle";
+    server
+        .with_global_store(|store| {
+            store
+                .upsert(&entry("global-hit", query, "/notes/global"))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    let mut wiki = entry("wiki-hit", query, "/wiki/shared");
+    wiki.metadata = json!({"lifecycle": "active"});
+    named_library(&server, "wiki", &[wiki]);
+
+    for action in ["search", "ask", "briefing"] {
+        let mut request = json!({"action": action, "query": query});
+        let (body, _) = handle_tachi_memory_with_resources(
+            &server,
+            serde_json::from_value(request.clone()).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let result: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(result["status"], "completed", "{body}");
+        assert_eq!(result["recall_status"], "partial", "{body}");
+        let message = result["coverage_warning"].as_str().unwrap();
+        assert!(
+            message.contains("project memory was not searched")
+                && message.contains("project=<registered name or absolute workspace directory>"),
+            "{body}"
+        );
+        match action {
+            "search" => assert_eq!(ids(&result), ["global-hit", "wiki-hit"]),
+            "ask" => assert!(!result["evidence"].as_array().unwrap().is_empty(), "{body}"),
+            _ => assert!(
+                result["memories"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
+                    || result["wiki"]
+                        .as_array()
+                        .is_some_and(|rows| !rows.is_empty()),
+                "{body}"
+            ),
+        }
+        request["format"] = json!("markdown");
+        let markdown =
+            handle_tachi_memory(&server, serde_json::from_value(request.clone()).unwrap())
+                .await
+                .unwrap();
+        let notice = markdown.lines().nth(1).unwrap();
+        assert!(
+            notice.contains("recall_status: partial") && notice.contains(message),
+            "{markdown}"
+        );
+
+        if action != "briefing" {
+            request["format"] = json!("json");
+            request["read_library"] = json!("global");
+            let body = handle_tachi_memory(&server, serde_json::from_value(request).unwrap())
+                .await
+                .unwrap();
+            let global: Value = serde_json::from_str(&body).unwrap();
+            assert!(
+                global.get("recall_status").is_none() && global.get("coverage_warning").is_none(),
+                "{body}"
+            );
+        }
+    }
 }

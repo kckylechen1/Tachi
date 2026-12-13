@@ -41,7 +41,8 @@ pub enum RemoteA2aAction {
         config: PathBuf,
         #[arg(long)]
         submission: String,
-        /// Query the enrolled destination over mTLS `GetTask` and reconcile monotonically.
+        /// Fetch the enrolled destination's receipt over mTLS. For an unknown
+        /// submission without a task ID, locate it first via bounded ListTasks.
         #[arg(long)]
         reconcile: bool,
     },

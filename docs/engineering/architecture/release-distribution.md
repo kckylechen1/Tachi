@@ -79,6 +79,13 @@ Every build stamps `GIT_SHA` + `BUILD_TIME` (`crates/tachi-bootstrap/build.rs` â
 `BUILD_TIME` is the wall-clock build time for release builds (or
 `SOURCE_DATE_EPOCH` when set); non-release builds use the HEAD commit time.
 
+When sharing a Cargo target between linked worktrees, invoke Cargo from
+inside the intended checkout. Its `.cargo/config.toml` gives the build script
+a checkout-specific input so switching worktrees refreshes the stamp.
+An invocation from outside the tree with only `--manifest-path` can miss this
+configuration. Use a dedicated target in that case. Before installing, compare
+the built binary's `--version` SHA with the intended commit.
+
 1. After upgrade, call `tachi status` (or MCP `tachi_status`).
 2. Read `runtime.build.git_sha` / `runtime.build.build_id` â€” this is **this
    process**.

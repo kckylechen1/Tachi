@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
@@ -433,8 +434,8 @@ def _origin_submissions(ctx, origin, origin_config, origin_path, gateway, ca, le
         project = conn.execute("SELECT canonical_project FROM session_claims WHERE claim_id=?",
                                (claim["claim_id"],)).fetchone()[0]
 
-    # This fault proxy owns the enrolled test certificate, forwards to the real
-    # gateway and drops only its response. It is not a production relay model.
+    # The test proxy forwards requests to the real gateway and injects faults
+    # into replies. It owns the test certificate only for this loopback drill.
     control = {"mode": "pass", "bodies": [], "http": 0}
     committed, release = threading.Event(), threading.Event()
 
@@ -482,11 +483,26 @@ def _origin_submissions(ctx, origin, origin_config, origin_path, gateway, ca, le
                 if mode == "drop_once":
                     control["mode"] = "pass"
                 self.close_connection = True
-                self.connection.shutdown(socket.SHUT_RDWR)
-                self.connection.close()
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError as error:
+                    if error.errno != errno.ENOTCONN:
+                        raise
+                finally:
+                    self.connection.close()
                 return
             if mode == "wrong_receipt":
                 payload["result"]["task"]["metadata"][_PROVENANCE]["input_digest"] = "f" * 64
+            method = json.loads(body)["method"]
+            if mode == "empty_list" and method == "ListTasks":
+                payload["result"].update(tasks=[], totalSize=0, nextPageToken="")
+            if mode == "missing_get" and method == "GetTask":
+                del payload["result"]
+                payload["error"] = {"code": -32001, "message": "Task not found"}
+            if mode == "changed_history" and method == "GetTask":
+                # Still a valid refusal in isolation. It disagrees with ListTasks.
+                receipts = payload["result"]["metadata"][_PROVENANCE]["receipts"]
+                receipts[-1]["detail"]["reason"] = "policy_denied"
             self.reply(status, payload)
 
     proxy = ThreadingHTTPServer(("127.0.0.1", free_port()), Proxy)
@@ -581,6 +597,43 @@ def _origin_submissions(ctx, origin, origin_config, origin_path, gateway, ca, le
                   and again == exhausted and control["http"] == before
                   and len(control["bodies"][start:]) == 3 and len(set(control["bodies"][start:])) == 1
                   and task_count(pending["idempotency_key"]) == 1, exhausted)
+
+        control["mode"] = "pass"
+        destination_db = gateway.app_home / "global.db"
+        prior = _remote_task_rows(destination_db)
+        [task_id] = [row[0] for row in prior if row[1] == pending["idempotency_key"]]
+        submission_id = pending["submission_id"]
+        canceled = cli("cancel", "--submission", submission_id, success=False)
+        ctx.check("cancel cannot discover a missing task ID or send a cancellation",
+                  canceled.returncode != 0 and control["http"] == before, _output(canceled))
+        for mode in ("empty_list", "missing_get", "changed_history"):
+            control["mode"] = mode
+            offset = len(control["bodies"])
+            unresolved = cli("status", "--submission", submission_id, "--reconcile", success=False)
+            methods = [json.loads(body)["method"] for body in control["bodies"][offset:]]
+            expected = ["ListTasks"] if mode == "empty_list" else ["ListTasks", "GetTask"]
+            snapshot = cli("status", "--submission", submission_id)
+            ctx.check(f"{mode} leaves the exhausted origin unchanged",
+                      unresolved.returncode != 0 and methods == expected and snapshot == exhausted, methods)
+
+        control["mode"] = "pass"
+        offset = len(control["bodies"])
+        reconciled = cli("status", "--submission", submission_id, "--reconcile")
+        calls = [json.loads(body) for body in control["bodies"][offset:]]
+        methods = [call["method"] for call in calls]
+        ctx.check("explicit reconciliation finds the original task after all replies were lost",
+                  methods == ["ListTasks", "GetTask"]
+                  and sum(json.loads(b)["method"] == "SendMessage" for b in control["bodies"][start:]) == 3
+                  and calls[0]["params"].get("includeArtifacts") is False
+                  and calls[-1]["params"]["id"] == task_id
+                  and reconciled["remote_task_id"] == task_id and reconciled["attempts"] == 3
+                  and reconciled["current_state"] == "refused" and not reconciled["retry_allowed"]
+                  and reconciled["remote_receipt"]["metadata"][_PROVENANCE]["input_digest"] == pending["body_digest"]
+                  and _remote_task_rows(destination_db) == prior, methods)
+        before = control["http"]
+        offline = cli("status", "--submission", submission_id)
+        ctx.check("offline status reads the recovered receipt without network I/O",
+                  offline == reconciled and control["http"] == before, offline)
 
         control["mode"] = "wrong_receipt"
         pending, _ = prepare("wrong-receipt")
@@ -844,10 +897,15 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
                   and submitted["remote_receipt"]["status"]["state"] == "TASK_STATE_SUBMITTED"
                   and prov["local_claim"] is not None and prov["local_run_id"] is not None
                   and [r["fact"] for r in prov["receipts"]] == ["received", "admitted"], submitted)
-        with closing(sqlite3.connect(gw_db)) as conn:
-            run_count = conn.execute("SELECT COUNT(*) FROM a2a_remote_runs").fetchone()[0]
-            claim_count = conn.execute("SELECT COUNT(*) FROM session_claims WHERE state='active'").fetchone()[0]
-            exec_count = conn.execute("SELECT COUNT(*) FROM dispatch_outcomes").fetchone()[0]
+        def admission_counts():
+            with closing(sqlite3.connect(gw_db)) as conn:
+                return (
+                    conn.execute("SELECT COUNT(*) FROM a2a_remote_runs").fetchone()[0],
+                    conn.execute("SELECT COUNT(*) FROM session_claims WHERE state='active'").fetchone()[0],
+                    conn.execute("SELECT COUNT(*) FROM dispatch_outcomes").fetchone()[0],
+                )
+
+        run_count, claim_count, exec_count = admission_counts()
         ctx.check("admit_only creates 1 run, 1 active local claim, and 0 worker dispatches",
                   run_count == 1 and claim_count == 1 and exec_count == 0,
                   {"runs": run_count, "claims": claim_count, "dispatches": exec_count})
@@ -911,10 +969,31 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
                   and [r.get("fact") for r in cancel_res.get("metadata", {}).get(_PROVENANCE, {}).get("receipts", [])]
                       == ["received", "admitted", "cancel_requested"], canceled)
 
+        gw.stop()
+        offline = _run(ctx, orig, "reconcile during gateway outage", [
+            str(orig.tachi), "a2a", "remote", "status", "--config", str(orig_path),
+            "--submission", submitted["submission_id"], "--reconcile",
+        ])
+        ctx.check("offline reconcile fails at the gateway health request",
+                  offline.returncode != 0 and "error sending request" in _output(offline)
+                  and f":{gw.port}/health" in _output(offline), _output(offline))
+        stale = orig_cli("gateway outage", "status", "--submission", submitted["submission_id"])
+        ctx.check("offline status retains admission revision 2 while the gateway has revision 3",
+                  stale["remote_receipt"] == submitted["remote_receipt"] and prov["revision"] == 2
+                  and cancel_res["metadata"][_PROVENANCE]["revision"] == 3
+                  and stale["remote_task_id"] == task_id and stale["attempts"] == 1, stale)
+
+        _start_gateway(ctx, gw, gw_path)
         reconciled = orig_cli("canceled admission", "status", "--submission", submitted["submission_id"], "--reconcile")
         ctx.check("origin status --reconcile updates local snapshot via GetTask without resending",
                   reconciled["current_state"] == "submitted" and reconciled["attempts"] == 1
                   and reconciled["remote_receipt"]["metadata"][_PROVENANCE]["revision"] == 3, reconciled)
+        restored = reconciled["remote_receipt"]["metadata"][_PROVENANCE]
+        counts = admission_counts()
+        ctx.check("gateway restart preserves the cancellation request and original admission",
+                  reconciled["remote_receipt"] == cancel_res and reconciled["remote_task_id"] == task_id
+                  and all(restored[key] == prov[key] for key in ("input_digest", "local_run_id", "local_claim"))
+                  and counts == (1, 1, 0), {"receipt": reconciled["remote_receipt"], "counts": counts})
     finally:
         if alpha is not None:
             alpha.close()
@@ -1332,6 +1411,15 @@ elif pr == 103:
                   and not v_env.get("has_tachi_home") and not v_env.get("has_memory_db"),
                   {"state": v_ok_done["current_state"], "receipts": v_ok_receipts, "env": v_env})
 
+        # Send to the gateway directly so an origin cache hit cannot satisfy the replay check.
+        gw.stop()
+        _start_gateway(ctx, gw, gw_path)
+        with closing(_client(ca, gw.port, leaves["cloud"])) as client:
+            status, replay = _rpc(client, "SendMessage", _message(json.loads(v_ok_req.read_text())))
+        ctx.check("completed verify_pr replay after gateway restart returns the same receipt",
+                  status == 200 and replay.get("result", {}).get("task") == v_ok_done["remote_receipt"],
+                  {"status": status, "replay": replay})
+
         # 3. A5 negative: exit-0 with mismatched head_sha must fail closed, never completed.
         v_bad_req = exec_root / "job-verify-bad.json"
         _private_text(v_bad_req, json.dumps({
@@ -1408,6 +1496,17 @@ elif pr == 103:
                   and done_facts == ["received", "admitted", "started", "cancel_requested", "canceled", "cleanup"]
                   and process_dead,
                   {"cancel_facts": cancel_facts, "done_facts": done_facts, "process_dead": process_dead})
+
+        # Count after both later jobs settle so queued duplicate launches are observable.
+        with telemetry_lock:
+            launches = sum(e.get("kind") == "verify_pr_101" for e in telemetry_events)
+        with closing(sqlite3.connect(gw_db_path)) as conn:
+            runs = conn.execute("SELECT envelope_id, local_run_id FROM a2a_remote_runs "
+                                "WHERE job='verify_pr' AND pull_request=101").fetchall()
+        ctx.check("completed verify_pr replay preserves one launch and the original persisted run",
+                  launches == 1 and runs == [(v_ok_done["remote_task_id"],
+                                              v_ok_done["remote_receipt"]["metadata"][_PROVENANCE]["local_run_id"])],
+                  {"launches": launches, "runs": runs})
     finally:
         telemetry_stop.set()
         telemetry_sock.close()

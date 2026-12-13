@@ -191,16 +191,16 @@ fn projection_retirement_survives_reopen_and_concurrent_stale_writer() {
     store.upsert(&projection).unwrap();
     let (read_tx, read_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
-    let writer_path = path.clone();
+    // Keep process-wide SQLite startup contention outside the timed handshake.
+    let mut writer_store = MemoryStore::open(path.to_str().unwrap()).unwrap();
     let id = projection.id.clone();
     let writer = std::thread::spawn(move || {
-        let mut writer = MemoryStore::open(writer_path.to_str().unwrap()).unwrap();
-        let stale = writer.get(&id).unwrap().unwrap();
-        assert!(!writer.is_projection_retired(&id).unwrap());
+        let stale = writer_store.get(&id).unwrap().unwrap();
+        assert!(!writer_store.is_projection_retired(&id).unwrap());
         read_tx.send(()).unwrap();
         resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(
-            writer.upsert(&stale),
+            writer_store.upsert(&stale),
             Err(MemoryError::ProjectionRetired { memory_id }) if memory_id == id
         ));
     });

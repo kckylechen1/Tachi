@@ -91,13 +91,19 @@ fn run_sweep(args: Vec<String>) -> Result<(), String> {
 
 fn run_tachi_clean(args: Vec<String>) -> Result<(), String> {
     let mut force = false;
+    let mut requested_force = false;
+    let mut inventory = false;
     let mut json = false;
     let mut home: Option<PathBuf> = None;
     let mut iter = args.into_iter();
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--force" => force = true,
+            "--inventory" => inventory = true,
+            "--force" => {
+                requested_force = true;
+                force = true;
+            }
             "--dry-run" => force = false,
             "--json" => json = true,
             "--home" => {
@@ -115,8 +121,12 @@ fn run_tachi_clean(args: Vec<String>) -> Result<(), String> {
         }
     }
 
+    if inventory && requested_force {
+        return Err("--inventory is report-only and cannot be combined with --force".into());
+    }
     tachi_clean::run_tachi_clean(TachiCleanOptions {
         home,
+        inventory,
         force,
         output: if json {
             OutputFormat::Json
@@ -150,7 +160,7 @@ fn run_target_clean(args: Vec<String>) -> Result<(), String> {
     }
 
     target_clean::run_target_clean(TargetCleanOptions {
-        path: path.unwrap_or_else(|| PathBuf::from(".")),
+        path,
         force,
         output: if json {
             OutputFormat::Json
@@ -461,7 +471,7 @@ fn run_wt_reconcile(args: Vec<String>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tachi-clean\n\nUsage:\n  tachi-clean sweep [--root <path>] [--max-age-days <days>] [--dry-run|--force] [--json]\n  tachi-clean tachi [--home <path>] [--dry-run|--force] [--json]\n  tachi-clean target [path] [--dry-run|--force] [--json]\n  tachi-clean wt-register <path> --repo <repo-root> --branch <branch> [--dispatch-id <id>] [--pr <number>] [--json]\n  tachi-clean wt-remove <path> [--dry-run|--force] [--json]\n  tachi-clean wt-reconcile [--dry-run|--force] [--json]\n  tachi-clean wt-open --repo <repo-root> [--branch <name>] [--base <ref>] [--task <id>] [--role <name>] [--path <path>] [--dry-run] [--json]\n  tachi-clean wt-list [--json]\n"
+        "tachi-clean\n\nUsage:\n  tachi-clean sweep [--root <path>] [--max-age-days <days>] [--dry-run|--force] [--json]\n  tachi-clean tachi [--home <path>] [--inventory] [--dry-run|--force] [--json]\n  tachi-clean target [path] [--dry-run|--force] [--json]\n  tachi-clean wt-register <path> --repo <repo-root> --branch <branch> [--dispatch-id <id>] [--pr <number>] [--json]\n  tachi-clean wt-remove <path> [--dry-run|--force] [--json]\n  tachi-clean wt-reconcile [--dry-run|--force] [--json]\n  tachi-clean wt-open --repo <repo-root> [--branch <name>] [--base <ref>] [--task <id>] [--role <name>] [--path <path>] [--dry-run] [--json]\n  tachi-clean wt-list [--json]\n"
     );
 }
 
@@ -491,13 +501,13 @@ fn print_sweep_help() {
 
 fn print_tachi_help() {
     println!(
-        "Clean expired Tachi log files; retain runtime receipts and rollback backups.\n\nUsage:\n  tachi-clean tachi [--home <path>] [--dry-run|--force] [--json]\n\nOptions:\n  --home <path>  Tachi home (default: TACHI_HOME or ~/.tachi)\n  --dry-run      Preview only (default)\n  --force        Remove old regular log files after identity and holder checks\n  --json         Print machine-readable JSON\n\nRuns, Claude Code runs, cleanup backups, log directories and symlinks are retained.\n"
+        "Clean expired Tachi log files; retain runtime receipts and rollback backups.\n\nUsage:\n  tachi-clean tachi [--home <path>] [--inventory] [--dry-run|--force] [--json]\n\nOptions:\n  --home <path>  Tachi home (default: TACHI_HOME or ~/.tachi)\n  --dry-run      Preview only (default)\n  --inventory    Also list retained artifacts (report only, incompatible with --force)\n  --force        Remove old regular log files after identity and holder checks\n  --json         Print machine-readable JSON\n\nRuns, Claude Code runs, cleanup backups, log directories and symlinks are retained.\n"
     );
 }
 
 fn print_target_help() {
     println!(
-        "Clean Cargo target build artifacts while keeping top-level release outputs.\n\nUsage:\n  tachi-clean target [path] [--dry-run|--force] [--json]\n\nOptions:\n  --dry-run  Preview only (default)\n  --force    Remove target/debug and release build subdirectories\n  --json     Print machine-readable JSON\n"
+        "Clean Cargo target build artifacts while keeping top-level release outputs.\n\nUsage:\n  tachi-clean target [path] [--dry-run|--force] [--json]\n\nOptions:\n  --dry-run  Preview only (default)\n  --force    Remove local target/debug and release build subdirectories\n\nWithout a path: CARGO_TARGET_DIR, local target, then Tachi shared target. Configured and shared targets are report-only.\n  --json     Print machine-readable JSON\n"
     );
 }
 

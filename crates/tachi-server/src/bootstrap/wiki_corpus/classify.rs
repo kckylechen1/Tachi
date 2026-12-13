@@ -374,8 +374,7 @@ pub(crate) fn authority_markers(row: &RawRow) -> Vec<String> {
     markers
 }
 
-pub(crate) fn operational_markers(row: &RawRow) -> Vec<String> {
-    let entry = memory_entry_from_raw(row);
+fn operational_markers(row: &RawRow, entry: &MemoryEntry) -> Vec<String> {
     let mut markers = marker_list(
         &row.metadata,
         &[
@@ -415,10 +414,10 @@ pub(crate) fn operational_markers(row: &RawRow) -> Vec<String> {
     {
         markers.push(format!("source={source}"));
     }
-    if memcore::namespace::is_wiki_log_entry(&entry) {
+    if memcore::namespace::is_wiki_log_entry(entry) {
         markers.push("canonical_wiki_log_signal".to_string());
     }
-    if memcore::namespace::is_recall_cache_entry(&entry) {
+    if memcore::namespace::is_recall_cache_entry(entry) {
         markers.push("canonical_recall_cache_signal".to_string());
     }
     if memcore::namespace::is_reserved_wiki_rem_id(&row.id) || row.metadata.get("rem").is_some() {
@@ -523,7 +522,7 @@ pub(crate) fn classify_row(
 ) {
     let effective = derive_effective_knowledge_artifact(&row.metadata, &row.path, &row.scope);
     let authority = authority_markers(row);
-    let operational = operational_markers(row);
+    let operational = operational_markers(row, &memory_entry_from_raw(row));
     let test = test_markers(row);
     let valid_shared = valid_typed_shared(row, &effective);
     let mut reasons = Vec::new();
@@ -657,17 +656,36 @@ pub(crate) fn row_report(scan: &StoreScan, row: &RawRow) -> WikiCorpusRow {
     let effective = row.effective.clone().unwrap_or_else(|| {
         derive_effective_knowledge_artifact(&row.metadata, &row.path, &row.scope)
     });
+    let entry = memory_entry_from_raw(row);
     let evidence = typed_metadata_evidence(
         row,
         authority_markers(row),
-        operational_markers(row),
+        operational_markers(row, &entry),
         test_markers(row),
     );
+    let normalized_path = row.normalized_path();
+    // Recall visibility is independent of migration classification. Changing
+    // the candidate set can strand a partially applied v1 plan.
+    let mut reasons = row.reasons.clone();
+    if memcore::is_synthetic_memory_entry(&entry) {
+        reasons.push("recall_excludes_synthetic_fixture".to_string());
+    } else if evidence.test_markers.is_empty()
+        && row.metadata.get("synthetic_fixture").is_none()
+        && marker_string(&row.metadata, "wiki_title")
+            .is_some_and(|title| title.starts_with("test-"))
+        && normalized_path
+            .rsplit('/')
+            .next()
+            .is_some_and(|slug| slug.starts_with("test-"))
+    {
+        reasons.push("possible_unmarked_fixture_check_title_and_path".to_string());
+    }
+    reasons.sort();
     WikiCorpusRow {
         logical_store_ref: scan.spec.logical_store.reference().to_string(),
         id: row.id.clone(),
         path: row.path.clone(),
-        normalized_path: row.normalized_path(),
+        normalized_path,
         summary: row.summary.clone(),
         source: row.source.clone(),
         category: row.category.clone(),
@@ -680,7 +698,7 @@ pub(crate) fn row_report(scan: &StoreScan, row: &RawRow) -> WikiCorpusRow {
         classification: row
             .classification
             .unwrap_or(CorpusClassification::ManualReview),
-        reasons: row.reasons.clone(),
+        reasons,
         effective_typed_metadata: effective,
         typed_metadata_evidence: evidence,
     }

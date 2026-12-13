@@ -23,7 +23,8 @@ pub(crate) use confidence_reinforce::apply_confidence_reinforcement_links;
 pub(crate) use contradiction::apply_auto_contradiction_detection_with_binding;
 pub(crate) use library_binding::{
     binding_receipt_is_notable, binding_summary_line, format_binding_markdown,
-    library_binding_receipt, scope_downgrade_warning,
+    library_binding_receipt, mark_partial_recall, project_recall_missing, scope_downgrade_warning,
+    PROJECT_RECALL_WARNING,
 };
 pub(crate) use recall_degradation::{
     attach_lexical_only_marker, attach_rerank_fallback_degraded, merge_lexical_only_marker,

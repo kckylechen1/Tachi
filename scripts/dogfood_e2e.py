@@ -26,6 +26,7 @@ Scenarios run in definition order and may use the shared helpers on Context
 from __future__ import annotations
 
 import argparse
+import atexit
 import datetime as dt
 import hashlib
 import json
@@ -49,6 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
 
+POSIX_CLI = __name__ == "__main__" and os.name == "posix"
 REPO_ORIGIN = "https://github.com/kckylechen1/Tachi.git"
 REPO_SHORT_NAME = "Tachi"
 COMPACT_BRIEF_BUDGET_BYTES = 16 * 1024
@@ -66,8 +68,9 @@ WINDOWS_SMOKE = frozenset({
 class McpSession:
     """One MCP session over the daemon's streamable HTTP endpoint."""
 
-    def __init__(self, url: str, headers: dict[str, str] | None = None, version: str = "2025-06-18"):
+    def __init__(self, url: str, headers: dict[str, str] | None = None, version: str = "2025-06-18", *, opener=None):
         self.url = url
+        self._open = opener.open if opener else urllib.request.urlopen
         self.headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -104,7 +107,7 @@ class McpSession:
             self.url, data=json.dumps(body).encode(), headers=headers, method="POST"
         )
         try:
-            with urllib.request.urlopen(request, timeout=120) as response:
+            with self._open(request, timeout=120) as response:
                 raw = response.read().decode()
                 response_headers = dict(response.headers)
         except urllib.error.HTTPError as error:
@@ -151,9 +154,16 @@ class McpSession:
         if message is None or "error" in message:
             return False, (message or {}).get("error"), json.dumps(message)
         result = message["result"]
-        text = "".join(part.get("text", "") for part in result.get("content", []))
+        content = result.get("content", [])
+        text = "".join(part.get("text", "") for part in content)
+        body = text
+        # Tachi appends the soft warning as a separate block, including on cache hits.
+        if (not result.get("isError") and len(content) == 2
+                and all(part.get("type") == "text" for part in content)
+                and content[1].get("text", "").startswith(f"⚠️ stuck-detection: tool '{tool}' has been called ")):
+            body = content[0].get("text", "")
         try:
-            payload = json.loads(text)
+            payload = json.loads(body)
         except ValueError:
             payload = text
         return not result.get("isError", False), payload, text
@@ -264,11 +274,15 @@ def make_fixture_repo(root: Path) -> Path:
 
 
 class Daemon:
-    def __init__(self, tachi: Path, root: Path, port: int):
+    def __init__(self, tachi: Path, root: Path, port: int, *, reopen: bool = False):
         self.tachi = tachi
         self.home = root / "home"
         self.app_home = self.home / ".tachi"
-        self.app_home.mkdir(parents=True)
+        if reopen:
+            if not self.app_home.is_dir():
+                raise FileNotFoundError(self.app_home)
+        else:
+            self.app_home.mkdir(parents=True)
         # (retries, time spent retrying, spawn->ready wall) — set on a
         # successful start(); read by the #2366 timing summary.
         self.ready_probes = (0, 0.0, 0.0)
@@ -316,6 +330,9 @@ class Daemon:
                 "--no-project-db", "--allow-schema-migration"]
 
     def start(self) -> None:
+        # SIGTERM can interrupt a private scenario's finally before it calls stop().
+        if POSIX_CLI:
+            atexit.register(self.stop, at_exit=True)
         with open(self.log, "w", encoding="utf-8") as log:
             self.process = subprocess.Popen(
                 self.daemon_args(self.port),
@@ -382,7 +399,7 @@ class Daemon:
         if self.discover_owned_port() != self.port:
             raise RuntimeError("the second daemon changed the first process's discovery receipt")
 
-    def stop(self) -> None:
+    def stop(self, *, at_exit: bool = False) -> None:
         if self.process and self.process.poll() is None:
             if os.name == "nt":
                 # This is fixture cleanup, not Staff/task cancellation. The
@@ -396,6 +413,8 @@ class Daemon:
             except subprocess.TimeoutExpired:
                 os.killpg(self.process.pid, signal.SIGKILL)
                 self.process.wait(timeout=5)
+        if POSIX_CLI and not at_exit:
+            atexit.unregister(self.stop)
 
 
 # ── Results ───────────────────────────────────────────────────────────────────
@@ -930,6 +949,58 @@ def headerless_connector_learns_what_is_missing(ctx: Context) -> None:
         ok and find_key(brief, "empty_reason") is not None,
         find_key(brief, "empty_reason"),
     )
+    ctx.done()
+
+
+@scenario("binding", "readiness", "recall")
+def headerless_recall_reports_partial_coverage(ctx: Context) -> None:
+    needle = f"marble{ctx.tag}"
+    for scope, fact in (("global", "amber lantern"), ("project", "indigo sail")):
+        ok, saved, raw = ctx.session.call(
+            "tachi_memory", action="save", storage_scope=scope, format="json",
+            text=f"{needle} release signal is {fact}", path=f"/scratch/dogfood/{ctx.tag}/{scope}",
+        )
+        ctx.require(f"seed {scope} recall", ok and bool(find_key(saved, "id")), raw)
+
+    client = ctx.connect()
+    query = dict(query=needle, format="json")
+
+    def check_partial(action: str, when: str) -> None:
+        ok, result, raw = client.call("tachi_memory", action=action, **query)
+        ctx.check(f"{action} reports partial coverage {when}",
+                  ok and isinstance(result, dict) and result.get("status") == "completed"
+                  and result.get("recall_status") == "partial" and bool(result.get("coverage_warning"))
+                  and "indigo sail" not in raw, raw)
+        if action != "briefing":
+            ctx.check(f"{action} retains the global hit {when}", ok and "amber lantern" in raw, raw)
+
+    check_partial("search", "before project selection")
+    for kind, project in (("workspace path", str(ctx.repo)), ("project name", ctx.bound_project)):
+        ok, result, raw = client.call("tachi_memory", action="search", project=project, **query)
+        ctx.check(f"registered {kind} recovers the project hit for one read",
+                  ok and isinstance(result, dict) and "indigo sail" in raw
+                  and not result.get("coverage_warning") and result.get("recall_status") != "partial", raw)
+        check_partial("search", f"after omitting the {kind}")
+
+    for action in ("ask", "briefing"):
+        check_partial(action, "after project is omitted")
+    for action in ("search", "ask"):
+        ok, result, raw = client.call("tachi_memory", action=action, read_library="global", **query)
+        ctx.check(f"{action} explicit global has no project warning",
+                  ok and isinstance(result, dict) and "amber lantern" in raw and not result.get("coverage_warning")
+                  and result.get("recall_status") != "partial", raw)
+
+    fresh = ctx.repo.parent / f"unregistered-{ctx.tag}"
+    fresh.mkdir()
+    projects = ctx.daemon.app_home / "projects"
+    before = set(projects.iterdir())
+    ok, _, raw = client.call("tachi_memory", action="search", project=str(fresh), **query)
+    ctx.check("unregistered workspace path is rejected", not ok, raw)
+    ctx.check("workspace lookup creates no library or alias",
+              not (fresh / ".tachi").exists() and set(projects.iterdir()) == before, raw)
+    ok, _, raw = client.call("tachi_memory", action="save", storage_scope="project",
+                             text=f"{needle} unbound write", format="json")
+    ctx.check("workspace path recall leaves project writes unbound", not ok and "not bound" in raw, raw)
     ctx.done()
 
 
@@ -1671,7 +1742,7 @@ def project_mailbox_delivers_at_a_host_turn_boundary(ctx: Context) -> None:
     dbs = sorted({*ctx.daemon.app_home.rglob("*.db"), *ctx.repo.rglob("*.db"), *other_repo.rglob("*.db")})
     inspected, leaked = 0, 0
     for db in dbs:
-        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as connection:
+        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as connection:
             if connection.execute("SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='memories'").fetchone()[0]:
                 inspected += 1
                 leaked += connection.execute("SELECT COUNT(*) FROM memories WHERE instr(text,?)>0 OR instr(summary,?)>0", (body, body)).fetchone()[0]
@@ -1789,17 +1860,18 @@ def recalled_data_cannot_forge_worker_prompt_sections(ctx: Context) -> None:
     ctx.done()
 
 
-@scenario("dispatch-advisory", "briefing")
-def legacy_planner_remains_advisory_without_staff_admission(ctx: Context) -> None:
+@scenario("dispatch-advisory", "briefing", "legacy_planner_remains_advisory_without_staff_admission")
+def planning_brief_returns_facts_without_routing_or_staff_admission(ctx: Context) -> None:
+    task = "plan a bounded feature"
     for risk in ("low", "medium"):
-        ok, payload, raw = ctx.session.call("tachi_task", action="brief", task="plan a bounded feature",
-                                            risk=risk, format="json")
-        recommendation = payload.get("route_recommendation", {}) if isinstance(payload, dict) else {}
-        ctx.check(f"{risk} planning briefing retains legacy advisory", ok
-                  and recommendation.get("recommended_profile") == "claude_plan", raw)
+        ok, payload, raw = ctx.session.call("tachi_task", action="brief", task=task, risk=risk, format="json")
+        ctx.check(f"{risk} planning brief returns task facts without a routing recommendation",
+                  ok and isinstance(payload, dict) and payload.get("kind") == "feature_briefing"
+                  and payload.get("objective") == task and isinstance(payload.get("canonical_docs"), list)
+                  and isinstance(payload.get("guide_hits"), list) and "route_recommendation" not in payload, raw)
     ok, _, raw = ctx.session.call("tachi_staff", action="start", profile="claude_plan",
-                                 task="plan a bounded feature", staffing_reason="explicit_user_request")
-    ctx.check("legacy planning advice cannot authorize native Staff", not ok
+                                 task=task, staffing_reason="explicit_user_request")
+    ctx.check("legacy planning profile has no native Staff admission", not ok
               and "no admitted native Staff Session" in raw, raw)
     ctx.done()
 
@@ -3533,12 +3605,13 @@ def run_binary(tachi: Path, chosen: list[Scenario], keep: bool) -> Run:
             except (OSError, subprocess.TimeoutExpired) as error:
                 run.checks.append(Check("harness", "daemon stop", "FAIL", str(error)))
         timing["daemon-stop"] = time.monotonic() - mark
-        phases = " ".join(f"{k}={v:.2f}s" for k, v in timing.items())
-        print(f"[timing] phases: {phases} total={time.monotonic() - t_func:.2f}s", flush=True)
         if keep:
             run.checks.append(Check("harness", "temp dir kept", "NOTE", str(root)))
         else:
             shutil.rmtree(root, ignore_errors=True)
+    # A timeout may close stdout before signalling us. Finish cleanup first.
+    phases = " ".join(f"{k}={v:.2f}s" for k, v in timing.items())
+    print(f"[timing] phases: {phases} total={time.monotonic() - t_func:.2f}s", flush=True)
     return run
 
 
@@ -3615,4 +3688,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if POSIX_CLI:
+        # Unwind scenario and harness finally blocks for detached daemon groups.
+        def terminate(signum, frame):
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, terminate)
     sys.exit(main())

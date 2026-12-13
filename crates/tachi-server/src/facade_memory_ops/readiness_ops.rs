@@ -161,8 +161,13 @@ pub(crate) async fn handle_memory_ask(
         }
     }
 
+    let missing = crate::memory_search_ops::project_recall_missing(
+        server,
+        params.project.as_deref(),
+        params.read_library,
+    );
     if wants_json(params.format.as_deref()) {
-        return json_string(&json!({
+        let mut response = json!({
             "status": "completed",
             "query": query,
             "evidence": evidence,
@@ -177,7 +182,13 @@ pub(crate) async fn handle_memory_ask(
             },
             "grounding_status": grounding_status.as_str(),
             "required_anchors": required_anchors,
-        }));
+        });
+        if missing {
+            crate::memory_search_ops::mark_partial_recall(
+                response.as_object_mut().expect("ask object"),
+            );
+        }
+        return json_string(&response);
     }
     let mut fields: Vec<(&str, String)> = vec![
         ("status", "completed".to_string()),
@@ -211,6 +222,18 @@ pub(crate) async fn handle_memory_ask(
                 .to_string(),
         ),
     ];
+    if missing {
+        fields.insert(
+            0,
+            (
+                "recall_status",
+                format!(
+                    "partial — {}",
+                    crate::memory_search_ops::PROJECT_RECALL_WARNING
+                ),
+            ),
+        );
+    }
     if !required_anchors.is_empty() {
         fields.push(("grounding_status", grounding_status.as_str().to_string()));
     }

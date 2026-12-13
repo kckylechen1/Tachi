@@ -107,7 +107,22 @@ pub fn probe_holders(path: &Path) -> HolderEvidence {
 /// [`probe_holders`] with the `lsof` program injectable, so tests can drive
 /// the real call site (argv, stream capture, classification) with a stub.
 fn probe_holders_with(lsof: &OsStr, path: &Path) -> HolderEvidence {
-    let out = match Command::new(lsof).arg("+D").arg(path).output() {
+    probe_path(Command::new(lsof).arg("+D"), path)
+}
+
+/// A busy logs directory needs a separate check of the actual log inode.
+/// Worktree callers always use the recursive directory probe above.
+pub(crate) fn probe_log_path(path: &Path) -> HolderEvidence {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => probe_holders(path),
+        Ok(meta) if meta.is_file() => probe_path(Command::new("lsof").args(["-nP", "--"]), path),
+        Ok(_) => HolderEvidence::Unknown("log path is a symlink or special entry".into()),
+        Err(err) => HolderEvidence::Unknown(format!("cannot stat log path: {err}")),
+    }
+}
+
+fn probe_path(command: &mut Command, path: &Path) -> HolderEvidence {
+    let out = match command.arg(path).output() {
         Ok(out) => out,
         Err(err) => return HolderEvidence::Unknown(format!("lsof unavailable: {err}")),
     };

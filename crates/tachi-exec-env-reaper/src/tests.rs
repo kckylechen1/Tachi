@@ -2513,6 +2513,64 @@ fn a_directory_replaced_between_the_deleters_own_probe_and_unlink_is_refused() {
 
 // ── sol audit · BUG 4: the scan keeps books ─────────────────────────────
 
+#[test]
+fn text_groups_only_expected_exclusions_by_scan_root_and_json_keeps_each_path() {
+    let root = unique_temp_dir("tachi-reaper-summary");
+    let nested = root.join("cache");
+    let live = make_target_dir(&root, "live-target");
+    let missing = root.join("missing");
+    for name in ["one", "two"] {
+        std::fs::create_dir_all(nested.join("objects").join(name).join("leaf")).unwrap();
+    }
+    let mut store = open_store(&root);
+    let report = run_orphan_reap_with_sources_and_probe(
+        store.connection_mut(),
+        &ReapOptions {
+            roots: vec![root.clone(), nested.clone(), root.clone(), missing.clone()],
+            ..opts(&root, false)
+        },
+        &resolved_sources().with_cargo_target_dir(&live),
+        aged_now(30),
+        &*unheld_probe(),
+    )
+    .unwrap();
+    let mut lines = Vec::new();
+    emit_scan_skips(&report.unexamined, |line| lines.push(line));
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    for path in [&root, &nested] {
+        assert!(lines.contains(&format!(
+            "  expected-exclusion {} depth_limited=2",
+            path.display()
+        )));
+    }
+    assert!(lines.contains(&format!(
+        "  expected-exclusion {} roots_duplicate=1",
+        root.display()
+    )));
+    for (class, path) in [("safety-refusal", live), ("incomplete-or-error", missing)] {
+        assert!(lines
+            .iter()
+            .any(|line| line.starts_with(&format!("  {class} {} — ", path.display()))));
+    }
+    assert!(reap_exit_status(&report).is_err());
+
+    let json = serde_json::to_value(&report).unwrap();
+    let skips = json["unexamined"].as_array().unwrap();
+    assert_eq!(skips.len(), 7);
+    for name in ["one", "two"] {
+        let dir = nested.join("objects").join(name);
+        for path in [dir.clone(), dir.join("leaf")] {
+            assert!(skips
+                .iter()
+                .any(|skip| skip["path"] == path.to_str().unwrap()
+                    && skip["class"] == "expected-exclusion"
+                    && skip["reason"].as_str().unwrap().contains("depth budget")
+                    && skip.get("outcome").is_none()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// **sol's frozen invariant, as a test.** Every unit the scan examines lands in
 /// exactly one terminal bucket, and the buckets add up to what was examined. The
 /// first cut answered a missing root, a failed `read_dir`, a depth cut-off and a

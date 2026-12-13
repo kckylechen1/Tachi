@@ -293,3 +293,71 @@ fn review_artifact_must_match_the_task_and_terminal_digest() {
     artifact[0]["artifactId"] = json!("task-2");
     assert!(verified_review_output(artifact, &task).is_none());
 }
+
+fn listed_task(task: &Value, index: usize) -> Value {
+    let mut other = task.clone();
+    let id = format!("task-{index}");
+    other["id"] = json!(id);
+    other["contextId"] = json!(format!("context:{id}"));
+    other["metadata"][PROVENANCE]["task_id"] = json!(id);
+    other["metadata"][PROVENANCE]["input_digest"] = json!(format!("{index:064x}"));
+    other
+}
+
+#[test]
+fn discovery_follows_native_cursor_without_sending_submission_or_requesting_artifacts() {
+    let (current, task) = fixture();
+    let first: Vec<_> = (0..100).map(|i| listed_task(&task, i)).collect();
+    let mut page = json!({"tasks":first,"totalSize":101,"pageSize":100,"nextPageToken":"task-98"});
+    assert!(TaskDiscovery::default()
+        .accept_page(&page, &current)
+        .is_err());
+    page["nextPageToken"] = json!("task-99");
+    let mut discovery = TaskDiscovery::default();
+    assert_eq!(
+        discovery.params(),
+        json!({"pageSize":100,"historyLength":0,"includeArtifacts":false})
+    );
+    assert_eq!(discovery.accept_page(&page, &current).unwrap(), None);
+    assert_eq!(discovery.params()["pageToken"], "task-99");
+    // A newer task arrived ahead of the cursor between the two reads.
+    let last = json!({"tasks":[task],"totalSize":102,"pageSize":100,"nextPageToken":""});
+    assert_eq!(discovery.accept_page(&last, &current).unwrap(), Some(task));
+}
+
+#[test]
+fn discovery_rejects_conflicting_digest_matches_and_ignores_unrelated_tasks() {
+    let (current, task) = fixture();
+    let mut page =
+        json!({"tasks":[listed_task(&task, 1)],"totalSize":1,"pageSize":100,"nextPageToken":""});
+    assert_eq!(
+        TaskDiscovery::default().accept_page(&page, &current),
+        Err("no matching destination task found")
+    );
+    page["tasks"][0]["metadata"][PROVENANCE]["input_digest"] = json!(current.body_digest);
+    page["tasks"][0]["metadata"][PROVENANCE]["destination_host_id"] = json!("another-host");
+    assert!(TaskDiscovery::default()
+        .accept_page(&page, &current)
+        .is_err());
+    page["tasks"][0]["metadata"][PROVENANCE]["destination_host_id"] =
+        json!(current.binding.destination_host_id);
+    page["tasks"].as_array_mut().unwrap().push(task);
+    page["totalSize"] = json!(2);
+    assert!(TaskDiscovery::default()
+        .accept_page(&page, &current)
+        .is_err());
+}
+
+#[test]
+fn discovery_stops_on_a_unique_first_page_match_even_with_retained_tombstones() {
+    let (current, task) = fixture();
+    let mut tasks: Vec<_> = (0..100).map(|i| listed_task(&task, i)).collect();
+    tasks[0] = task.clone();
+    let page = json!({"tasks":tasks,"totalSize":5001,"pageSize":100,"nextPageToken":"task-99"});
+    assert_eq!(
+        TaskDiscovery::default()
+            .accept_page(&page, &current)
+            .unwrap(),
+        Some(task)
+    );
+}

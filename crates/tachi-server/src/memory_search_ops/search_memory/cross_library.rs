@@ -340,6 +340,42 @@ mod tests {
     }
 
     #[test]
+    fn subject_dedup_preserves_project_first_on_tie() {
+        let mut global = row("global", 0.5, DbScope::Global);
+        global.0.entry.path = "/wiki/subject".into();
+        let mut results = vec![global, row("project", 0.5, DbScope::Project)];
+        assert!(apply_cross_library_project_preference_with_boost(
+            &mut results,
+            &bare_params(),
+            0.0
+        ));
+
+        let results = crate::memory_search_ops::search_helpers::dedup_search_results(results, 1);
+        assert_eq!(results[0].0.entry.id, "project");
+        assert_eq!(results[1].0.entry.id, "global");
+    }
+
+    #[test]
+    fn subject_dedup_keeps_replacement_position_within_score_ties() {
+        let mut old = row("old", 0.5, DbScope::Global);
+        old.0.entry.path = "/wiki/subject".into();
+        let mut winner = row("winner", 0.5, DbScope::Global);
+        winner.0.entry.path = old.0.entry.path.clone();
+        winner.0.entry.category = "wiki".into();
+        let results = vec![
+            old,
+            row("before", 0.5, DbScope::Global),
+            winner,
+            row("after", 0.5, DbScope::Global),
+            row("highest", 0.9, DbScope::Global),
+        ];
+
+        let results = crate::memory_search_ops::search_helpers::dedup_search_results(results, 5);
+        let ids: Vec<_> = results.iter().map(|(r, _)| r.entry.id.as_str()).collect();
+        assert_eq!(ids, ["highest", "before", "winner", "after"]);
+    }
+
+    #[test]
     fn zero_boost_does_not_invert_a_genuine_score_lead() {
         // Boost=0 must not fabricate a project win when scores are not tied:
         // the multiplier is skipped, so the higher-scored global row still

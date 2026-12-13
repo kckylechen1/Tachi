@@ -29,6 +29,10 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
 
+    // Linked worktrees keep their Git refs outside the checkout. Cargo can
+    // otherwise reuse the previous checkout's absolute watch paths and SHA.
+    println!("cargo:rerun-if-env-changed=TACHI_BUILD_WORKTREE");
+
     // ── GIT_SHA ──────────────────────────────────────────────────────────
     // `git rev-parse HEAD` → full 40-char SHA. Fallback "unknown" covers:
     //   * builds outside any git checkout (tarballs, some sandboxes)

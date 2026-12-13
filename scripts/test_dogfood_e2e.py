@@ -2,6 +2,8 @@
 import contextlib
 import io
 import os
+import shlex
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +13,30 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dogfood_e2e as dogfood
+
+
+class McpSessionTests(unittest.TestCase):
+    warning = "⚠️ stuck-detection: tool 'tachi_memory' has been called 3 times with identical arguments within 60s."
+
+    def call(self, *texts, error=False):
+        result = {"content": [{"type": "text", "text": text} for text in texts], "isError": error}
+        with patch.object(dogfood.McpSession, "_post", return_value=({"result": result}, {})):
+            return dogfood.McpSession("unused").call("tachi_memory", action="search")
+
+    def test_stuck_warning_preserves_payload_and_raw_text(self):
+        body = '{"recall_status":"partial"}'
+        self.assertEqual(self.call(body, self.warning),
+                         (True, {"recall_status": "partial"}, body + self.warning))
+
+    def test_unexpected_content_is_not_discarded(self):
+        for texts in (("{}", "unexpected"), ("{}", "unexpected", self.warning),
+                      ("{}", self.warning.replace("tachi_memory", "tachi_staff")),
+                      ("{", self.warning), ("{}" + self.warning,)):
+            with self.subTest(texts=texts):
+                raw = "".join(texts)
+                self.assertEqual(self.call(*texts), (True, raw, raw))
+        raw = "{}" + self.warning
+        self.assertEqual(self.call("{}", self.warning, error=True), (False, raw, raw))
 
 
 class DogfoodComparisonTests(unittest.TestCase):
@@ -150,6 +176,61 @@ with HTTPServer(("127.0.0.1", 0), Health) as server:
             finally:
                 daemon.stop()
             self.assertIsNotNone(daemon.process.poll())
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX process groups")
+class PosixTerminationTests(unittest.TestCase):
+    def test_sigterm_stops_detached_daemon_with_closed_stdout(self):
+        # The fake daemon inherits the CLI's bidirectional stdin. EOF also
+        # releases it if the CLI dies without delivering SIGTERM.
+        child = """
+import os, signal, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+if "--daemon" not in sys.argv:
+    sys.exit(0)
+
+def stopped(signum, frame):
+    os.write(0, b"S")
+    sys.exit(0)
+
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        # The harness probes /health only after assigning its Popen handle.
+        assert self.path == "/health"
+        os.write(0, b"R")
+        os.read(0, 1)
+
+signal.signal(signal.SIGTERM, stopped)
+with HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Health) as server:
+    server.timeout = 10
+    server.handle_request()
+"""
+        for keep in (False, True):
+            with self.subTest(keep=keep), tempfile.TemporaryDirectory() as tmp:
+                fake = Path(tmp) / "tachi"
+                fake.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(child)} \"$@\"\n")
+                fake.chmod(0o700)
+                cmd = [sys.executable, dogfood.__file__, "--tachi", str(fake), "--only", "save_get_and_miss"]
+                if keep:
+                    cmd.append("--keep")
+                control, stdin = socket.socketpair()
+                with control, stdin, subprocess.Popen(cmd, env=dict(os.environ, TMPDIR=tmp),
+                                                      stdin=stdin, stdout=subprocess.PIPE) as cli:
+                    stdin.close()
+                    control.settimeout(10)
+                    try:
+                        self.assertEqual(control.recv(1), b"R", "daemon ready")
+                        root, = Path(tmp).glob("tachi-dogfood-*")
+                        self.assertTrue((root / "home").is_dir())
+                        cli.stdout.close()
+                        cli.terminate()
+                        self.assertEqual(cli.wait(timeout=10), 143)
+                        self.assertEqual(control.recv(1), b"S", "daemon received SIGTERM")
+                        self.assertEqual(root.exists(), keep)
+                    finally:
+                        if cli.poll() is None:
+                            cli.kill()
 
 
 if __name__ == "__main__":
