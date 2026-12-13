@@ -69,7 +69,8 @@ pub(crate) use search_memory::search_memory_in_store;
 pub(crate) use search_memory::search_memory_rows;
 pub(crate) use search_memory::search_memory_rows_with_recall_config;
 pub(crate) use search_memory::{
-    annotate_wiki_exact_token_matches, search_wiki_store_candidates, WikiStoreSearchCandidate,
+    annotate_wiki_exact_token_matches, handoff_entries, search_wiki_store_candidates,
+    HandoffObject, WikiStoreSearchCandidate,
 };
 pub(crate) use search_memory::{
     invalidate_recall_cache_after_background_write, invalidate_recall_cache_after_write,

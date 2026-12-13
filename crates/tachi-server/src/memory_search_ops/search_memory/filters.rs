@@ -138,17 +138,20 @@ pub(super) fn project_scope_allows_memory_with_config(
     entry: &memcore::MemoryEntry,
     config: &RoutingConfig,
 ) -> bool {
-    if !project_name.eq_ignore_ascii_case("sigil") {
-        return true;
-    }
-    if query_explicitly_requests_foreign_sigil_domain_with(
-        &params.query,
-        params.domain.as_deref(),
-        config,
-    ) {
-        return true;
-    }
-    !is_foreign_sigil_memory_with(entry, config)
+    default_project_scope_allows(project_name, entry, config)
+        || query_explicitly_requests_foreign_sigil_domain_with(
+            &params.query,
+            params.domain.as_deref(),
+            config,
+        )
+}
+
+pub(super) fn default_project_scope_allows(
+    project_name: &str,
+    entry: &memcore::MemoryEntry,
+    config: &RoutingConfig,
+) -> bool {
+    !project_name.eq_ignore_ascii_case("sigil") || !is_foreign_sigil_memory_with(entry, config)
 }
 
 pub(super) fn project_filter_name(

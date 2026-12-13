@@ -9,6 +9,7 @@ mod checkpoint_ops;
 pub(crate) mod consolidate_ops;
 mod current_work_anchor;
 mod evidence_format;
+mod handoff;
 mod knowledge_context;
 mod readiness_ops;
 

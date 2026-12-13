@@ -324,6 +324,20 @@ impl MemoryServer {
         let Some(args) = arguments.as_mut() else {
             return Ok(None);
         };
+        // Handoffs require a transport or roots binding. An object, explicit
+        // project or file hint must never mint that binding.
+        if tool_name == "tachi_memory"
+            && args
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|action| action.eq_ignore_ascii_case("briefing"))
+            && args
+                .get("metadata")
+                .and_then(|m| m.get("handoff"))
+                .is_some()
+        {
+            return Ok(None);
+        }
         let invalid = |message| rmcp::ErrorData::invalid_params(message, None);
         if !self.has_admitted_agent_identity() {
             // Unbound recall may name an existing library by directory. Keep

@@ -4,6 +4,7 @@ mod cross_library;
 mod exact;
 mod filters;
 mod handlers;
+mod object;
 mod rows;
 #[cfg(test)]
 mod similar;
@@ -25,6 +26,7 @@ pub(crate) use exact::high_confidence_exact_token_row_indices;
 pub(crate) use handlers::{
     handle_search_memory, handle_search_memory_with_access, search_memory_in_store,
 };
+pub(crate) use object::{handoff_entries, HandoffObject};
 pub(crate) use rows::{
     annotate_wiki_exact_token_matches, memory_query_skip_reason, search_memory_rows,
     search_memory_rows_with_recall_config, search_wiki_store_candidates, WikiStoreSearchCandidate,
