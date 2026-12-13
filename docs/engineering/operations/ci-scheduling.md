@@ -67,6 +67,61 @@ admission and applicability as `rust`; the macOS `rust` job remains the
 gate, and the Linux outcome appears in the receipt in the same
 `observational_*_excluded` form.
 
+## Optional admission for an external Lander
+
+`scripts/tachi_ci_queue.py` plans one pass for a single repository and its
+`main` branch on the Lander host (Linux, Python 3.10+, local flock). It runs
+no candidate code and has no GitHub client. The Tachi repository's own
+Actions runners, required checks and deployment process are unchanged.
+
+The trusted poller provides a complete open-PR snapshot on stdin. Each row
+contains seven space-separated fields in this order.
+
+```text
+PR HEAD_SHA SOURCE_REF TARGET_REF DRAFT MERGE_ELIGIBLE COMPARISON_SHA
+```
+
+Use lowercase `true`/`false` and full Git object IDs. The poller checks
+pagination and derives eligibility from current repository policy. A confirmed
+empty list produces no rows. The live main tip must come from an independent
+ref lookup. A PR's comparison point can lag main.
+
+```bash
+python3 -I scripts/tachi_ci_queue.py --repo "$repo" --base "$main_tip" \
+  --slots 2 --docs-lane 0 < "$snapshot"
+```
+
+Preview prints `tachi.ci.queue.v1` JSON without saving it. A compatible
+poller holds `~/accept-poller/lock` on fd 8 across `--publish`, validation
+and worker reservation. This mode atomically replaces
+`~/accept-poller/tachi-queue.json` and prints only `PR HEAD_SHA final|verify`
+assignments. Failed planning must stop dispatch. A successful empty answer
+also launches nothing.
+
+- `items` keys work by repository, target, PR and full head. Use the attempt
+  when consuming a handoff. Read `owner` to route review and code findings
+  to the author, or infrastructure failures and ambiguous evidence to the
+  operator. Terminal review receipts remain blocked. Repair and retry
+  budgets stay with the worker.
+- `active` reports held PR locks, including jobs absent from the current
+  snapshot. `retired` reports replaced and missing heads since the previous
+  publication. No worker is killed. A lock with unknown metadata reserves a
+  final lane. Real CI slot locks also reduce the available capacity.
+- `dispatch` caps all workers at the configured slot count and allows at most
+  one final candidate. An outstanding merge reserves that lane until
+  reconciled. Other lanes can verify held or otherwise ineligible-to-merge
+  work. A worker must never promote a verify assignment to merge.
+- Reuse candidates on current main take priority. Otherwise the first observed
+  eligible time wins, with retries behind untouched work on a tie. A main
+  change preserves queue age. A new head starts over. The view is advisory
+  and bounded to one snapshot and its immediate retirements. Recovery
+  recomputes eligibility from GitHub, held locks and per-head receipts in
+  `~/hv-receipts`.
+
+The worker still has to verify the exact head, base, tree and required
+review, recheck live authorization, and serialize any merge itself.
+A receipt can wake the poller. It never grants permission to merge.
+
 ## CI applicability
 
 The required job inventory remains closed. `.github/acceptance-plan.json`

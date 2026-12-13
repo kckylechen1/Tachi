@@ -57,6 +57,7 @@ jobs:
         run: |
           python3 scripts/check_release_versions.py
           python3 -m unittest scripts.test_check_release_versions
+          python3 -m unittest scripts.test_tachi_ci_queue
           python3 -m unittest discover -s .github/scripts -p "test_ci_scope.py" -v
           python3 -m unittest discover -s .github/scripts -p "test_ci_affected_crates.py" -v
           python3 -m unittest discover -s .github/scripts -p "test_ci_upload.py" -v
