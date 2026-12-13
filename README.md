@@ -155,6 +155,7 @@ daemon. There is no remote history endpoint or background transcript import.
 tachi history "cache" --project "$PWD" --speaker user --issue '#42'
 tachi history "cache" --project "$PWD" --by-session --limit 10
 tachi history --project "$PWD" --source "$source" --session-id "$session_id" --speaker user
+tachi history --project "$PWD" --before-in-session "$last_reference" --speaker user
 tachi history --project "$PWD" --file src/lib.rs --symbol Queue::pop
 tachi history --project "$PWD" --expand "$reference" --context 2
 ```
@@ -189,6 +190,16 @@ the filters you need. The session ID must be a lowercase, hyphenated UUID.
 The workspace check and result limit still apply. This looks up the current
 session. To verify a specific step and inspect its neighbors, pass only its
 `reference` and the project to a separate `--expand` command.
+
+When a single session still has `more: true`, pass the last result's
+`reference` to `--before-in-session`. This replaces `--source` and
+`--session-id`. Repeat the query and filters to continue the same search.
+Only older matches in that session count towards `matched` and `more`.
+The order is newest timestamp first, then highest step number, with
+undated steps last. This keeps steps that share the same activity time.
+Each request reads the current source and verifies the cited step against
+the workspace and content. A missing or changed step fails the command.
+No snapshot is held between requests.
 
 Codex reads local `.jsonl` and, when `zstd` is installed in `/usr/bin`,
 `/opt/homebrew/bin` or `/usr/local/bin`, `.jsonl.zst` under `.codex/sessions`.

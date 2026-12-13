@@ -267,14 +267,13 @@ struct Report {
 }
 
 fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, String> {
-    let anchor = args
-        .expand
-        .as_deref()
+    let requested = args.expand.as_deref().or(args.before_in_session.as_deref());
+    let anchor = requested
         .map(|r| parse(r).ok_or("invalid history reference"))
         .transpose()?;
     let (selected, target) = if let Some(id) = args.session_id.as_deref() {
         if anchor.is_some() {
-            return Err("--session-id conflicts with --expand".into());
+            return Err("--session-id conflicts with a history reference".into());
         }
         let source = args
             .source
@@ -300,6 +299,7 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
         results: Vec::new(),
     };
     let mut combined = Vec::new();
+    let mut verified = 0;
     for source in SOURCES {
         if selected.is_some_and(|s| s != source) {
             continue;
@@ -313,13 +313,19 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
                 !step.text.is_empty() && !step.text.to_ascii_lowercase().contains("<think")
             });
             let locate = |step: &Step| reference(workspace, source, &chat.id, step);
-            if let Some(a) = &anchor {
+            let boundary = if let Some(a) = &anchor {
                 let Some(index) = chat.steps.iter().position(|s| s.index == a.step) else {
                     return;
                 };
-                if args.expand.as_deref() != Some(&locate(&chat.steps[index])) {
+                if requested != Some(&locate(&chat.steps[index])) {
                     return;
                 }
+                verified += 1;
+                Some(index)
+            } else {
+                None
+            };
+            if let Some(index) = boundary.filter(|_| args.expand.is_some()) {
                 let offset = args.offset.unwrap_or_default();
                 if offset >= chat.steps[index].text.chars().count() {
                     return;
@@ -328,7 +334,7 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
                 let start = index.saturating_sub(radius);
                 let end = chat.steps.len().min(index + radius + 1);
                 for step in &chat.steps[start..end] {
-                    let at_anchor = step.index == a.step;
+                    let at_anchor = step.index == chat.steps[index].index;
                     report.results.push(Hit::new(
                         source,
                         locate(step),
@@ -341,8 +347,14 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
                 matched += 1;
                 return;
             }
+            // Within one session the other two sort fields are constant. A time
+            // cutoff alone skips every earlier Antigravity step in the session.
+            let before = boundary.map(|i| (chat.steps[i].at, chat.steps[i].index));
             let mut count = 0;
             let matches = chat.steps.iter().filter_map(|step| {
+                if before.is_some_and(|key| (step.at, step.index) >= key) {
+                    return None;
+                }
                 let position = filter.position(step)?;
                 count += 1;
                 Some((step, position))
@@ -402,11 +414,10 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
         };
         report.coverage.insert(source, status);
     }
-    if anchor.is_some() {
-        if report.matched != 1 {
-            return Err(UNAVAILABLE.into());
-        }
-    } else {
+    if (anchor.is_some() && verified != 1) || (args.expand.is_some() && report.matched != 1) {
+        return Err(UNAVAILABLE.into());
+    }
+    if args.expand.is_none() {
         combined.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         report.results = combined
             .into_iter()

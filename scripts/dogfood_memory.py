@@ -490,6 +490,19 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
         around = results("--expand", hit[0]["reference"], "--context", "1")
         ctx.check("Antigravity expansion includes the preceding visible step",
                   [(r["step"], r["text"]) for r in around] == [(0, "Next step?"), (4, response)], around)
+        # Both sources use the same UUID. The two Antigravity steps share one timestamp.
+        before = "--before-in-session"
+        for row in representatives:
+            ref = row["reference"]
+            prior = results(before, ref, "--speaker", "user")
+            expected_step = 2 if row["source"] == "codex" else 0
+            ctx.require(f"{row['source']} pages within the cited session in the same checkout",
+                        [(r["source"], r["step"]) for r in prior] == [(row["source"], expected_step)], prior)
+            end = json.loads(history(before, prior[0]["reference"]).stdout)
+            denied = history(before, ref, project=foreign)
+            ctx.check("a verified first step has an empty page but a foreign reference fails",
+                      not end["results"] and not end["matched"] and not end["more"]
+                      and denied.returncode != 0 and not denied.stdout, end)
         for row in representatives:
             target = ["--source", row["source"], "--session-id", row["session_id"]]
             expected = question if row["source"] == "codex" else "Next step?"
@@ -503,6 +516,11 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
             ["--session-id", session_id],
             ["--source", "codex", "--session-id", session_id.replace("-", "")],
             ["--source", "codex", "--session-id", session_id, "--expand", uri],
+            [before, uri, "--by-session"],
+            [before, uri, "--expand", uri],
+            [before, uri, "--offset", "2"],
+            [before, uri, "--context", "1"],
+            [before, uri, "--source", "antigravity"],
         ]
         rejected = [history(*args) for args in invalid]
         ctx.check("invalid session filters never fall back to a broad search",
@@ -597,6 +615,27 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
         ctx.check("the earlier match opens in original order with its own context",
                   [(r["step"], r["text"]) for r in earlier] == [(2, "A different discussion."),
                                                                 (3, "Intermediate note.")], earlier)
+        last = focused["results"][0]["reference"]
+        # These later lines sort below the boundary by time, then by line on a tie.
+        with older.open("a", encoding="utf-8") as out:
+            for timestamp in ("2026-01-02T10:01:08Z", None):
+                out.write(json.dumps({"type": "response_item", "timestamp": timestamp,
+                                      "payload": {"type": "message", "role": "assistant",
+                                                  "content": [{"type": "output_text", "text": "Another note."}]}}) + "\n")
+        page = json.loads(history(before, last, "--limit", "2").stdout)
+        filtered = results("different", before, last)
+        ctx.check("the continuation counts only remaining matches and reapplies the search filter",
+                  page["matched"] == page["coverage"]["codex"]["matched"] == 12 and page["more"]
+                  and [r["step"] for r in page["results"]] == [13, 11]
+                  and filtered == focused["results"][1:], page)
+        undated = results(before, focused["results"][1]["reference"])
+        ctx.check("undated steps follow the oldest timestamp",
+                  [(r["step"], r["at"]) for r in undated] == [(14, None)], undated)
+        older.write_text(older.read_text(encoding="utf-8").replace("different verdict", "new verdict"),
+                         encoding="utf-8")
+        stale = history(before, last)
+        ctx.check("a changed page boundary cannot restart a search",
+                  stale.returncode != 0 and not stale.stdout, stale.stderr)
         packed.unlink()
         missing = history("--expand", uri)
         ctx.check("missing evidence cannot be expanded from a retained copy",

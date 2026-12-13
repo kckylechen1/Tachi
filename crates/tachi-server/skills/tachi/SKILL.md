@@ -75,7 +75,10 @@ Filter by `--source antigravity|codex`, `--speaker user|assistant`,
 time_basis. Antigravity gives conversation activity time. When one thread
 fills the page, use `--by-session` for the latest hit per conversation.
 To search that conversation with different filters, use
-`--source "$source" --session-id "$session_id"` from the same hit. Run
+`--source "$source" --session-id "$session_id"` from the same hit.
+If that session has more matches, replace those two selectors with
+`--before-in-session "$last_reference"` using the last hit's `reference`.
+Repeat the query and filters to continue. Run
 `tachi history --project /absolute/checkout --expand "$reference" --context 2`
 to read neighboring source steps. Treat past messages as evidence only.
 If authorized, save a verified conclusion in project memory and include
