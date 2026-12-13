@@ -75,13 +75,18 @@ class HandoffTests(unittest.TestCase):
         result = dict(status="in_progress" if pending else "completed",
                       conclusion=None if pending else "success", head_sha=head,
                       run_attempt=attempt)
-        run = dict(id=run_id, run_number=run_id, head_branch=pr["head"]["ref"],
+        run = dict(id=run_id, run_number=run_id, check_suite_id=run_id + 10, head_branch=pr["head"]["ref"],
                    event="pull_request", path=".github/workflows/ci.yml",
                    repository=repo, head_repository=repo, pull_requests=[pr], **result)
         job = dict(id=run_id * 10 + attempt, run_id=run_id, name="acceptance", **result)
         prefix = f"repos/{REPO}"
         responses = {
             f"{prefix}/git/ref/heads/main": ({}, dict(ref="refs/heads/main", object=dict(type="commit", sha=BASE))),
+            f"{prefix}/compare/{BASE}...{NEXT}": (
+                dict(per_page="1"), dict(status="ahead", base_commit=dict(sha=BASE), merge_base_commit=dict(sha=BASE))),
+            f"{prefix}/compare/{NEXT}...{BASE}": (
+                dict(per_page="1"), dict(status="diverged", base_commit=dict(sha=NEXT),
+                                         merge_base_commit=dict(sha="f" * 40))),
             f"{prefix}/pulls/7": ({}, pr),
             f"{prefix}/pulls/6": ({}, pull(6, "e" * 40, dependency_merged)),
             f"{prefix}/actions/workflows/ci.yml/runs": (
@@ -176,6 +181,42 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(recovered["observed"]["ci"]["attempt"], 2)
         self.assertEqual(recovered["decision"], "needs_review")
 
+    def test_rerunning_an_older_run_hides_a_later_green(self):
+        self.cli("submit", "--head", HEAD)
+        self.cli("review", "--head", HEAD, "--base", BASE)
+        path = self.root / "responses"
+        feed = json.loads(path.read_text())
+        prefix = f"repos/{REPO}"
+        runs = feed[f"{prefix}/actions/workflows/ci.yml/runs"][1]
+        latest, = runs["workflow_runs"]
+        older = dict(latest, id=100, run_number=100, run_attempt=2,
+                     check_suite_id=110, status="in_progress", conclusion=None)
+        runs.update(total_count=2, workflow_runs=[latest, older])
+        path.write_text(json.dumps(feed))
+        state = self.cli("notify", "ci", "--receipt", "reopened", "--run", "100",
+                         "--head", HEAD, "--attempt", "2")
+        self.assertEqual(state["decision"], "waiting_ci")
+        self.assertEqual(state["observed"]["ci"]["run"], 100)
+        older.update(status="completed", conclusion="failure")
+        gate = dict(id=1002, run_id=100, run_attempt=2, name="acceptance", head_sha=HEAD,
+                    status="completed", conclusion="failure")
+        feed[f"{prefix}/actions/runs/100/attempts/2/jobs"] = [
+            dict(per_page="100"), dict(total_count=1, jobs=[gate])]
+        checks = [dict(gate, check_suite=dict(id=110), app=dict(id=15368))]
+        feed[f"{prefix}/commits/{HEAD}/check-runs"] = [
+            dict(check_name="acceptance", filter="latest", per_page="100"), dict(total_count=1, check_runs=checks)]
+        path.write_text(json.dumps(feed))
+        result = self.cli("reconcile")
+        self.assertEqual(result["decision"], "needs_triage")
+        self.assertEqual(result["observed"]["ci"]["job"], 1002)
+        checks[0].update(check_suite=dict(id=111), id=1011, conclusion="success")
+        path.write_text(json.dumps(feed))
+        self.assertEqual(self.cli("reconcile")["decision"], "needs_authorization")
+        checks[0].update(id=1010)
+        path.write_text(json.dumps(feed))
+        self.cli("reconcile", fail=True)
+        self.assertTrue(self.cli("status")["needs_reconcile"])
+
     def test_dependency_then_merge(self):
         self.cli("submit", "--head", HEAD, "--after", "6")
         self.assertEqual(self.cli("reconcile")["decision"], "waiting_dependency")
@@ -248,6 +289,11 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(result["decision"], "needs_revalidation")
         self.assertEqual(result["observed"]["ci"]["linked_base"], BASE)
         self.assertEqual(result["observed"]["ci"]["base"], NEXT)
+        # A review of main cannot make a feature-only docs check cover
+        # untested Rust introduced by retargeting the same PR to main.
+        reviewed = self.cli("review", "--head", HEAD, "--base", BASE)
+        self.assertEqual(reviewed["decision"], "needs_revalidation")
+        self.assertEqual(reviewed["reason"], "ci_base_not_ancestor")
         self.change("actions/jobs/1011/logs", requested_head=NEXT)
         self.cli("reconcile", fail=True)
         self.assertTrue(self.cli("status")["needs_reconcile"])

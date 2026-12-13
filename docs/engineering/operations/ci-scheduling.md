@@ -223,12 +223,16 @@ tachi_ci_handoff notify ci --receipt "$delivery_id" --head "$new_head" --run "$r
   and incomplete pages leave no positive decision.
 - `needs_triage` distinguishes a runner acquisition failure and a timeout
   using the required job's annotations. A red observer can coexist with a
-  passing `acceptance`. A new attempt in progress returns to `waiting_ci`.
+  passing `acceptance`. Any matching attempt in progress returns to
+  `waiting_ci`, including a rerun of an older workflow. When several
+  runs finish, the latest GitHub Actions check must identify one job
+  in a matching suite.
 - After independent review, run
   `tachi_ci_handoff review --head "$reviewed_head" --base "$reviewed_main"`.
   This records the exact pair locally. A change invalidates the marker.
-  Review the integration delta when main moves. This alone does not
-  require the PR to rerun CI.
+  Review the integration delta when main moves past the tested base.
+  A tested base outside main's history requires applicable CI even if
+  the current pair has been reviewed.
 - `needs_authorization` and `auto_merge_observed` describe the handoff.
   The observer cannot authorize a repair, approve, merge or deploy. Only a
   merged PR into main with a merge SHA yields `merged_observed`. Record the

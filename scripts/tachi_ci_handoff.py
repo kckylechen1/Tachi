@@ -103,11 +103,28 @@ def latest_run(repo, pr):
                     "workflow pull request mismatch")
             candidates.append(dict(
                 number=positive(run["run_number"]), run=positive(run["id"]),
+                suite=positive(run["check_suite_id"]),
                 attempt=positive(run["run_attempt"]), linked_base=sha(link["base"]["sha"]),
                 linked_ref=link["base"]["ref"], status=run["status"], conclusion=run["conclusion"],
             ))
     require(len({item["number"] for item in candidates}) == len(candidates), "ambiguous workflow links")
-    return max(candidates, key=lambda row: row["number"], default=None)
+    if len(candidates) <= 1:
+        return next(iter(candidates), None)
+    # Reopening a PR can create another run on the same commit. Rerunning
+    # the older one increments its attempt without changing its run number.
+    for candidate in candidates:
+        if candidate["status"] != "completed":
+            return candidate
+    data = github(repo, f"commits/{head}/check-runs?check_name=acceptance&filter=latest&per_page=100")
+    checks = data["check_runs"]
+    require(len(checks) == data["total_count"], "incomplete commit checks")
+    matches = [check for check in checks if check["name"] == "acceptance"
+               and check["app"]["id"] == 15368 and check["head_sha"] == head]
+    require(len(matches) == 1 and matches[0]["status"] == "completed", "ambiguous current acceptance")
+    check = matches[0]
+    selected = [item for item in candidates if item["suite"] == check["check_suite"]["id"]]
+    require(len(selected) == 1, "acceptance belongs to a different workflow")
+    return dict(selected[0], latest_job=positive(check["id"]), latest_conclusion=check["conclusion"])
 
 
 def failure_reason(repo, jobs):
@@ -161,6 +178,9 @@ def check_ci(repo, pr):
         return run, "needs_triage", "missing_acceptance"
     require(len(gates) == 1 and gates[0]["status"] == "completed", "ambiguous acceptance")
     gate = gates[0]
+    if "latest_job" in run:
+        require(run["latest_job"] == gate["id"] and run["latest_conclusion"] == gate["conclusion"],
+                "current acceptance does not match the selected attempt")
     result = dict(run, acceptance=gate["conclusion"], job=positive(gate["id"]))
     if result["acceptance"] != "success":
         return result, "needs_triage", failure_reason(repo, rows)
@@ -215,8 +235,15 @@ def readback(task, review):
     if not observed["merged"] and decision != "closed_observed":
         observed["base"] = branch_head(task["repo"], observed["base_ref"])
     if decision is None and observed["ci"]["base"] != observed["base"]:
-        # Base movement calls for integration review, not a mandatory rerun.
-        reason = "base_changed"
+        # Only a tested ancestor can use the non-strict main policy. A
+        # sibling branch's prose-only run may have skipped required Rust.
+        tested = observed["ci"]["base"]
+        relation = github(task["repo"], f"compare/{tested}...{observed['base']}?per_page=1")
+        require(relation["base_commit"]["sha"] == tested, "unexpected comparison base")
+        if relation["status"] == "ahead" and relation["merge_base_commit"]["sha"] == tested:
+            reason = "base_changed"
+        else:
+            decision, reason = "needs_revalidation", "ci_base_not_ancestor"
     scope = {k: observed[k] for k in ("head", "base_ref", "base")}
     if task["review"] and task["review"] != scope:
         task["review"] = None
