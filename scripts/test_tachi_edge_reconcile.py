@@ -1,7 +1,7 @@
 """Offline controller reconciliation with synthetic state and no Hub or worker."""
 import base64
 import datetime as dt
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import fcntl
 import hashlib
 import io
@@ -48,27 +48,123 @@ class ReconciliationTests(unittest.TestCase):
                           manifest=make_file_manifest(self.grant, "hash-file", self.snapshot, *self.ids))
         self.journal = self.root / "state.json"
         self.mode = ["--tachi", sys.executable]
+        self.hub = "http://127.0.0.1:1234/mcp"
+        self.project = ["--project-root", str(self.repo), "--hub", self.hub]
+        self.binding = dict(root=str(self.repo), hub=self.hub, project="local",
+                            database=str(self.repo / ".tachi/tachi-memory.db"), global_path="/local/store")
+        self.expect = self.root / "expected.json"
 
-    def inspect(self, code=0):
-        if self.state is not None:
-            self.journal.write_text(json.dumps(self.state))
-
+    def offline(self, args, code, expect):
         def files():
             return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.root.iterdir() if p.is_file()}
 
         before = files()
-        argv = ["edge", *self.mode, "--state", str(self.root), "--node", str(self.node), "--reconcile"]
+        argv = ["edge", *args, "--node", str(self.node)]
+        if expect:
+            argv.extend(["--expect", str(self.expect)])
         out = io.StringIO()
-        with patch.object(sys, "argv", argv), redirect_stdout(out):
+        with patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(io.StringIO()):
             self.assertEqual(edge.main(), code)
         self.assertEqual(files(), before)
         for private in (str(self.root), "private-host", "dogfood fixture"):
             self.assertNotIn(private, out.getvalue())
-        report = json.loads(out.getvalue())
+        return out.getvalue()
+
+    def prepare(self, job, source, *, expect=False, code=0):
+        args = [*self.project, "--prepare", "--job", job, "--input", str(source)]
+        raw = self.offline(args, code, expect)
+        if code:
+            self.assertEqual(raw, "")
+            return
+        self.assertTrue(raw.endswith("\n"))
+        self.assertEqual(raw.count("\n"), 1)
+        self.assertLessEqual(len(raw.encode("utf-8")), 4096)
+        data = source.read_bytes()
+        self.assertEqual(json.loads(raw), dict(
+            schema="tachi.edge.declaration.v1", job=job, node="alpha", image=self.grant["image"],
+            head=self.ids[0], input=source.relative_to(self.repo).as_posix(),
+            input_sha256=hashlib.sha256(data).hexdigest(), byte_size=len(data)))
+        return raw
+
+    def inspect(self, code=0, *, expect=False):
+        if self.state is not None:
+            self.journal.write_text(json.dumps(self.state))
+        args = [*self.mode, "--state", str(self.root), "--reconcile"]
+        report = json.loads(self.offline(args, code, expect))
+        if expect and not code:
+            self.assertEqual(report["expectation"], "matched")
+        else:
+            self.assertNotIn("expectation", report)
         self.assertEqual((report["remote"], report["hub"]), ("unknown", "unchecked"))
         if code:
             self.assertEqual((report["local"], report["next_step"]), ("unverified", "manual_reconciliation"))
         return report
+
+    def test_project_declaration_binds_path_even_for_identical_files(self):
+        self.mode = self.project
+        self.state.update(project=self.binding, input="README.md", lease="2000-01-01T00:00:00Z")
+        other = self.repo / "copy.md"
+        other.write_bytes(self.source.read_bytes())
+        self.expect.write_text(self.prepare("hash-file", other))
+        self.prepare("hash-file", self.source, expect=True, code=2)
+        self.inspect(2, expect=True)
+
+        self.expect.write_text(self.prepare("hash-file", self.source))
+        self.prepare("hash-file", self.source, expect=True)
+        original = self.inspect()
+        self.assertEqual(original["next_step"], "manual_reconciliation")
+        self.assertEqual(self.inspect(expect=True), dict(original, expectation="matched"))
+        self.snapshot.write_bytes(b"corrupt")
+        self.inspect(2, expect=True)
+
+    def test_prepare_enforces_job_limits_and_strict_declaration(self):
+        self.source.write_bytes(b"x" * edge.MAX_BYTES + b"\n")
+        self.prepare("hash-file", self.source)
+        self.prepare("sort-lines", self.source, code=2)
+        self.source.write_bytes(b"x")
+        raw = self.prepare("hash-file", self.source)
+        valid = json.loads(raw)
+        for case, document in {
+            "duplicate": '{"node":"alpha",' + raw.lstrip()[1:],
+            "extra": json.dumps(dict(valid, host="private-host")),
+            "boolean equals one": json.dumps(dict(valid, byte_size=True)),
+            "float equals one": json.dumps(dict(valid, byte_size=1.0)),
+            "oversized": raw.ljust(4097),
+        }.items():
+            with self.subTest(case=case):
+                self.expect.write_text(document)
+                self.prepare("hash-file", self.source, expect=True, code=2)
+
+    def test_expected_input_can_still_have_a_rejected_result(self):
+        self.mode = self.project
+        self.profile["jobs"]["c-check"] = self.grant["image"]
+        self.node.write_text(json.dumps(self.profile))
+        data = b"int broken(\n"
+        self.source.write_bytes(data)
+        self.snapshot.write_bytes(data)
+        self.expect.write_text(self.prepare("c-check", self.source))
+        manifest = edge.make_manifest(self.grant, "c-check", data, *self.ids)
+        self.state.update(phase="terminal", version=3, project=self.binding, input="README.md",
+                          manifest=manifest, status="rejected", eval_id="eval-3")
+        self.output.write_bytes(b"")
+        (self.root / "receipt.json").write_text(json.dumps(dict(
+            manifest=manifest, exit_code=1, output_size=0, output_b64="",
+            output_sha256=hashlib.sha256(b"").hexdigest())))
+        report = self.inspect(expect=True)
+        self.assertEqual((report["result"]["status"], report["next_step"]), ("rejected", "resume_ack"))
+
+    def test_declaration_modes_are_offline_and_project_only(self):
+        job = ["--job", "hash-file", "--input", str(self.source)]
+        state = ["--state", str(self.root)]
+        prepare = [*self.project, "--prepare", *job]
+        for args in ([*self.mode, "--prepare", *job], [*prepare, *state], [*prepare, "--park"],
+                     [*prepare, "--resume"], [*prepare, "--reconcile"],
+                     [*self.project, *state, *job], [*self.project, *state, "--resume"],
+                     [*self.mode, *state, "--reconcile"]):
+            with self.subTest(args=args):
+                with self.assertRaises(SystemExit) as error:
+                    self.offline(args, 2, expect="--prepare" not in args)
+                self.assertEqual(error.exception.code, 2)
 
     def test_parked_transfer_loss_and_renewal_budget(self):
         self.assertEqual(self.inspect()["next_step"], "resume_original")
@@ -121,15 +217,13 @@ class ReconciliationTests(unittest.TestCase):
         self.inspect(2)
 
     def test_inline_project_binding_and_receipt(self):
-        hub = "http://127.0.0.1:1234/mcp"
-        self.mode = ["--project-root", str(self.repo), "--hub", hub]
-        binding = dict(root=str(self.repo), hub=hub, project="local",
-                       database=str(self.repo / ".tachi/tachi-memory.db"), global_path="/local/store")
+        self.mode = self.project.copy()
+        self.expect.write_text(self.prepare("sort-lines", self.source))
         data = self.source.read_bytes()
         self.state = None
         self.root = self.root / "parked"
         self.journal = self.root / "state.json"
-        args = dict(tachi=None, root=self.root, node=self.node, project_root=self.repo, hub=hub)
+        args = dict(tachi=None, root=self.root, node=self.node, project_root=self.repo, hub=self.hub)
 
         def complete(worker, tool, action, **params):
             self.assertEqual((tool, action), ("tachi_task", "complete"))
@@ -142,7 +236,7 @@ class ReconciliationTests(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(redirect_stdout(io.StringIO()))
             stack.enter_context(patch.object(edge.Project, "connect"))
-            stack.enter_context(patch.object(edge.Project, "binding", return_value=binding))
+            stack.enter_context(patch.object(edge.Project, "binding", return_value=self.binding))
             stack.enter_context(patch.object(edge, "transition", side_effect=transitions))
             submit = stack.enter_context(patch.object(edge, "submit", side_effect=RuntimeError("disconnect")))
             with self.assertRaisesRegex(RuntimeError, "disconnect"):
@@ -160,9 +254,10 @@ class ReconciliationTests(unittest.TestCase):
             fetch.assert_called_once_with(self.grant["host"], manifest)
             ack.assert_called_once_with(self.grant["host"], manifest)
         self.assertEqual(self.inspect()["evidence"], "receipt_and_output_verified")
+        self.assertEqual(self.inspect(expect=True)["next_step"], "none")
         self.mode[-1] = "http://127.0.0.1:1235/mcp"
         self.inspect(2)
-        self.mode[-1] = hub
+        self.mode[-1] = self.hub
         self.source.write_bytes(b"changed")
         self.inspect(2)
 

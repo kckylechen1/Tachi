@@ -73,15 +73,21 @@ class ProjectTests(unittest.TestCase):
         cli = Path(__file__).with_name("tachi_edge.py").resolve()
 
         def invoke(code, *args, repo=self.repo):
+            state_args = [] if "--prepare" in args else ["--state", state]
             result = subprocess.run(
                 [sys.executable, "-B", cli, "--project-root", repo, "--hub", daemon.url,
-                 "--node", node, "--state", state, *args],
+                 "--node", node, *state_args, *args],
                 timeout=50, capture_output=True, text=True, cwd=self.root,
                 env={"HOME": str(self.root), "PATH": f"{self.root}:/usr/bin:/bin"})
             self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+            return result.stdout
 
         self.source.write_bytes(b"z\na\n")
-        invoke(0, "--job", "sort-lines", "--input", self.source, "--park")
+        job = ["--job", "sort-lines", "--input", self.source]
+        expected = self.root / "expected.json"
+        expected.write_text(invoke(0, "--prepare", *job))
+        self.assertFalse(state.exists())
+        invoke(0, *job, "--park")
         journal = state / "state.json"
         pending = json.loads(journal.read_bytes())
         other = self.root / "other"
@@ -111,6 +117,9 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual((final["phase"], final["manifest"]), ("acked", pending["manifest"]))
         self.assertEqual((self.root / "runs").read_text(), "run\n")
         self.assertEqual((state / "output.bin").read_bytes(), b"a\nz\n")
+        report = json.loads(invoke(0, "--reconcile", "--expect", expected))
+        self.assertEqual((report["expectation"], report["recorded_eval_id"]), ("matched", final["eval_id"]))
+        self.assertEqual(report["result"]["status"], "verified")
         bound = Project(self.repo, daemon.url).connect("edge-test")
         get = dict(action="get", id=final["eval_id"], format="json")
         ok, got, _ = bound.call("tachi_memory", **get)

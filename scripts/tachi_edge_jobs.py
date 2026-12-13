@@ -89,18 +89,23 @@ def make_manifest(grant, job, payload, head, claim_id, job_id):
                      hashlib.sha256(payload).hexdigest(), len(payload))
 
 
-def _manifest(grant, job, head, claim_id, job_id, schema, digest, size):
+def job_facts(grant, job, head, digest, size):
     _validate_grant(grant)
+    if not _matches(r"[0-9a-f]{40}", head):
+        raise ValueError("invalid Edge Git revision")
+    return {**grant, "job": job, "input_sha256": digest, "byte_size": size, "head": head}
+
+
+def _manifest(grant, job, head, claim_id, job_id, schema, digest, size):
+    facts = job_facts(grant, job, head, digest, size)
     if not (
         _matches(r"[0-9a-f]{32}", job_id)
-        and _matches(r"[0-9a-f]{40}", head)
         and _matches(r"claim-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", claim_id)
     ):
-        raise ValueError("invalid job ID, head or claim ID")
+        raise ValueError("invalid job ID or claim ID")
     return {
-        "schema": schema, "job_id": job_id, **grant, "job": job,
-        "input_sha256": digest, "byte_size": size,
-        "head": head, "claim_id": claim_id, "transition_version": 1,
+        "schema": schema, "job_id": job_id, **facts,
+        "claim_id": claim_id, "transition_version": 1,
     }
 
 
