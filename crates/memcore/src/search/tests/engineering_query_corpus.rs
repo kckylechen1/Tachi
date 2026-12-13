@@ -558,3 +558,207 @@ fn engineering_query_corpus_typos_cannot_substitute_a_nearby_identifier() {
         "typo evidence is not literal object evidence: {rows:?}"
     );
 }
+
+#[test]
+fn engineering_query_corpus_snake_and_kebab_identifiers_match_across_separators_not_uuid() {
+    let mut conn = setup();
+    insert(
+        &mut conn,
+        "eq-kebab-target",
+        "Configuration guide for the recall-eval-gate CLI workflow",
+        &["recall-eval-gate"],
+    );
+    insert(
+        &mut conn,
+        "eq-snake-target",
+        "Internal module recall_eval_gate enforces paired comparisons",
+        &["recall_eval_gate"],
+    );
+    insert(
+        &mut conn,
+        "eq-prefix-noise",
+        "Legacy recall-eval-gate-v1 wrapper retirement note",
+        &[],
+    );
+    insert(
+        &mut conn,
+        "eq-underscored-uuid",
+        "Malformed receipt 7f298071_823a_4972_94cc_a57f1bd630ae",
+        &[],
+    );
+
+    for query in [
+        "为什么 recall_eval_gate 没有生效",
+        "为什么 `recall-eval-gate` 没有生效",
+    ] {
+        let rows = hybrid_search(&conn, query, &options()).unwrap();
+        let mut ids: Vec<_> = rows.iter().map(|row| row.entry.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["eq-kebab-target", "eq-snake-target"], "{query}");
+    }
+
+    assert!(
+        hybrid_search(
+            &conn,
+            "Where is receipt 7f298071-823a-4972-94cc-a57f1bd630ae?",
+            &options()
+        )
+        .unwrap()
+        .is_empty(),
+        "UUID hyphens must not match underscores"
+    );
+}
+
+#[test]
+fn engineering_query_corpus_long_mixed_query_rejects_single_boilerplate_phrase_when_ascii_subject_misses(
+) {
+    let mut conn = setup();
+    insert(
+        &mut conn,
+        "eq-zh-boilerplate",
+        "网络代理超时后为什么一直没有生成回执的记录",
+        &[],
+    );
+    insert(
+        &mut conn,
+        "eq-zh-strong-subject",
+        "橙色星际折叠校准器在初始化阶段的维护指南",
+        &[],
+    );
+
+    // Missed YZQ-999999 and matched only one 3-Han question phrase ("为什么")
+    // out of a long mixed query: must abstain.
+    let absent = hybrid_search(
+        &conn,
+        "工单 YZQ-999999 为什么在冷启动校验阶段缺少签名证书",
+        &options(),
+    )
+    .unwrap();
+    assert!(
+        absent.is_empty(),
+        "single boilerplate phrase leaked when non-CJK subject missed: {absent:?}"
+    );
+
+    // Genuine multi-phrase Chinese subject still recalls even without the code.
+    let hits = hybrid_search(
+        &conn,
+        "橙色星际折叠校准器 YZQ-999999 的维护说明",
+        &options(),
+    )
+    .unwrap();
+    assert_eq!(
+        hits.iter().map(|r| r.entry.id.as_str()).collect::<Vec<_>>(),
+        ["eq-zh-strong-subject"]
+    );
+}
+
+#[test]
+fn engineering_query_corpus_release_boundaries_apply_across_urls_markdown_and_vectors() {
+    let mut conn = setup();
+    insert(
+        &mut conn,
+        "eq-release-first",
+        "QuartzLedgerCutover 发布验收记录",
+        &["V12.3.40"],
+    );
+    insert(
+        &mut conn,
+        "eq-release-second",
+        "QuartzLedgerCutover 发布 12.3.41 验收记录",
+        &[],
+    );
+    insert(
+        &mut conn,
+        "eq-release-other",
+        "其他组件发布（v12.3.40）验收记录",
+        &[],
+    );
+    insert(
+        &mut conn,
+        "eq-release-near",
+        "QuartzLedgerCutover 发布 v12.3.400 验收记录",
+        &[],
+    );
+
+    for (query, expected) in [
+        (
+            "QuartzLedgerCutover 发布v12.3.40验收记录",
+            vec!["eq-release-first"],
+        ),
+        (
+            "QuartzLedgerCutover 发布验收记录（V12.3.41）",
+            vec!["eq-release-second"],
+        ),
+        (
+            "QuartzLedgerCutover 发布验收记录 v12.3.40 和 v12.3.41.",
+            vec!["eq-release-first", "eq-release-second"],
+        ),
+        (
+            "<https://example.test>发布v12.3.40验收记录 QuartzLedgerCutover",
+            vec!["eq-release-first"],
+        ),
+        (
+            "[公告](https://example.test)v12.3.41 QuartzLedgerCutover 验收记录",
+            vec!["eq-release-second"],
+        ),
+        (
+            "详见https://example.test发布v12.3.40 QuartzLedgerCutover",
+            vec!["eq-release-first"],
+        ),
+        ("发布v12.3.42验收记录", vec![]),
+    ] {
+        let rows = hybrid_search(&conn, query, &options()).unwrap();
+        let mut ids: Vec<_> = rows.iter().map(|row| row.entry.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, expected, "{query}");
+    }
+
+    let mut vec_conn = setup();
+    let vector = vec![1.0_f32; 1024];
+    let mut generic = memory_entry(
+        "eq-release-vector",
+        "发布验收记录 v1.2.30 v1.2.3-rc1 v1.2.3+build v1.2.3.4 app-v1.2.3 10.0.1:8080",
+        &[],
+    );
+    generic.vector = Some(vector.clone());
+    upsert(&mut vec_conn, &generic, true).unwrap();
+    let opts = SearchOptions {
+        vec_available: true,
+        query_vec: Some(vector),
+        ..options()
+    };
+    for constrained_query in [
+        "发布v1.2.3验收记录",
+        "<https://example.test>发布v1.2.3验收记录",
+        "[发布](https://example.test)v1.2.3验收记录",
+    ] {
+        let (rows, receipt) =
+            hybrid_search_with_receipt(&vec_conn, constrained_query, &opts).unwrap();
+        assert_eq!(receipt.candidates.unwrap().vec.unwrap().candidate_count, 1);
+        assert!(
+            rows.is_empty(),
+            "nearby versions cannot satisfy a literal release for {constrained_query}"
+        );
+    }
+
+    for token in [
+        "v8.9",
+        "v8.9.1.2",
+        "v8.9.1-rc1",
+        "v8.9.1+build",
+        "app-v8.9.1",
+        "v8.9.1-helper",
+        "xv8.9.1",
+        "v8.9.1x",
+        "v８.9.1",
+        "https://example.test/?tag=v8.9.1",
+        "https://example.test/?tags=foo,v8.9.1",
+        "https://example.test/发布?tag=v8.9.1",
+        "127.0.0.1",
+        "a3bd7831",
+    ] {
+        let query = format!("发布验收记录 {token}");
+        let rows = hybrid_search(&vec_conn, &query, &opts).unwrap();
+        assert_eq!(rows.len(), 1, "unexpected release constraint for {query}");
+    }
+}

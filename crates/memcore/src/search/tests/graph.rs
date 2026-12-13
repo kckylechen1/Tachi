@@ -24,6 +24,36 @@ fn add_graph_edge(
 }
 
 #[test]
+fn graph_expansion_cannot_reintroduce_a_different_release() {
+    let mut conn = setup();
+    for (id, text) in [
+        ("seed", "QuartzLedgerCutover 发布 v1.2.3"),
+        ("wrong-release", "QuartzLedgerCutover 发布 v1.2.4"),
+        ("unrelated", "Separate component notes"),
+    ] {
+        insert_entry(&mut conn, memory_entry(id, text, &[]));
+    }
+    for id in ["wrong-release", "unrelated"] {
+        add_graph_edge(&conn, "seed", id, "supports", 1.0);
+    }
+    let opts = SearchOptions {
+        top_k: 4,
+        graph_expand_hops: 1,
+        record_access: false,
+        ..Default::default()
+    };
+    let rows = hybrid_search(&conn, "QuartzLedgerCutover 发布 v1.2.3", &opts).unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.entry.id.as_str()).collect::<Vec<_>>(),
+        ["seed"]
+    );
+    let ordinary = hybrid_search(&conn, "QuartzLedgerCutover 发布", &opts).unwrap();
+    assert!(ordinary
+        .iter()
+        .any(|r| r.entry.id == "unrelated" && r.graph_injected));
+}
+
+#[test]
 fn graph_expansion_respects_domain_for_current_and_as_of_search() {
     let mut conn = setup();
     for (id, text, domain) in [

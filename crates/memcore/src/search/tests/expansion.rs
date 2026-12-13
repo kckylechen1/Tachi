@@ -666,3 +666,91 @@ fn mixed_acronym_at_the_expansion_limit_still_needs_the_complete_group() {
     assert!(hits.iter().any(|hit| hit.entry.id == "adapter"));
     assert!(hits.iter().all(|hit| hit.entry.id != "fragment"));
 }
+
+#[test]
+fn mixed_language_technical_subject_survives_dense_cjk_distractor_pool() {
+    let mut conn = setup();
+    for idx in 0..60 {
+        insert(
+            &mut conn,
+            &format!("zh-noise-{idx:02}"),
+            &format!("请问为什么系统里面的服务在升级之后一直连接失败，第 {idx} 次排查记录"),
+            &[],
+        );
+    }
+    for (id, text, keywords) in [
+        (
+            "quartz-en",
+            "QuartzLedgerCutover connection retry guide",
+            &["quartzledgercutover"][..],
+        ),
+        (
+            "mcp-literal",
+            "MCP adapter connection timeout handbook",
+            &["mcp"][..],
+        ),
+        (
+            "snake-en",
+            "recall_eval_gate threshold configuration reference",
+            &["recall_eval_gate"][..],
+        ),
+        (
+            "generic-project",
+            "Tachi architecture overview and module boundaries",
+            &["tachi"][..],
+        ),
+    ] {
+        insert(&mut conn, id, text, keywords);
+    }
+
+    let opts = SearchOptions {
+        top_k: 5,
+        candidates_per_channel: 5,
+        record_access: false,
+        ..Default::default()
+    };
+
+    for (query, expected_id) in [
+        (
+            "请问为什么系统里面的 QuartzLedgerCutover 在升级之后一直连接失败",
+            "quartz-en",
+        ),
+        ("为什么 MCP 无法连接", "mcp-literal"),
+        (
+            "请问为什么系统里面的 recall_eval_gate 在升级之后一直连接失败",
+            "snake-en",
+        ),
+    ] {
+        let (candidates, receipt) =
+            collect_candidates(&conn, query, &opts, false, None, true, None).unwrap();
+        assert!(
+            candidates.fts_scores.contains_key(expected_id),
+            "FTS starved {expected_id}: {query}"
+        );
+        assert!(
+            candidates.candidate_ids.iter().any(|id| id == expected_id),
+            "candidate pool starved {expected_id}: {query}"
+        );
+        assert!(
+            receipt
+                .unwrap()
+                .fts_groups
+                .iter()
+                .any(|group| group.is_fallback),
+            "fallback receipt missing for {query}"
+        );
+        let hits = hybrid_search(&conn, query, &opts).unwrap();
+        assert!(
+            hits.iter().any(|hit| hit.entry.id == expected_id),
+            "hybrid search missed {expected_id}: {hits:?}"
+        );
+    }
+
+    // An ordinary project/common noun in a mixed CJK query must still require
+    // topical pair/CJK evidence rather than matching every English project row.
+    let unrelated = hybrid_search(&conn, "Tachi 量子隐形传态原理", &opts).unwrap();
+    assert!(
+        unrelated.is_empty(),
+        "generic noun leaked on negative control: {unrelated:?}"
+    );
+}

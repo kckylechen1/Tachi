@@ -72,7 +72,7 @@ pub(super) fn append_graph_expansion(
     conn: &Connection,
     results: &mut Vec<SearchResult>,
     opts: &SearchOptions,
-    literal_reference: bool,
+    symbolic: &super::ranking::SymbolicEvidenceQuery,
     include_superseded: bool,
     as_of_utc: Option<&str>,
     sample: bool,
@@ -82,7 +82,7 @@ pub(super) fn append_graph_expansion(
     let excluded_before = excluded_test_ids.as_ref().map_or(0, |ids| ids.len());
     // Graph neighbors do not establish literal evidence. Preserve a disabled
     // phase receipt for this case, just as for a caller requesting zero hops.
-    if literal_reference || opts.graph_expand_hops == 0 || results.is_empty() {
+    if symbolic.is_number_reference() || opts.graph_expand_hops == 0 || results.is_empty() {
         let receipt = phase_start.map(|s| GraphPhaseReceipt {
             excluded_test_rows: 0,
             enabled: false,
@@ -163,6 +163,9 @@ pub(super) fn append_graph_expansion(
         .entries
         .into_iter()
         .filter(|entry| !existing_ids.contains(&entry.id))
+        // Neighbors may add context for ordinary queries, but must not
+        // reintroduce a different release or ticket code excluded by the query.
+        .filter(|entry| symbolic.allows_graph_neighbor(entry))
         .filter(|entry| valid_at(entry, as_of_utc))
         .filter(|entry| {
             !is_search_noise_entry(

@@ -779,7 +779,7 @@ fn hybrid_search_inner(
         conn,
         &mut results,
         opts,
-        symbolic.is_number_reference(),
+        &symbolic,
         include_superseded,
         as_of_utc.as_deref(),
         sample,

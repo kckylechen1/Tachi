@@ -230,6 +230,47 @@ fn fts_or_fallback_match_query(
     (terms.len() >= 2).then(|| terms.join(" OR "))
 }
 
+/// Focused FTS fallback for the ASCII technical subject of a mixed CJK + ASCII
+/// query, preventing a dense pool of Chinese phrasing matches from evicting
+/// every non-CJK technical record under `LIMIT`. Multi-term ASCII subjects stay
+/// conjunctive so partial noise cannot bypass explicit co-occurrence.
+fn fts_mixed_ascii_subject_query(query: &str) -> Option<String> {
+    if !query.chars().any(is_cjk) {
+        return None;
+    }
+    let mut ascii_terms = Vec::new();
+    let mut ascii = String::new();
+    let mut has_short_term = false;
+    for ch in query.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_alphanumeric() {
+            ascii.push(ch.to_ascii_lowercase());
+        } else {
+            has_short_term |= ascii.len() == 1;
+            if ascii.len() >= 2 {
+                push_unique(&mut ascii_terms, &format!("{ascii}*"));
+            }
+            ascii.clear();
+        }
+    }
+    if ascii_terms.is_empty() || ascii_terms.len() > 4 {
+        return None;
+    }
+    if ascii_terms.len() == 1 {
+        let mut expr = ascii_terms[0].clone();
+        if !has_short_term {
+            let token = expr.trim_end_matches('*');
+            if let Some(parts) = expansion_groups(token).find(|parts| parts.len() > 1) {
+                expr = format!("{expr} OR \"{}\"", parts.join(" "));
+            }
+        }
+        return Some(expr);
+    }
+    if has_short_term || !crate::scorer::IdentifierEvidence::new(query).has_explicit_constraint() {
+        return None;
+    }
+    Some(ascii_terms.join(" "))
+}
+
 fn is_cjk(ch: char) -> bool {
     matches!(
         ch as u32,
@@ -416,15 +457,16 @@ pub(super) fn search_fts_with_expansion_normalized_and_domain(
         }
     }
     if merged.is_empty() && recall_config.or_fallback_fts_score_factor > 0.0 {
-        if let Some(or_query) = fts_or_fallback_match_query(
+        let or_query = fts_or_fallback_match_query(
             query,
             recall_config.or_fallback_fts_max_terms,
             has_vector_hits,
-        ) {
+        );
+        if let Some(or_query) = &or_query {
             let fallback_start = sample.then(Instant::now);
             let fallback_hits = search_fts_with_normalized_as_of_and_domain(
                 conn,
-                &or_query,
+                or_query,
                 false,
                 limit,
                 include_archived,
@@ -456,6 +498,49 @@ pub(super) fn search_fts_with_expansion_normalized_and_domain(
                         is_fallback: true,
                         elapsed,
                         hit_count: fallback_hit_count,
+                    });
+                }
+            }
+        }
+        let saturated_or_fallback = merged.len() >= limit;
+        if !has_vector_hits && saturated_or_fallback {
+            if let Some(subject_query) = fts_mixed_ascii_subject_query(query)
+                .filter(|subject| or_query.as_deref() != Some(subject.as_str()))
+            {
+                let rescue_limit = (limit / 4).max(2).min(limit);
+                let subject_start = sample.then(Instant::now);
+                let subject_hits = search_fts_with_normalized_as_of_and_domain(
+                    conn,
+                    &subject_query,
+                    false,
+                    rescue_limit,
+                    include_archived,
+                    include_superseded,
+                    path_prefix,
+                    as_of_utc,
+                    surface,
+                    wiki_corpus_store,
+                    domain,
+                )?;
+                let subject_elapsed = subject_start.map(|s| s.elapsed());
+                let subject_hit_count = subject_hits.len();
+                let subject_factor = merged
+                    .values()
+                    .copied()
+                    .filter(|score| score.is_finite() && *score > 0.0)
+                    .reduce(f64::min)
+                    .map_or(recall_config.or_fallback_fts_score_factor * 0.95, |min| {
+                        min * 0.5
+                    });
+                for (id, score) in subject_hits {
+                    merged.entry(id).or_insert(score * subject_factor);
+                }
+                if let (Some(elapsed), Some(groups_buf)) = (subject_elapsed, groups.as_mut()) {
+                    groups_buf.push(FtsExpansionGroupReceipt {
+                        idx: 1,
+                        is_fallback: true,
+                        elapsed,
+                        hit_count: subject_hit_count,
                     });
                 }
             }

@@ -746,8 +746,8 @@ pub(super) fn recall_cache_key(
         format: &params.format,
         project_only,
         pipeline_enabled,
-        // Independent of rendered rows. Older entries used loose alias fragments.
-        retrieval_version: 1,
+        // Independent of rendered rows. Bump when candidate admission or identifier rules change.
+        retrieval_version: 2,
     };
     let serialized = serde_json::to_string(&request)
         .map_err(|error| format!("serialize recall cache request: {error}"))?;

@@ -60,7 +60,47 @@ pub(super) struct SymbolicEvidenceQuery {
     lexical: CjkLexicalEvidence,
     identifiers: IdentifierEvidence,
     requires_pair_evidence: bool,
+    single_technical_subject: bool,
     minimum_coverage: f64,
+}
+
+fn has_single_char_ascii_alnum(query: &str) -> bool {
+    let mut len = 0usize;
+    for ch in query.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_alphanumeric() {
+            len += 1;
+        } else {
+            if len == 1 {
+                return true;
+            }
+            len = 0;
+        }
+    }
+    false
+}
+
+fn has_single_technical_subject_in_cjk_query(
+    query: &str,
+    identifiers: &IdentifierEvidence,
+) -> bool {
+    if !query.chars().any(crate::noise::is_cjk) || has_single_char_ascii_alnum(query) {
+        return false;
+    }
+    let mut non_cjk = Vec::new();
+    for token in crate::scorer::tokenize(query) {
+        if !token.chars().any(crate::noise::is_cjk) && !non_cjk.contains(&token) {
+            non_cjk.push(token);
+            if non_cjk.len() > 1 {
+                return false;
+            }
+        }
+    }
+    let [subject] = non_cjk.as_slice() else {
+        return false;
+    };
+    identifiers.has_explicit_constraint()
+        || expansion_groups(subject).any(|parts| parts.len() > 1)
+        || subject.bytes().any(|b| b.is_ascii_digit())
 }
 
 impl SymbolicEvidenceQuery {
@@ -89,18 +129,26 @@ impl SymbolicEvidenceQuery {
         let minimum_coverage =
             required_symbolic_matches / expanded.distinct_token_count().max(1) as f64;
         let lexical = CjkLexicalEvidence::new(query, &expanded, expansion_groups);
+        let identifiers = IdentifierEvidence::new(query);
+        let single_technical_subject = expanded.number_reference().is_none()
+            && has_single_technical_subject_in_cjk_query(query, &identifiers);
         Self {
             expanded_text,
             expanded,
             lexical,
-            identifiers: IdentifierEvidence::new(query),
+            identifiers,
             requires_pair_evidence,
+            single_technical_subject,
             minimum_coverage,
         }
     }
 
     pub(super) fn is_number_reference(&self) -> bool {
         self.expanded.number_reference().is_some()
+    }
+
+    pub(super) fn allows_graph_neighbor(&self, entry: &MemoryEntry) -> bool {
+        !self.identifiers.requires_exact_scope() || self.identifiers.matches(entry)
     }
 
     pub(super) fn expanded_text(&self) -> &str {
@@ -193,6 +241,7 @@ pub(super) fn rank_candidate_entries(
         recall_config: recall_config(opts),
         minimum_symbolic_coverage: symbolic.minimum_coverage,
         requires_pair_evidence: symbolic.requires_pair_evidence,
+        single_technical_subject: symbolic.single_technical_subject,
         lexical: &symbolic.lexical,
         identifiers: &symbolic.identifiers,
     };
@@ -618,6 +667,7 @@ struct RetrievalEvidence<'a> {
     recall_config: &'a crate::RecallConfig,
     minimum_symbolic_coverage: f64,
     requires_pair_evidence: bool,
+    single_technical_subject: bool,
     lexical: &'a CjkLexicalEvidence,
     identifiers: &'a IdentifierEvidence,
 }
@@ -658,8 +708,9 @@ fn below_minimum_retrieval_evidence(
         .copied()
         .filter(|score| score.is_finite())
         .unwrap_or(0.0);
-    let has_minimum_symbolic_coverage =
-        symbolic + f64::EPSILON >= evidence.minimum_symbolic_coverage;
+    let has_minimum_symbolic_coverage = symbolic + f64::EPSILON
+        >= evidence.minimum_symbolic_coverage
+        || (evidence.single_technical_subject && symbolic > 0.0);
     if has_fts_evidence
         && (!evidence.requires_pair_evidence
             || has_minimum_symbolic_coverage
@@ -757,6 +808,7 @@ pub(super) fn normal_candidates_have_final_retrieval_evidence(
         recall_config: recall_config(opts),
         minimum_symbolic_coverage: symbolic.minimum_coverage,
         requires_pair_evidence: symbolic.requires_pair_evidence,
+        single_technical_subject: symbolic.single_technical_subject,
         lexical: &symbolic.lexical,
         identifiers: &symbolic.identifiers,
     };
@@ -1601,6 +1653,7 @@ pub(super) mod attribution {
             recall_config: recall_config(opts),
             minimum_symbolic_coverage: symbolic.minimum_coverage,
             requires_pair_evidence: symbolic.requires_pair_evidence,
+            single_technical_subject: symbolic.single_technical_subject,
             lexical: &symbolic.lexical,
             identifiers: &symbolic.identifiers,
         };
