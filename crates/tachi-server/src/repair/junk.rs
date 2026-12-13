@@ -9,18 +9,23 @@
 
 use super::{DbContext, Finding, RepairError, RepairRule, RuleReport};
 use memcore::namespace::FOUNDRY_RECALL_CACHE_SOURCE;
-use rusqlite::TransactionBehavior;
+use rusqlite::{OptionalExtension, TransactionBehavior};
 
 pub struct JunkCleanup;
 
-fn has_table(ctx: &DbContext, name: &str) -> bool {
-    ctx.conn
+/// A failed probe is an error, never absence: taking it for absence skips a
+/// projection delete and leaves an orphan behind the `memories` delete.
+fn has_table(ctx: &DbContext, name: &str) -> Result<bool, RepairError> {
+    let present: Option<i64> = ctx
+        .conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
             [name],
             |row| row.get::<_, i64>(0),
         )
-        .is_ok()
+        .optional()
+        .map_err(RepairError::from)?;
+    Ok(present.is_some())
 }
 
 // Invariant: R8 may physically delete only active, non-protected rows that
@@ -82,11 +87,11 @@ impl RepairRule for JunkCleanup {
 
     fn apply(&self, ctx: &mut DbContext) -> Result<RuleReport, RepairError> {
         let mut report = self.dry_run(ctx)?;
-        let has_memories_fts = has_table(ctx, "memories_fts");
-        let has_memories_symbolic_fts = has_table(ctx, "memories_symbolic_fts");
-        let has_memories_vec = has_table(ctx, "memories_vec");
-        let has_access_history = has_table(ctx, "access_history");
-        let has_memory_edges = has_table(ctx, "memory_edges");
+        let has_memories_fts = has_table(ctx, "memories_fts")?;
+        let has_memories_symbolic_fts = has_table(ctx, "memories_symbolic_fts")?;
+        let has_memories_vec = has_table(ctx, "memories_vec")?;
+        let has_access_history = has_table(ctx, "access_history")?;
+        let has_memory_edges = has_table(ctx, "memory_edges")?;
         let tx = ctx
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

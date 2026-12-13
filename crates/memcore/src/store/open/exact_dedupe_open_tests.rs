@@ -132,6 +132,7 @@ fn fresh_reopen_rejects_valid_database_substituted_after_initialization() {
         false,
         initialized_identity,
         None,
+        true,
     ) {
         Ok(_) => panic!("fresh reopen accepted a valid substituted DB"),
         Err(error) => error,

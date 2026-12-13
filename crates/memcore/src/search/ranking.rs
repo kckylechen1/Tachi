@@ -1197,14 +1197,14 @@ fn query_token_hits<'a>(
         scratch.fill(0);
         let mut found = 0;
         let mut on_token = |token: &str| {
+            // Every query token has at least two characters, so a shorter
+            // stem is never one of them.
             let stem = soft_stem(token);
-            if stem.chars().count() >= 2 {
-                if let Some(&bit) = token_bit.get(stem.as_ref()) {
-                    let mask = 1_u64 << (bit % 64);
-                    if scratch[bit / 64] & mask == 0 {
-                        scratch[bit / 64] |= mask;
-                        found += 1;
-                    }
+            if let Some(&bit) = token_bit.get(stem.as_ref()) {
+                let mask = 1_u64 << (bit % 64);
+                if scratch[bit / 64] & mask == 0 {
+                    scratch[bit / 64] |= mask;
+                    found += 1;
                 }
             }
             found < q_tokens.len()

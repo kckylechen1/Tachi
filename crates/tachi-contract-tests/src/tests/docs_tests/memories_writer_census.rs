@@ -406,15 +406,24 @@ fn function_syncs_both_fts(fn_source: &str) -> bool {
     // `sync_memories_fts` itself refreshes lexical then calls
     // `sync_memories_symbolic_fts` — one call covers both projections.
     // `sync_inserted_memory_fts` is its fresh-row form and covers both the
-    // same way. Match the bare helper names carefully so
-    // `sync_memories_symbolic_fts` does not count as a dual helper.
+    // same way, but only as a call on a code line: a comment or a longer
+    // identifier must not vouch for a writer. Match the bare helper names
+    // carefully so `sync_memories_symbolic_fts` does not count as a dual
+    // helper.
+    fn calls(code: &str, name: &str) -> bool {
+        let is_identifier = |character: char| character.is_ascii_alphanumeric() || character == '_';
+        code.match_indices(name).any(|(at, _)| {
+            !code[..at].ends_with(is_identifier)
+                && !code[at + name.len()..].starts_with(is_identifier)
+                && code[at + name.len()..].trim_start().starts_with('(')
+        })
+    }
     fn is_dual_helper(code: &str) -> bool {
-        (code.contains("sync_memories_fts") || code.contains("sync_inserted_memory_fts"))
+        (code.contains("sync_memories_fts") || calls(code, "sync_inserted_memory_fts"))
             && !code.contains("sync_memories_symbolic_fts")
             && !code.contains("fn sync_")
     }
     let has_dual_helper = fn_source.contains("sync_memories_fts(")
-        || fn_source.contains("sync_inserted_memory_fts(")
         || fn_source
             .lines()
             .any(|line| is_dual_helper(code_before_line_comment(line)));
@@ -565,6 +574,37 @@ mod tests {
         vec!["one_line_helper", "production_writer"]
     );
     assert!(!functions[1].source.contains("fixture_writer"));
+}
+
+/// The fresh-row helper counts only as a call. Anything else that spells its
+/// name would let a writer that deletes `memories` rows pass without
+/// projecting the delete.
+#[test]
+fn fresh_row_helper_syncs_only_as_a_call() {
+    const DELETE: &str = r#"tx.execute("DELETE FROM memories WHERE id = ?1", [])?;"#;
+    for body in [
+        "",
+        "// sync_inserted_memory_fts(tx, \"id\", \"p\", \"s\", \"t\", \"k\", \"e\")?;",
+        "/// sync_inserted_memory_fts(tx, \"id\")",
+        "my_sync_inserted_memory_fts_helper(tx)?;",
+        "fn sync_inserted_memory_fts(tx: &Transaction<'_>) {}",
+        "sync_memories_symbolic_fts(tx, \"id\")?;",
+    ] {
+        assert!(
+            !function_syncs_both_fts(&format!("{DELETE}\n{body}")),
+            "passed without a call: {body:?}"
+        );
+    }
+    for body in [
+        "sync_inserted_memory_fts(tx, \"id\", \"p\", \"s\", \"t\", \"k\", \"e\")?;",
+        "super::fts_projection::sync_inserted_memory_fts(tx)?; // fresh row",
+        "sync_inserted_memory_fts (tx)?;",
+    ] {
+        assert!(
+            function_syncs_both_fts(&format!("{DELETE}\n{body}")),
+            "rejected a call: {body:?}"
+        );
+    }
 }
 
 #[test]

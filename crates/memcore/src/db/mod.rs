@@ -39,7 +39,9 @@ pub mod foundry_jobs;
 mod fts_projection;
 #[cfg(test)]
 pub(crate) use fts_projection::acquire_fts_sync_lock;
-pub(crate) use fts_projection::mark_fts_orphans_purged;
+#[cfg(test)]
+pub(crate) use fts_projection::probe_fault;
+pub(crate) use fts_projection::{fts_orphans_purged, mark_fts_orphans_purged};
 mod gc_candidates;
 mod graph;
 #[cfg(feature = "admin")]

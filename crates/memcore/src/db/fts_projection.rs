@@ -121,16 +121,26 @@ fn project_memory_fts(
 }
 
 /// Client-data key for a connection whose FTS projections hold no row for an
-/// absent memory. Set only once the schema-init transaction that ran the
-/// orphan pass has committed (also on the reopen that follows a fresh file's
-/// init). It then holds for the connection's life: every `memories` writer
-/// pairs its row delete with the projection deletes (#1335;
-/// `memories_writer_census`), so an orphan can only come from outside.
+/// absent memory. Set only once the schema-init transaction that ran both
+/// orphan passes has committed (also on the reopen that follows a fresh
+/// file's init). It then holds for the connection's life: every `memories`
+/// writer pairs its row delete with the projection deletes (#1335;
+/// `memories_writer_census`), and a writer whose projection probe fails
+/// errors out instead of committing half of that pair. An orphan can thus
+/// only come from outside.
 const FTS_ORPHANS_PURGED_KEY: &std::ffi::CStr = c"tachi.fts_orphans_purged";
 
 /// See [`FTS_ORPHANS_PURGED_KEY`].
 pub(crate) fn mark_fts_orphans_purged(conn: &Connection) {
     super::common::set_connection_flag(conn, FTS_ORPHANS_PURGED_KEY);
+}
+
+/// Whether the connection is [`marked as purged`] by an earlier init, as the
+/// initializer of a freshly created file is when its connection is replaced.
+///
+/// [`marked as purged`]: mark_fts_orphans_purged()
+pub(crate) fn fts_orphans_purged(conn: &Connection) -> bool {
+    super::common::connection_flag_set(conn, FTS_ORPHANS_PURGED_KEY)
 }
 
 /// Refresh one row in `memories_symbolic_fts` from the live `memories` row.
@@ -142,7 +152,7 @@ pub fn sync_memories_symbolic_fts(
     conn: &rusqlite::Connection,
     id: &str,
 ) -> Result<(), MemoryError> {
-    if !symbolic_fts_present(conn) {
+    if !symbolic_fts_present(conn)? {
         return Ok(());
     }
     conn.execute(
@@ -152,13 +162,26 @@ pub fn sync_memories_symbolic_fts(
     insert_symbolic_fts(conn, id)
 }
 
-fn symbolic_fts_present(conn: &rusqlite::Connection) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories_symbolic_fts'",
-        [],
-        |_| Ok(true),
-    )
-    .unwrap_or(false)
+/// Whether `memories_symbolic_fts` exists. A failed probe is an error, never
+/// absence: taking it for absence skips a projection delete, and the orphan
+/// it leaves is kept by the next insert of that id on a purged connection.
+pub(crate) fn symbolic_fts_present(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    #[cfg(test)]
+    if probe_fault::take() {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        ));
+    }
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories_symbolic_fts'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
 
 /// [`insert_symbolic_fts`] under the same absence rule as
@@ -167,14 +190,14 @@ fn insert_symbolic_fts_if_present(
     conn: &rusqlite::Connection,
     id: &str,
 ) -> Result<(), MemoryError> {
-    if symbolic_fts_present(conn) {
+    if symbolic_fts_present(conn)? {
         insert_symbolic_fts(conn, id)?;
     }
     Ok(())
 }
 
-/// Only snapshot import's transaction-proven empty target may omit DELETE.
-/// Both projections still share CRUD's process-global tokenizer lock.
+/// Snapshot import's transaction-proven empty target omits DELETE; both
+/// projections still share CRUD's process-global tokenizer lock.
 pub(crate) fn insert_snapshot_fts(
     tx: &Transaction<'_>,
     id: &str,
@@ -229,7 +252,7 @@ pub fn delete_memories_symbolic_fts(
     conn: &rusqlite::Connection,
     id: &str,
 ) -> Result<(), MemoryError> {
-    if !symbolic_fts_present(conn) {
+    if !symbolic_fts_present(conn)? {
         return Ok(());
     }
     conn.execute(
@@ -237,4 +260,26 @@ pub fn delete_memories_symbolic_fts(
         params![id],
     )?;
     Ok(())
+}
+
+/// Test injection at the probe: an interrupted or unreadable `sqlite_master`
+/// cannot be produced through a store connection, which authorizes what it
+/// reads. Production builds do not compile this.
+#[cfg(test)]
+pub(crate) mod probe_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The next symbolic-table presence probe on this thread fails. Fires
+    /// once.
+    pub(crate) fn arm() {
+        FAIL_NEXT.with(|flag| flag.set(true));
+    }
+
+    pub(super) fn take() -> bool {
+        FAIL_NEXT.with(|flag| flag.replace(false))
+    }
 }

@@ -403,7 +403,7 @@ pub(crate) struct SymbolicQuery {
     tokens: Vec<String>,
     /// [`token_key`] and byte length of each entry in `tokens`.
     keys: Vec<u64>,
-    lens: Vec<u32>,
+    lens: Vec<usize>,
     /// Open-addressed token index: `slots[i]` holds a token's index into
     /// `tokens` plus one, or 0 when the slot is empty. At most half the slots
     /// are used, so a probe sequence always reaches an empty slot.
@@ -429,7 +429,7 @@ impl SymbolicQuery {
                 .iter()
                 .map(|token| token_key(token.as_bytes()))
                 .collect(),
-            lens: tokens.iter().map(|token| token.len() as u32).collect(),
+            lens: tokens.iter().map(|token| token.len()).collect(),
             tokens,
             slots: vec![0; slot_count],
         };
@@ -468,14 +468,14 @@ impl SymbolicQuery {
         let mask = self.slots.len() - 1;
         let mut slot = token_slot(key) as usize & mask;
         let bytes = token.as_bytes();
-        let len = bytes.len() as u32;
+        let len = bytes.len();
         while let Some(index) = self.slots[slot].checked_sub(1) {
             let index = index as usize;
             // Key and length together identify every token that fits in the
             // key; only longer ones compare their remaining bytes.
             if self.keys[index] == key
                 && self.lens[index] == len
-                && (len as usize <= TOKEN_KEY_BYTES
+                && (len <= TOKEN_KEY_BYTES
                     || self.tokens[index].as_bytes()[TOKEN_KEY_BYTES..] == bytes[TOKEN_KEY_BYTES..])
             {
                 break;

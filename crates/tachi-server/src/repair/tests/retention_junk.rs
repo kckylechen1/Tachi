@@ -653,3 +653,69 @@ async fn r8_cli_backend_keeps_dry_run_non_mutating_and_apply_opt_in() {
         "R8 must remain excluded from the default repair sweep"
     );
 }
+
+/// A presence probe that fails is an error, never an absent table: taking it
+/// for absence deleted the `memories` rows and left their FTS rows behind.
+#[test]
+fn junk_cleanup_fails_closed_when_a_presence_probe_fails() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let dir = TempDir::new().unwrap();
+    let (path, conn) = fresh_db(&dir, "junk-probe.db");
+    insert_memory(
+        &conn,
+        "cache-eligible",
+        "/system/cache/eligible",
+        "cache body",
+        "{}",
+        Some("ephemeral"),
+        Some(memcore::namespace::FOUNDRY_RECALL_CACHE_SOURCE),
+    );
+    drop(conn);
+
+    let mut ctx = open_ctx(&path, "test");
+    let dry = JunkCleanup.dry_run(&mut ctx).unwrap();
+    let total: usize = dry.findings.iter().map(|f| f.count).sum();
+    assert_eq!(total, 1, "precondition: one junk target, got {dry:?}");
+    let mut before = Vec::new();
+    for table in ["memories", "memories_fts", "memories_symbolic_fts"] {
+        let rows: i64 = ctx
+            .conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE id = 'cache-eligible'"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        before.push((table, rows));
+    }
+    ctx.conn
+        .authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "sqlite_master",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+    let error = JunkCleanup
+        .apply(&mut ctx)
+        .expect_err("the rule must fail while it cannot read sqlite_master");
+    ctx.conn
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .unwrap();
+    for (table, rows) in before {
+        let after: i64 = ctx
+            .conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE id = 'cache-eligible'"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            after, rows,
+            "{table} changed although the rule failed: {error}"
+        );
+    }
+}

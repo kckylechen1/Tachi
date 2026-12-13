@@ -875,13 +875,15 @@ mod symbolic_query_differential {
     /// which is only exact while none of them is cased.
     #[test]
     fn cjk_characters_are_uncased() {
+        let mut checked = 0usize;
         for code in 0u32..=0x10FFFF {
             let Some(ch) = char::from_u32(code) else {
                 continue;
             };
             if !crate::noise::is_cjk(ch) {
                 continue;
-            }
+            };
+            checked += 1;
             let mut lower = ch.to_lowercase();
             assert_eq!(
                 (lower.next(), lower.next()),
@@ -889,6 +891,50 @@ mod symbolic_query_differential {
                 "U+{code:04X}"
             );
         }
+        // Han, kana and Hangul are all in the range the shortcut covers.
+        assert!(
+            ['中', 'あ', '한']
+                .iter()
+                .all(|&ch| crate::noise::is_cjk(ch))
+                && checked > 10_000,
+            "{checked} characters classified as CJK"
+        );
+    }
+
+    /// Two tokens that share their first eight bytes differ only in length.
+    /// The hashed token index keeps the length as a separate part of a token's
+    /// identity, or a document token becomes a match for a longer query token.
+    #[test]
+    fn tokens_sharing_their_first_eight_bytes_stay_distinct() {
+        for (query, field) in [
+            ("abcdefghij", "abcdefgh"),
+            ("abcdefghi", "abcdefgh"),
+            ("abcdefghij", "abcdefghik"),
+            ("abcdefgh", "abcdefghij"),
+        ] {
+            let expected = symbolic_score_fields_reference(query, &[field], &[], &[]);
+            assert_eq!(expected, 0.0, "{query:?} is not {field:?}");
+            assert_eq!(
+                symbolic_score_entry(query, &test_entry(field)),
+                0.0,
+                "{query:?} against {field:?}"
+            );
+            assert_eq!(
+                symbolic_score_stored_entry(
+                    &SymbolicQuery::new(query),
+                    &[field, "", "", "", ""],
+                    "[]",
+                    "[]"
+                ),
+                0.0,
+                "{query:?} against stored {field:?}"
+            );
+        }
+        assert_eq!(
+            symbolic_score_entry("abcdefgh", &test_entry("abcdefgh")),
+            1.0,
+            "a token of exactly eight bytes still matches itself"
+        );
     }
 
     /// `json_string_elements` borrows what `serde_json` would decode, or
