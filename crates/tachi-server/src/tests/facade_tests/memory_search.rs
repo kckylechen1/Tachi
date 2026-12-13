@@ -287,6 +287,13 @@ async fn resource_links_are_additive_to_the_unchanged_bound_project_search_text(
         original_text.contains("ResourceSearchAdditiveSentinel exact original search body"),
         "the baseline search must actually return the seeded hit: {original_text}"
     );
+    let plain: serde_json::Value = serde_json::from_str(&original_text).unwrap();
+    assert_eq!(plain["library_coverage"]["stopped_at"], "project_match");
+    assert_eq!(
+        plain["library_coverage"]["if_shared"]["read_library"],
+        "global"
+    );
+    assert!(!plain["recall_status"].is_string());
     let (resource_text, links) = crate::facade_memory_ops::handle_tachi_memory_with_resources(
         &server,
         params.clone(),

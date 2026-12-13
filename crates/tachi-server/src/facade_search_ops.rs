@@ -93,14 +93,8 @@ pub(crate) async fn handle_tachi_search(
         return Ok(body);
     }
 
-    let (sections, scope_remapped, scope) = collect_tachi_search_sections(server, &params).await;
-    Ok(format_tachi_search_output(
-        server,
-        &params,
-        sections,
-        scope_remapped,
-        &scope,
-    ))
+    let result = collect_tachi_search_sections_detailed(server, &params, None, false).await;
+    Ok(format_tachi_search_output(server, &params, &result))
 }
 
 pub(crate) async fn handle_tachi_search_with_resources(
@@ -111,20 +105,21 @@ pub(crate) async fn handle_tachi_search_with_resources(
     if let Some(library) = params.read_library {
         library.validate_project(params.project.as_deref(), params.project_explicit)?;
     }
-    let (sections, scope_remapped, scope, links) =
-        collect_tachi_search_sections_with_resources(server, &params, bound_project).await;
+    let result =
+        collect_tachi_search_sections_detailed(server, &params, bound_project, false).await;
     Ok((
-        format_tachi_search_output(server, &params, sections, scope_remapped, &scope),
-        links,
+        format_tachi_search_output(server, &params, &result),
+        result.links,
     ))
 }
+
+pub(crate) const PROJECT_MATCH_NOTE: &str =
+    "Project results stopped this search before the global layer. For shared evidence, omit project and use read_library=global.";
 
 fn format_tachi_search_output(
     server: &MemoryServer,
     params: &TachiSearchParams,
-    sections: Vec<(String, Value)>,
-    scope_remapped: bool,
-    scope: &str,
+    result: &SearchSections,
 ) -> String {
     let binding =
         crate::memory_search_ops::library_binding_receipt(server, params.project.as_deref());
@@ -142,7 +137,10 @@ fn format_tachi_search_output(
             ),
         );
     }
-    let mut output = agent_markdown::format_search_sections(&params.query, &sections);
+    if result.library_coverage.is_some() {
+        binding_md.push_str(&format!("\n{PROJECT_MATCH_NOTE}"));
+    }
+    let mut output = agent_markdown::format_search_sections(&params.query, &result.sections);
     // #898 / #900 follow-up: surface binding on standalone tachi_search markdown
     // so agents not using tachi_memory still see single_db_mode warnings.
     if let Some(idx) = output.find('\n') {
@@ -151,36 +149,32 @@ fn format_tachi_search_output(
         output.push('\n');
         output.push_str(&binding_md);
     }
-    if scope_remapped {
+    if result.scope_remapped {
         output = format!(
             "> **Note**: scope='{}' was interpreted as 'all'. Use `project` to target a named library under `~/.tachi/projects/<name>/tachi-memory.db`.\n\n{output}",
-            scope
+            result.scope
         );
     }
 
     output
 }
 
+#[cfg(test)]
 pub(crate) async fn collect_tachi_search_sections(
     server: &MemoryServer,
     params: &TachiSearchParams,
 ) -> (Vec<(String, Value)>, bool, String) {
-    let (sections, scope_remapped, scope, _) =
-        collect_tachi_search_sections_inner(server, params, None, false).await;
-    (sections, scope_remapped, scope)
+    let result = collect_tachi_search_sections_detailed(server, params, None, false).await;
+    (result.sections, result.scope_remapped, result.scope)
 }
 
-pub(crate) async fn collect_tachi_search_sections_with_resources(
-    server: &MemoryServer,
-    params: &TachiSearchParams,
-    bound_project: Option<&str>,
-) -> (
-    Vec<(String, Value)>,
-    bool,
-    String,
-    Vec<rmcp::model::Resource>,
-) {
-    collect_tachi_search_sections_detailed(server, params, bound_project, false).await
+#[derive(Default)]
+pub(crate) struct SearchSections {
+    pub(crate) sections: Vec<(String, Value)>,
+    pub(crate) scope_remapped: bool,
+    pub(crate) scope: String,
+    pub(crate) links: Vec<rmcp::model::Resource>,
+    pub(crate) library_coverage: Option<Value>,
 }
 
 pub(crate) async fn collect_tachi_search_sections_detailed(
@@ -188,37 +182,22 @@ pub(crate) async fn collect_tachi_search_sections_detailed(
     params: &TachiSearchParams,
     bound_project: Option<&str>,
     include_metadata: bool,
-) -> (
-    Vec<(String, Value)>,
-    bool,
-    String,
-    Vec<rmcp::model::Resource>,
-) {
+) -> SearchSections {
     let resource_project = bound_project
         .filter(|_| {
             crate::memory_resources::resource_issuance_allowed(server, params, bound_project)
         })
         .map(str::to_string);
-    collect_tachi_search_sections_inner(server, params, resource_project, include_metadata).await
-}
-
-async fn collect_tachi_search_sections_inner(
-    server: &MemoryServer,
-    params: &TachiSearchParams,
-    resource_project: Option<String>,
-    include_metadata: bool,
-) -> (
-    Vec<(String, Value)>,
-    bool,
-    String,
-    Vec<rmcp::model::Resource>,
-) {
     let scope = params.scope.to_ascii_lowercase();
     let effective = match scope.as_str() {
         "wiki" | "memory" | "patterns" | "all" | "sft" => scope.as_str(),
         _ => "all",
     };
-    let remapped = effective != scope;
+    let mut result = SearchSections {
+        scope_remapped: effective != scope,
+        scope: scope.clone(),
+        ..Default::default()
+    };
     let mut plan = WorkspaceRecallPlan::new(
         server,
         params.project.as_deref(),
@@ -251,15 +230,11 @@ async fn collect_tachi_search_sections_inner(
             Ok(Some(sources)) => sources,
             Ok(None) => break,
             Err(error) => {
-                return (
-                    vec![(
-                        empty_sections[0].0.clone(),
-                        Value::String(format!("Error: {error}")),
-                    )],
-                    remapped,
-                    scope,
-                    Vec::new(),
-                )
+                result.sections.push((
+                    empty_sections[0].0.clone(),
+                    Value::String(format!("Error: {error}")),
+                ));
+                return result;
             }
         };
         searched = true;
@@ -286,7 +261,11 @@ async fn collect_tachi_search_sections_inner(
             // same logical layer produced evidence.
             if failed {
                 crate::shared_defs::apply_section_evidence_budget(&mut sections);
-                return (sections, remapped, scope, links);
+                return SearchSections {
+                    sections,
+                    links,
+                    ..result
+                };
             }
         }
         if sections
@@ -294,7 +273,18 @@ async fn collect_tachi_search_sections_inner(
             .any(|(_, value)| value.as_array().is_some_and(|rows| !rows.is_empty()))
         {
             crate::shared_defs::apply_section_evidence_budget(&mut sections);
-            return (sections, remapped, scope, links);
+            if plan.global_memory_pending() {
+                result.library_coverage = Some(serde_json::json!({
+                    "stopped_at": "project_match",
+                    "global_layer": "not_searched",
+                    "if_shared": {"read_library": "global"},
+                }));
+            }
+            return SearchSections {
+                sections,
+                links,
+                ..result
+            };
         }
         // A skipped source routes like a miss; keep its marker in case no
         // later layer answers.
@@ -303,7 +293,7 @@ async fn collect_tachi_search_sections_inner(
         }
     }
     if let Some(sections) = skipped_sections {
-        return (sections, remapped, scope, Vec::new());
+        return SearchSections { sections, ..result };
     }
     if !searched && effective == "wiki" {
         let error = if params.read_library == Some(ReadLibrary::Global) {
@@ -311,14 +301,12 @@ async fn collect_tachi_search_sections_inner(
         } else {
             "Error: wiki search resolved zero stores: no bound workspace, shared Wiki, or configured fallback project"
         };
-        return (
-            vec![("Wiki".to_string(), Value::String(error.to_string()))],
-            remapped,
-            scope,
-            Vec::new(),
-        );
+        empty_sections[0].1 = Value::String(error.to_string());
     }
-    (empty_sections, remapped, scope, Vec::new())
+    SearchSections {
+        sections: empty_sections,
+        ..result
+    }
 }
 
 async fn collect_tachi_search_source(

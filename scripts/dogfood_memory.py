@@ -342,6 +342,9 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                     and got.get("summary") == summary and cue in got.get("keywords", [])
                     and entity in got.get("entities", []), raw)
 
+        expected = {"stopped_at": "project_match", "global_layer": "not_searched",
+                    "if_shared": {"read_library": "global"}}
+
         def lookup(session, term, **options):
             ok, found, raw = session.call(
                 "tachi_memory", action="search", query=term, content_scope="memory",
@@ -349,19 +352,37 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
             )
             ctx.require(f"search completed with {options or 'default routing'}",
                         ok and isinstance(found, dict) and found.get("status") == "completed", raw)
-            return [row for section in found["sections"] for row in section["rows"]]
+            return found.get("library_coverage"), [row for section in found["sections"] for row in section["rows"]]
 
-        workspace_rows = lookup(ctx.session, query)
+        coverage, workspace_rows = lookup(ctx.session, query)
+        ctx.check("a project hit identifies the deferred global layer", coverage == expected, coverage)
         ctx.check("workspace notes answer the first search",
                   any(row["id"] == saved_ids[1] for row in workspace_rows)
                   and all(row["id"] != saved_ids[0] for row in workspace_rows), [r["id"] for r in workspace_rows])
-        global_rows = lookup(ctx.session, query, read_library="global")
+        ok, answer, raw = ctx.session.call(
+            "tachi_memory", action="ask", query=query, content_scope="memory", format="json",
+        )
+        ctx.check("ask reports the same search stop without marking project coverage partial",
+                  ok and answer.get("library_coverage") == expected
+                  and answer.get("recall_status") != "partial", raw)
+        pinned, project_rows = lookup(ctx.session, query, project=ctx.bound_project)
+        ctx.check("an explicitly project-only read stays pinned",
+                  pinned is None and any(row["id"] == saved_ids[1] for row in project_rows), pinned)
+        # Follow only a valid global selection. A failed check must never
+        # change which library the rest of this scenario exercises.
+        follow_up = coverage["if_shared"] if coverage == expected else expected["if_shared"]
+        global_coverage, global_rows = lookup(ctx.session, query, **follow_up)
+        ctx.check("the follow-up cannot recommend itself", global_coverage is None, global_coverage)
         ctx.check("explicit follow-up finds the global manual",
                   any(row["id"] == saved_ids[0] for row in global_rows)
                   and all(row["store"]["kind"] == "legacy_global" for row in global_rows), [r["id"] for r in global_rows])
+        fallback_coverage, fallback_rows = lookup(ctx.session, "balancing procedure")
+        ctx.check("automatic global fallback after a project miss has no project stop",
+                  fallback_coverage is None
+                  and any(row["id"] == saved_ids[0] for row in fallback_rows), fallback_rows)
 
         # Only the keyword contains this term. The English body and summary cannot supply it.
-        matches = lookup(reader, cue)
+        _, matches = lookup(reader, cue)
         ctx.check("keyword alone recalls the project record",
                   any(row["id"] == saved_ids[1] for row in matches), matches)
         other_root = ctx.daemon.home / f"recall-other-{ctx.tag}"
@@ -374,7 +395,7 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
         project = find_key(brief, "session_project")
         ctx.require("second workspace binds a distinct project",
                     ok and bool(project) and bool(ctx.bound_project) and project != ctx.bound_project, raw)
-        foreign_matches = lookup(foreign, cue)
+        _, foreign_matches = lookup(foreign, cue)
         ctx.check("keyword lookup stays within the bound project",
                   all(row["id"] != saved_ids[1] for row in foreign_matches), foreign_matches)
         ctx.done()
