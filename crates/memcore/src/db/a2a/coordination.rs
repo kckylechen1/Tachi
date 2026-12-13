@@ -56,7 +56,8 @@ pub fn record_a2a_project_admission(
     Ok(())
 }
 
-pub(super) fn require_project_actor(
+/// Check the exact live connection in the caller’s project-scoped transaction.
+pub fn require_project_actor(
     conn: &Connection,
     identity: &str,
     connection: &str,

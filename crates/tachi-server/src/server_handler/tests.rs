@@ -22,7 +22,7 @@ fn peer_query_is_annotated_read_only() {
 }
 
 /// Break caught: tools/list exposing a write action or its payload fields
-/// to a profile whose call-time gate permits only status.
+/// to a profile whose call-time gate permits only status and feed.
 #[test]
 fn projected_a2a_schema_matches_profile_action_gate() {
     fn projected(profile: tachi_hub::ToolProfile) -> rmcp::model::Tool {
@@ -38,7 +38,7 @@ fn projected_a2a_schema_matches_profile_action_gate() {
         .expect("observe a2a properties");
     assert_eq!(
         observe_properties["action"]["enum"],
-        json!(["status"]),
+        json!(["status", "feed"]),
         "projection must advertise exactly the call-time-allowed action"
     );
     for respond_only in [
@@ -54,6 +54,16 @@ fn projected_a2a_schema_matches_profile_action_gate() {
         );
     }
     assert!(observe_properties.contains_key("limit"));
+    for field in ["thread_id", "after", "shared"] {
+        assert!(observe_properties.contains_key(field));
+    }
+    for action in ["post", "reply"] {
+        assert!(!tachi_hub::facade_action_allowed(
+            "tachi_a2a",
+            Some(action),
+            Some(tachi_hub::ToolProfile::observe())
+        ));
+    }
     assert!(tachi_hub::facade_action_allowed(
         "tachi_a2a",
         Some("status"),
@@ -71,7 +81,7 @@ fn projected_a2a_schema_matches_profile_action_gate() {
         .expect("remember a2a properties");
     assert_eq!(
         remember_properties["action"]["enum"],
-        json!(["respond", "send", "status", "receive"])
+        json!(["respond", "send", "status", "receive", "post", "reply", "feed"])
     );
     for respond_field in [
         "recipient_agent_identity_id",

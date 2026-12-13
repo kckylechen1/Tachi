@@ -1751,6 +1751,115 @@ def project_mailbox_delivers_at_a_host_turn_boundary(ctx: Context) -> None:
     ctx.done()
 
 
+@scenario("mailbox", "discussions")
+def project_discussions_survive_reconnect_without_consuming_mail(ctx: Context) -> None:
+    def peer(identity: str) -> McpSession:
+        return ctx.connect(**ctx.workspace_headers, X_Tachi_Agent_Identity=identity)
+
+    author, reader = f"writer-{ctx.tag}", f"reader-{ctx.tag}"
+    writer = peer(author)
+    peer(reader)  # Admit the private recipient before restarting the daemon.
+    needle = f"discussion{ctx.tag}"
+    ok, saved, raw = writer.call("tachi_memory", action="save", storage_scope="project",
+                                 text=f"{needle} searchable release record", format="json",
+                                 path=f"/scratch/dogfood/{ctx.tag}/discussion")
+    memory_id = find_key(saved, "id")
+    ctx.require("discussion has a searchable project subject", ok and bool(memory_id), raw)
+    subject = f"memory:{memory_id}"
+    body, direct = f"{needle} draft proposal", f"{needle} private handoff"
+    request = dict(action="post", text=body, idempotency_key=f"post-{ctx.tag}", subject_ref=subject)
+    ok, created, raw = writer.call("tachi_a2a", **request)
+    root = find_key(created, "post") or {}
+    ctx.require("project post records the admitted author and subject", ok and root.get("thread_id")
+                and root.get("author") == author and root.get("subject_ref") == subject
+                and root.get("text") == body and created.get("audience") == "project"
+                and created.get("replayed") is False and created.get("grants_authority") is False, raw)
+    thread = root["thread_id"]
+    ok, _, raw = writer.call("tachi_a2a", action="send", recipient_agent_identity_id=reader,
+                             subject_ref=f"coordination:{ctx.tag}", text=direct,
+                             idempotency_key=f"direct-{ctx.tag}", ttl_days=1)
+    ctx.require("direct mail is pending alongside the discussion", ok, raw)
+
+    ctx.daemon.stop()
+    ctx._session = None
+    if os.name == "nt":
+        ctx.daemon.port = 0
+    ctx.daemon.start()
+    returning, late = peer(reader), peer(f"late-{ctx.tag}")
+    ok, board, raw = returning.call("tachi_task", action="board", format="json")
+    hint = find_key(board, "discussions") or {}
+    ctx.check("board advertises the latest project thread without bodies", ok
+              and hint.get("latest_thread_id") == thread and hint.get("latest_seq") == root["seq"]
+              and hint.get("open") == {"tool": "tachi_a2a", "action": "feed"}
+              and body not in raw and direct not in raw, raw)
+    for label, session in (("returning", returning), ("late", late)):
+        ok, page, raw = session.call("tachi_a2a", action="feed")
+        ctx.check(f"{label} reader discovers the same durable post without private mail",
+                  ok and page.get("posts") == [root] and direct not in raw, raw)
+    ok, mail, raw = returning.call("tachi_a2a", action="receive")
+    ctx.check("only receive consumes the pending direct mail", ok and find_key(mail, "body") == direct
+              and find_key(mail, "current_state") == "consumed" and body not in raw, raw)
+
+    writer = peer(author)
+    ok, retry, raw = writer.call("tachi_a2a", **request)
+    ctx.check("reconnected writer replays the original post", ok and retry.get("replayed") is True
+              and retry.get("post") == root, raw)
+    ok, _, raw = writer.call("tachi_a2a", **{**request, "text": "changed"})
+    ctx.check("reconnected writer cannot change a replay", not ok and "conflict" in raw, raw)
+    reply = f"{needle} review comment"
+    ok, response, raw = returning.call("tachi_a2a", action="reply", thread_id=thread,
+                                       text=reply, idempotency_key=f"reply-{ctx.tag}")
+    child = find_key(response, "post") or {}
+    ctx.require("reply inherits the project subject", ok and child.get("thread_id") == thread
+                and child.get("subject_ref") == subject and child.get("author") == reader
+                and child.get("text") == reply and child.get("kind") == "reply", raw)
+    ok, page, raw = late.call("tachi_a2a", action="feed", thread_id=thread, after=root["seq"])
+    ctx.check("thread cursor returns just the new reply", ok and page.get("posts") == [child]
+              and page.get("next_after") == child["seq"] and page.get("more") is False, raw)
+
+    other = ctx.daemon.home / f"discussion-other-{ctx.tag}"
+    other.mkdir()
+    repo = make_fixture_repo(other)
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin",
+                    "https://github.com/kckylechen1/Dogfood-Foreign.git"], check=True)
+    foreign = ctx.connect(X_Tachi_Workspace_Root=str(repo), X_Tachi_Agent_Identity=reader)
+    unbound = ctx.connect(X_Tachi_Agent_Identity=reader)
+    common = f"{needle} public announcement"
+    ok, published, raw = writer.call("tachi_a2a", action="post", shared=True,
+                                     text=common, idempotency_key=f"commons-{ctx.tag}")
+    ctx.require("explicit commons post succeeds", ok and published.get("audience") == "commons"
+                and find_key(published, "text") == common, raw)
+    ok, page, raw = foreign.call("tachi_a2a", action="feed")
+    ctx.check("same identity in another project defaults to an empty feed", ok and page.get("posts") == [], raw)
+    ok, board, raw = foreign.call("tachi_task", action="board", format="json")
+    ctx.check("foreign board advertises neither audience", ok and find_key(board, "discussions") is None
+              and thread not in raw and needle not in raw, raw)
+    ok, page, raw = foreign.call("tachi_a2a", action="feed", shared=True)
+    ctx.check("explicit commons read crosses projects without project data", ok
+              and page.get("posts") == [published["post"]] and subject not in raw and body not in raw, raw)
+    for label, session, args in (
+        ("unbound commons", unbound, dict(action="feed", shared=True)),
+        ("unbound post", unbound, dict(action="post", text="test", idempotency_key="unbound")),
+        ("foreign thread", foreign, dict(action="feed", thread_id=thread)),
+        ("foreign reply", foreign, dict(action="reply", thread_id=thread, text="test", idempotency_key="foreign")),
+        ("private commons subject", writer, dict(action="post", shared=True, subject_ref=subject,
+                                                 text="test", idempotency_key="private-ref")),
+        ("oversized page", writer, dict(action="feed", limit=33)),
+        ("oversized post", writer, dict(action="post", text="x" * 4097, idempotency_key="large")),
+        ("mail recipient on post", writer, dict(action="post", recipient_agent_identity_id=reader,
+                                                text="test", idempotency_key="misdirected")),
+    ):
+        ok, _, raw = session.call("tachi_a2a", **args)
+        ctx.check(f"discussions refuse {label} without leaking content", not ok
+                  and all(value not in raw for value in (body, subject, reply, common)), raw)
+    ok, page, raw = late.call("tachi_a2a", action="feed")
+    ctx.check("project feed contains only the original post and reply", ok and page.get("posts") == [root, child], raw)
+    ok, _, raw = late.call("tachi_memory", action="search", query=needle, format="json")
+    ctx.check("memory search finds the subject but no A2A bodies", ok and "searchable release record" in raw
+              and all(value not in raw for value in (body, reply, direct, common)), raw)
+    ctx.done()
+
+
 def native_fixture(daemon: Daemon, root: Path) -> Path:
     bins = root / "bin"
     bins.mkdir(exist_ok=True)
