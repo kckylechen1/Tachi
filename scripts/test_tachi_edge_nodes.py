@@ -1,4 +1,5 @@
 """Offline registry and capability discovery checks, using local SSH and Docker stubs."""
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tachi_edge_jobs import JOBS, load_node
@@ -87,6 +89,44 @@ class NodeTests(unittest.TestCase):
                 load_node(path, job)
         self.assertEqual(self.cli("list", "--probe"), [dict(record, enabled=False, online=None)])
         self.assertFalse(self.contacts.exists())
+
+    def test_temporary_node_stops_granting_at_utc_deadline(self):
+        profile = dict(self.profile, schema="tachi.edge.node.v2", expires_at="2032-02-29T09:00:00Z")
+        self.source.write_text(json.dumps(profile))
+        with patch("tachi_edge_jobs.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2032, 2, 29, 8, 59, 59, tzinfo=timezone.utc)
+            self.assertEqual(load_node(self.source, "sha256"),
+                             dict(node="alpha", host="local-stub", image=IMAGE))
+            clock.now.return_value = datetime(2032, 2, 29, 9, tzinfo=timezone.utc)
+            with self.assertRaisesRegex(ValueError, "expired"):
+                load_node(self.source, "sha256")
+
+    def test_expired_profile_is_visible_but_never_probed_or_registered(self):
+        current = dict(self.profile, schema="tachi.edge.node.v2", expires_at="2099-01-01T00:00:00Z")
+        expired = dict(current, expires_at="2000-01-01T00:00:00Z")
+        self.source.write_text(json.dumps(expired))
+        self.cli("register", "--node", self.source, code=2)
+        self.source.write_text(json.dumps(current))
+        record = self.cli("register", "--node", self.source)
+        self.assertEqual(self.cli("list"), [dict(record, expired=False, online=None)])
+        path = Path(record["path"])
+        path.write_text(json.dumps(expired))
+        self.assertEqual(self.cli("list", "--probe"), [dict(expired, path=str(path), expired=True, online=None)])
+        self.assertEqual(json.loads(path.read_bytes()), expired)
+        self.assertFalse(self.contacts.exists())
+        self.cli("disable", "--name", "alpha")
+        self.assertEqual(json.loads(path.read_bytes()), dict(expired, enabled=False))
+
+    def test_deadline_requires_v2_and_a_complete_utc_instant(self):
+        v2 = dict(self.profile, schema="tachi.edge.node.v2")
+        for invalid in (v2, dict(self.profile, expires_at="2099-01-01T00:00:00Z"),
+                        dict(v2, expires_at=None), dict(v2, expires_at="2099-02-29T00:00:00Z"),
+                        dict(v2, expires_at="2099-01-1T00:00:00Z"),
+                        dict(v2, expires_at="2099-01-01T00:00:00+01:00")):
+            with self.subTest(invalid=invalid):
+                self.source.write_text(json.dumps(invalid))
+                self.cli("register", "--node", self.source, code=2)
+        self.assertEqual(self.cli("list"), [])
 
     def test_probe_only_credits_registered_pins(self):
         for name in ("offline", "unexpected", "local-stub"):

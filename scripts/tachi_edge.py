@@ -150,6 +150,11 @@ def declaration(manifest, relative, expect):
     return line
 
 
+def check_grant(node, job, grant):
+    if load_node(node, job) != grant:
+        raise RuntimeError("changed Edge grant")
+
+
 def local_facts(project, node, job, source):
     grant = load_node(node, job)
     relative = project.resolve_input(source)
@@ -160,6 +165,7 @@ def local_facts(project, node, job, source):
     else:
         payload = read_input(source, job)
         digest, size = hashlib.sha256(payload).hexdigest(), len(payload)
+    check_grant(node, job, grant)
     return dict(job_facts(grant, job, head, digest, size), input=relative)
 
 
@@ -210,7 +216,8 @@ def reconcile_local(root, node, project, expect=None):
     head = checkout_head(repo)
     build = make_file_manifest if streaming else make_manifest
     source = snapshot if streaming else read_input(snapshot, job)
-    expected = build(load_node(node, job), job, source, head, manifest["claim_id"], manifest["job_id"])
+    grant = load_node(node, job)
+    expected = build(grant, job, source, head, manifest["claim_id"], manifest["job_id"])
     if (manifest != expected or type(manifest["byte_size"]) is not int
             or type(manifest["transition_version"]) is not int):
         raise ValueError("changed submission")
@@ -234,6 +241,7 @@ def reconcile_local(root, node, project, expect=None):
         evidence = "receipt_and_output_verified"
         result = dict(status=status, output_sha256=receipt["output_sha256"], exit_code=receipt["exit_code"])
 
+    check_grant(node, job, grant)
     remaining = lease_remaining(state)
     expired = remaining <= dt.timedelta(0)
     renewals = state.get("renewals", 0)
@@ -328,6 +336,9 @@ def run_locked(tachi, root, node, job, source, park, resume, project, pin):
             source = repo / state["input"]
 
     grant = load_node(node, job)
+    if resume and any(manifest[key] != value for key, value in grant.items()):
+        raise RuntimeError("changed Edge grant since submission")
+
     identity = "edge-" + grant["node"]
     host = grant["host"]
     streaming = job in FILE_JOBS
@@ -361,8 +372,8 @@ def run_locked(tachi, root, node, job, source, park, resume, project, pin):
     def check_pin():
         snapshot_digest, size = file_digest(snapshot) if streaming else file_digest(snapshot, MAX_BYTES)
         current = job_facts(grant, job, checkout_head(repo), snapshot_digest, size)
-        if (dict(current, input=state["input"]) != pin or load_node(node, job) != grant
-                or project.resolve_input(requested_source) != state["input"] or digest != snapshot_digest):
+        if (dict(current, input=state["input"]) != pin or digest != snapshot_digest
+                or project.resolve_input(requested_source) != state["input"]):
             raise RuntimeError("changed project job since declaration check")
         return pin["head"]
 
@@ -370,11 +381,12 @@ def run_locked(tachi, root, node, job, source, park, resume, project, pin):
         if project:
             check_project()
         expected = build_manifest(checkout_head(repo), manifest["claim_id"], manifest["job_id"])
-        if (load_node(node, job) != grant or expected != manifest or manifest["input_sha256"] != digest
+        if (expected != manifest or manifest["input_sha256"] != digest
                 or (not streaming and read_input(snapshot, job) != payload)
                 or type(manifest["byte_size"]) is not int or type(manifest["transition_version"]) is not int):
             raise RuntimeError("changed grant, input, HEAD or manifest")
         check_version(state, streaming)
+        check_grant(node, job, grant)
         if state["phase"] in ("submitted", "completing"):
             remaining = lease_remaining(state)
             if remaining <= dt.timedelta(0):
@@ -383,6 +395,7 @@ def run_locked(tachi, root, node, job, source, park, resume, project, pin):
 
     @contextmanager
     def hub(*, reopen):
+        check_grant(node, job, grant)
         if project:
             yield project.connect
             return
@@ -395,6 +408,7 @@ def run_locked(tachi, root, node, job, source, park, resume, project, pin):
 
         try:
             daemon.start()
+            check_grant(node, job, grant)
             yield connect
         finally:
             daemon.stop()
@@ -410,6 +424,7 @@ def run_locked(tachi, root, node, job, source, park, resume, project, pin):
     # The private Hub must not hold the singleton lock across SSH. If the
     # controller dies waiting for the worker, a new controller can resume.
     if resume and project:
+        check_grant(node, job, grant)
         project.connect(identity)
     if not resume:
         if pin is not None:
@@ -423,8 +438,10 @@ def run_locked(tachi, root, node, job, source, park, resume, project, pin):
                 check_project()
                 scope = dict(claim_scope=[state["input"]], worktree_path=str(repo))
             initial = check_pin() if pin is not None else checkout_head(repo)
+            check_grant(node, job, grant)
             claim = transition(worker, "claim", claim_role="verifier", claim_mode="read_only",
                                expected_head=initial, **scope)["claim_id"]
+            check_grant(node, job, grant)
             beat = transition(worker, "heartbeat", claim, 0)
         manifest = build_manifest(initial, claim, uuid.uuid4().hex)
         # Streaming manifests re-read the snapshot after the claim and heartbeat.
@@ -499,6 +516,7 @@ def run_locked(tachi, root, node, job, source, park, resume, project, pin):
     receipt = json.loads((root / "receipt.json").read_bytes())
     status = check_result(state, snapshot if streaming else payload, output_path, receipt)
     if state["phase"] == "terminal":
+        check_grant(node, job, grant)
         if streaming:
             ack_file(host, manifest)
         else:

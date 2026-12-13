@@ -181,6 +181,34 @@ class ReconciliationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "stale Edge claim"):
             edge.run(Path(sys.executable), self.root, self.node, resume=True)
 
+    def test_node_expiry_stops_resume_and_ack_even_with_a_live_claim_lease(self):
+        profile = dict(self.profile, schema="tachi.edge.node.v2", expires_at="2099-01-01T00:00:00Z")
+        expired = dict(profile, expires_at="2000-01-01T00:00:00Z")
+        self.node.write_text(json.dumps(expired))
+        self.inspect(2)
+        with self.assertRaisesRegex(ValueError, "expired"):
+            edge.run(Path(sys.executable), self.root, self.node, resume=True)
+
+        manifest = self.state["manifest"]
+        data = (manifest["input_sha256"] + "  -\n").encode()
+        self.output.write_bytes(data)
+        receipt = dict(manifest=manifest, exit_code=0, output_size=len(data),
+                       output_sha256=hashlib.sha256(data).hexdigest())
+        (self.root / "receipt.json").write_text(json.dumps(receipt))
+        self.state.update(phase="terminal", version=3, status="verified", eval_id="eval-2")
+        self.node.write_text(json.dumps(profile))
+        self.assertEqual(self.inspect()["next_step"], "resume_ack")
+        check_result = edge.check_result
+
+        def expire(*args):
+            result = check_result(*args)
+            self.node.write_text(json.dumps(expired))
+            return result
+
+        with patch.object(edge, "check_result", side_effect=expire), self.assertRaisesRegex(ValueError, "expired"):
+            edge.run(Path(sys.executable), self.root, self.node, resume=True)
+        self.assertEqual(json.loads(self.journal.read_bytes()), self.state)
+
     def test_last_file_renewal_must_leave_a_fetch_attempt(self):
         self.state.update(renewals=59, version=60)
         for seconds, step in ((599, "manual_reconciliation"), (600, "manual_reconciliation"),

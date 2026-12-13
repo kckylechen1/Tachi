@@ -107,6 +107,29 @@ class ProjectTests(unittest.TestCase):
                     connect.assert_called_once()
                     self.assertFalse((args["root"] / "state.json").exists())
 
+    def test_unpinned_job_stops_if_profile_expires_while_claiming(self):
+        import tachi_edge
+
+        args = self.declared_job()
+        args.pop("require_declaration")
+        node = args["node"]
+        grant = dict(json.loads(node.read_bytes()), schema="tachi.edge.node.v2", expires_at="2099-01-01T00:00:00Z")
+        node.write_text(json.dumps(grant))
+
+        def claim(worker, action, *params, **kwargs):
+            self.assertEqual(action, "claim")
+            node.write_text(json.dumps(dict(grant, expires_at="2000-01-01T00:00:00Z")))
+            return {"claim_id": "claim-12345678-1234-1234-1234-123456789abc"}
+
+        with patch.dict(os.environ), patch.object(Project, "connect"), \
+                patch.object(Project, "binding", return_value={}), \
+                patch.object(tachi_edge, "transition", side_effect=claim) as transition, \
+                patch.object(tachi_edge, "submit_file", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "expired"):
+                tachi_edge.run(**args)
+            transition.assert_called_once()
+            self.assertFalse((args["root"] / "state.json").exists())
+
     def test_snapshot_changed_during_heartbeat_cannot_replace_declared_input(self):
         import tachi_edge
 

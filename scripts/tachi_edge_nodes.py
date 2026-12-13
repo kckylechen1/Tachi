@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 
 from dogfood_edge_transport import _bounded
-from tachi_edge_jobs import _unique_fields, validate_profile
+from tachi_edge_jobs import _unique_fields, profile_expired, validate_profile
 
 
 # The login shell sees only this fixed program. Only authorized image IDs travel on stdin.
@@ -103,6 +103,8 @@ def manage(args):
     root = root.resolve()
     if args.action == "register":
         profile = read_profile(args.node, registered=False)
+        if profile_expired(profile):
+            raise ValueError("cannot register an expired node")
         if not profile["enabled"]:
             raise ValueError("cannot register a disabled node")
         path = root / (profile["node"] + ".json")
@@ -120,7 +122,10 @@ def manage(args):
             profile["enabled"] = False
             publish(path, profile)
             return dict(profile, path=str(path))
-        status = probe(profile) if args.probe and profile["enabled"] else dict(online=None)
+        expired = profile_expired(profile)
+        status = probe(profile) if args.probe and profile["enabled"] and not expired else dict(online=None)
+        if "expires_at" in profile:
+            status["expired"] = expired
         nodes.append(dict(profile, path=str(path), **status))
     if args.action == "disable":
         raise ValueError("node is not registered")
