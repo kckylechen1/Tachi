@@ -5,7 +5,21 @@ call the injected tachi MCP with the launch-bound identity. No vendor calls.
 """
 import json
 import subprocess
+import tempfile
 import urllib.request
+from pathlib import Path
+
+
+def publish_turn(home, snapshot):
+    """Observers read turn.json as soon as it appears."""
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=home, prefix=".turn-", delete=False)
+    pending = Path(stream.name)
+    try:
+        with stream:
+            json.dump(snapshot, stream)
+        pending.replace(home / "turn.json")
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def shell_ok(cwd):

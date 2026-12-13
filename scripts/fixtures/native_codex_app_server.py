@@ -87,7 +87,7 @@ for line in sys.stdin:
                 emit({"method": "serverRequest/resolved", "params": {"threadId": "foreign-thread", "requestId": ask_id}})
                 emit({"method": "serverRequest/resolved", "params": {"threadId": thread, "requestId": "foreign-request"}})
         emit({"id": rid, "result": {"turn": {"id": f"turn-{turn}", "status": "inProgress"}}})
-        (home / "turn.json").write_text(json.dumps({"turn": turn, "thread": thread, "prompt": prompt}))
+        native_mcp_probe.publish_turn(home, {"turn": turn, "thread": thread, "prompt": prompt})
         if resolved_early:
             emit({"method": "fixture/clarificationResolvedBarrier", "params": {"threadId": thread}})
             while not (home / "release-resolved").exists():

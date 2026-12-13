@@ -64,7 +64,7 @@ for line in sys.stdin:
     elif method == "session/prompt":
         turn += 1
         prompt = "".join(block.get("text", "") for block in params["prompt"])
-        (home / "turn.json").write_text(json.dumps({"turn": turn, "session": session, "prompt": prompt}))
+        native_mcp_probe.publish_turn(home, {"turn": turn, "session": session, "prompt": prompt})
         if "model" not in pinned:
             options[0]["currentValue"] = "unrequested-model"
             update("config_option_update", configOptions=options)
