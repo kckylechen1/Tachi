@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one bounded Edge job from a private or project Mac Hub, or recover its receipt."""
+"""Prepare, run or reconcile a bounded Edge job from a private or project Mac Hub."""
 
 import argparse
 import datetime as dt
@@ -18,13 +18,15 @@ from dogfood_e2e import Daemon, McpSession, free_port, make_fixture_repo
 from dogfood_edge_transport import acknowledge, fetch, submit
 from tachi_edge_jobs import (
     FILE_JOBS, JOBS, MAX_BYTES, file_digest, load_node, make_file_manifest, make_manifest,
-    snapshot_file, validate_input, verify_file_result, verify_result,
+    _unique_fields, job_facts, snapshot_file, validate_input, verify_file_result, verify_result,
 )
 from tachi_edge_project import Project
 from tachi_edge_stream import FileJobFailed, ack_file, fetch_file, submit_file
 
 
 MAX_RENEWALS = 60  # Shared by pending waits and pre-fetch renewals across resumes.
+FILE_FETCH_BUDGET = dt.timedelta(seconds=600)  # 480s transfer, 60s worker, 60s verification.
+MAX_DECLARATION_BYTES = 4096
 
 
 def call(session, tool, action, **params):
@@ -92,25 +94,198 @@ def transition(worker, action, claim=None, version=-1, **params):
     return receipt
 
 
+def check_version(state, streaming):
+    version = {"submitted": 1, "completing": 2, "terminal": 3, "acked": 3}[state["phase"]]
+    renewals = state.get("renewals", 0)
+    if (type(renewals) is not int or not 0 <= renewals <= MAX_RENEWALS or (renewals and not streaming)
+            or type(state["version"]) is not int or state["version"] != version + renewals):
+        raise RuntimeError("unexpected Edge claim version")
+
+
+def lease_remaining(state):
+    lease = dt.datetime.strptime(state["lease"], "%Y-%m-%dT%H:%M:%SZ")
+    return lease.replace(tzinfo=dt.timezone.utc) - dt.datetime.now(dt.timezone.utc)
+
+
+def check_result(state, source, output_path, receipt):
+    manifest = state["manifest"]
+    if manifest["job"] in FILE_JOBS:
+        verify_file_result(manifest, source, receipt, output_path)
+    elif (output_path.stat().st_size > MAX_BYTES
+          or output_path.read_bytes() != verify_result(manifest, source, receipt)):
+        raise RuntimeError("terminal output mismatch")
+    status = "rejected" if receipt["exit_code"] else "verified"
+    if state["phase"] in ("terminal", "acked") and (not state["eval_id"] or status != state["status"]):
+        raise RuntimeError("terminal state mismatch")
+    return status
+
+
+def checkout_head(repo):
+    return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                                   stderr=subprocess.PIPE, text=True).strip()
+
+
+def declaration(manifest, relative, expect):
+    # Only project-relative input and job facts cross this boundary. Never
+    # obtain paths, node grants or execution parameters from the other agent.
+    fields = ("job", "node", "image", "head", "input_sha256", "byte_size")
+    record = {key: manifest[key] for key in fields}
+    record.update(schema="tachi.edge.declaration.v1", input=relative)
+    line = json.dumps(record, sort_keys=True, separators=(",", ":"))
+    if len(line) + 1 > MAX_DECLARATION_BYTES:  # ASCII JSON and trailing LF
+        raise ValueError("Edge declaration exceeds 4096 bytes")
+    if expect is not None:
+        if not stat.S_ISREG(expect.lstat().st_mode):
+            raise ValueError("expected a regular Edge declaration file")
+        with expect.open("rb") as stream:
+            raw = stream.read(MAX_DECLARATION_BYTES + 1)
+        if len(raw) > MAX_DECLARATION_BYTES:
+            raise ValueError("oversized Edge declaration")
+        try:
+            other = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+        except RecursionError as error:
+            raise ValueError("invalid Edge declaration") from error
+        if other != record or type(other["byte_size"]) is not int:
+            raise ValueError("Edge declaration does not match the local job")
+    return line
+
+
+def prepare_local(project, node, job, source, expect):
+    grant = load_node(node, job)
+    relative = project.resolve_input(source)
+    source = project.root / relative
+    head = checkout_head(project.root)
+    if job in FILE_JOBS:
+        digest, size = file_digest(source)
+    else:
+        payload = read_input(source, job)
+        digest, size = hashlib.sha256(payload).hexdigest(), len(payload)
+    return declaration(job_facts(grant, job, head, digest, size), relative, expect)
+
+
+def reconcile_local(root, node, project, expect=None):
+    # Inspect only a stopped controller's existing files. A submitted journal
+    # precedes the SSH request and cannot prove the worker even started.
+    def present(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected a regular journal artifact")
+        return True
+
+    def document(name):
+        path = root / name
+        if not present(path) or path.stat().st_size > 2 * MAX_BYTES:
+            raise ValueError("missing or oversized Edge document")
+        return json.loads(path.read_bytes(), object_pairs_hook=_unique_fields)
+
+    state = document("state.json")
+    phase = state["phase"]
+    terminal = phase in ("terminal", "acked")
+    fields = {"phase", "manifest", "version", "lease"}
+    if terminal:
+        fields.update(("status", "eval_id"))
+        if not isinstance(state["eval_id"], str) or not state["eval_id"].strip():
+            raise ValueError("missing recorded evaluation")
+    if project:
+        fields.update(("project", "input"))
+        binding = state["project"]
+        if (binding["root"] != str(project.root) or binding["hub"] != project.hub
+                or Path(binding["database"]).resolve() != project.root / ".tachi/tachi-memory.db"
+                or not Path(binding["global_path"]).is_absolute()
+                or not isinstance(binding["project"], str) or not binding["project"]):
+            raise ValueError("invalid recorded project binding")
+    if set(state) - {"renewals"} != fields:
+        raise ValueError("unexpected journal fields")
+    manifest = state["manifest"]
+    job = manifest["job"]
+    streaming = job in FILE_JOBS
+    check_version(state, streaming)
+    snapshot = root / "input.bin"
+    if not present(snapshot):
+        raise ValueError("missing snapshot")
+    repo = project.root if project else root / "repo"
+    head = checkout_head(repo)
+    build = make_file_manifest if streaming else make_manifest
+    source = snapshot if streaming else read_input(snapshot, job)
+    expected = build(load_node(node, job), job, source, head, manifest["claim_id"], manifest["job_id"])
+    if (manifest != expected or type(manifest["byte_size"]) is not int
+            or type(manifest["transition_version"]) is not int):
+        raise ValueError("changed submission")
+    if project:
+        project.check_input(state["input"], expected["input_sha256"])
+    if expect is not None:
+        if not project:
+            raise ValueError("declarations require a project job")
+        declaration(expected, state["input"], expect)
+
+    output = root / "output.bin"
+    evidence = "output_only" if present(output) else "none"
+    if phase == "completing" and evidence == "none":
+        raise ValueError("missing output before completion")
+    result = None
+    if terminal or present(root / "receipt.json"):
+        if phase == "submitted" or evidence == "none":
+            raise ValueError("inconsistent receipt")
+        receipt = document("receipt.json")
+        status = check_result(state, source, output, receipt)
+        evidence = "receipt_and_output_verified"
+        result = dict(status=status, output_sha256=receipt["output_sha256"], exit_code=receipt["exit_code"])
+
+    remaining = lease_remaining(state)
+    expired = remaining <= dt.timedelta(0)
+    renewals = state.get("renewals", 0)
+    # The fetch loop tests its renewal limit again after a pre-fetch heartbeat.
+    needs_renewal = streaming and remaining <= FILE_FETCH_BUDGET
+    if terminal:
+        step = "resume_ack" if phase == "terminal" else "none"
+    elif phase == "completing" or expired or renewals + int(needs_renewal) >= MAX_RENEWALS:
+        step = "manual_reconciliation"
+    else:
+        step = "resume_original"
+    return dict(schema="tachi.edge.reconciliation.v1", local="consistent", remote="unknown",
+                hub="unchecked", phase=phase, job=job, job_id=manifest["job_id"], node=manifest["node"],
+                claim_id=manifest["claim_id"], version=state["version"], renewals=renewals,
+                recorded_eval_id=state.get("eval_id"),
+                lease_expires_at=state["lease"], lease_expired=expired, head=head,
+                input_sha256=manifest["input_sha256"], evidence=evidence, result=result, next_step=step,
+                **({"expectation": "matched"} if expect is not None else {}))
+
+
 def run(tachi, root, node, *, job=None, source=None, park=False, resume=False,
-        project_root=None, hub=None):
+        project_root=None, hub=None, reconcile=False, prepare=False, expect=None):
     if (project_root is None) != (hub is None) or (project_root is None) == (tachi is None):
         raise ValueError("choose --tachi or both --project-root and --hub")
+    if expect is not None and (project_root is None or not (prepare or reconcile)):
+        raise ValueError("--expect requires a project --prepare or --reconcile")
     os.environ["no_proxy"] = "127.0.0.1"
     # A caller in a Git hook may have exported its own index/worktree.
     for name in list(os.environ):
         if name.startswith("GIT_"):
             del os.environ[name]
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    if not resume:
+    if prepare:
+        if project_root is None or root is not None or park or resume or reconcile or not job or not source:
+            raise ValueError("expected an offline project job without state")
+        print(prepare_local(Project(project_root, hub), node, job, source, expect))
+        return 0
+    if not resume and not reconcile:
         root.mkdir(mode=0o700)
     info = root.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("expected a private, owner-only state directory")
     root = root.resolve()
-    with (root / "lock").open("a") as lock:
+    lock_path = root / "lock"
+    if reconcile and not stat.S_ISREG(lock_path.lstat().st_mode):
+        raise ValueError("expected an existing controller lock")
+    with lock_path.open("r" if reconcile else "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         project = Project(project_root, hub) if project_root is not None else None
+        if reconcile:
+            print(json.dumps(reconcile_local(root, node, project, expect), sort_keys=True))
+            return 0
         return run_locked(tachi, root, node, job, source, park, resume, project)
 
 
@@ -124,9 +299,6 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
     def save(phase, **values):
         state.update(phase=phase, **values)
         atomic_write(journal, json.dumps(state, sort_keys=True).encode())
-
-    def head():
-        return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
 
     if resume:
         state = json.loads(journal.read_bytes())
@@ -176,19 +348,14 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
     def guard():
         if project:
             check_project()
-        expected = build_manifest(head(), manifest["claim_id"], manifest["job_id"])
+        expected = build_manifest(checkout_head(repo), manifest["claim_id"], manifest["job_id"])
         if (load_node(node, job) != grant or expected != manifest or manifest["input_sha256"] != digest
                 or (not streaming and read_input(snapshot, job) != payload)
                 or type(manifest["byte_size"]) is not int or type(manifest["transition_version"]) is not int):
             raise RuntimeError("changed grant, input, HEAD or manifest")
-        version = {"submitted": 1, "completing": 2, "terminal": 3, "acked": 3}[state["phase"]]
-        renewals = state.get("renewals", 0)
-        if (type(renewals) is not int or not 0 <= renewals <= MAX_RENEWALS or (renewals and not streaming)
-                or type(state["version"]) is not int or state["version"] != version + renewals):
-            raise RuntimeError("unexpected Edge claim version")
+        check_version(state, streaming)
         if state["phase"] in ("submitted", "completing"):
-            lease = dt.datetime.strptime(state["lease"], "%Y-%m-%dT%H:%M:%SZ")
-            remaining = lease.replace(tzinfo=dt.timezone.utc) - dt.datetime.now(dt.timezone.utc)
+            remaining = lease_remaining(state)
             if remaining <= dt.timedelta(0):
                 raise RuntimeError("stale Edge claim")
             return remaining
@@ -231,7 +398,7 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
                 state["project"] = project.binding()
                 check_project()
                 scope = dict(claim_scope=[state["input"]], worktree_path=str(repo))
-            initial = head()
+            initial = checkout_head(repo)
             claim = transition(worker, "claim", claim_role="verifier", claim_mode="read_only",
                                expected_head=initial, **scope)["claim_id"]
             beat = transition(worker, "heartbeat", claim, 0)
@@ -252,8 +419,7 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
         claim = manifest["claim_id"]
         if streaming:
             while state.get("renewals", 0) < MAX_RENEWALS:
-                # Budget 480s for transfer, 60s for the worker and 60s for verification.
-                if remaining > dt.timedelta(seconds=600):
+                if remaining > FILE_FETCH_BUDGET:
                     receipt = fetch_file(host, manifest, output_path, wait_seconds=60)
                     if receipt is not None:
                         break
@@ -304,13 +470,7 @@ def run_locked(tachi, root, node, job, source, park, resume, project):
 
     guard()
     receipt = json.loads((root / "receipt.json").read_bytes())
-    if streaming:
-        verify_file_result(manifest, snapshot, receipt, output_path)
-    elif output_path.read_bytes() != verify_result(manifest, payload, receipt):
-        raise RuntimeError("terminal output mismatch")
-    status = "rejected" if receipt["exit_code"] else "verified"
-    if not state["eval_id"] or status != state["status"]:
-        raise RuntimeError("terminal state mismatch")
+    status = check_result(state, snapshot if streaming else payload, output_path, receipt)
     if state["phase"] == "terminal":
         if streaming:
             ack_file(host, manifest)
@@ -327,28 +487,43 @@ def main():
     mode.add_argument("--tachi", type=Path)
     mode.add_argument("--project-root", type=Path)
     parser.add_argument("--hub")
-    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--state", type=Path, help="private state directory (omit for --prepare)")
     parser.add_argument("--node", type=Path, required=True)
     parser.add_argument("--job", choices=JOBS)
     parser.add_argument("--input", type=Path)
-    parser.add_argument("--resume", action="store_true")
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument("--resume", action="store_true")
+    recovery.add_argument("--reconcile", action="store_true", help="check local evidence offline and emit JSON")
+    recovery.add_argument("--prepare", action="store_true", help="print an offline project job declaration")
+    parser.add_argument("--expect", type=Path, help="compare a local declaration during --prepare or --reconcile")
     parser.add_argument("--park", action="store_true")
     args = parser.parse_args()
     if (args.project_root is None) != (args.hub is None):
         parser.error("--project-root and --hub are required together")
     if args.tachi and (not args.tachi.is_absolute() or not args.tachi.is_file()):
         parser.error("--tachi must name an absolute binary path")
-    if args.resume and (args.job or args.input or args.park):
-        parser.error("--resume cannot be combined with --job, --input or --park")
-    if not args.resume and not (args.job and args.input):
+    if args.prepare and (not args.project_root or args.state or args.park):
+        parser.error("--prepare requires project mode without --state or --park")
+    if not args.prepare and not args.state:
+        parser.error("--state is required except for --prepare")
+    if args.expect and (not args.project_root or not (args.prepare or args.reconcile)):
+        parser.error("--expect requires a project --prepare or --reconcile")
+    if (args.resume or args.reconcile) and (args.job or args.input or args.park):
+        parser.error("--resume and --reconcile cannot be combined with --job, --input or --park")
+    if not (args.resume or args.reconcile) and not (args.job and args.input):
         parser.error("a new job requires --job and --input")
     try:
         return run(args.tachi, args.state, args.node, job=args.job, source=args.input,
-                   park=args.park, resume=args.resume, project_root=args.project_root, hub=args.hub)
+                   park=args.park, resume=args.resume, reconcile=args.reconcile,
+                   project_root=args.project_root, hub=args.hub, prepare=args.prepare, expect=args.expect)
     except FileJobFailed as error:
         print(f"Edge worker reported terminal failure for {error}. No automatic resubmission.", file=sys.stderr)
         return 2
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        if args.reconcile:
+            print(json.dumps(dict(schema="tachi.edge.reconciliation.v1", local="unverified",
+                                  remote="unknown", hub="unchecked", next_step="manual_reconciliation")))
+            return 2
         print(f"Edge job stopped: {error}", file=sys.stderr)
         return 2
 

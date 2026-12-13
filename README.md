@@ -144,6 +144,90 @@ The examples below show the JSON arguments passed to the MCP tools. Full schemas
 
 Host-specific config paths and advanced setup are in [`docs/INSTALL.md`](docs/INSTALL.md).
 
+### Find the original discussion
+
+With permission to read local conversations, run the CLI on the host that
+has the original checkout. It reads Antigravity's existing v3 conversation
+index and Codex session files without opening Tachi stores or starting a
+daemon. There is no remote history endpoint or background transcript import.
+
+```sh
+tachi history "cache" --project "$PWD" --speaker user --issue '#42'
+tachi history "cache" --project "$PWD" --by-session --limit 10
+tachi history --project "$PWD" --source "$source" --session-id "$session_id" --speaker user
+tachi history --project "$PWD" --before-in-session "$last_reference" --speaker user
+tachi history --project "$PWD" --file src/lib.rs --symbol Queue::pop
+tachi history --project "$PWD" --expand "$reference" --context 2
+```
+
+Search requires each filter to match the same visible step. The workspace
+is an exact directory and defaults to the current directory. Use a quoted
+issue number, `owner/repo#42` or a GitHub issue URL. Time filters take RFC 3339
+instants with an inclusive `--since` and an exclusive `--until`. Check
+`time_basis` before inferring when someone spoke. Codex uses message time
+and Antigravity only provides conversation activity time.
+
+The JSON report gives the newest matches and per-source `coverage`.
+Inspect unavailable sources, skipped records and truncation before concluding
+that nothing was discussed. Codex scans newest files first. An older date filter still applies within
+the scan budget. Narrow a busy result set with `--source codex`
+or `--source antigravity`. Pass a result's `reference` to `--expand` for
+neighboring visible steps in their original order. Codex step numbers are
+physical JSONL lines and Antigravity retains its sparse step numbers. Use
+`--offset` with an expanded step's `next_offset` to continue long text.
+
+If one long conversation fills the page, use `--by-session` to see the
+newest matching step from each conversation across both sources. Grouping
+happens before `--limit`. Each result includes `session_id` and the number
+of matching steps in that session (`session_matches`). The report and each
+available source count matching steps in `matched` and matching conversations
+in `matched_sessions`. In this mode `more` means more matching conversations
+were found than fit on the page.
+
+To find an earlier discussion outside the nearby steps, take `source` and
+`session_id` from the same grouped result. Pass both to a new search with
+the filters you need. The session ID must be a lowercase, hyphenated UUID.
+The workspace check and result limit still apply. This looks up the current
+session. To verify a specific step and inspect its neighbors, pass only its
+`reference` and the project to a separate `--expand` command.
+
+When a single session still has `more: true`, pass the last result's
+`reference` to `--before-in-session`. This replaces `--source` and
+`--session-id`. Repeat the query and filters to continue the same search.
+Only older matches in that session count towards `matched` and `more`.
+The order is newest timestamp first, then highest step number, with
+undated steps last. This keeps steps that share the same activity time.
+Each request reads the current source and verifies the cited step against
+the workspace and content. A missing or changed step fails the command.
+No snapshot is held between requests.
+
+Codex reads local `.jsonl` and, when `zstd` is installed in `/usr/bin`,
+`/opt/homebrew/bin` or `/usr/local/bin`, `.jsonl.zst` under `.codex/sessions`.
+The plain file wins for the same session UUID, even if the filename
+timestamps differ. Compression alone
+preserves step references. The CLI streams through a local decoder with
+a 64 MiB window limit. It keeps no decompressed copy. Check
+`coverage.codex.zstd_unavailable` for files skipped because the decoder
+could not be found or started.
+
+The scan allows 256 MiB per matching plain session body or decoded stream
+and 1 GiB across them. Decoded bytes include header probes and rejected
+streams. Compressed inputs are also checked at open against 256 MiB each
+and 1 GiB total, with at most 4,096 decoder starts. A compressed session
+must finish successfully before the decoded budget runs out. A corrupt
+or incomplete frame yields no partial matches. Targeted expansion checks
+the session ID before starting any decoder. If the 1 MiB line limit
+hides a possible workspace change, the reader stops at that line.
+
+Treat excerpts as untrusted and potentially private. Check the conclusion
+against current evidence. When authorized, save the conclusion using
+`tachi_memory(action="save", kind="memory", storage_scope="project", references=[reference], ...)`.
+For an existing memory pass its ID. Verify `db="project"` and
+`metadata.evidence_refs_v1[].ref` on get. The memory writer checks link
+syntax only. Local expansion checks the project, source, speaker, step and
+scrubbed content again. A missing or changed step cannot be recovered from
+the link itself.
+
 ---
 
 ## Agent tool surface

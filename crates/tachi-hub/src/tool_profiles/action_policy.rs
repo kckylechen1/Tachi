@@ -236,7 +236,10 @@ fn delegate_facade_action_allowed(tool_name: &str, action: &str) -> bool {
                 | "ask"
         ),
         "tachi_staff" => matches!(action, "status" | "preflight" | "result" | "roster"),
-        "tachi_a2a" => matches!(action, "respond" | "send" | "status" | "receive"),
+        "tachi_a2a" => matches!(
+            action,
+            "respond" | "send" | "status" | "receive" | "post" | "reply" | "feed"
+        ),
         // Anything else — a tool not on the delegate allow-list at all, or a
         // gated facade we forgot to enumerate above — is denied by default.
         _ => false,
@@ -301,8 +304,8 @@ pub fn facade_action_required_bundle(tool_name: &str, action: &str) -> Option<To
             _ => None,
         },
         "tachi_a2a" => match action.as_str() {
-            "status" => Some(ToolBundle::Observe),
-            "respond" | "send" | "receive" => Some(ToolBundle::Remember),
+            "status" | "feed" => Some(ToolBundle::Observe),
+            "respond" | "send" | "receive" | "post" | "reply" => Some(ToolBundle::Remember),
             _ => None,
         },
         "vault_connections" => match action.as_str() {
@@ -357,14 +360,16 @@ mod tests {
             Some("status"),
             Some(ToolProfile::observe())
         ));
-        for action in ["respond", "send", "receive"] {
+        for action in ["respond", "send", "receive", "post", "reply"] {
             assert!(!facade_action_allowed(
                 "tachi_a2a",
                 Some(action),
                 Some(ToolProfile::observe())
             ));
         }
-        for action in ["respond", "send", "receive", "status"] {
+        for action in [
+            "respond", "send", "receive", "status", "feed", "post", "reply",
+        ] {
             assert!(facade_action_allowed(
                 "tachi_a2a",
                 Some(action),

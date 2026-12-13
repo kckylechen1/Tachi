@@ -142,31 +142,9 @@ pub(super) fn wiki_entry_matches_lifecycle_scope(
 /// (the common case going forward), or the legacy `source_refs` strings for
 /// an entry written before this leaf's dual-write landed.
 pub(super) fn preferred_wiki_references(metadata: &Value) -> Vec<String> {
-    let typed: Vec<String> = metadata
-        .get("evidence_refs_v1")
-        .and_then(Value::as_array)
-        .map(|refs| {
-            refs.iter()
-                .filter_map(|r| r.get("ref").and_then(Value::as_str))
-                .filter(|reference| !reference.trim().is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    if !typed.is_empty() {
-        return typed;
-    }
-    metadata
-        .get("source_refs")
-        .and_then(Value::as_array)
-        .map(|refs| {
-            refs.iter()
-                .filter_map(Value::as_str)
-                .filter(|reference| !reference.trim().is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    crate::shared_defs::evidence_references(None, metadata)
+        .map(str::to_owned)
+        .collect()
 }
 
 pub(crate) fn attach_wiki_provenance(row: &mut Value, entry: &MemoryEntry, store_ref: &StoreRef) {
@@ -198,6 +176,8 @@ pub(crate) fn attach_wiki_provenance(row: &mut Value, entry: &MemoryEntry, store
             .cloned()
             .unwrap_or_else(|| json!([])),
     );
+    // The full Wiki list replaces any bounded search projection.
+    obj.remove("references_truncated");
     obj.insert(
         "references".to_string(),
         json!(preferred_wiki_references(&entry.metadata)),

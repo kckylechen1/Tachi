@@ -910,7 +910,8 @@ fn http_memory_project_directory_recovers_only_existing_project_reads() {
             assert_eq!(global_count(&observer), 1);
             // A normal briefing logs Wiki activity in global when no Wiki DB exists.
             let named = json!({"action":"briefing","project":project,"query":"WORKSPACEBINDING","format":"json"});
-            payload(&modern.call(749, "tachi_memory", named, None).await);
+            let unadvertised = payload(&modern.call(749, "tachi_memory", named, None).await);
+            assert_eq!(unadvertised["binding"]["http"]["roots_advertised"], false);
             let global_ids = || observer.with_global_store_read(|store| {
                 let mut statement = store.connection().prepare("SELECT id FROM memories ORDER BY id").unwrap();
                 let rows = statement.query_map([], |row| row.get::<_, String>(0)).unwrap();
@@ -931,6 +932,9 @@ fn http_memory_project_directory_recovers_only_existing_project_reads() {
                         .await,
                 );
                 if action == "briefing" {
+                    // An explicit project skips discovery. It does not mean
+                    // the calling client failed to advertise Roots.
+                    assert_eq!(body["binding"]["http"]["roots_advertised"], true);
                     assert_eq!(body["project"], project, "{body}");
                 } else {
                     assert!(body.to_string().contains("directory-local"), "{body}");

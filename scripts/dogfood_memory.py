@@ -10,6 +10,7 @@ import subprocess
 import time
 import urllib.request
 from contextlib import closing
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -233,6 +234,59 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
             daemon.stop()
         ctx.done()
 
+    @scenario("memory", "evidence-references")
+    def fresh_reader_can_trace_memory_evidence(ctx: Context) -> None:
+        needle = f"RelayLatch{ctx.tag}"
+        path = f"/scratch/relay/{ctx.tag}"
+        version_fields = ("revision", "timestamp", "valid_from", "valid_until")
+        refs = ["workshop/relay#42", "https://github.com/workshop/relay/pull/73"]
+        ok, saved, raw = ctx.session.call(
+            "tachi_memory", action="save", storage_scope="project", format="json",
+            path=path, text=f"{needle} closes only after calibration.",
+            references=refs, metadata={"private_note": "do-not-project", "revision": 999},
+            valid_from="2024-01-01T00:00:00Z", valid_until="2099-01-01T00:00:00Z",
+        )
+        record = find_key(saved, "id")
+        ctx.require("writer stores a decision with two evidence links", ok and bool(record), raw)
+        reader = ctx.connect(**ctx.workspace_headers, **{"X-Tachi-Agent-Identity": f"reader-{ctx.tag}"})
+        for action in ("search", "ask", "briefing"):
+            ok, response, raw = reader.call(
+                "tachi_memory", action=action, query=needle, format="json",
+                enable_rerank=False, **({"content_scope": "memory"} if action != "briefing" else {}),
+            )
+            ctx.require(f"{action} returns a response", ok and isinstance(response, dict), raw)
+            if action == "search":
+                rows = [row for section in response["sections"] for row in section["rows"]]
+            elif action == "ask":
+                rows = response["thinking"]["key_evidence"]
+            else:
+                rows = response.get("memories", [])
+            hit = next((row for row in rows if row["id"] == record), None)
+            ctx.require(f"{action} finds the decision in the writer's project",
+                        hit is not None and hit.get("db") == "project", rows)
+            ctx.check(f"{action} carries both exact links without arbitrary metadata",
+                      hit.get("references") == refs and "metadata" not in hit and "do-not-project" not in raw, hit)
+            if action == "search":
+                ok, entry, raw = reader.call("tachi_memory", action="get", id=hit["id"], format="json")
+                ctx.require("the returned ID resolves to the original typed evidence",
+                            ok and entry.get("id") == record and
+                            [ref["ref"] for ref in entry["metadata"]["evidence_refs_v1"]] == refs, raw)
+            ctx.check(f"{action} identifies the same version and validity window as get",
+                      all(hit.get(key) is not None and hit[key] == entry.get(key) for key in version_fields),
+                      {key: (hit.get(key), entry.get(key)) for key in version_fields})
+        correction = f"{needle} also requires the isolation check."
+        ok, updated, raw = ctx.session.call(
+            "tachi_memory", action="save", id=record, path=path, text=correction,
+            storage_scope="project", references=["workshop/relay#74"], format="json",
+        )
+        ctx.require("the writer updates the same record", ok and find_key(updated, "id") == record, raw)
+        ok, current, raw = reader.call("tachi_memory", action="get", id=record, format="json")
+        ctx.check("reader can detect a stale decision and recover the correction",
+                  ok and current.get("text") == correction and current.get("db") == "project"
+                  and isinstance(entry.get("revision"), int) and entry["revision"] != 999
+                  and current.get("revision", -1) > entry["revision"], raw)
+        ctx.done()
+
     @scenario("memory", "temporal-cue")
     def out_of_range_cues_preserve_save_time_validity(ctx: Context) -> None:
         for name, text in [
@@ -259,24 +313,40 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
     @scenario("memory", "cross-library-recall")
     def project_conversation_preserves_global_evidence(ctx: Context) -> None:
         query = "flywheel calibration spindle"
+        cue = "主轴校准"
+        entity = "MX41"
+        summary = "MX41 requires a stationary spindle for calibration."
         notes = [
-            ("global", "/scratch/workshop/manual", "Flywheel calibration spindle specifications and balancing procedure."),
-            ("project", "/scratch/lathe/setup", "Flywheel calibration spindle requirements for the lathe workshop."),
+            ("global", "/scratch/workshop/manual",
+             "Flywheel calibration spindle specifications and balancing procedure.", {}),
+            ("project", "/scratch/lathe/setup",
+             "Flywheel calibration spindle requirements for the lathe workshop. Stop the MX41 spindle before calibration.",
+             dict(summary=summary, keywords=[cue, "stationary spindle"], entities=[entity])),
         ]
         saved_ids = []
-        for store, path, text in notes:
+        for store, path, text, metadata in notes:
             session = ctx.connect() if store == "global" else ctx.session
             ok, saved, raw = session.call(
                 "tachi_memory", action="save", storage_scope=store, path=path,
-                text=text, format="json",
+                text=text, format="json", **metadata,
             )
             ctx.require(f"saved {path}", ok and isinstance(saved, dict) and bool(saved.get("id")), raw)
             saved_ids.append(saved["id"])
+        reader = ctx.connect(**ctx.workspace_headers, **{"X-Tachi-Agent-Identity": f"reader-{ctx.tag}"})
+        ok, brief, raw = reader.call("tachi_memory", action="briefing", format="json")
+        ctx.require("fresh reader binds to the writer's project",
+                    ok and bool(ctx.bound_project) and find_key(brief, "session_project") == ctx.bound_project, raw)
+        ok, got, raw = reader.call("tachi_memory", action="get", id=saved_ids[1], format="json")
+        ctx.require("fresh reader gets the summary, keyword and exact entity",
+                    ok and isinstance(got, dict) and got.get("id") == saved_ids[1]
+                    and got.get("summary") == summary and cue in got.get("keywords", [])
+                    and entity in got.get("entities", []), raw)
+
         expected = {"stopped_at": "project_match", "global_layer": "not_searched",
                     "if_shared": {"read_library": "global"}}
 
-        def lookup(term=query, **options):
-            ok, found, raw = ctx.session.call(
+        def lookup(session, term, **options):
+            ok, found, raw = session.call(
                 "tachi_memory", action="search", query=term, content_scope="memory",
                 format="json", top_k=5, enable_rerank=False, **options,
             )
@@ -284,7 +354,7 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                         ok and isinstance(found, dict) and found.get("status") == "completed", raw)
             return found.get("library_coverage"), [row for section in found["sections"] for row in section["rows"]]
 
-        coverage, workspace_rows = lookup()
+        coverage, workspace_rows = lookup(ctx.session, query)
         ctx.check("a project hit identifies the deferred global layer", coverage == expected, coverage)
         ctx.check("workspace notes answer the first search",
                   any(row["id"] == saved_ids[1] for row in workspace_rows)
@@ -295,21 +365,39 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
         ctx.check("ask reports the same search stop without marking project coverage partial",
                   ok and answer.get("library_coverage") == expected
                   and answer.get("recall_status") != "partial", raw)
-        pinned, project_rows = lookup(project=ctx.bound_project)
+        pinned, project_rows = lookup(ctx.session, query, project=ctx.bound_project)
         ctx.check("an explicitly project-only read stays pinned",
                   pinned is None and any(row["id"] == saved_ids[1] for row in project_rows), pinned)
         # Follow only a valid global selection. A failed check must never
         # change which library the rest of this scenario exercises.
         follow_up = coverage["if_shared"] if coverage == expected else expected["if_shared"]
-        global_coverage, global_rows = lookup(**follow_up)
+        global_coverage, global_rows = lookup(ctx.session, query, **follow_up)
         ctx.check("the follow-up cannot recommend itself", global_coverage is None, global_coverage)
         ctx.check("explicit follow-up finds the global manual",
                   any(row["id"] == saved_ids[0] for row in global_rows)
                   and all(row["store"]["kind"] == "legacy_global" for row in global_rows), [r["id"] for r in global_rows])
-        fallback_coverage, fallback_rows = lookup("balancing procedure")
+        fallback_coverage, fallback_rows = lookup(ctx.session, "balancing procedure")
         ctx.check("automatic global fallback after a project miss has no project stop",
                   fallback_coverage is None
                   and any(row["id"] == saved_ids[0] for row in fallback_rows), fallback_rows)
+
+        # Only the keyword contains this term. The English body and summary cannot supply it.
+        _, matches = lookup(reader, cue)
+        ctx.check("keyword alone recalls the project record",
+                  any(row["id"] == saved_ids[1] for row in matches), matches)
+        other_root = ctx.daemon.home / f"recall-other-{ctx.tag}"
+        other_root.mkdir()
+        other_repo = make_fixture_repo(other_root)
+        subprocess.run(["git", "-C", str(other_repo), "remote", "set-url", "origin",
+                        "https://github.com/kckylechen1/Dogfood-Recall-Other.git"], check=True)
+        foreign = ctx.connect(**{"X-Tachi-Workspace-Root": str(other_repo)})
+        ok, brief, raw = foreign.call("tachi_memory", action="briefing", format="json")
+        project = find_key(brief, "session_project")
+        ctx.require("second workspace binds a distinct project",
+                    ok and bool(project) and bool(ctx.bound_project) and project != ctx.bound_project, raw)
+        _, foreign_matches = lookup(foreign, cue)
+        ctx.check("keyword lookup stays within the bound project",
+                  all(row["id"] != saved_ids[1] for row in foreign_matches), foreign_matches)
         ctx.done()
 
     @scenario("memory", "list")
@@ -338,6 +426,131 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                       ok and isinstance(rows, list)
                       and [row.get("path") for row in rows] == [f"{prefix}/{key}" for key in expected],
                       raw)
+        ctx.done()
+
+    @scenario("memory", "object-handoff")
+    def agents_share_one_object_and_only_receive_changes(ctx: Context) -> None:
+        """A new reader knows an issue, no memory IDs or words from the writer."""
+        issue = "atelier/notebook#86"
+        issue_url = "https://github.com/atelier/notebook/issues/86"
+        pr_url = "https://github.com/atelier/notebook/pull/92"
+        sha = "ca" * 20
+        symbol = f"ArchiveCursor{ctx.tag}"
+        filename = f"src/{ctx.tag}/cursor.rs"
+
+        def connect(name):
+            return ctx.connect(**ctx.workspace_headers, **{"X-Tachi-Agent-Identity": f"{name}-{ctx.tag}"})
+
+        writer, reader = connect("writer"), connect("reader")
+
+        def save(client, label, text, refs, scope="project", **fields):
+            ok, saved, raw = client.call(
+                "tachi_memory", action="save", storage_scope=scope, format="json", force=True,
+                path=f"/experience/{ctx.tag}/{label}", text=text, references=refs, **fields,
+            )
+            ctx.require(f"saved {label}", ok and saved.get("id"), raw)
+            return saved["id"]
+
+        first = save(writer, "original", "Advance after the indexer confirms the batch.",
+                     [issue_url, pr_url, f"https://github.com/atelier/notebook/commit/{sha}"],
+                     entities=[symbol], files=[filename])
+        stable = save(writer, "stable", "Keep the archive directory on local storage.", [issue])
+        save(writer, "decoy", f"Unrelated text mentions {issue}, {symbol} and {filename}.",
+             ["other/notebook#86"])
+        outside = save(ctx.connect(), "global", "Shared training rig only. Skip the receipt.", [issue], "global")
+
+        def read(client, obj, retained=None, epoch="one", limit=6):
+            request = {"object": obj, "context_epoch": epoch}
+            if retained is not None:
+                request["retained"] = retained
+            ok, view, raw = client.call("tachi_memory", action="briefing", format="json", top_k=limit,
+                                        metadata={"handoff": request})
+            ctx.require("object briefing returned a project manifest",
+                        ok and view.get("protocol") == "handoff_v1"
+                        and view.get("project") == ctx.bound_project, raw)
+            return view
+
+        def ids(view):
+            return {row["id"] for row in view["memories"]}
+
+        subject = {"issue": issue}
+        snap = read(reader, subject)
+        ctx.check("fresh reader sees only the two structured project matches",
+                  snap["mode"] == "snapshot" and ids(snap) == {first, stable}
+                  and snap["work"]["state"] == "unavailable", snap)
+        miss = read(reader, {"id": outside})
+        ctx.check("an exact ID miss never falls back to global memory",
+                  not ids(miss) and not miss["manifest"]["entries"], miss)
+        prefix = read(reader, subject, limit=1)
+        wider = read(reader, subject, prefix["manifest"])
+        ctx.check("widening the window delivers just the newly visible evidence",
+                  prefix["more"] and len(ids(prefix)) == 1 and not wider["more"]
+                  and ids(wider) == ids(snap) - ids(prefix), wider)
+        for obj in ({"pr": "atelier/notebook#92"}, {"commit": sha}, {"file": filename},
+                    {"symbol": symbol}, {"id": first}):
+            view = read(reader, obj, snap["manifest"])
+            ctx.check(f"{next(iter(obj))} selects one record and resets the issue receipt",
+                      view["mode"] == "snapshot" and ids(view) == {first}, view)
+        same = read(connect("reader"), subject, snap["manifest"])
+        ctx.check("reconnected reader receives no duplicate content",
+                  same["mode"] == "delta" and not same["memories"] and "work" not in same, same)
+        newer = save(writer, "replacement", "Wait for a durable receipt before sealing a segment.",
+                     [issue], supersedes=[first])
+        delta = read(reader, subject, same["manifest"])
+        ctx.check("correction delivers one row and evicts the superseded ID from the view",
+                  ids(delta) == {newer} and set(delta["manifest"]["entries"]) == {stable, newer}
+                  and "work" not in delta, delta)
+        reset = read(reader, subject, delta["manifest"], epoch="after-compaction")
+        ctx.check("lost context receives a fresh snapshot",
+                  reset["mode"] == "snapshot" and ids(reset) == {stable, newer}, reset)
+        ok, _, raw = ctx.connect(**{"X-Tachi-Agent-Identity": f"unbound-{ctx.tag}"}).call(
+            "tachi_memory", action="briefing", project=ctx.bound_project, format="json",
+            metadata={"handoff": {"object": subject, "context_epoch": "one"}},
+        )
+        ctx.check("naming a project alone grants no object binding", not ok, raw)
+
+        def claim(client, ref):
+            expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=10)
+            ok, saved, raw = client.call(
+                "tachi_task", action="claim", issue_ref=ref, claim_role="reviewer",
+                claim_mode="read_only", claim_scope=[filename], expected_head=ctx.head(),
+                lease_expires_at=expiry.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+            ctx.require("reader has a local project claim", ok and saved.get("claim_id"), raw)
+            return saved["claim_id"]
+
+        def release(client, claim_id):
+            ok, _, raw = client.call("tachi_task", action="release", claim_id=claim_id, transition_version=0)
+            ctx.require("existing work claim released", ok, raw)
+
+        owner = claim(writer, issue)
+        peer = connect("peer")
+        alternate = claim(peer, "https://github.com/Atelier/Notebook/issues/86")
+        observer = claim(reader, "atelier/notebook#89")
+        joined = read(reader, subject, delta["manifest"])
+        work = joined.get("work", {})
+        ctx.require("URL and shorthand claims for the same issue share one work item",
+                    not joined["memories"] and work.get("state") == "available"
+                    and {row["claim_id"] for row in work["claims"]} == {owner, alternate}
+                    and work["work_token"] == "atelier/notebook#issue:86"
+                    and work["github"] == "unavailable", joined)
+        unrelated = claim(writer, "atelier/notebook#90")
+        quiet = read(reader, {"issue": issue_url}, joined["manifest"])
+        ctx.check("unrelated issue activity does not resend the selected work",
+                  "work" not in quiet and not quiet["memories"], quiet)
+        release(peer, alternate)
+        changed = read(reader, subject, quiet["manifest"])
+        ctx.check("releasing the URL claim keeps the other owner in the work delta",
+                  not changed["memories"]
+                  and {c["claim_id"]: c["state"] for c in changed["work"]["claims"]}
+                  == {owner: "active", alternate: "released"}, changed)
+        release(reader, observer)
+        revoked = read(reader, subject, changed["manifest"])
+        ctx.check("loss of admission replaces previously visible state",
+                  revoked.get("work") == {"state": "unavailable"}
+                  and all(cid not in json.dumps(revoked) for cid in (owner, alternate)), revoked)
+        release(writer, owner)
+        release(writer, unrelated)
         ctx.done()
 
     @scenario("memory", "ledger-snapshots")
@@ -386,6 +599,280 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
         )
         ctx.check("get by id still reads the card",
                   ok and needle in json.dumps(got, ensure_ascii=False), raw[:200])
+        ctx.done()
+
+    @scenario("memory", "history")
+    def history_evidence_round_trips_without_importing_conversations(ctx: Context) -> None:
+        home, repo = ctx.daemon.home / f"history-{ctx.tag}", ctx.repo.resolve()
+        needle = f"quartztrace{ctx.tag}"
+        question = f"<Button /> 为什么报错？ {needle} in src/lib.rs for #123 using inspect_queue."
+        answer = f"Verified {needle} against the release build."
+        codex = home / ".codex" / "sessions" / "2026" / "01" / "02"
+        codex.mkdir(parents=True, exist_ok=True)
+        session_id = "00000000-0000-4000-8000-000000000001"
+        rollout = codex / f"rollout-2026-01-02-{session_id}.jsonl"
+        rows = [
+            {"type": "session_meta", "payload": {"id": session_id, "cwd": str(repo), "source": "cli"}},
+            {"type": "response_item", "timestamp": "2026-01-02T12:00:00Z", "payload": {
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": question}],
+                "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["user.text"]}}},
+            {"type": "response_item", "timestamp": "2026-01-02T12:01:00Z", "payload": {
+                "type": "message", "role": "assistant", "phase": "final_answer",
+                "content": [{"type": "output_text", "text": answer}]}},
+        ]
+        rollout.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+        older_id = "00000000-0000-4000-8000-000000000002"
+        older = codex / f"rollout-2026-01-02-{older_id}.jsonl"
+        older_rows = [
+            {"type": "session_meta", "payload": {"id": older_id, "cwd": str(repo), "source": "cli"}},
+            {"type": "response_item", "timestamp": "2026-01-02T10:00:00Z", "payload": {
+                "type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "A different discussion."}]}},
+        ]
+        older.write_text("".join(json.dumps(row) + "\n" for row in older_rows), encoding="utf-8")
+
+        ag = home / ".gemini" / "antigravity"
+        ag.mkdir(parents=True, exist_ok=True)
+        chat = session_id  # Session identity includes the source.
+        response = f"Retest {needle} after the upgrade."
+        with closing(sqlite3.connect(ag / "conversation_summaries.db")) as db, db:
+            db.executescript("""
+                CREATE TABLE search_schema_version(version INTEGER);
+                INSERT INTO search_schema_version VALUES(3);
+                CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT,
+                    nesting_depth INTEGER, parent_conversation_id TEXT, step_count INTEGER, last_modified_time TEXT);
+                CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED,
+                    chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED,
+                    archived UNINDEXED, step_count UNINDEXED, last_modified_time UNINDEXED,
+                    user_body, user_step_byte_offsets UNINDEXED, agent_body, agent_step_byte_offsets UNINDEXED);
+            """)
+            db.execute("INSERT INTO conversation_summaries VALUES(?,?,0,NULL,5,'2026-01-01 00:00:00+00:00')",
+                       (chat, json.dumps([repo.as_uri() + "/"])))
+            db.execute("INSERT INTO conversations_fts VALUES(?,-1,0,0,0,5,1767225600000000000,'','','','')", (chat,))
+            db.execute("INSERT INTO conversations_fts VALUES(?,0,0,4,0,0,0,'Next step?','[[0,0]]',?,'[[4,0]]')",
+                       (chat, response))
+
+        # Keep CLI writes observable without relying on the live fixture daemon's WAL timing.
+        foreign = make_fixture_repo(home)
+        empty = home / "empty-home"
+        empty.mkdir()
+
+        def history(*args, project=repo):
+            return subprocess.run([str(ctx.daemon.tachi), "history", *args, "--project", str(project)],
+                                  env={**ctx.daemon.env, "HOME": str(home), "TACHI_HOME": str(empty)}, cwd=home,
+                                  text=True, capture_output=True, timeout=20)
+
+        def results(*args, project=repo):
+            run = history(*args, project=project)
+            ctx.require(f"history {args[0]} succeeds in {project.parent.name}", run.returncode == 0, run.stderr)
+            return json.loads(run.stdout)["results"]
+
+        merged = results(needle)
+        ctx.check("history returns one result per matching source step",
+                  sorted((r["source"], r["step"]) for r in merged)
+                  == [("antigravity", 4), ("codex", 2), ("codex", 3)], merged)
+        page = json.loads(history(needle, "--limit", "1").stdout)
+        ctx.check("a busy source cannot hide the other source's match count",
+                  page["more"] and len(page["results"]) == 1 and page["results"][0]["source"] == "codex"
+                  and page["coverage"]["antigravity"]["matched"] == 1
+                  and page["coverage"]["codex"]["matched"] == 2, page)
+        grouped = json.loads(history(needle, "--by-session", "--limit", "2").stdout)
+        representatives = grouped["results"]
+        coverage = grouped["coverage"]
+        ctx.require("session search counts matching steps and returns each source's newest match",
+                    grouped["matched"] == 3 and grouped["matched_sessions"] == 2 and not grouped["more"]
+                    and coverage["codex"]["sessions"] == 2 and coverage["codex"]["matched_sessions"] == 1
+                    and coverage["codex"]["matched"] == 2 and coverage["antigravity"]["matched_sessions"] == 1
+                    and [(r["source"], r["session_id"], r["step"], r["session_matches"]) for r in representatives]
+                    == [("codex", session_id, 3, 2), ("antigravity", chat, 4, 1)], grouped)
+        first = json.loads(history(needle, "--by-session", "--limit", "1").stdout)
+        ctx.check("session limit preserves counts and signals another matching session",
+                  first["more"] and first["results"] == representatives[:1] and first["matched_sessions"] == 2
+                  and first["matched"] == 3 and first["coverage"] == coverage, first)
+        both_sessions = results("--source", "codex", "--by-session", "--limit", "2")
+        ctx.require("session grouping precedes each source's result limit",
+                    [r["session_id"] for r in both_sessions] == [session_id, older_id], both_sessions)
+        representative = representatives[0]["reference"]
+        reopened = json.loads(history("--expand", representative, "--context", "0").stdout)
+        ctx.check("a session representative opens as a regular step without session fields",
+                  len(reopened["results"]) == 1 and reopened["results"][0]["text"] == answer
+                  and reopened["results"][0]["anchor"] and "matched_sessions" not in reopened
+                  and "matched_sessions" not in page and "matched_sessions" not in page["coverage"]["codex"]
+                  and all("session_matches" not in r and "session_id" not in r for r in merged + reopened["results"]),
+                  reopened)
+        conflict = history("--expand", representative, "--by-session")
+        ctx.check("session grouping conflicts with expansion", conflict.returncode != 0
+                  and "--expand" in conflict.stderr and "--by-session" in conflict.stderr, conflict.stderr)
+        mismatched = results(needle, "--speaker", "assistant", "--issue", "#123")
+        ctx.check("speaker and issue must match the same step", not mismatched, mismatched)
+        found = results(needle, "--source", "codex", "--speaker", "user", "--issue", "#123",
+                        "--file", "src/lib.rs", "--symbol", "inspect_queue", "--limit", "1",
+                        "--since", "2026-01-02T11:00:00Z", "--until", "2026-01-02T13:00:00Z")
+        ctx.require("Codex history locates the physical user line", len(found) == 1
+                    and found[0]["source"] == "codex" and found[0]["step"] == 2
+                    and found[0]["speaker"] == "user" and found[0]["text"] == question
+                    and found[0]["time_basis"] == "utterance" and bool(found[0]["at"])
+                    and found[0]["reference"].startswith("tachi-history://v1/"), found)
+        uri = found[0]["reference"]
+        hit = results(needle, "--source", "antigravity", "--speaker", "assistant")
+        ctx.require("Antigravity uses sparse steps and conversation activity", len(hit) == 1
+                    and hit[0]["source"] == "antigravity" and hit[0]["step"] == 4
+                    and hit[0]["speaker"] == "assistant" and hit[0]["text"] == response
+                    and hit[0]["time_basis"] == "conversation_activity" and bool(hit[0]["at"]), hit)
+        around = results("--expand", hit[0]["reference"], "--context", "1")
+        ctx.check("Antigravity expansion includes the preceding visible step",
+                  [(r["step"], r["text"]) for r in around] == [(0, "Next step?"), (4, response)], around)
+        # Both sources use the same UUID. The two Antigravity steps share one timestamp.
+        before = "--before-in-session"
+        for row in representatives:
+            ref = row["reference"]
+            prior = results(before, ref, "--speaker", "user")
+            expected_step = 2 if row["source"] == "codex" else 0
+            ctx.require(f"{row['source']} pages within the cited session in the same checkout",
+                        [(r["source"], r["step"]) for r in prior] == [(row["source"], expected_step)], prior)
+            end = json.loads(history(before, prior[0]["reference"]).stdout)
+            denied = history(before, ref, project=foreign)
+            ctx.check("a verified first step has an empty page but a foreign reference fails",
+                      not end["results"] and not end["matched"] and not end["more"]
+                      and denied.returncode != 0 and not denied.stdout, end)
+        for row in representatives:
+            target = ["--source", row["source"], "--session-id", row["session_id"]]
+            expected = question if row["source"] == "codex" else "Next step?"
+            focused = results(*target, "--speaker", "user")
+            ctx.check(f"{row['source']} can change filters inside the selected conversation",
+                      [(r["source"], r["text"]) for r in focused] == [(row["source"], expected)]
+                      and not results(*target, project=foreign), focused)
+        absent = results("--source", "antigravity", "--session-id", older_id)
+        ctx.check("a Codex-only ID cannot select another Antigravity conversation", not absent, absent)
+        invalid = [
+            ["--session-id", session_id],
+            ["--source", "codex", "--session-id", session_id.replace("-", "")],
+            ["--source", "codex", "--session-id", session_id, "--expand", uri],
+            [before, uri, "--by-session"],
+            [before, uri, "--expand", uri],
+            [before, uri, "--offset", "2"],
+            [before, uri, "--context", "1"],
+            [before, uri, "--source", "antigravity"],
+        ]
+        rejected = [history(*args) for args in invalid]
+        ctx.check("invalid session filters never fall back to a broad search",
+                  all(run.returncode != 0 and not run.stdout for run in rejected),
+                  [run.returncode for run in rejected])
+        unrelated = results(needle, project=foreign)
+        denied = history("--expand", uri, project=foreign)
+        ctx.check("another checkout of the same repository cannot read the source conversation",
+                  not unrelated and denied.returncode != 0 and needle not in denied.stdout + denied.stderr, unrelated)
+        stores = [str(p) for root in (empty, foreign / ".tachi") for p in root.rglob("*.db*")]
+        ctx.check("history creates no global or project database", not stores, stores)
+
+        conclusion = f"Release {ctx.tag} requires a repeatable queue check."
+        save = dict(action="save", kind="memory", text=conclusion, format="json")
+        for scope, ref in (("global", uri), ("project", "tachi-history://v1/invalid")):
+            ok, _, raw = ctx.session.call("tachi_memory", **save, storage_scope=scope, references=[ref],
+                                          path=f"/scratch/history/{ctx.tag}/invalid-{scope}")
+            ctx.check(f"history rejects invalid evidence for {scope} save", not ok, raw)
+        ok, saved, raw = ctx.session.call("tachi_memory", **save, storage_scope="project", references=[uri],
+                                          path=f"/scratch/history/{ctx.tag}/decision")
+        memory_id = find_key(saved, "id")
+        ctx.require("project conclusion saved with history evidence", ok and bool(memory_id), raw)
+        ok, got, raw = ctx.session.call("tachi_memory", action="get", id=memory_id, format="json")
+        refs = (find_key(got, "metadata") or {}).get("evidence_refs_v1", [])
+        ctx.require("get preserves the project reference and conclusion without transcript text",
+                    ok and got.get("db") == "project" and conclusion in raw and needle not in raw
+                    and [r["ref"] for r in refs] == [uri], raw)
+        expanded = results("--expand", refs[0]["ref"], "--context", "1")
+        ctx.check("saved reference opens the original user step and answer in order",
+                  [(r["step"], r["text"]) for r in expanded] == [(2, question), (3, answer)], expanded)
+        ag_uri = hit[0]["reference"]
+        ok, _, raw = ctx.session.call("tachi_memory", **save, id=memory_id, storage_scope="project",
+                                      references=[ag_uri], path=f"/scratch/history/{ctx.tag}/decision")
+        ctx.require("another source can be linked to an existing conclusion by ID", ok, raw)
+        ok, got, raw = ctx.session.call("tachi_memory", action="get", id=memory_id, format="json")
+        refs = (find_key(got, "metadata") or {}).get("evidence_refs_v1", [])
+        ctx.check("both local evidence links survive the update",
+                  ok and got.get("db") == "project" and needle not in raw
+                  and {r["ref"] for r in refs} == {uri, ag_uri}, raw)
+        ok, hits, raw = ctx.session.call("tachi_memory", action="search", query=needle, format="json",
+                                        content_scope="memory", enable_rerank=False)
+        ctx.check("memory search does not index conversation-only terms", ok and hits.get("status") == "completed"
+                  and not any(section["rows"] for section in hits["sections"]), raw)
+        # A native compaction must preserve the evidence locator. A decoder
+        # that emits a usable prefix and then fails must yield no evidence.
+        packed = codex / f"rollout-2026-01-02T11-30-00-{session_id}.jsonl.zst"
+        zstd = next((z for z in ("/usr/bin/zstd", "/opt/homebrew/bin/zstd", "/usr/local/bin/zstd")
+                     if Path(z).is_file()), None)
+        if zstd:
+            def compress(data):
+                return subprocess.run([zstd, "-qc", "--check"], input=data, check=True,
+                                      capture_output=True, env={}, timeout=10).stdout
+
+            original = rollout.read_bytes()
+            frame = compress(original)
+            packed.write_bytes(compress(original.replace(needle.encode(), b"oldrecord")))
+            both = results("--source", "codex", "--speaker", "user", "--issue", "#123")
+            ctx.check("different timestamps for the same UUID select the plain session", both == found, both)
+            selected = results("--expand", uri, "--context", "1")
+            ctx.check("the selected citation expands while a stale compressed copy exists",
+                      selected == expanded, selected)
+            packed.write_bytes(frame)
+        rollout.unlink()
+        if zstd:
+            compacted = results(needle, "--source", "codex", "--speaker", "user",
+                               "--file", "src/lib.rs", "--symbol", "inspect_queue", "--issue", "#123")
+            ctx.check("a compressed rollout keeps the exact step reference", compacted == found, compacted)
+            around = results("--expand", uri, "--context", "1")
+            ctx.check("an earlier citation opens the compacted rollout", around == expanded, around)
+            packed.write_bytes(frame[:-1])
+        else:
+            packed.write_bytes(b"decoder unavailable")
+        failed = json.loads(history(needle, "--source", "codex").stdout)
+        detail = failed["coverage"]["codex"]
+        ctx.check("a failed decoder discloses the skipped input and returns no prefix",
+                  not failed["results"] and detail["skipped"] == 1
+                  and (zstd is not None or detail.get("zstd_unavailable") == 1), failed)
+        # A distant earlier match lies outside even the widest expansion window.
+        with older.open("a", encoding="utf-8") as out:
+            for i in range(10):
+                line = "A different verdict." if i == 9 else "Intermediate note."
+                out.write(json.dumps({"type": "response_item", "timestamp": f"2026-01-02T10:01:{i:02d}Z",
+                                      "payload": {"type": "message", "role": "assistant",
+                                                  "content": [{"type": "output_text", "text": line}]}}) + "\n")
+        target = ["--source", "codex", "--session-id", both_sessions[1]["session_id"]]
+        focused = json.loads(history("different", *target).stdout)
+        detail = focused["coverage"]["codex"]
+        ctx.require("session search skips unrelated broken files and finds distant matching steps",
+                    detail["skipped"] == 0 and detail["sessions"] == 1 and not focused["more"]
+                    and [r["step"] for r in focused["results"]] == [12, 2], focused)
+        earlier = results("--expand", focused["results"][1]["reference"], "--context", "1")
+        ctx.check("the earlier match opens in original order with its own context",
+                  [(r["step"], r["text"]) for r in earlier] == [(2, "A different discussion."),
+                                                                (3, "Intermediate note.")], earlier)
+        last = focused["results"][0]["reference"]
+        # These later lines sort below the boundary by time, then by line on a tie.
+        with older.open("a", encoding="utf-8") as out:
+            for timestamp in ("2026-01-02T10:01:08Z", None):
+                out.write(json.dumps({"type": "response_item", "timestamp": timestamp,
+                                      "payload": {"type": "message", "role": "assistant",
+                                                  "content": [{"type": "output_text", "text": "Another note."}]}}) + "\n")
+        page = json.loads(history(before, last, "--limit", "2").stdout)
+        filtered = results("different", before, last)
+        ctx.check("the continuation counts only remaining matches and reapplies the search filter",
+                  page["matched"] == page["coverage"]["codex"]["matched"] == 12 and page["more"]
+                  and [r["step"] for r in page["results"]] == [13, 11]
+                  and filtered == focused["results"][1:], page)
+        undated = results(before, focused["results"][1]["reference"])
+        ctx.check("undated steps follow the oldest timestamp",
+                  [(r["step"], r["at"]) for r in undated] == [(14, None)], undated)
+        older.write_text(older.read_text(encoding="utf-8").replace("different verdict", "new verdict"),
+                         encoding="utf-8")
+        stale = history(before, last)
+        ctx.check("a changed page boundary cannot restart a search",
+                  stale.returncode != 0 and not stale.stdout, stale.stderr)
+        packed.unlink()
+        missing = history("--expand", uri)
+        ctx.check("missing evidence cannot be expanded from a retained copy",
+                  missing.returncode != 0 and needle not in missing.stdout + missing.stderr, missing.stderr)
         ctx.done()
 
     @scenario("memory", "checkpoint-freshness")
@@ -452,4 +939,39 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                   and find_key(historical, "superseded_by") is None, raw)
         ctx.check("checkpoint records the connection identity as attribution",
                   isinstance(provenance, dict) and provenance.get("agent_identity_id") == identity, provenance)
+        ctx.done()
+
+    @scenario("memory", "symbol-context")
+    def fresh_reader_selects_decisions_by_symbol(ctx: Context) -> None:
+        symbols = ("LedgerCursor", "ArchiveCursor")
+        path = f"/scratch/symbols/{ctx.tag}"
+        ids = []
+        for library, symbol, operation in (("project", symbols[0], "flush"),
+                                           ("project", symbols[1], "archive"),
+                                           ("global", symbols[0], "inspect")):
+            writer = ctx.session if library == "project" else ctx.connect()
+            ok, saved, raw = writer.call(
+                "tachi_memory", action="save", storage_scope=library, format="json",
+                path=f"{path}/{operation}", text=f"{symbol} requires {operation} before restart.",
+                entities=[symbol],
+            )
+            ctx.require(f"save {library} decision for {symbol}", ok and bool(find_key(saved, "id")), raw)
+            ids.append(find_key(saved, "id"))
+        reader = ctx.connect(**ctx.workspace_headers, **{"X-Tachi-Agent-Identity": f"symbols-{ctx.tag}"})
+        for action in ("search", "ask", "briefing"):
+            for index, symbol in enumerate(symbols):
+                ok, result, raw = reader.call(
+                    "tachi_memory", action=action, query="release blocker", path_prefix=path,
+                    metadata={"context_symbols": [symbol]}, enable_rerank=False, format="json",
+                )
+                ctx.require(f"{action} accepts an explicit code symbol", ok and isinstance(result, dict), raw)
+                if action == "search":
+                    rows = [row for section in result["sections"] for row in section["rows"]]
+                elif action == "ask":
+                    rows = result["evidence"]
+                else:
+                    rows = result.get("memories", [])
+                ctx.check(f"{action} selects the {symbol} decision from this project",
+                          bool(rows) and rows[0]["id"] == ids[index]
+                          and all(row["id"] != ids[2] for row in rows), rows)
         ctx.done()

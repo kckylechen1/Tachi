@@ -93,7 +93,10 @@ Antigravity App 2.39.0's desktop `language_server` was observed opening both
 File opens establish neither precedence nor which entry the app used. Replaying
 an unscoped user entry sends no workspace header. The generated project entry
 sends a fixed workspace header. Neither replay proves that the app supplies
-dynamic workspace context.
+dynamic workspace context. With multiple enabled entries, compare the names of
+the configured headers with `binding.http.headers` on the connected client.
+Identical header sets cannot distinguish the files. A header match alone does
+not establish precedence or automatic workspace switching.
 
 Run the installer in dry-run mode from the affected checkout with
 `--agent antigravity` or `--agent cursor`. It warns when an unscoped user entry
@@ -143,6 +146,18 @@ the sample query with a distinctive phrase from a known project-only record.
 1. Send `{"action":"briefing","format":"json"}` and check `binding.session_project`.
 2. Send `{"action":"search","scope":"memory","query":"release signal","format":"json"}`
    and check for that record and any coverage warning.
+
+For HTTP clients, the binding receipt can also show inputs such as
+`"http":{"headers":["x-tachi-client"],"roots_advertised":false}`.
+This field lists only recognized client, profile, agent identity, project and
+workspace header **names**. It reflects legacy initialization or the current
+stateless request. It excludes header values and request metadata. Roots
+advertisement alone does not establish that a root resolved. Check the selected
+library and coverage on the actual read.
+
+When discovery sees no project or Roots capability on HTTP, the
+`tachi_memory` description offers a per-read checkout fallback. A client can
+cache that description or supply workspace metadata on a later request.
 
 A successful `search`, `ask` or `briefing` can return `status="completed"` with
 `recall_status="partial"` and a top-level `coverage_warning` when project memory

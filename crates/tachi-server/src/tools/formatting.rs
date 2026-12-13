@@ -57,6 +57,7 @@ pub(crate) fn format_facade_response(
     if action == "board" {
         for field in [
             "admission_receipt_ref",
+            "discussions",
             "incomplete",
             "limit_incomplete",
             "warning",

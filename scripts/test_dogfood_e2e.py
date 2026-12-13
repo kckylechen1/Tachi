@@ -23,6 +23,35 @@ class McpSessionTests(unittest.TestCase):
         with patch.object(dogfood.McpSession, "_post", return_value=({"result": result}, {})):
             return dogfood.McpSession("unused").call("tachi_memory", action="search")
 
+    def initialize_failure(self, response):
+        session = dogfood.McpSession.__new__(dogfood.McpSession)
+        with patch.object(session, "_post", return_value=(response, {"Mcp-Session-Id": "private-id"})) as post:
+            with self.assertRaises(RuntimeError) as raised:
+                session.__init__("unused")
+            post.assert_called_once()
+            self.assertEqual(post.call_args.args[0]["method"], "initialize")
+            self.assertIsNone(session.session_id)
+            return str(raised.exception)
+
+    def test_initialize_rejection_reports_only_code_and_local_hint(self):
+        for binding, hint in (
+            ("project", "set X-Tachi-Project to a registered project name"),
+            ("X-Tachi-Workspace-Root", "set X-Tachi-Workspace-Root to an absolute path visible to the daemon"),
+            ("other", "request rejected"),
+        ):
+            with self.subTest(binding=binding):
+                error = {"code": -32602, "data": "private-data",
+                         "message": f"invalid HTTP direct-connect {binding} binding: /private/path"}
+                self.assertEqual(self.initialize_failure({"error": error}),
+                                 f"MCP initialize failed (-32602): {hint}")
+
+    def test_initialize_rejects_invalid_response_even_with_session_header(self):
+        for response in (None, {"result": []}, {"result": {}, "error": {"code": "private-code"}}):
+            with self.subTest(response=response):
+                message = self.initialize_failure(response)
+                self.assertIn("MCP initialize failed", message)
+                self.assertNotIn("private", message)
+
     def test_stuck_warning_preserves_payload_and_raw_text(self):
         body = '{"recall_status":"partial"}'
         self.assertEqual(self.call(body, self.warning),

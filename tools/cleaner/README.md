@@ -7,17 +7,38 @@ Preferred Tachi CLI entrypoint:
 ```bash
 tachi clean target [path]             # dry-run by default
 tachi clean target [path] --force     # remove non-release build artifacts
-tachi clean target [path] --json
+tachi clean target --json            # preview the current Cargo target
 tachi clean worktree <path>           # dry-run by default
 tachi clean worktree <path> --force   # remove after safety checks
 tachi clean sweep                     # dry-run stale marked worktrees
 tachi clean sweep --root /tmp --json
 tachi clean sweep --force             # remove candidates with git worktree remove
 tachi clean tachi                     # dry-run by default
-tachi clean tachi --inventory --json  # include retained artifacts, report only
+tachi clean tachi --inventory --json  # preview Tachi storage including retained artifacts
 tachi clean tachi --force             # remove eligible old log files after safety checks
 tachi clean tachi --home /tmp/tachi --json
 ```
+
+For a report on orphaned build artifacts, use the main Tachi CLI. Replace
+the example paths with existing parent directories on your machine.
+
+```bash
+tachi clean orphans --root /path/to/builds --root /path/to/scratch --json
+```
+
+Without `--root`, Tachi scans the existing directories among `TMPDIR`,
+`/private/tmp`, the system temp directory and `~/.cache`. One or more
+`--root` options replace that entire list. If the broad scan encounters
+unreadable directories, a separate focused scan can check the selected
+parents. Success covers only that scope. Missing explicit roots and
+unreadable entries still cause a nonzero exit. JSON lists every skipped path.
+
+Each scan checks directories one to three levels below its root. The root
+itself is never a candidate in that scan. Discovery stops at names ending
+in `-target` or `_target` or containing `cargo-home` or `cargo_home`
+(ASCII case-insensitive). Bare `target` does not match. Configured, shared
+and detected live build targets remain protected, including their contents
+and any matching directory that contains them. This report deletes nothing.
 
 Standalone maintenance binary:
 

@@ -19,7 +19,10 @@ use crate::{DbScope, MemoryServer};
 use blake2::{Blake2s256, Digest};
 use serde_json::json;
 
-pub(super) struct AuthorizedReferenceMutations(Vec<memcore::db::ValidatedReferenceMutation>);
+pub(super) struct AuthorizedReferenceMutations {
+    mutations: Vec<memcore::db::ValidatedReferenceMutation>,
+    project_only: bool,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SaveMetadataAuthority {
@@ -50,15 +53,26 @@ pub(crate) enum SaveInitiator {
 
 impl AuthorizedReferenceMutations {
     pub(super) fn empty() -> Self {
-        Self(Vec::new())
+        Self::from_authorized(Vec::new())
     }
 
     pub(super) fn from_authorized(mutations: Vec<memcore::db::ValidatedReferenceMutation>) -> Self {
-        Self(mutations)
+        Self {
+            mutations,
+            project_only: false,
+        }
     }
 
     fn validate(references: &[String]) -> Result<Self, String> {
-        crate::wiki_ops::validate_references(references)?;
+        let mut project_only = false;
+        for (i, reference) in references.iter().enumerate() {
+            if crate::history::is_reference(reference) {
+                project_only = true;
+            } else {
+                crate::wiki_ops::validate_reference_format(reference)
+                    .map_err(|e| format!("references[{i}]: {e}"))?;
+            }
+        }
         let captured_at = memcore::time_compat::rfc3339_compat(jiff::Timestamp::now());
         build_evidence_refs_v1(references, &captured_at)
             .into_iter()
@@ -77,7 +91,10 @@ impl AuthorizedReferenceMutations {
                 .map_err(|error| format!("construct trusted evidence ref: {error}"))
             })
             .collect::<Result<Vec<_>, _>>()
-            .map(Self)
+            .map(|mutations| Self {
+                mutations,
+                project_only,
+            })
     }
 }
 
@@ -691,6 +708,9 @@ async fn handle_save_memory_impl(
     let target_db = affinity.target_db;
     let named_project = affinity.named_project;
     let affinity_note = affinity.note;
+    if evidence_refs.project_only && target_db != DbScope::Project {
+        return Err("local history references require a project memory".into());
+    }
 
     // #1041 S3: dedup must fire for every id-less save, `force` or not.
     // `force` bypasses the *content-quality* gates (noise filter / capture
@@ -876,7 +896,7 @@ async fn handle_save_memory_impl(
     }
 
     #[cfg(test)]
-    let trusted_append = !evidence_refs.0.is_empty();
+    let trusted_append = !evidence_refs.mutations.is_empty();
     let evidence_write = AtomicReferenceWrite {
         metadata_patch: atomic_evidence_metadata_patch(
             existing_entry.as_ref().map(|existing| &existing.metadata),
@@ -884,7 +904,7 @@ async fn handle_save_memory_impl(
             &explicit_metadata_keys,
         ),
         metadata_removals,
-        mutations: evidence_refs.0,
+        mutations: evidence_refs.mutations,
     };
 
     #[cfg(test)]

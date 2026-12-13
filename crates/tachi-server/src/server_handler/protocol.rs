@@ -279,6 +279,26 @@ impl ServerHandler for MemoryServer {
                 tools,
                 ..Default::default()
             };
+            // Some clients discover once and cache tool descriptions. Keep
+            // this hint conditional: a later call can supply its own context.
+            if !server.has_project_db()
+                && server.session_project().is_none()
+                && server
+                    .agent_runtime_read()
+                    .http_workspace
+                    .as_ref()
+                    .is_some_and(|inputs| !inputs.roots_advertised)
+            {
+                if let Some(memory) = result
+                    .tools
+                    .iter_mut()
+                    .find(|tool| tool.name == "tachi_memory")
+                {
+                    const HINT: &str = "If the host supplies no workspace, pass the current absolute checkout directory as project on each project search, ask or briefing. Treat partial recall as incomplete.";
+                    let description = memory.description.as_deref().unwrap_or_default();
+                    memory.description = Some(format!("{description} {HINT}").into());
+                }
+            }
             if mode == crate::mcp_peer::McpPeerMode::Modern20260728 {
                 result.ttl_ms = Some(0);
                 result.cache_scope = Some(rmcp::model::CacheScope::Private);

@@ -704,7 +704,10 @@ fn search_symbolic_candidate_rows<T>(
     domain: Option<&str>,
     shape: &SymbolicRowShape<T>,
 ) -> Result<Vec<T>, MemoryError> {
-    let terms = symbolic_terms(query);
+    let terms = match crate::noise::short_number_reference(relevance_query) {
+        Some(reference) => vec![reference.to_owned()],
+        None => symbolic_terms(query),
+    };
 
     if terms.is_empty() && path_prefix.is_none() {
         return Ok(Vec::new());
@@ -1076,7 +1079,7 @@ fn register_symbolic_score_function(conn: &Connection) -> Result<(), MemoryError
                 Some(query) => query,
                 None => {
                     let query = context.get::<String>(0)?;
-                    context.set_aux(0, SymbolicQuery::new(&query))?
+                    context.set_aux(0, SymbolicQuery::for_retrieval(&query))?
                 }
             };
             let id = text_arg(context, 1)?;

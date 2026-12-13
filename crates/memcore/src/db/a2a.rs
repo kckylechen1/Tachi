@@ -18,7 +18,10 @@ use super::common::normalize_utc_iso;
 mod coordination;
 #[cfg(feature = "admin")]
 pub use coordination::record_a2a_project_admission;
-pub use coordination::{consume_a2a_for_project, insert_a2a_coordination, list_a2a_project_status};
+pub use coordination::{
+    consume_a2a_for_project, insert_a2a_coordination, list_a2a_project_status,
+    require_project_actor,
+};
 #[cfg(feature = "admin")]
 mod remote;
 #[cfg(feature = "admin")]

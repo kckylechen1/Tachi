@@ -316,8 +316,15 @@ pub enum CleanAction {
     },
     /// Report orphaned build artifacts (cargo targets and cargo homes) and their reclaimable bytes.
     Orphans {
-        /// Root to scan. Repeatable; defaults to TMPDIR, /private/tmp, temp_dir
-        /// and ~/.cache.
+        /// Scan inside an existing parent directory. Repeat --root to select multiple parents.
+        ///
+        /// Explicit roots replace all defaults (existing directories among TMPDIR, /private/tmp,
+        /// the system temp directory and ~/.cache). Success covers only the selected scope.
+        /// Missing roots or unreadable entries cause a nonzero exit.
+        ///
+        /// Each scan checks levels 1–3 below its root. It stops at directories whose names end
+        /// in -target or _target (excluding bare target) or contain cargo-home or cargo_home,
+        /// ignoring ASCII case. Protected build caches and matches containing them stay excluded.
         #[arg(long, value_name = "PATH")]
         root: Vec<PathBuf>,
         /// Minimum age in days before an artifact is considered orphaned.

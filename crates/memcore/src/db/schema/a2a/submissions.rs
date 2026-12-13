@@ -55,7 +55,7 @@ pub(super) fn validate(conn: &Connection) -> Result<(), MemoryError> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "admin"))]
 mod tests {
     use super::*;
     use crate::db::migrations::catalogue::test_support::with_prefix;

@@ -189,8 +189,8 @@ pub(crate) async fn handle_tachi_save(
             // the "wiki" arm above (-> `metadata.source_refs`); a plain
             // memory save silently dropped it on the floor. Validate first
             // (an invalid reference is a caller error to surface loudly, not
-            // to swallow -- `wiki_ops::validate_references` is the same gate
-            // `tachi_wiki_write` runs). Caller-controlled reserved reference
+            // to swallow). Project memories can also cite local history.
+            // Caller-controlled reserved reference
             // metadata is removed, then validated typed refs travel as a
             // separate internal argument to the atomic save seam.
             let metadata =
