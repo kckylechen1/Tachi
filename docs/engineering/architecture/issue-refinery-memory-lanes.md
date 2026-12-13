@@ -508,6 +508,17 @@ human-readable string refs and typed refs; readers prefer typed refs and fall ba
 to strings; exporters render the typed `ref` field when present. Do not change the
 type of `source_refs` in place.
 
+For an ordinary memory, a receiving agent can use a compact `search` hit,
+`ask.thinking.key_evidence` or `briefing.memories` to locate historical
+evidence. Keep the library and project binding together with `id`, `revision`
+and any validity window. The optional `references` array preserves the first
+eight whole links that fit a 1,024-byte UTF-8 prefix budget. When
+`references_truncated` is true, use `get` in the same store to read the full
+metadata, including `evidence_refs_v1`. Compare the returned revision before
+reusing a decision. A changed revision invalidates the old reading. Matching
+revisions alone cannot establish metadata freshness or current task state.
+Check the source and the live task separately.
+
 `close_loop` remains the final apply action. Candidate generation does not write
 `close_loop.json` and does not call `mark_task_close_loop`. The target proposal
 lifecycle is `closure_candidate → pending_approval → applied`; only the applied
