@@ -166,6 +166,17 @@ fn has_compound_technical_token(s: &str) -> bool {
     })
 }
 
+/// A bare numbered reference below the ordinary ten-character query threshold.
+/// This is a text literal only. The number does not identify a repository or kind.
+pub fn short_number_reference(query: &str) -> Option<&str> {
+    let candidate = query.trim();
+    let digits = candidate.strip_prefix('#')?;
+    ((1..=8).contains(&digits.len())
+        && !digits.starts_with('0')
+        && digits.bytes().all(|byte| byte.is_ascii_digit()))
+    .then_some(candidate)
+}
+
 /// Determine if a query should skip memory retrieval.
 /// Returns `true` if retrieval should be skipped (query is not worth searching).
 pub fn should_skip_query(query: &str) -> bool {

@@ -381,6 +381,25 @@ impl SymbolicQuery {
         Self { tokens, index }
     }
 
+    /// Keep the marker intact in the SQL pre-cap scorer and final ranker.
+    /// Ordinary tokenization never produces a token beginning with '#'.
+    pub(crate) fn for_retrieval(query: &str) -> Self {
+        match crate::noise::short_number_reference(query) {
+            Some(reference) => Self {
+                tokens: vec![reference.to_string()],
+                index: None,
+            },
+            None => Self::new(query),
+        }
+    }
+
+    pub(crate) fn number_reference(&self) -> Option<&str> {
+        self.tokens
+            .first()
+            .map(String::as_str)
+            .filter(|t| t.starts_with('#'))
+    }
+
     /// Number of distinct query tokens: the score's denominator.
     pub(crate) fn distinct_token_count(&self) -> usize {
         self.tokens.len()
@@ -413,6 +432,22 @@ impl SymbolicQuery {
         keywords: impl IntoIterator<Item = &'k str>,
         entities: impl IntoIterator<Item = &'e str>,
     ) -> f64 {
+        if let Some(reference) = self.number_reference() {
+            // A project name may precede '#'. Keep a Han suffix or punctuation,
+            // but reject a longer number and ASCII identifier continuations.
+            let matches = |field: &str| {
+                field.match_indices(reference).any(|(i, _)| {
+                    field
+                        .as_bytes()
+                        .get(i + reference.len())
+                        .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+                })
+            };
+            let found = fields.iter().copied().any(matches)
+                || keywords.into_iter().any(matches)
+                || entities.into_iter().any(matches);
+            return f64::from(found);
+        }
         let total = self.tokens.len();
         if total == 0 {
             return 0.0;

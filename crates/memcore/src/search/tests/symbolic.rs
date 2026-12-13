@@ -624,3 +624,104 @@ fn cjk_long_natural_query_keeps_contiguous_subject() {
     .unwrap();
     assert!(results.iter().any(|r| r.entry.id == "coffee"));
 }
+
+#[test]
+fn short_reference_precedes_the_symbolic_cap_and_never_reinforces_numeric_siblings() {
+    let mut conn = setup();
+    let mut target = memory_entry("older-ref", "See org/project#1234。另见 #7。", &["#42"]);
+    target.timestamp = "2024-01-01T00:00:00Z".into();
+    insert_entry(&mut conn, target);
+    for i in 0..30 {
+        insert(
+            &mut conn,
+            &format!("sibling-{i}"),
+            "1234 #12340 #1234b #1234_suffix #70 #42a",
+            &[],
+        );
+    }
+    let opts = SearchOptions {
+        top_k: 1,
+        candidates_per_channel: 1,
+        record_access: true,
+        ..Default::default()
+    };
+    for query in [" #1234 ", "#7", "#42"] {
+        let rows = hybrid_search(&conn, query, &opts).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.entry.id.as_str()).collect::<Vec<_>>(),
+            ["older-ref"],
+            "{query}"
+        );
+        assert_eq!(rows[0].score.symbolic, 1.0);
+    }
+    assert!(hybrid_search(&conn, "#123", &opts).unwrap().is_empty());
+    let seen: i64 = conn.query_row(
+        "SELECT sum(recall_count + scored_count + access_count) FROM memories WHERE id LIKE 'sibling-%'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(seen, 0);
+}
+
+#[test]
+fn short_reference_preserves_wiki_numeric_search_and_explicit_eligibility() {
+    let mut conn = setup();
+    for (id, path, text, archived) in [
+        ("number", "/wiki/ports", "Local port 7421", false),
+        ("marked", "/notes/migration", "Work item #7421已确认", false),
+        (
+            "archived",
+            "/notes/migration",
+            "Original draft (#7421)",
+            true,
+        ),
+    ] {
+        let mut row = memory_entry(id, text, &[]);
+        row.path = path.into();
+        row.archived = archived;
+        insert_entry(&mut conn, row);
+    }
+    let ids = |query, opts: SearchOptions| {
+        let mut ids = hybrid_search(&conn, query, &opts)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.entry.id)
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    };
+    let opts = || SearchOptions {
+        record_access: false,
+        ..Default::default()
+    };
+    assert_eq!(ids("#7421", opts()), ["marked"]);
+    assert_eq!(
+        ids(
+            "#7421",
+            SearchOptions {
+                include_archived: true,
+                ..opts()
+            }
+        ),
+        ["archived", "marked"]
+    );
+    assert_eq!(
+        ids(
+            "#7421",
+            SearchOptions {
+                path_prefix: Some("/wiki".into()),
+                ..opts()
+            }
+        ),
+        ["number"]
+    );
+    assert_eq!(
+        ids(
+            "#7421",
+            SearchOptions {
+                path_prefix: Some("/notes/sibling".into()),
+                ..opts()
+            }
+        ),
+        Vec::<String>::new()
+    );
+}

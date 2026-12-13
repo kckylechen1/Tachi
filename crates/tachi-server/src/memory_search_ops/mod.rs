@@ -61,6 +61,7 @@ pub(crate) fn scrub_generated_memory_text(text: &str) -> String {
 pub(crate) use search_memory::handle_find_similar_memory;
 pub(crate) use search_memory::handle_search_memory;
 pub(crate) use search_memory::handle_search_memory_with_access;
+pub(crate) use search_memory::literal_reference;
 pub(crate) use search_memory::memory_query_skip_reason;
 #[cfg(test)]
 pub(crate) use search_memory::recall_blocking_seats_for_test;

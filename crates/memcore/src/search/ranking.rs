@@ -52,8 +52,8 @@ pub(super) struct CandidateRanking<'a> {
 /// floor, derived once per search instead of re-tokenizing and re-expanding
 /// the query in every helper (audit B2).
 pub(super) struct SymbolicEvidenceQuery {
-    /// `symbolic_query_with_expansion(query)`, the text the symbolic SQL leg
-    /// binds as its relevance query.
+    /// Text the symbolic SQL leg binds as its relevance query. Numbered
+    /// references preserve the literal marker instead of expanding tokens.
     expanded_text: String,
     /// The same expanded query, tokenized for the shared scorer.
     expanded: SymbolicQuery,
@@ -64,9 +64,22 @@ pub(super) struct SymbolicEvidenceQuery {
 }
 
 impl SymbolicEvidenceQuery {
-    pub(super) fn new(query: &str, recall_config: &crate::RecallConfig) -> Self {
-        let expanded_text = symbolic_query_with_expansion(query);
-        let expanded = SymbolicQuery::new(&expanded_text);
+    pub(super) fn new(query: &str, opts: &SearchOptions) -> Self {
+        let recall_config = recall_config(opts);
+        // Wiki already accepts short queries. Keep its existing numeric token
+        // semantics, including the empty token set for a single digit.
+        let expanded_text = match crate::noise::short_number_reference(query) {
+            Some(reference) => {
+                let wiki = opts.bypass_wiki_lifecycle_gate
+                    || opts
+                        .path_prefix
+                        .as_deref()
+                        .is_some_and(|p| crate::path_in_namespace(p, "/wiki"));
+                if wiki { &reference[1..] } else { reference }.to_owned()
+            }
+            None => symbolic_query_with_expansion(query),
+        };
+        let expanded = SymbolicQuery::for_retrieval(&expanded_text);
         let requires_pair_evidence = query_requires_pair_evidence(query, recall_config);
         let required_symbolic_matches = if requires_pair_evidence { 2.0 } else { 1.0 };
         // Symbolic scores use the expansion-aware query, so recover their
@@ -84,6 +97,10 @@ impl SymbolicEvidenceQuery {
             requires_pair_evidence,
             minimum_coverage,
         }
+    }
+
+    pub(super) fn is_number_reference(&self) -> bool {
+        self.expanded.number_reference().is_some()
     }
 
     pub(super) fn expanded_text(&self) -> &str {
