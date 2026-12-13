@@ -442,6 +442,7 @@ fn query_release_versions(text: &str) -> impl Iterator<Item = &str> {
         .into_iter()
         .flat_map(|span| span.split(is_version_token_delimiter))
         .filter_map(|token| {
+            let token = token.strip_suffix(':').unwrap_or(token);
             let token = token.rsplit_once(':').map_or(token, |(_, rhs)| rhs);
             let digits = token.strip_prefix(['v', 'V'])?;
             parse_three_part_version(digits)
@@ -453,6 +454,7 @@ fn entry_release_versions(text: &str) -> impl Iterator<Item = &str> {
         .into_iter()
         .flat_map(|span| span.split(is_version_token_delimiter))
         .filter_map(|token| {
+            let token = token.strip_suffix(':').unwrap_or(token);
             let digits = match token.rsplit_once(':') {
                 Some((_, rhs)) => rhs.strip_prefix(['v', 'V'])?,
                 None => token.strip_prefix(['v', 'V']).unwrap_or(token),

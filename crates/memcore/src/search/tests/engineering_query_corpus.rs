@@ -664,7 +664,7 @@ fn engineering_query_corpus_release_boundaries_apply_across_urls_markdown_and_ve
     insert(
         &mut conn,
         "eq-release-second",
-        "QuartzLedgerCutover 发布 12.3.41 验收记录",
+        "QuartzLedgerCutover 发布 12.3.41: 验收记录",
         &[],
     );
     insert(
@@ -703,6 +703,10 @@ fn engineering_query_corpus_release_boundaries_apply_across_urls_markdown_and_ve
         ),
         (
             "详见https://example.test发布v12.3.40 QuartzLedgerCutover",
+            vec!["eq-release-first"],
+        ),
+        (
+            "QuartzLedgerCutover tag:v12.3.40: 验收记录",
             vec!["eq-release-first"],
         ),
         ("发布v12.3.42验收记录", vec![]),

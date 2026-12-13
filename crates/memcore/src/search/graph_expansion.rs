@@ -164,7 +164,7 @@ pub(super) fn append_graph_expansion(
         .into_iter()
         .filter(|entry| !existing_ids.contains(&entry.id))
         // Neighbors may add context for ordinary queries, but must not
-        // reintroduce a different release or ticket code excluded by the query.
+        // reintroduce a different release excluded by an explicit version.
         .filter(|entry| symbolic.allows_graph_neighbor(entry))
         .filter(|entry| valid_at(entry, as_of_utc))
         .filter(|entry| {
