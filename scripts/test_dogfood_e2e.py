@@ -1,6 +1,7 @@
 """Regression checks for the dogfood release-comparison exit status."""
 import contextlib
 import io
+import json
 import os
 import shlex
 import socket
@@ -13,6 +14,29 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dogfood_e2e as dogfood
+
+
+@unittest.skipUnless(os.name == "posix", "native peer fixtures use POSIX file replacement")
+class NativeTurnTests(unittest.TestCase):
+    def test_open_turn_reader_keeps_its_snapshot_when_the_peer_publishes(self):
+        for peer, method, field in (("native_codex_app_server.py", "turn/start", "input"),
+                                    ("native_acp_worker.py", "session/prompt", "prompt")):
+            with self.subTest(peer=peer), tempfile.TemporaryDirectory() as home:
+                turn = Path(home) / "turn.json"
+                previous = {"turn": 1, "prompt": "previous message"}
+                turn.write_text(json.dumps(previous))
+                # Both peers exit at [crash] just after publishing, before requesting permission.
+                prompt = "[crash] next message"
+                request = {"id": 1, "method": method, "params": {field: [{"text": prompt}]}}
+                with turn.open() as reader:
+                    result = subprocess.run(
+                        [sys.executable, Path(__file__).parent / "fixtures" / peer],
+                        input=json.dumps(request) + "\n", capture_output=True, text=True,
+                        env={**os.environ, "HOME": home}, cwd=home, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 17, result.stderr)
+                    self.assertEqual(json.load(reader), previous)
+                self.assertEqual(json.loads(turn.read_text())["prompt"], prompt)
 
 
 class McpSessionTests(unittest.TestCase):
