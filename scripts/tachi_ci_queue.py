@@ -149,11 +149,13 @@ def classify(pull, receipt, base, docs):
     return "resume" if merge == "not_requested" else "retry_merge"
 
 
-def select(items, free, final_busy):
+def select(items, free, final_busy, wake):
     dispatch = []
     # Current-base passes can finish without launching CI. Preserve FIFO
     # across main changes; move a failed attempt behind untouched candidates.
-    ready = (item for item in items if item["state"] in ELIGIBLE)
+    ready = (item for item in items if item["state"] in ELIGIBLE
+             and not (wake and item["state"].startswith("retry_")))
+
     def priority(row):
         return row["state"] != "resume", row["since"], row["state"].startswith("retry_"), row["pr"]
 
@@ -169,7 +171,7 @@ def select(items, free, final_busy):
     return dispatch
 
 
-def plan(home, pulls, repo, base, slots, docs, now):
+def plan(home, pulls, repo, base, slots, docs, now, *, wake=False):
     directory = home / "accept-poller"
     receipts = home / "hv-receipts"
     require(receipts.is_dir(), "missing receipt directory")
@@ -220,7 +222,7 @@ def plan(home, pulls, repo, base, slots, docs, now):
     final_busy = (occupied(receipts / ".lock-merge")
                   or any(job["lane"] != "verify" for job in active.values())
                   or any(item["state"] == "waiting_merge" for item in items))
-    dispatch = select(items, free, final_busy)
+    dispatch = select(items, free, final_busy, wake)
     return dict(schema=SCHEMA, repo=repo, target="main", base=base, observed=now, slots=slots,
                 occupied_slots=taken, free=free, final_busy=final_busy,
                 active=[dict(pr=pr, **job) for pr, job in sorted(active.items())],
@@ -247,6 +249,7 @@ def main():
     parser.add_argument("--base", required=True, help="current main SHA, not the PR comparison point")
     parser.add_argument("--slots", type=int, choices=range(1, 5), required=True)
     parser.add_argument("--docs-lane", choices=("0", "1"), default="0")
+    parser.add_argument("--wake", action="store_true", help="fill freed slots without advancing retries")
     parser.add_argument("--publish", action="store_true", help="under the poller lock, save the view and print assignments")
     args = parser.parse_args()
     require(SHA.fullmatch(args.base) and re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo), "invalid target")
@@ -256,7 +259,8 @@ def main():
         require(os.path.samestat(os.fstat(8), (directory / "lock").stat()), "missing poller lock")
         fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
     pulls = parse_snapshot(sys.stdin)
-    view = plan(home, pulls, args.repo, args.base, args.slots, args.docs_lane == "1", int(time.time()))
+    view = plan(home, pulls, args.repo, args.base, args.slots, args.docs_lane == "1",
+                int(time.time()), wake=args.wake)
     if not args.publish:
         print(json.dumps(view, separators=(",", ":")))
         return

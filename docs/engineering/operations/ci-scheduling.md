@@ -120,7 +120,10 @@ also launches nothing.
 
 The worker still has to verify the exact head, base, tree and required
 review, recheck live authorization, and serialize any merge itself.
-A receipt can wake the poller. It never grants permission to merge.
+A receipt can wake the poller. Pass `--wake` on these calls to reconcile
+the full snapshot and fill available slots without consuming environment,
+review or merge retries before the next regular pass. A receipt never
+grants permission to merge.
 
 ## CI applicability
 

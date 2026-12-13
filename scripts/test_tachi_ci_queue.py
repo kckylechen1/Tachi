@@ -130,6 +130,19 @@ class QueueTest(unittest.TestCase):
                          ["verified_only", "handoff_review", "waiting_merge"])
         self.assertEqual(view["items"][1]["owner"], "author")
 
+    def test_wake_reconciles_failures_without_spending_retries(self):
+        self.receipt(1, exit="3", merge_state="env_retry", ci_result="infra_error")
+        self.receipt(2, merge_state="blocked", reason="review_unavailable")
+        self.receipt(3, merge_state="failed", reason="merge_request_failed")
+        queue.publish(self.jobs, self.plan(row(1), row(2), row(3)))
+        pulls = queue.parse_snapshot([row(1), row(2), row(3), row(4)])
+        wake = queue.plan(self.home, pulls, REPO, BASE, 2, False, 120, wake=True)
+        self.assertEqual([i["state"] for i in wake["items"]],
+                         ["retry_environment", "retry_review", "retry_merge", "pending"])
+        self.assertEqual(selected(wake), [(4, "final")])
+        queue.publish(self.jobs, wake)
+        self.assertEqual(selected(self.plan(row(1), row(2), row(3), row(4), now=130)), [(1, "final")])
+
     def test_ambiguous_receipt_is_isolated_and_does_not_prove_a_pass(self):
         self.receipt(1)
         with (self.receipts / f"1-{HEAD[:9]}.rc").open("a") as f:
