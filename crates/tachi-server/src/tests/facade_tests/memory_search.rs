@@ -1260,3 +1260,102 @@ async fn cjk_noise_is_rejected_through_memory_facade_and_resource_route() {
         }
     }
 }
+
+#[tokio::test]
+async fn memory_context_symbols_disambiguate_recall_without_changing_exact_ids() {
+    let project = "symbol-recall";
+    let (server, _db) = crate::tests::make_server_with_project_fixture(project);
+    let exact = "RECALL_PROBE_ALPHA_20260607";
+    server
+        .with_project_store(|store| {
+            for (id, token) in [("alpha", exact), ("beta", "LedgerCursor")] {
+                let mut entry = make_entry(id);
+                entry.path = "/symbol-recall".into();
+                entry.text = format!("{token} regression notes");
+                entry.summary = entry.text.clone();
+                entry.entities = vec![token.into()];
+                store.upsert(&entry).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .expect("seed project memories");
+
+    for (action, resources) in [
+        ("search", false),
+        ("search", true),
+        ("ask", true),
+        ("briefing", true),
+    ] {
+        for (query, hinted, expected) in [
+            ("release blocker", false, None),
+            ("release blocker", true, Some("beta")),
+            (exact, true, Some("alpha")),
+        ] {
+            let mut wire = json!({
+                "action":action, "query":query, "project":project, "scope":"memory",
+                "format":"json", "path_prefix":"/symbol-recall", "enable_rerank":false
+            });
+            if hinted {
+                wire["metadata"] = json!({"context_symbols":["LedgerCursor", "ledgercursor"]});
+            }
+            let params = serde_json::from_value(wire).unwrap();
+            let body = if resources {
+                crate::facade_memory_ops::handle_tachi_memory_with_resources(
+                    &server,
+                    params,
+                    Some(project),
+                )
+                .await
+                .unwrap()
+                .0
+            } else {
+                crate::facade_memory_ops::handle_tachi_memory(&server, params)
+                    .await
+                    .unwrap()
+            };
+            let response: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(response["query"], query);
+            let rows = match action {
+                "search" => &response["sections"][0]["rows"],
+                "ask" => &response["evidence"],
+                _ => &response["memories"],
+            };
+            assert_eq!(
+                rows[0]["id"].as_str(),
+                expected,
+                "{action} hinted={hinted} {response}"
+            );
+            if query == exact {
+                assert!(
+                    rows.as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|row| row["id"] != "beta"),
+                    "{response}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn memory_context_symbols_reject_malformed_and_oversized_retrieval_hints() {
+    let server = make_server();
+    for invalid in [
+        json!("LedgerCursor"),
+        json!([7]),
+        json!(["测".repeat(43)]),
+        json!(vec!["x"; 33]),
+        json!(vec!["x".repeat(128); 9]),
+    ] {
+        let params = serde_json::from_value(json!({
+            "action":"search", "query":"cursor reset", "metadata":{"context_symbols":invalid}
+        }))
+        .unwrap();
+        let error =
+            crate::facade_memory_ops::handle_tachi_memory_with_resources(&server, params, None)
+                .await
+                .unwrap_err();
+        assert!(error.contains("metadata.context_symbols"), "{error}");
+    }
+}

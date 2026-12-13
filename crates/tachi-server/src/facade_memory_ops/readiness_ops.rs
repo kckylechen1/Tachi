@@ -54,6 +54,7 @@ pub(crate) async fn handle_memory_alerts(
 pub(crate) async fn handle_memory_ask(
     server: &MemoryServer,
     params: &TachiMemoryParams,
+    context_symbols: Vec<String>,
 ) -> Result<String, String> {
     let query = params
         .query
@@ -105,7 +106,7 @@ pub(crate) async fn handle_memory_ask(
         domain: params.domain.clone(),
         file_context: params.file_context.clone(),
         error_context: params.error_context.clone(),
-        context_symbols: Vec::new(),
+        context_symbols,
         agent_role: params.agent_role.clone(),
         category: params.category.clone(),
         include_archived: params.include_archived,
