@@ -327,7 +327,7 @@ pub struct TachiSaveParams {
     #[serde(default)]
     pub force: bool,
 
-    /// External references: URLs, absolute paths, or GitHub shorthands (#N, repo#N, owner/repo#N).
+    /// URLs, absolute paths, GitHub shorthands, or local history links for project memories.
     #[serde(default)]
     pub references: Vec<String>,
 
@@ -573,7 +573,7 @@ pub struct TachiMemoryParams {
     /// write can.
     #[serde(default)]
     #[schemars(
-        description = "[action=save|checkpoint] External references: URLs, absolute paths, or GitHub shorthands (#N, repo#N, owner/repo#N)."
+        description = "[action=save|checkpoint] URLs, absolute paths, GitHub shorthands, or tachi-history:// references for project memory."
     )]
     pub references: Vec<String>,
 

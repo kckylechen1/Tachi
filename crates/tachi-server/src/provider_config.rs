@@ -2315,6 +2315,9 @@ mod tests {
     /// fixed once.
     #[test]
     fn claims_are_read_only_from_the_sources_fixed_at_startup() {
+        let _environment = crate::utils::global_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         struct Forget;
         impl Drop for Forget {
             fn drop(&mut self) {

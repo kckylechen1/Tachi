@@ -1477,6 +1477,10 @@ pub(super) fn tokio_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             .runtime
             .block_on(super::cli_tool::run_mcp_task_command(args));
     }
+    if let Some(Commands::History(args)) = cli.command.as_ref() {
+        // Local source readers never initialize a daemon, load dotenv or open Tachi stores.
+        return crate::history::run(args);
+    }
     if let Some(Commands::RecallCoverage(args)) = cli.command.as_ref() {
         // Keep this in-process read-only operation before all startup writes.
         return super::recall_coverage_cli::run_recall_coverage_command(

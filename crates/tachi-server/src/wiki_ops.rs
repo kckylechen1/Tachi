@@ -75,7 +75,7 @@ pub(crate) use self::lint::{handle_wiki_lint, wiki_hygiene_counts};
 pub(crate) use self::log::append_wiki_log;
 #[cfg(test)]
 pub(crate) use self::provenance::apply_wiki_lifecycle_gate;
-pub(crate) use self::references::validate_references;
+pub(crate) use self::references::{validate_reference_format, validate_references};
 pub(crate) use self::review::{apply_wiki_review, preview_wiki_review, WikiReviewApply};
 #[cfg(test)]
 pub(crate) use self::review::{clear_review_open_swap_hook, install_review_open_swap_hook};

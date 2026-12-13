@@ -7,6 +7,50 @@ use super::{
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
+#[derive(Args, Debug, Clone, Default)]
+pub struct HistoryArgs {
+    /// Literal, case-insensitive phrase. All filters must match the same step.
+    pub query: Option<String>,
+    /// Exact local workspace directory. Defaults to the current directory.
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+    /// Limit to one source. By default search both installed readers.
+    #[arg(long, value_parser = ["antigravity", "codex"])]
+    pub source: Option<String>,
+    #[arg(long, value_parser = ["user", "assistant"])]
+    pub speaker: Option<String>,
+    /// Inclusive RFC 3339 instant. Antigravity only records conversation activity.
+    #[arg(long)]
+    pub since: Option<String>,
+    /// Exclusive RFC 3339 instant.
+    #[arg(long)]
+    pub until: Option<String>,
+    /// Issue number, owner/repo#N or GitHub issue URL.
+    #[arg(long)]
+    pub issue: Option<String>,
+    /// File name or path mentioned in the discussion.
+    #[arg(long)]
+    pub file: Option<String>,
+    /// Exact identifier or qualified code symbol.
+    #[arg(long)]
+    pub symbol: Option<String>,
+    /// Return only the newest matching step per session, with its match count.
+    #[arg(long, conflicts_with = "expand")]
+    pub by_session: bool,
+    /// Maximum matching steps (or sessions with --by-session) to return (default 10).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=50))]
+    pub limit: Option<u8>,
+    /// Reopen one local source reference with surrounding visible steps.
+    #[arg(long, value_name = "REFERENCE", conflicts_with_all = ["query", "source", "speaker", "since", "until", "issue", "file", "symbol", "limit"])]
+    pub expand: Option<String>,
+    /// Number of surrounding visible steps on each side (default 2).
+    #[arg(long, requires = "expand", value_parser = clap::value_parser!(u8).range(0..=8))]
+    pub context: Option<u8>,
+    /// Resume a long expanded step at its next_offset character.
+    #[arg(long, requires = "expand")]
+    pub offset: Option<usize>,
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct RecallCoverageArgs {
     /// Existing database to inspect. This command never selects a default store.
@@ -32,6 +76,8 @@ pub struct RecallCoverageArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
+    /// Search local Antigravity and Codex discussions as JSON without opening Tachi stores.
+    History(Box<HistoryArgs>),
     /// Start MCP Server (default when no subcommand is provided)
     Serve,
     /// Local mailbox and remote admission administration.

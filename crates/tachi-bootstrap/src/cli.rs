@@ -98,7 +98,7 @@ mod vault_actions;
 pub use a2a_actions::{A2aAction, RemoteA2aAction, StickyCutoverAction};
 pub use agent_acp_actions::AgentAcpAction;
 pub use broker_actions::BrokerAction;
-pub use commands::{Commands, RecallCoverageArgs};
+pub use commands::{Commands, HistoryArgs, RecallCoverageArgs};
 pub use maintenance_actions::{
     BuildAction, CardAction, CardsAction, CleanAction, DaemonAction, DedupeAction, DeleteAction,
     DistillAction, EvalAction, FoundryAction, GcAction, HarnessAction, HostAction, HubAction,
