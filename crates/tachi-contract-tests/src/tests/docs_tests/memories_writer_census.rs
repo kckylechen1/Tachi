@@ -402,11 +402,110 @@ fn sets_indexed_column(update_sql: &str) -> bool {
     })
 }
 
+/// `source` with its comments and its string and character literals blanked
+/// out, newlines kept. Only code is left, so text that merely spells an
+/// identifier cannot match. Lifetimes and loop labels are code and stay.
+fn code_only(source: &str) -> String {
+    fn blank(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend(
+            bytes
+                .iter()
+                .map(|&byte| if byte == b'\n' { b'\n' } else { b' ' }),
+        );
+    }
+    /// Length of the string literal that starts at `bytes[0]`.
+    fn string_len(bytes: &[u8]) -> usize {
+        let mut index = 1;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index += 2,
+                b'"' => return index + 1,
+                _ => index += 1,
+            }
+        }
+        bytes.len()
+    }
+    /// Length of the block comment that starts at `bytes`; Rust nests them.
+    fn block_comment_len(bytes: &[u8]) -> usize {
+        let mut depth = 0_usize;
+        let mut index = 0;
+        while index + 1 < bytes.len() {
+            if bytes[index..index + 2] == *b"/*" {
+                depth += 1;
+                index += 2;
+            } else if bytes[index..index + 2] == *b"*/" {
+                depth -= 1;
+                index += 2;
+                if depth == 0 {
+                    return index;
+                }
+            } else {
+                index += 1;
+            }
+        }
+        bytes.len()
+    }
+    /// Length of the raw string whose `r` is `bytes[0]`, `r#"…"#` included.
+    fn raw_string_len(bytes: &[u8]) -> Option<usize> {
+        let hashes = bytes[1..].iter().take_while(|&&byte| byte == b'#').count();
+        if *bytes.get(1 + hashes)? != b'"' {
+            return None;
+        }
+        let close: Vec<u8> = std::iter::once(b'"')
+            .chain(std::iter::repeat_n(b'#', hashes))
+            .collect();
+        (2 + hashes..bytes.len())
+            .find(|&index| bytes[index..].starts_with(&close))
+            .map(|index| index + close.len())
+    }
+
+    let bytes = source.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let rest = &bytes[index..];
+        let continues_identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+        let after_identifier = index > 0 && continues_identifier(bytes[index - 1]);
+        let skipped = match rest[0] {
+            b'/' if rest.starts_with(b"//") => rest
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .unwrap_or(rest.len()),
+            b'/' if rest.starts_with(b"/*") => block_comment_len(rest),
+            b'"' => string_len(rest),
+            // A character literal with an escape, such as `'\''` or '\u{27}'.
+            b'\'' if rest.get(1) == Some(&b'\\') => {
+                let escaped_quote = usize::from(rest.get(2) == Some(&b'\''));
+                rest[2 + escaped_quote..]
+                    .iter()
+                    .position(|&byte| byte == b'\'')
+                    .map_or(rest.len(), |at| at + 3 + escaped_quote)
+            }
+            // A one-byte character literal, '"' above all.
+            b'\'' if rest.get(2) == Some(&b'\'') => 3,
+            b'r' if !after_identifier => raw_string_len(rest).unwrap_or(1),
+            // A raw string with a byte or C prefix: `br##"…"##`, `cr#"…"#`.
+            b'b' | b'c' if !after_identifier && rest.get(1) == Some(&b'r') => {
+                raw_string_len(&rest[1..]).map_or(1, |len| len + 1)
+            }
+            _ => 0,
+        };
+        if skipped == 0 {
+            out.push(rest[0]);
+            index += 1;
+        } else {
+            blank(&mut out, &rest[..skipped]);
+            index += skipped;
+        }
+    }
+    String::from_utf8(out).expect("blanking keeps the source's UTF-8")
+}
+
 fn function_syncs_both_fts(fn_source: &str) -> bool {
     // `sync_memories_fts` itself refreshes lexical then calls
     // `sync_memories_symbolic_fts` — one call covers both projections.
     // `sync_inserted_memory_fts` is its fresh-row form and covers both the
-    // same way, but only as a call on a code line: a comment or a longer
+    // same way, but only as a call in code: a comment, a literal or a longer
     // identifier must not vouch for a writer. Match the bare helper names
     // carefully so `sync_memories_symbolic_fts` does not count as a dual
     // helper.
@@ -423,10 +522,8 @@ fn function_syncs_both_fts(fn_source: &str) -> bool {
             && !code.contains("sync_memories_symbolic_fts")
             && !code.contains("fn sync_")
     }
-    let has_dual_helper = fn_source.contains("sync_memories_fts(")
-        || fn_source
-            .lines()
-            .any(|line| is_dual_helper(code_before_line_comment(line)));
+    let code = code_only(fn_source);
+    let has_dual_helper = code.contains("sync_memories_fts(") || code.lines().any(is_dual_helper);
     if has_dual_helper {
         return true;
     }
@@ -576,9 +673,9 @@ mod tests {
     assert!(!functions[1].source.contains("fixture_writer"));
 }
 
-/// The fresh-row helper counts only as a call. Anything else that spells its
-/// name would let a writer that deletes `memories` rows pass without
-/// projecting the delete.
+/// The fresh-row helper counts only as a call in code. Anything else that
+/// spells its name, in a comment or a literal, would let a writer that
+/// deletes `memories` rows pass without projecting the delete.
 #[test]
 fn fresh_row_helper_syncs_only_as_a_call() {
     const DELETE: &str = r#"tx.execute("DELETE FROM memories WHERE id = ?1", [])?;"#;
@@ -589,6 +686,21 @@ fn fresh_row_helper_syncs_only_as_a_call() {
         "my_sync_inserted_memory_fts_helper(tx)?;",
         "fn sync_inserted_memory_fts(tx: &Transaction<'_>) {}",
         "sync_memories_symbolic_fts(tx, \"id\")?;",
+        "let _ = \"sync_inserted_memory_fts(tx);\";",
+        "let _ = \"a \\\" sync_inserted_memory_fts(tx)\";",
+        "let _ = r#\"sync_inserted_memory_fts(tx)\"#;",
+        "let _ = br##\"sync_inserted_memory_fts(tx)\"##;",
+        "let _ = cr#\"a \" sync_inserted_memory_fts(tx)\"#;",
+        "let _ = br#\"a \" sync_inserted_memory_fts(tx)\"#;",
+        "/* sync_inserted_memory_fts(tx); */",
+        "/* outer /* sync_inserted_memory_fts(tx); */ still a comment */",
+        "/*\n    sync_inserted_memory_fts(tx);\n*/",
+        "let quote = '\"'; let _ = \"sync_inserted_memory_fts(tx)\";",
+        "let quote = '\\''; let _ = \"sync_inserted_memory_fts(tx)\";",
+        "let quote = '\\u{27}'; let _ = \"sync_inserted_memory_fts(tx)\";",
+        "let flag = '中'; let _ = \"sync_inserted_memory_fts(tx)\";",
+        "let _ = \"sync_memories_fts(tx);\";",
+        "/* sync_memories_fts(tx); */",
     ] {
         assert!(
             !function_syncs_both_fts(&format!("{DELETE}\n{body}")),
@@ -599,6 +711,13 @@ fn fresh_row_helper_syncs_only_as_a_call() {
         "sync_inserted_memory_fts(tx, \"id\", \"p\", \"s\", \"t\", \"k\", \"e\")?;",
         "super::fts_projection::sync_inserted_memory_fts(tx)?; // fresh row",
         "sync_inserted_memory_fts (tx)?;",
+        "sync_inserted_memory_fts(tx, \"sync_inserted_memory_fts(x)\")?;",
+        "let quote = '\"'; sync_inserted_memory_fts(tx)?;",
+        "let quote = '\\''; sync_inserted_memory_fts(tx)?;",
+        "let flag = '中'; sync_inserted_memory_fts(tx)?;",
+        "let raw = r#\"a \" b\"#; sync_inserted_memory_fts(tx)?;",
+        "/* a comment */ sync_inserted_memory_fts(tx)?;",
+        "let boxed: Box<dyn Fn(&str) + 'static> = Box::new(|tx| sync_inserted_memory_fts(tx));",
     ] {
         assert!(
             function_syncs_both_fts(&format!("{DELETE}\n{body}")),

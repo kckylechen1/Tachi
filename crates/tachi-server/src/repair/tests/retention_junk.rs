@@ -719,3 +719,75 @@ fn junk_cleanup_fails_closed_when_a_presence_probe_fails() {
         );
     }
 }
+
+/// The presence probes decide which projection deletes run, so they read the
+/// schema under the write lock the deletes take: a table created between an
+/// earlier probe and `BEGIN IMMEDIATE` would be skipped and its rows
+/// orphaned.
+#[test]
+fn junk_cleanup_probes_table_presence_inside_its_transaction() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let dir = TempDir::new().unwrap();
+    let (path, conn) = fresh_db(&dir, "junk-order.db");
+    insert_memory(
+        &conn,
+        "cache-eligible",
+        "/system/cache/eligible",
+        "cache body",
+        "{}",
+        Some("ephemeral"),
+        Some(memcore::namespace::FOUNDRY_RECALL_CACHE_SOURCE),
+    );
+    drop(conn);
+
+    let mut ctx = open_ctx(&path, "test");
+    let begun = Arc::new(AtomicBool::new(false));
+    let probes_inside = Arc::new(AtomicUsize::new(0));
+    let probes_outside = Arc::new(AtomicUsize::new(0));
+    let authorizer = {
+        let (begun, probes_inside, probes_outside) = (
+            Arc::clone(&begun),
+            Arc::clone(&probes_inside),
+            Arc::clone(&probes_outside),
+        );
+        move |context: AuthContext<'_>| {
+            match &context.action {
+                AuthAction::Transaction { operation } => begun.store(
+                    matches!(operation, TransactionOperation::Begin),
+                    Ordering::SeqCst,
+                ),
+                AuthAction::Read {
+                    table_name: "sqlite_master",
+                    ..
+                } => {
+                    let probes = if begun.load(Ordering::SeqCst) {
+                        &probes_inside
+                    } else {
+                        &probes_outside
+                    };
+                    probes.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            Authorization::Allow
+        }
+    };
+    ctx.conn.authorizer(Some(authorizer)).unwrap();
+    let applied = JunkCleanup.apply(&mut ctx).unwrap().applied;
+    ctx.conn
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .unwrap();
+    assert_eq!(applied, 1, "the rule still deletes its target");
+    assert!(
+        probes_inside.load(Ordering::SeqCst) >= 5,
+        "the rule's five presence probes did not all reach sqlite_master"
+    );
+    assert_eq!(
+        probes_outside.load(Ordering::SeqCst),
+        0,
+        "a table-presence probe ran before the writer transaction began"
+    );
+}

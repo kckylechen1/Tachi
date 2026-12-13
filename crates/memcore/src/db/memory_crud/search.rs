@@ -1040,15 +1040,21 @@ struct LikeSettings {
 
 impl LikeSettings {
     fn read(conn: &Connection) -> rusqlite::Result<Self> {
+        let pattern_limit =
+            usize::try_from(conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH)?)
+                .ok();
         // `PRAGMA case_sensitive_like` sets the mode but returns no row, so
-        // ask LIKE itself.
-        let fold_ascii: bool = conn.query_row("SELECT 'A' LIKE 'a'", [], |row| row.get(0))?;
+        // ask LIKE itself. Under a limit of zero every pattern fails, this
+        // one included, and no term's pattern gets as far as folding: keep
+        // the default rather than fail a search that reaches no row.
+        let fold_ascii = if pattern_limit == Some(0) {
+            true
+        } else {
+            conn.query_row("SELECT 'A' LIKE 'a'", [], |row| row.get(0))?
+        };
         Ok(Self {
             fold_ascii,
-            pattern_limit: usize::try_from(
-                conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH)?,
-            )
-            .ok(),
+            pattern_limit,
         })
     }
 }
@@ -1317,7 +1323,10 @@ fn sqlite_pattern_compare(mut pattern: &[u8], mut string: &[u8], fold_ascii: boo
 /// their stored bytes and NULL matches nothing. The columns this reads have
 /// TEXT affinity, so no other value class can reach them. A BLOB in a
 /// database whose encoding is not UTF-8 is the one value LIKE would read
-/// differently (in that encoding); no Tachi writer produces either.
+/// differently (in that encoding). Tachi creates UTF-8 databases and its
+/// typed writes store TEXT; a writer that copies stored values unchanged,
+/// such as the quarantine restore, carries such a value only if one was
+/// already stored.
 fn value_bytes<'a>(
     context: &'a rusqlite::functions::Context<'_>,
     index: usize,
@@ -1599,6 +1608,10 @@ mod tests {
         // Malformed lead bytes that `sqlite3Utf8Read` turns into an ASCII or
         // U+FFFD code point, where LIKE and a byte-wise scan would part ways.
         let mut columns: Vec<Vec<u8>> = vec![
+            // The rows the table starts with; see `LEADING_ROWS`.
+            b"a".to_vec(),
+            "中".as_bytes().to_vec(),
+            b"ab".to_vec(),
             b"a\xc1\x81b".to_vec(),
             b"\xc1\x81\xc1\x81".to_vec(),
             b"\xc0\x80\xc1\x81".to_vec(),
@@ -1628,7 +1641,14 @@ mod tests {
                 .into_bytes()
         }));
 
+        /// Rows ahead of the NULL row that match the common first terms, so
+        /// an over-long later term fails on a row that follows a kept one.
+        const LEADING_ROWS: usize = 3;
+
         let term_sets: Vec<Vec<String>> = vec![
+            vec!["a".into(), "中文".into()],
+            vec!["a".into(), "é".into(), "😀".into()],
+            vec!["中".into(), "中文".into()],
             vec![],
             vec!["a".into()],
             vec!["A".into()],
@@ -1666,12 +1686,17 @@ mod tests {
                 .collect(),
         ];
 
-        // Both LIKE settings the function is told about. With a limit of five
+        // The LIKE settings the function is told about. With a limit of five
         // bytes the two- and three-character CJK and emoji patterns are the
-        // over-long ones.
-        for (case_sensitive_like, pattern_limit) in
-            [(false, 50_000), (true, 50_000), (false, 5), (true, 5)]
-        {
+        // over-long ones; with a limit of zero every pattern is.
+        for (case_sensitive_like, pattern_limit) in [
+            (false, 50_000),
+            (true, 50_000),
+            (false, 5),
+            (true, 5),
+            (false, 0),
+            (true, 0),
+        ] {
             conn.execute_batch(&format!(
                 "PRAGMA case_sensitive_like = {}",
                 if case_sensitive_like { "ON" } else { "OFF" }
@@ -1679,17 +1704,16 @@ mod tests {
             .expect("set LIKE case sensitivity");
             conn.set_limit(Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, pattern_limit)
                 .expect("set LIKE pattern limit");
-            let like_settings =
-                serde_json::to_string(&LikeSettings::read(&conn).expect("read LIKE settings"))
-                    .expect("serialize LIKE settings");
+            let like_settings = serde_json::to_string(
+                &LikeSettings::read(&conn).expect("reading the settings is itself a plain query"),
+            )
+            .expect("serialize LIKE settings");
 
             for affinity in ["TEXT", "BLOB"] {
                 conn.execute_batch(&format!(
                     "DROP TABLE IF EXISTS probe; CREATE TABLE probe (v {affinity})"
                 ))
                 .expect("create probe table");
-                conn.execute("INSERT INTO probe (v) VALUES (NULL)", [])
-                    .expect("insert NULL");
                 {
                     // A BLOB stays a BLOB in either column; CAST makes the TEXT
                     // table hold its bytes under the TEXT class, like a damaged
@@ -1700,10 +1724,30 @@ mod tests {
                         "INSERT INTO probe (v) VALUES (?1)"
                     };
                     let mut insert = conn.prepare_cached(insert_sql).expect("prepare insert");
-                    for column in &columns {
-                        insert.execute([column.as_slice()]).expect("insert column");
-                    }
+                    let mut insert_all = |columns: &[Vec<u8>], null: bool| {
+                        if null {
+                            conn.execute("INSERT INTO probe (v) VALUES (NULL)", [])
+                                .expect("insert NULL");
+                        }
+                        for column in columns {
+                            insert.execute([column.as_slice()]).expect("insert column");
+                        }
+                    };
+                    // Rows that match the common first terms come first, so
+                    // an over-long later term fails on a row that follows a
+                    // kept one.
+                    insert_all(&columns[..LEADING_ROWS], false);
+                    insert_all(&columns[LEADING_ROWS..], true);
                 }
+                let rows = columns.len() + 1;
+                // The NULL row sits after the leading rows.
+                let column_at = |index: usize| -> Option<&[u8]> {
+                    match index.cmp(&LEADING_ROWS) {
+                        std::cmp::Ordering::Less => Some(columns[index].as_slice()),
+                        std::cmp::Ordering::Equal => None,
+                        std::cmp::Ordering::Greater => columns.get(index - 1).map(Vec::as_slice),
+                    }
+                };
 
                 let mut like = conn
                     .prepare_cached("SELECT v LIKE ?1 ESCAPE '\\' FROM probe")
@@ -1717,15 +1761,17 @@ mod tests {
                     .expect("prepare matcher");
 
                 // Rows kept on each of the matcher's two paths, and rows dropped
-                // there. All four counts have to be non-zero, or the corpus would
-                // not be telling that path apart from LIKE.
+                // there. All four counts have to be non-zero where any pattern
+                // fits under the limit, or the corpus would not be telling
+                // that path apart from LIKE.
                 let mut outcomes = [0_u32; 4];
                 let mut too_complex_rows = 0_u32;
+                let mut errors_after_a_kept_row = 0_u32;
                 for terms in &term_sets {
                     // The rows the old OR-chain kept, term by term. A row that
                     // an earlier term matched never reaches a later term's
                     // LIKE, so it never sees that pattern's error.
-                    let mut expected: Vec<Result<bool, ()>> = vec![Ok(false); columns.len() + 1];
+                    let mut expected: Vec<Result<bool, ()>> = vec![Ok(false); rows];
                     for term in terms {
                         let pattern = format!("%{}%", escape_like_pattern(term));
                         let likes: rusqlite::Result<Vec<Option<bool>>> = like
@@ -1752,8 +1798,9 @@ mod tests {
                         .query_map(params![json, &like_settings], |row| row.get::<_, bool>(0))
                         .expect("start matcher");
                     let mut stopped_at = None;
+                    let mut kept_before = false;
                     for (index, want) in expected.iter().enumerate() {
-                        let column = || columns.get(index.wrapping_sub(1));
+                        let column = || column_at(index);
                         match (want, matched.next().expect("the matcher stopped early")) {
                             (Ok(want), Ok(got)) => assert_eq!(
                                 *want,
@@ -1782,7 +1829,8 @@ mod tests {
                                 column()
                             ),
                         }
-                        if let Some(column) = index.checked_sub(1).map(|index| &columns[index]) {
+                        kept_before |= want == &Ok(true);
+                        if let Some(column) = column_at(index) {
                             let single_pass = terms.len() <= 32
                                 && terms
                                     .iter()
@@ -1791,6 +1839,9 @@ mod tests {
                             outcomes[usize::from(ported) * 2 + usize::from(want == &Ok(true))] += 1;
                         }
                     }
+                    if stopped_at.is_some_and(|index| index > 0 && kept_before) {
+                        errors_after_a_kept_row += 1;
+                    }
                     if stopped_at.is_none() {
                         assert!(
                             matched.next().is_none(),
@@ -1798,16 +1849,49 @@ mod tests {
                         );
                     }
                 }
-                assert!(
-                    outcomes.iter().all(|&count| count > 0),
-                    "{affinity}, case-sensitive {case_sensitive_like}, limit {pattern_limit}: \
-                     {outcomes:?}"
-                );
+                if pattern_limit != 0 {
+                    assert!(
+                        outcomes.iter().all(|&count| count > 0),
+                        "{affinity}, case-sensitive {case_sensitive_like}, limit {pattern_limit}: \
+                         {outcomes:?}"
+                    );
+                }
                 assert_eq!(
                     too_complex_rows > 0,
-                    pattern_limit == 5,
+                    pattern_limit != 50_000,
                     "{affinity}, case-sensitive {case_sensitive_like}, limit {pattern_limit}: \
                      the pattern limit was exercised {too_complex_rows} times"
+                );
+                // Only where some patterns fit and others do not can the
+                // error land past the first row.
+                if pattern_limit != 0 && pattern_limit != 50_000 {
+                    assert!(
+                        errors_after_a_kept_row > 0,
+                        "{affinity}, case-sensitive {case_sensitive_like}, limit {pattern_limit}: \
+                         no over-long pattern failed on a row after a kept one"
+                    );
+                }
+
+                // An empty table evaluates no LIKE, so an over-long first term
+                // is not an error there, for LIKE and for the function alike.
+                conn.execute_batch(&format!(
+                    "DROP TABLE probe; CREATE TABLE probe (v {affinity})"
+                ))
+                .expect("recreate the probe table empty");
+                let pattern = "%中文%";
+                let likes: rusqlite::Result<Vec<Option<bool>>> = like
+                    .query_map([&pattern], |row| row.get::<_, Option<bool>>(0))
+                    .and_then(|rows| rows.collect());
+                assert_eq!(likes.expect("LIKE on no row"), Vec::<Option<bool>>::new());
+                let json =
+                    serde_json::to_string(&vec!["中文".to_owned()]).expect("serialize terms");
+                let matched: rusqlite::Result<Vec<bool>> = matcher
+                    .query_map(params![json, &like_settings], |row| row.get::<_, bool>(0))
+                    .and_then(|rows| rows.collect());
+                assert_eq!(
+                    matched.expect("the function on no row"),
+                    Vec::<bool>::new(),
+                    "{affinity}, case-sensitive {case_sensitive_like}, limit {pattern_limit}"
                 );
             }
         }
