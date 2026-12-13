@@ -35,6 +35,33 @@ pub(crate) const HEADER_PROJECT: &str = "x-tachi-project";
 /// without the same filesystem bind an already registered project by name.
 pub(crate) const HEADER_WORKSPACE_ROOT: &str = "x-tachi-workspace-root";
 
+/// What the HTTP client actually supplied at initialize (or for a stateless
+/// request). This diagnostic never participates in admission or resolution.
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct HttpWorkspaceInputs {
+    pub(crate) roots_advertised: bool,
+    headers: Vec<&'static str>,
+}
+
+impl HttpWorkspaceInputs {
+    pub(crate) fn observe(headers: &axum::http::HeaderMap, roots_advertised: bool) -> Self {
+        let headers = [
+            HEADER_CLIENT,
+            HEADER_PROFILE,
+            HEADER_AGENT_IDENTITY,
+            HEADER_PROJECT,
+            HEADER_WORKSPACE_ROOT,
+        ]
+        .into_iter()
+        .filter(|&name| headers.contains_key(name))
+        .collect();
+        Self {
+            roots_advertised,
+            headers,
+        }
+    }
+}
+
 /// Per-call recursion depth travels in generated HTTP headers and owner CLI
 /// calls. The daemon must use the caller's depth, never its own process env.
 pub(crate) const HEADER_DISPATCH_DEPTH: &str = "x-tachi-dispatch-depth";

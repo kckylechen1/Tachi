@@ -1004,6 +1004,48 @@ def headerless_recall_reports_partial_coverage(ctx: Context) -> None:
     ctx.done()
 
 
+@scenario("binding", "recall")
+def desktop_workspace_inputs_are_visible_before_and_after_recovery(ctx: Context) -> None:
+    needle = f"orbit{ctx.tag}"
+    ok, result, raw = ctx.session.call(
+        "tachi_memory", action="save", storage_scope="project", format="json",
+        text=f"{needle} project-only finding", path=f"/scratch/dogfood/{ctx.tag}/workspace",
+    )
+    ctx.require("seed desktop project finding", ok and bool(find_key(result, "id")), raw)
+    user = ctx.connect(X_Tachi_Client="antigravity", X_Tachi_Profile="standard",
+                       X_Tachi_Agent_Identity="desktop-fixture", X_Offline_Test="not-a-routing-header")
+    clients = [
+        (user, ["x-tachi-client", "x-tachi-profile", "x-tachi-agent-identity"], False),
+        (ctx.connect(X_Tachi_Client="antigravity"), ["x-tachi-client"], False),
+        (ctx.connect(X_Tachi_Client="antigravity", **ctx.workspace_headers),
+         ["x-tachi-client", "x-tachi-workspace-root"], True),
+    ]
+    for client, names, bound in clients:
+        tool = next(item for item in client.list_tools() if item["name"] == "tachi_memory")
+        ctx.check("discovery offers a fallback only without a default workspace",
+                  ("absolute checkout" in tool["description"]) == (not bound), names)
+        ok, brief, raw = client.call("tachi_memory", action="briefing", format="json")
+        binding = brief.get("binding", {}) if isinstance(brief, dict) else {}
+        ctx.check("receipt reports only observed routing header names and Roots capability",
+                  ok and binding.get("http") == {"headers": names, "roots_advertised": False}
+                  and bool(binding.get("session_project")) == bound, binding.get("http"))
+        args = dict(action="search", query=needle, format="json", content_scope="memory")
+        ok, result, raw = client.call("tachi_memory", **args)
+        ctx.check("default search matches reported coverage",
+                  ok and ("project-only finding" in raw) == bound
+                  and (result.get("recall_status") == "partial") == (not bound), raw)
+        if not bound:
+            ok, result, raw = client.call("tachi_memory", project=str(ctx.repo), **args)
+            ctx.check("absolute checkout recovers the project result",
+                      ok and "project-only finding" in raw and not result.get("coverage_warning"), raw)
+            ok, result, raw = client.call("tachi_memory", **args)
+            ctx.check("one read cannot change later routing or its receipt",
+                      ok and "project-only finding" not in raw and result.get("recall_status") == "partial"
+                      and result.get("binding", {}).get("http") is not None
+                      and result["binding"]["http"] == binding["http"], raw)
+    ctx.done()
+
+
 @scenario("binding", "briefing")
 def workspace_header_binds_and_briefing_stays_small(ctx: Context) -> None:
     ctx.check("workspace header binds the session", bool(ctx.bound_project), ctx.bound_project)
