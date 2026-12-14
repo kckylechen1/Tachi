@@ -9,6 +9,8 @@ use super::eval_record::{build_complete_eval_record, CompleteEvalRecord};
 use super::kanban::read_kanban_snapshot;
 use super::lessons::run_lesson_post_complete_hook;
 
+mod memory_use_feedback;
+
 const COMPLETION_RECEIPT_STATUS_MAX_BYTES: usize = 1024 * 1024;
 
 #[cfg(test)]
@@ -1287,6 +1289,7 @@ pub(crate) async fn handle_tachi_complete(
                 "kanban_update": "skipped (completion eval not recorded)",
                 "continuity_events": "skipped (completion eval not recorded)",
                 "pattern_feedback": "skipped (completion eval not recorded)",
+                "memory_use_feedback": "skipped (completion eval not recorded)",
                 "dispatch_completion_link": "skipped (completion eval not recorded)",
                 "post_complete_hooks": "skipped (completion eval not recorded)",
                 "signature_recording": crate::dispatch_ops::signature_evidence::record_complete_signatures(server, &params),
@@ -1427,6 +1430,7 @@ pub(crate) async fn handle_tachi_complete(
                 "kanban_update": "skipped (canonical outcome pending)",
                 "continuity_events": "skipped (canonical outcome pending)",
                 "pattern_feedback": "skipped (canonical outcome pending)",
+                "memory_use_feedback": "skipped (canonical outcome pending)",
                 "post_complete_hooks": "skipped (canonical outcome pending)",
             });
             let response = shape_complete_response(
@@ -1512,6 +1516,12 @@ pub(crate) async fn handle_tachi_complete(
         &subagent_event_payloads,
         params.project.as_deref(),
     );
+    let verification = memory_use_feedback::Verification {
+        success: outcome_norm == "success"
+            && outcome_error_class.is_none()
+            && (completion_verdict.is_none() || machine_execution_outcome == "completed"),
+        independent: safe_tests_run.iter().any(|t| !t.trim().is_empty()) || diff_present,
+    };
     let pattern_feedback_refs =
         crate::continuity_ops::pattern_feedback_refs_from_strings(&safe_evidence_refs);
     let default_pattern_outcome = match outcome_norm.as_str() {
@@ -1846,6 +1856,17 @@ pub(crate) async fn handle_tachi_complete(
     };
     pipeline_status["dispatch_completion_link"] = dispatch_completion_link;
 
+    // A failed terminal receipt must not reward citations.
+    pipeline_status["memory_use_feedback"] = memory_use_feedback::record(
+        server,
+        &params,
+        &safe_evidence_refs,
+        &eval_memory_id,
+        &save_json,
+        &dispatch_outcome_status,
+        verification,
+    );
+
     pipeline_status["signature_recording"] =
         crate::dispatch_ops::signature_evidence::record_complete_signatures(server, &params);
 
@@ -1941,6 +1962,7 @@ mod tests {
     use std::time::Duration;
     #[cfg(unix)]
     mod managed_staff;
+    mod use_feedback;
 
     struct CaptureGateEnforceGuard {
         original: Option<std::ffi::OsString>,

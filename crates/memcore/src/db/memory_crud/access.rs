@@ -527,10 +527,8 @@ pub(crate) fn record_access_with_updates(
 /// Record that `ids` were **used** — tachi#1446 signal D.
 ///
 /// "Used" here is deliberately narrow, and this function does not decide it:
-/// the caller decides, and the only production caller that does is
-/// `save_memory::persist::mark_save_target_used` in `tachi-server`, reached
-/// only when an MCP-tool save named an existing memory's id (see that
-/// function's doc for the channel inventory and why nothing else qualifies).
+/// `tachi-server` marks existing targets of caller-initiated saves and
+/// explicit memory citations in verified successful completions.
 /// It is the complement of `record_access_with_updates`, which records the
 /// system *showing* a row.
 ///
