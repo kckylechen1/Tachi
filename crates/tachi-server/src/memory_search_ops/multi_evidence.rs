@@ -85,6 +85,10 @@ pub(crate) fn infer_conversation_scope(rows: &[Value], probe: usize) -> Option<S
     leaders.next().is_none().then_some(key)
 }
 
+pub(crate) fn in_conversation_scope(path: &str, scope: &str) -> bool {
+    in_scope(path, scope)
+}
+
 fn in_scope(path: &str, scope: &str) -> bool {
     let path = path.trim();
     let scope = scope.trim().trim_end_matches('/');
@@ -114,16 +118,13 @@ pub(crate) fn apply_multi_evidence_pack(rows: &mut Vec<Value>, opts: &MultiEvide
     }
     if let Some(scope) = opts.explicit_scope.as_deref() {
         rows.retain(|row| in_scope(row_path(row), scope));
-        let surviving_seeds: HashSet<(String, String)> = rows
+        let surviving_seeds: HashSet<(String, Option<String>)> = rows
             .iter()
             .filter(|row| row.get("graph_injected").and_then(Value::as_bool) != Some(true))
             .filter_map(|row| {
                 Some((
                     row.get("id")?.as_str()?.to_string(),
-                    row.get("db")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
+                    row_library(row).map(Value::to_string),
                 ))
             })
             .collect();
@@ -131,20 +132,13 @@ pub(crate) fn apply_multi_evidence_pack(rows: &mut Vec<Value>, opts: &MultiEvide
             if row.get("graph_injected").and_then(Value::as_bool) != Some(true) {
                 return true;
             }
-            match row
-                .get("graph_provenance")
+            row.get("graph_provenance")
                 .and_then(|p| p.get("from_id"))
                 .and_then(Value::as_str)
-            {
-                Some(from_id) => surviving_seeds.contains(&(
-                    from_id.to_string(),
-                    row.get("db")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                )),
-                None => !surviving_seeds.is_empty(),
-            }
+                .is_some_and(|from_id| {
+                    surviving_seeds
+                        .contains(&(from_id.to_string(), row_library(row).map(Value::to_string)))
+                })
         });
     }
     if !opts.enabled {

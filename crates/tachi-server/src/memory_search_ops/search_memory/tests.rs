@@ -1263,3 +1263,84 @@ async fn post_search_seed_filtering_drops_orphaned_graph_neighbors() {
         "out-of-scope seed must not leak in-scope graph neighbors: {scoped_rows:?}"
     );
 }
+
+#[tokio::test]
+async fn colliding_seed_ids_across_two_project_stores_do_not_rescue_foreign_graph_neighbors() {
+    let (server, _db) = crate::tests::make_server_with_project_fixture("workspace");
+    let _wiki_path = crate::tests::create_named_project_db(&server.tachi_home_dir(), "wiki");
+    let created_at = memcore::time_compat::rfc3339_compat(jiff::Timestamp::now());
+
+    // Store B: named "wiki" store (tagged DbScope::Project) has an allowed seed "shared-id"
+    // with NO graph neighbors.
+    server
+        .with_named_project_store("wiki", |store| {
+            let mut wiki_seed = entry(Some("wiki"), "/wiki/public/shared-topic");
+            wiki_seed.id = "shared-id".into();
+            wiki_seed.category = "wiki".into();
+            wiki_seed.metadata = serde_json::json!({ "wiki": true, "lifecycle": "active" });
+            wiki_seed.timestamp = "2026-06-02T00:00:00Z".into();
+            wiki_seed.text = "DualProjectSeedSentinel554433 public wiki article".into();
+            store.upsert(&wiki_seed).map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+    // Store A: bound workspace project store (ALSO tagged DbScope::Project) has a restricted
+    // seed with the SAME ID "shared-id" linked to an allowed neighbor "/wiki/public/leaked".
+    server
+        .with_project_store(|store| {
+            let mut restricted_seed = entry(Some("wiki"), "/wiki/restricted/private-topic");
+            restricted_seed.id = "shared-id".into();
+            restricted_seed.category = "wiki".into();
+            restricted_seed.metadata = serde_json::json!({ "wiki": true, "lifecycle": "active" });
+            restricted_seed.timestamp = "2026-06-01T00:00:00Z".into();
+            restricted_seed.text = "DualProjectSeedSentinel554433 restricted workspace copy".into();
+            store.upsert(&restricted_seed).map_err(|e| e.to_string())?;
+
+            let mut neighbor = entry(Some("wiki"), "/wiki/public/workspace-neighbor");
+            neighbor.id = "workspace-only-neighbor".into();
+            neighbor.category = "wiki".into();
+            neighbor.metadata = serde_json::json!({ "wiki": true, "lifecycle": "active" });
+            neighbor.text = "Workspace neighbor without the sentinel".into();
+            store.upsert(&neighbor).map_err(|e| e.to_string())?;
+
+            store
+                .add_edge(&memcore::MemoryEdge {
+                    source_id: "shared-id".into(),
+                    target_id: "workspace-only-neighbor".into(),
+                    relation: "references".into(),
+                    weight: 0.9,
+                    metadata: serde_json::json!({}),
+                    created_at: created_at.clone(),
+                    valid_from: String::new(),
+                    valid_to: None,
+                })
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+    server
+        .with_global_store(|store| {
+            store
+                .set_sandbox_rule("wiki-reader", "/wiki/restricted/*", "deny")
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+    let mut req = params("DualProjectSeedSentinel554433");
+    req.project = None;
+    req.path_prefix = Some("/wiki".into());
+    req.graph_expand_hops = 1;
+    req.agent_role = Some("wiki-reader".into());
+    let rows = super::rows::search_memory_rows(&server, req, false)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row.get("id").and_then(serde_json::Value::as_str))
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["shared-id"],
+        "surviving same-ID seed in named wiki store must not rescue workspace store's orphaned graph neighbor: {rows:?}"
+    );
+}

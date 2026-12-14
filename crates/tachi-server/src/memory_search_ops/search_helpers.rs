@@ -3,29 +3,65 @@ use memcore::MemoryEntry;
 use serde_json::{json, Value};
 use std::collections::{hash_map::Entry, HashMap};
 
-pub(crate) fn normalize_search_relevance(results: &mut [(memcore::SearchResult, DbScope)]) {
+pub(crate) trait ScopedSearchRow {
+    fn result(&self) -> &memcore::SearchResult;
+    fn result_mut(&mut self) -> &mut memcore::SearchResult;
+    fn scope(&self) -> DbScope;
+}
+
+impl ScopedSearchRow for (memcore::SearchResult, DbScope) {
+    fn result(&self) -> &memcore::SearchResult {
+        &self.0
+    }
+
+    fn result_mut(&mut self) -> &mut memcore::SearchResult {
+        &mut self.0
+    }
+
+    fn scope(&self) -> DbScope {
+        self.1
+    }
+}
+
+impl ScopedSearchRow for (memcore::SearchResult, DbScope, usize) {
+    fn result(&self) -> &memcore::SearchResult {
+        &self.0
+    }
+
+    fn result_mut(&mut self) -> &mut memcore::SearchResult {
+        &mut self.0
+    }
+
+    fn scope(&self) -> DbScope {
+        self.1
+    }
+}
+
+pub(crate) fn normalize_search_relevance<R: ScopedSearchRow>(results: &mut [R]) {
     let max_score = results
         .iter()
-        .map(|(result, _)| result.score.final_score)
+        .map(|row| row.result().score.final_score)
         .filter(|score: &f64| score.is_finite() && *score > 0.0)
         .fold(0.0_f64, f64::max);
     if max_score <= f64::EPSILON {
         return;
     }
-    for (result, _) in results.iter_mut() {
+    for row in results.iter_mut() {
+        let result = row.result_mut();
         result.score.final_score = (result.score.final_score / max_score).clamp(0.0, 1.0);
     }
 }
 
-pub(crate) fn dedup_search_results(
-    mut results: Vec<(memcore::SearchResult, DbScope)>,
+pub(crate) fn dedup_search_results<R: ScopedSearchRow>(
+    mut results: Vec<R>,
     top_k: usize,
-) -> Vec<(memcore::SearchResult, DbScope)> {
+) -> Vec<R> {
     // Preserve the caller's tie-breaks, including each winner's own input position.
     let mut by_subject: HashMap<String, usize> = HashMap::new();
     let mut keep = vec![true; results.len()];
 
-    for (index, (result, _)) in results.iter().enumerate() {
+    for (index, row) in results.iter().enumerate() {
+        let result = row.result();
         let Some(key) = dedup_subject_key(&result.entry) else {
             continue;
         };
@@ -35,7 +71,7 @@ pub(crate) fn dedup_search_results(
             }
             Entry::Occupied(mut slot) => {
                 let current = *slot.get();
-                if should_replace_dedup_result(result, &results[current].0) {
+                if should_replace_dedup_result(result, results[current].result()) {
                     keep[current] = false;
                     slot.insert(index);
                 } else {
@@ -48,9 +84,10 @@ pub(crate) fn dedup_search_results(
     let mut keep = keep.into_iter();
     results.retain(|_| keep.next().expect("one flag per search result"));
     results.sort_by(|a, b| {
-        b.0.score
+        b.result()
+            .score
             .final_score
-            .partial_cmp(&a.0.score.final_score)
+            .partial_cmp(&a.result().score.final_score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     results.truncate(top_k.saturating_mul(3).max(top_k).max(1));
@@ -124,15 +161,16 @@ pub(crate) fn search_score(row: &serde_json::Value) -> f64 {
         .unwrap_or(0.0)
 }
 
-pub(crate) fn apply_guide_context_boosts(
-    results: &mut [(memcore::SearchResult, DbScope)],
+pub(crate) fn apply_guide_context_boosts<R: ScopedSearchRow>(
+    results: &mut [R],
     file_context: Option<&str>,
     error_context: Option<&str>,
 ) {
     if file_context.is_none() && error_context.is_none() {
         return;
     }
-    for (result, _) in results.iter_mut() {
+    for row in results.iter_mut() {
+        let result = row.result_mut();
         let boost = guide_context_boost(&result.entry, file_context, error_context);
         if boost > 0.0 {
             result.score.final_score = (result.score.final_score + boost).min(1.0);

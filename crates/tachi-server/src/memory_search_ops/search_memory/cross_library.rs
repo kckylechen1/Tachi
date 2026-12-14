@@ -27,8 +27,10 @@
 //! `false` (caller falls back to a plain `final_score` sort with no scope
 //! tie-break) for the empty / single-scope / wiki-scoped cases.
 
+use crate::memory_search_ops::search_helpers::ScopedSearchRow;
 use crate::tool_params::SearchMemoryParams;
 use crate::DbScope;
+#[cfg(test)]
 use memcore::SearchResult;
 
 /// Default additive boost: project `final_score *= 1.0 + boost`.
@@ -69,8 +71,8 @@ fn wiki_scoped(params: &SearchMemoryParams) -> bool {
 /// Returns `false` when the caller must fall back to a plain score sort
 /// (empty, single-scope, or wiki-scoped). Centralizing this avoids path_prefix
 /// trim mismatches between this module and `rows.rs` (Gemini #902).
-pub(crate) fn apply_cross_library_project_preference(
-    results: &mut [(SearchResult, DbScope)],
+pub(crate) fn apply_cross_library_project_preference<R: ScopedSearchRow>(
+    results: &mut [R],
     params: &SearchMemoryParams,
 ) -> bool {
     apply_cross_library_project_preference_with_boost(
@@ -87,8 +89,8 @@ pub(crate) fn apply_cross_library_project_preference(
 /// exercise both the default-boost and boost=0 behaviors in the same test
 /// binary by mutating the env var — passing `boost` explicitly sidesteps
 /// that.
-fn apply_cross_library_project_preference_with_boost(
-    results: &mut [(SearchResult, DbScope)],
+fn apply_cross_library_project_preference_with_boost<R: ScopedSearchRow>(
+    results: &mut [R],
     params: &SearchMemoryParams,
     boost: f64,
 ) -> bool {
@@ -97,8 +99,8 @@ fn apply_cross_library_project_preference_with_boost(
     }
     let mut has_project = false;
     let mut has_global = false;
-    for (_, scope) in results.iter() {
-        match scope {
+    for row in results.iter() {
+        match row.scope() {
             DbScope::Project => has_project = true,
             DbScope::Global => has_global = true,
         }
@@ -116,8 +118,9 @@ fn apply_cross_library_project_preference_with_boost(
     // applies — see module doc.
     if boost > 0.0 {
         let factor = 1.0 + boost;
-        for (result, scope) in results.iter_mut() {
-            if matches!(scope, DbScope::Project) {
+        for row in results.iter_mut() {
+            if matches!(row.scope(), DbScope::Project) {
+                let result = row.result_mut();
                 let score = result.score.final_score;
                 if score.is_finite() && score > 0.0 {
                     result.score.final_score = score * factor;
@@ -127,13 +130,15 @@ fn apply_cross_library_project_preference_with_boost(
     }
 
     results.sort_by(|a, b| {
-        b.0.score
+        let ar = a.result();
+        let br = b.result();
+        br.score
             .final_score
-            .partial_cmp(&a.0.score.final_score)
+            .partial_cmp(&ar.score.final_score)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| scope_preference_key(a.1).cmp(&scope_preference_key(b.1)))
-            .then_with(|| b.0.entry.timestamp.cmp(&a.0.entry.timestamp))
-            .then_with(|| a.0.entry.id.cmp(&b.0.entry.id))
+            .then_with(|| scope_preference_key(a.scope()).cmp(&scope_preference_key(b.scope())))
+            .then_with(|| br.entry.timestamp.cmp(&ar.entry.timestamp))
+            .then_with(|| ar.entry.id.cmp(&br.entry.id))
     });
     true
 }
