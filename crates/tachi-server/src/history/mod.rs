@@ -1,7 +1,9 @@
 //! Host-local history. Never route source reads through a caller-supplied MCP
 //! project or copy discussion text into a Tachi database.
 mod antigravity;
+mod claude;
 mod codex;
+mod opencode;
 
 use jiff::Timestamp;
 use regex::Regex;
@@ -10,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use tachi_bootstrap::cli::HistoryArgs;
 
-const SOURCES: [&str; 2] = ["antigravity", "codex"];
+const SOURCES: [&str; 4] = ["antigravity", "claude", "codex", "opencode"];
 const PREFIX: &str = "tachi-history://v1/";
 const UNAVAILABLE: &str = "history source step unavailable, changed or outside this project";
 
@@ -55,8 +57,16 @@ struct Anchor<'a> {
     step: u64,
 }
 
-fn canonical_session_id(id: &str) -> bool {
-    uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+pub(super) fn valid_session_id(source: &str, id: &str) -> bool {
+    match source {
+        "opencode" => id.strip_prefix("ses_").is_some_and(|rest| {
+            (20..=40).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+        }),
+        "antigravity" | "claude" | "codex" => {
+            uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+        }
+        _ => false,
+    }
 }
 
 fn parse(reference: &str) -> Option<Anchor<'_>> {
@@ -68,9 +78,10 @@ fn parse(reference: &str) -> Option<Anchor<'_>> {
     let index = step.parse::<u64>().ok()?;
     if fields.next().is_some()
         || !SOURCES.contains(&source)
-        || !canonical_session_id(id)
+        || !valid_session_id(source, id)
         || index.to_string() != step
         || (source == "codex" && index < 2)
+        || (matches!(source, "claude" | "opencode") && index < 1)
         || digest.len() != 64
         || !digest
             .bytes()
@@ -266,7 +277,17 @@ struct Report {
     results: Vec<Hit>,
 }
 
+#[cfg(test)]
 fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, String> {
+    search_with_opencode_root(home, &home.join(".local/share/opencode"), workspace, args)
+}
+
+fn search_with_opencode_root(
+    home: &Path,
+    opencode_root: &Path,
+    workspace: &Path,
+    args: &HistoryArgs,
+) -> Result<Report, String> {
     let requested = args.expand.as_deref().or(args.before_in_session.as_deref());
     let anchor = requested
         .map(|r| parse(r).ok_or("invalid history reference"))
@@ -279,8 +300,8 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
             .source
             .as_deref()
             .ok_or("--session-id requires --source")?;
-        if !canonical_session_id(id) {
-            return Err("--session-id must be a lowercase, hyphenated UUID".into());
+        if !valid_session_id(source, id) {
+            return Err("invalid --session-id for the selected --source".into());
         }
         (Some(source), Some(id))
     } else if let Some(a) = &anchor {
@@ -392,7 +413,15 @@ fn search(home: &Path, workspace: &Path, args: &HistoryArgs) -> Result<Report, S
                 target,
                 &mut visit,
             ),
-            _ => codex::scan(&home.join(".codex"), workspace, target, &mut visit),
+            "claude" => claude::scan(
+                &home.join(".claude/projects"),
+                workspace,
+                target,
+                &mut visit,
+            ),
+            "codex" => codex::scan(&home.join(".codex"), workspace, target, &mut visit),
+            "opencode" => opencode::scan(opencode_root, workspace, target, &mut visit),
+            _ => unreachable!(),
         };
         let status = match coverage {
             Ok(mut counts) => {
@@ -442,7 +471,12 @@ pub(crate) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> 
     if !workspace.is_dir() {
         return Err("expected a project directory".into());
     }
-    let report = search(&home, &workspace, args)?;
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
+    let opencode_root = data.canonicalize().unwrap_or(data).join("opencode");
+    let report = search_with_opencode_root(&home, &opencode_root, &workspace, args)?;
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
@@ -450,6 +484,62 @@ pub(crate) fn run(args: &HistoryArgs) -> Result<(), Box<dyn std::error::Error>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_ids_round_trip_through_search_pagination_and_expansion() {
+        use clap::Parser;
+        use tachi_bootstrap::cli::{Cli, Commands};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        claude::tests::fixture(&home.join(".claude/projects"), &home);
+        drop(opencode::tests::fixture(
+            &home.join(".local/share/opencode"),
+            &home,
+        ));
+        let run = |flags: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["tachi", "history"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .unwrap();
+            let Some(Commands::History(args)) = cli.command else {
+                panic!()
+            };
+            search(&home, &home, &args)
+        };
+        assert_eq!(run(&["--by-session"]).unwrap().matched_sessions, Some(2));
+        for (source, id, wrong, count) in [
+            ("claude", claude::tests::ID, opencode::tests::ID, 3),
+            ("opencode", opencode::tests::ID, claude::tests::ID, 2),
+        ] {
+            let grouped = run(&["--source", source, "--by-session"]).unwrap();
+            assert_eq!(grouped.results.len(), 1);
+            let newest = &grouped.results[0];
+            assert_eq!(newest.session_id.as_deref(), Some(id));
+            assert_eq!(newest.session_matches, Some(count));
+            assert_eq!(newest.time_basis, "utterance");
+            let anchor = &newest.reference;
+            assert!(is_reference(anchor));
+            assert!(!is_reference(&anchor.replace(id, wrong)));
+            assert!(!is_reference(
+                &anchor.replace(&format!("/{}/", newest.step), "/0/")
+            ));
+            assert!(run(&["--source", source, "--session-id", wrong]).is_err());
+            assert_eq!(
+                run(&["--source", source, "--session-id", id])
+                    .unwrap()
+                    .matched,
+                count
+            );
+            let older = run(&["--before-in-session", anchor]).unwrap();
+            assert_eq!(older.matched, count - 1);
+            let expanded = run(&["--expand", anchor]).unwrap();
+            assert_eq!(expanded.results.len(), count);
+            assert_eq!(expanded.results[0].text, "question");
+            assert!(expanded.results[count - 1].anchor);
+        }
+    }
 
     #[test]
     fn filters_match_one_literal_step_across_languages_and_respect_boundaries() {
