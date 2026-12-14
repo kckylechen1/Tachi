@@ -1520,7 +1520,7 @@ pub(crate) async fn handle_tachi_complete(
         success: outcome_norm == "success"
             && outcome_error_class.is_none()
             && (completion_verdict.is_none() || machine_execution_outcome == "completed"),
-        independent: !safe_tests_run.is_empty() || diff_present,
+        independent: safe_tests_run.iter().any(|t| !t.trim().is_empty()) || diff_present,
     };
     let pattern_feedback_refs =
         crate::continuity_ops::pattern_feedback_refs_from_strings(&safe_evidence_refs);

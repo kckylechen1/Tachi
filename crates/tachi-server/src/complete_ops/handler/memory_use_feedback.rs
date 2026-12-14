@@ -1,11 +1,12 @@
 use super::{json, MemoryServer, TachiCompleteParams, Value};
 use crate::{memory_resources, DbScope};
 use memcore::MemoryStore;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 struct Citation {
     id: String,
-    expected_source_fingerprint: Option<String>,
+    unqualified: bool,
+    sources: HashSet<String>,
 }
 
 fn memory_use_refs_from_strings(refs: &[String]) -> Vec<Citation> {
@@ -31,16 +32,19 @@ fn memory_use_refs_from_strings(refs: &[String]) -> Vec<Citation> {
             }
             (id.to_owned(), None)
         };
-        if let Some(&index) = positions.get(&id) {
-            if citations[index].expected_source_fingerprint.is_none() {
-                citations[index].expected_source_fingerprint = fingerprint;
-            }
-        } else {
-            positions.insert(id.clone(), citations.len());
+        // One lookup per ID, retaining every distinct source constraint.
+        let index = *positions.entry(id.clone()).or_insert_with(|| {
             citations.push(Citation {
                 id,
-                expected_source_fingerprint: fingerprint,
+                unqualified: false,
+                sources: HashSet::new(),
             });
+            citations.len() - 1
+        });
+        if let Some(source) = fingerprint {
+            citations[index].sources.insert(source);
+        } else {
+            citations[index].unqualified = true;
         }
     }
     citations
@@ -54,6 +58,12 @@ pub(super) struct Verification {
 fn fingerprint(store: &MemoryStore) -> Option<String> {
     let path = std::path::Path::new(store.connection().path()?);
     memory_resources::source_fingerprint(path, store.opened_physical_db_identity()?)
+}
+
+fn same_eval(store: &MemoryStore, current: &str, previous: &str) -> Result<bool, String> {
+    let get = |id| store.get(id).map_err(|error| error.to_string());
+    Ok(matches!((get(current)?, get(previous)?), (Some(a), Some(b))
+        if memcore::is_eval_entry(&a) && memcore::is_eval_entry(&b) && a.text == b.text))
 }
 
 pub(super) fn record(
@@ -76,7 +86,10 @@ pub(super) fn record(
             "status": "skipped", "reason": reason, "requested_count": requested, "marked_count": 0
         })
     };
-    if save["saved"] == false || save["status"] == "duplicate" {
+    if save["saved"] == false
+        || save["status"] == "duplicate"
+        || save["near_duplicate_merged"] == true
+    {
         return skip("duplicate_completion_eval");
     }
     if dispatch.get("replayed").and_then(Value::as_bool) == Some(true) {
@@ -102,27 +115,76 @@ pub(super) fn record(
     let mut marked = Vec::new();
     let mut ineligible = 0;
     let mut errors = Vec::new();
+    let allow_global = global_only || !scope.trim().eq_ignore_ascii_case("project");
+    // Durable eval rows are not merged. A candidate alone is heuristic;
+    // require identical persisted eval text before suppressing anonymous retries.
+    if let Some(previous) = save["near_duplicate_of"]
+        .as_str()
+        .filter(|_| params.task_id.is_none() && params.dispatch_id.is_none())
+    {
+        let compare = |store: &mut MemoryStore| same_eval(store, eval_id, previous);
+        let replay = if let Some(project) = named {
+            server.with_named_project_store_read(project, compare)
+        } else {
+            server.with_store_for_scope_read(resolved, compare)
+        };
+        match replay {
+            Ok(true) => return skip("duplicate_completion_eval"),
+            Ok(false) => {}
+            Err(error) => {
+                return json!({
+                    "status": "failed", "requested_count": requested, "marked_count": 0,
+                    "marked_ids": [], "not_found_count": 0, "ineligible_count": 0, "errors": [error],
+                })
+            }
+        }
+    }
+    // Prefer a real global URI over a colliding, unqualified project ID.
+    // Unknown fingerprints must not suppress a separate plain citation.
+    if !global_only
+        && allow_global
+        && pending
+            .iter()
+            .any(|c| c.unqualified && !c.sources.is_empty())
+    {
+        match server.with_global_store_read(|store| Ok(fingerprint(store))) {
+            Ok(Some(source)) => {
+                for citation in &mut pending {
+                    if citation.sources.contains(&source) {
+                        citation.unqualified = false;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => errors.push(error),
+        }
+    }
     for global in [false, true] {
-        if pending.is_empty()
-            || (!global && global_only)
-            || (global && !global_only && scope.trim().eq_ignore_ascii_case("project"))
-        {
+        if pending.is_empty() || (!global && global_only) || (global && !allow_global) {
             continue;
         }
         let visit = |store: &mut MemoryStore| {
             let source = std::cell::LazyCell::new(|| fingerprint(store));
             let mut eligible = Vec::new();
             pending.retain(|citation| {
-                if let Some(expected) = &citation.expected_source_fingerprint {
-                    if source.as_ref() != Some(expected) {
-                        return true;
-                    }
+                if !citation.unqualified
+                    && !source
+                        .as_ref()
+                        .is_some_and(|fp| citation.sources.contains(fp))
+                {
+                    return true;
                 }
                 // An archived project row must still shadow a colliding global ID.
                 match store.get_with_options(&citation.id, true) {
                     Ok(None) => return true,
                     Ok(Some(entry))
-                        if memory_resources::is_ordinary_active_entry_at(&entry, now) =>
+                        if memory_resources::is_ordinary_active_entry_at(&entry, now)
+                            && memcore::types::MemoryCategory::normalize(&entry.category)
+                                != "sticky"
+                            && !memcore::path_in_namespace(
+                                &memcore::path_router::normalize_path(&entry.path),
+                                "/sticky",
+                            ) =>
                     {
                         eligible.push(citation.id.clone());
                     }
