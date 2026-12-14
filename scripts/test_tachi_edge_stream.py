@@ -33,9 +33,14 @@ import gzip, hashlib, sys, time
 from pathlib import Path
 
 root = Path(__file__).parent
+if sys.argv[1:3] == ["rm", "-f"]:
+    with (root / "removed").open("a") as stream:
+        stream.write(sys.argv[3] + "\n")
+    sys.exit(0)
 assert set(["--rm", "-i", "--pull=never", "--network=none", "--read-only", "--pids-limit=16",
             "--memory=64m", "--cpus=0.5", "--cap-drop=ALL", "--security-opt=no-new-privileges",
             "--user=65534:65534", "--entrypoint=/usr/bin/timeout"]) <= set(sys.argv)
+assert any(a.startswith("--name=tachi-edge-file-") for a in sys.argv)
 assert not any(a.startswith(("-v", "--mount", "--volume")) for a in sys.argv)
 args = sys.argv[sys.argv.index("sha256:" + "a" * 64) + 1:]
 assert args[:3] == ["-k", "1", "3600"]
@@ -45,6 +50,17 @@ deadline = time.monotonic() + 10
 while (root / "hold").exists():
     assert time.monotonic() < deadline
     time.sleep(0.05)
+if (root / "oversize").exists():
+    # Emit past the output cap, then linger so the worker must kill CLI and rm container.
+    try:
+        sys.stdout.buffer.write(b"x" * 2048)
+        sys.stdout.buffer.flush()
+    except BrokenPipeError:
+        pass
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        time.sleep(0.1)
+    sys.exit(0)
 if (root / "fail").exists():
     sys.stdout.buffer.write(b"discard")
     sys.exit(1)
@@ -135,6 +151,35 @@ class StreamTests(unittest.TestCase):
         (self.root / "fail").touch()
         edge.submit_file(self.host, self.manifest, self.source)
         self.assert_failure()
+
+    def test_interrupted_ack_is_idempotent_after_commit_and_empty_dir(self):
+        self.manifest["job"] = "hash-file"
+        edge.submit_file(self.host, self.manifest, self.source)
+        receipt = edge.fetch_file(self.host, self.manifest, self.out, 5)
+        verify_file_result(self.manifest, self.source, receipt, self.out)
+        # Simulate crash after atomic `manifest -> acked` commit and partial unlink.
+        (self.job / "manifest").replace(self.job / "acked")
+        (self.job / "receipt").unlink()
+        with self.assertRaises(RuntimeError):
+            edge.ack_file(self.host, dict(self.manifest, head="d" * 40))
+        self.assertTrue(self.job.exists())
+        edge.ack_file(self.host, self.manifest)
+        self.assertFalse(self.job.exists())
+        # Simulate crash after final unlink and before rmdir.
+        self.job.mkdir(mode=0o700)
+        edge.ack_file(self.host, self.manifest)
+        self.assertFalse(self.job.exists())
+
+    def test_oversized_output_forces_container_removal(self):
+        (self.root / "oversize").touch()
+        small_program = edge._PROGRAM.replace(f"MAX_OUTPUT={edge.MAX_OUTPUT}", "MAX_OUTPUT=512")
+        with patch.object(edge, "_PROGRAM", small_program):
+            edge.submit_file(self.host, self.manifest, self.source)
+            self.assert_failure()
+        self.assertEqual(
+            (self.root / "removed").read_text().splitlines(),
+            ["tachi-edge-file-" + self.manifest["job_id"]],
+        )
 
     def assert_failure(self):
         with self.assertRaises(edge.FileJobFailed):

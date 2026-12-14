@@ -69,7 +69,7 @@ def _decode(manifest, data):
     return receipt
 
 
-async def _bounded(argv, data, limit, timeout, stderr=None):
+async def _bounded(argv, data, limit, timeout, stderr=None, cleanup=None):
     process = await asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=stderr, limit=limit,
@@ -95,6 +95,17 @@ async def _bounded(argv, data, limit, timeout, stderr=None):
         if process.returncode is None:
             process.kill()
             await asyncio.wait_for(drain(), 2)
+            if cleanup:
+                try:
+                    remover = await asyncio.create_subprocess_exec(
+                        "docker", "rm", "-f", cleanup,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await asyncio.wait_for(remover.wait(), 10)
+                except Exception:
+                    pass
 
 
 def _run(manifest, payload):
@@ -108,8 +119,9 @@ def _run(manifest, payload):
             "c-check",
         ),
     }[manifest["job"]]
+    container = "tachi-edge-" + manifest["job_id"]
     argv = [
-        "docker", "run", "--rm", "-i", "--pull=never", "--network=none",
+        "docker", "run", "--rm", "-i", "--name=" + container, "--pull=never", "--network=none",
         "--read-only", "--pids-limit=16", "--memory=64m", "--cpus=0.5",
         "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534",
         "--env=LC_ALL=C", "--label=tachi.dogfood=edge-" + label,
@@ -117,7 +129,9 @@ def _run(manifest, payload):
         manifest["image"], *args,
     ]
     # Never return compiler diagnostics (which can include source text).
-    output, code = asyncio.run(_bounded(argv, payload, MAX_BYTES, 30, asyncio.subprocess.DEVNULL))
+    output, code = asyncio.run(_bounded(
+        argv, payload, MAX_BYTES, 30, asyncio.subprocess.DEVNULL, cleanup=container,
+    ))
     return _receipt(manifest, output, code)
 
 
@@ -162,7 +176,14 @@ def _remote():
             os.rename("pending", name, src_dir_fd=directory, dst_dir_fd=directory)
             os.fsync(directory)
         else:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            except FileNotFoundError:
+                if action == "ack" and not os.listdir(directory):
+                    os.rmdir(path)
+                    print("ok")
+                    return
+                raise
             with os.fdopen(fd, "rb") as stream:
                 _private(fd, stat.S_ISREG)
                 data = stream.read(WIRE_LIMIT + 1)

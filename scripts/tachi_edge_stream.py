@@ -48,7 +48,8 @@ def _check(receipt, manifest):
 def _copy(source, target, limit):
     size = 0
     digest = hashlib.sha256()
-    while block := source.read(CHUNK):
+    read = getattr(source, "read1", source.read)
+    while block := read(CHUNK):
         size += len(block)
         if size > limit:
             raise ValueError("oversized Edge stream")
@@ -84,8 +85,9 @@ def _fail():
 
 def _worker(manifest):
     args = {"gzip": ["/usr/bin/gzip", "-n", "-c"], "hash-file": ["/usr/bin/sha256sum"]}
+    container = "tachi-edge-file-" + manifest["job_id"]
     argv = [
-        "docker", "run", "--rm", "-i", "--pull=never", "--network=none",
+        "docker", "run", "--rm", "-i", "--name=" + container, "--pull=never", "--network=none",
         "--read-only", "--pids-limit=16", "--memory=64m", "--cpus=0.5",
         "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534",
         "--env=LC_ALL=C", "--label=tachi.dogfood=edge-" + manifest["job"],
@@ -102,6 +104,14 @@ def _worker(manifest):
             finally:
                 if process.poll() is None:
                     process.kill()
+                    try:
+                        subprocess.run(
+                            ["docker", "rm", "-f", container],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=10, check=False,
+                        )
+                    except Exception:
+                        pass
         output.flush()
         os.fsync(output.fileno())
     os.unlink("input")
@@ -115,19 +125,42 @@ def _submit(manifest):
             if _copy(sys.stdin.buffer, target, manifest["byte_size"]) != (
                     manifest["byte_size"], manifest["input_sha256"]):
                 raise ValueError("input differs from manifest")
-        if os.fork():
+        read_fd, write_fd = os.pipe()
+        try:
+            pid = os.fork()
+        except Exception:
+            os.close(read_fd)
+            os.close(write_fd)
+            raise
+        if pid:
+            os.close(write_fd)
+            with os.fdopen(read_fd, "rb") as ready:
+                if ready.read(1) != b"1":
+                    raise RuntimeError("detached Edge worker failed to start")
             return
     except Exception:
         _fail()
         raise
+    os.close(read_fd)
+    detached = False
     try:
         os.setsid()
         with open(os.devnull, "r+b") as null:
             for fd in range(3):
                 os.dup2(null.fileno(), fd)
+        try:
+            os.write(write_fd, b"1")
+        except BrokenPipeError:
+            pass
+        os.close(write_fd)
+        write_fd = -1
+        detached = True
         _worker(manifest)
     except Exception:
-        _fail()
+        if write_fd >= 0:
+            os.close(write_fd)
+        if detached:
+            _fail()
     finally:
         os._exit(0)
 
@@ -159,15 +192,34 @@ def _remote():
         print("ok")
         return
 
+    if action == "ack" and not os.listdir("."):
+        os.rmdir(path)
+        print("ok")
+        return
+
+    acked = False
     try:
         reservation = _open("manifest")
-    except FileNotFoundError:  # Failure atomically renames the reservation.
-        reservation = _open("failed")
+    except FileNotFoundError:  # Failure or an interrupted ack atomically renames the reservation.
+        try:
+            reservation = _open("failed")
+        except FileNotFoundError:
+            if action != "ack":
+                raise
+            reservation = _open("acked")
+            acked = True
     with reservation:
         stored = json.loads(reservation.read(CONTROL))
         _validate(stored)
         if stored != manifest:
             raise ValueError("manifest mismatch")
+
+    if acked:
+        for name in ("output", "receipt", "input", "pending", "acked"):
+            Path(name).unlink(missing_ok=True)
+        os.rmdir(path)
+        print("ok")
+        return
 
     deadline = time.monotonic() + wait
     while not Path("failed").exists() and not Path("receipt").exists():
@@ -182,7 +234,7 @@ def _remote():
         if action == "fetch":
             print("failed")
             return
-        os.unlink("failed")
+        os.replace("failed", "acked")
     else:
         with _open("receipt") as stream:
             receipt = json.loads(stream.read(CONTROL))
@@ -196,8 +248,9 @@ def _remote():
                 raise ValueError("invalid output")
         if action == "fetch":
             return
-        for name in ("output", "receipt", "manifest"):
-            os.unlink(name)
+        os.replace("manifest", "acked")
+    for name in ("output", "receipt", "input", "pending", "acked"):
+        Path(name).unlink(missing_ok=True)
     os.rmdir(path)
     print("ok")
 
