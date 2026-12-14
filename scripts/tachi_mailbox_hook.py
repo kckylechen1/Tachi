@@ -40,7 +40,7 @@ def deliver(event: dict, url: str, identity: str) -> dict | None:
         request = urllib.request.Request(url, json.dumps(payload).encode(), headers, method="POST")
         with opener.open(request, timeout=5) as response:
             session = response.headers.get("Mcp-Session-Id")
-            if session:
+            if payload["method"] == "initialize" and session:
                 headers["Mcp-Session-Id"] = session
             raw = response.read(65537)
         if len(raw) > 65536:
@@ -52,12 +52,25 @@ def deliver(event: dict, url: str, identity: str) -> dict | None:
             raise ValueError("mailbox request was refused")
         return value
 
-    post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-        "protocolVersion": "2025-06-18", "capabilities": {},
-        "clientInfo": {"name": "tachi-mailbox-hook", "version": "1"}}})
-    post({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    response = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-        "name": "tachi_a2a", "arguments": {"action": "receive", "limit": 1}}})
+    try:
+        initialized = post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "tachi-mailbox-hook", "version": "1"}}})
+        version = initialized.get("result", {}).get("protocolVersion")
+        if version:
+            headers["MCP-Protocol-Version"] = version
+        post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        response = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "tachi_a2a", "arguments": {"action": "receive", "limit": 1}}})
+    finally:
+        if "Mcp-Session-Id" in headers:
+            try:
+                request = urllib.request.Request(url, headers=headers, method="DELETE")
+                with opener.open(request, timeout=0.5):
+                    pass
+            except Exception:
+                # Cleanup must not hide a consumed message or the original failure.
+                pass
     result = response.get("result", {})
     if result.get("isError"):
         raise ValueError("mailbox receive was refused")
