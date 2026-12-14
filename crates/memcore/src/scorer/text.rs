@@ -49,18 +49,19 @@ pub fn tokenize(s: &str) -> Vec<String> {
 /// with `str::to_lowercase` first (so context-sensitive mappings such as the
 /// Greek final sigma match), a CJK character is its own token, an
 /// alphanumeric run is one token when it is at least 2 **bytes** long, and
-/// everything else separates. A pure-ASCII string is lowercased byte-wise,
-/// which is what `str::to_lowercase` does for ASCII, and borrowed when it has
-/// no uppercase letters.
+/// everything else separates. A string that `str::to_lowercase` would leave
+/// unchanged is borrowed as-is.
 pub(crate) fn for_each_token(s: &str, mut on_token: impl FnMut(&str) -> bool) -> bool {
     let lower: std::borrow::Cow<'_, str> = if s.is_ascii() {
-        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        if s.bytes().any(|byte| byte.is_ascii_uppercase()) {
             std::borrow::Cow::Owned(s.to_ascii_lowercase())
         } else {
             std::borrow::Cow::Borrowed(s)
         }
-    } else {
+    } else if s.chars().any(changes_when_lowercased) {
         std::borrow::Cow::Owned(s.to_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(s)
     };
     let lower = lower.as_ref();
     // Byte offset where the pending alphanumeric run starts, if any.
@@ -89,6 +90,22 @@ pub(crate) fn for_each_token(s: &str, mut on_token: impl FnMut(&str) -> bool) ->
         }
     }
     true
+}
+
+/// Whether `str::to_lowercase` rewrites `ch`. More than the `Uppercase`
+/// property: titlecase letters and a few others are rewritten too.
+#[inline]
+fn changes_when_lowercased(ch: char) -> bool {
+    if ch.is_ascii() {
+        return ch.is_ascii_uppercase();
+    }
+    // CJK ideographs are not cased (`cjk_characters_are_uncased` holds the
+    // ranges to it), so the range test spares them the mapping lookup.
+    if is_cjk(ch) {
+        return false;
+    }
+    let mut lower = ch.to_lowercase();
+    lower.next() != Some(ch) || lower.next().is_some()
 }
 
 /// Long CJK queries need coverage beyond incidental pairs. Short queries
@@ -341,9 +358,35 @@ fn contains_identifier(field: &str, identifier: &str) -> bool {
         })
 }
 
-/// Above this many distinct query tokens a hash lookup replaces the linear
-/// scan in [`SymbolicQuery::position`].
-const SYMBOLIC_QUERY_LINEAR_SCAN_MAX: usize = 16;
+/// Up to this many distinct query tokens, the per-call matched flags stay on
+/// the stack.
+const SYMBOLIC_MATCHED_INLINE_MAX: usize = 16;
+
+/// Number of leading bytes [`token_key`] covers.
+const TOKEN_KEY_BYTES: usize = 8;
+
+/// First [`TOKEN_KEY_BYTES`] bytes of a token, little-endian and zero-padded.
+/// Together with the byte length this identifies every token that fits — one
+/// CJK character, or almost any Latin word — as a single integer compare.
+#[inline]
+fn token_key(bytes: &[u8]) -> u64 {
+    let mut key = 0_u64;
+    for (index, &byte) in bytes.iter().take(TOKEN_KEY_BYTES).enumerate() {
+        key |= u64::from(byte) << (8 * index);
+    }
+    key
+}
+
+/// Slot of `key`'s probe sequence to start at. Multiplication only mixes
+/// upwards, so the high half is folded back down before the low bits select
+/// a slot. Tokens are the caller's own query words, so this needs speed, not
+/// collision resistance.
+#[inline]
+fn token_slot(key: u64) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let hash = key.wrapping_mul(K);
+    hash ^ (hash >> 32)
+}
 
 /// A query pre-tokenized once for symbolic (bag-of-words) scoring.
 ///
@@ -358,8 +401,13 @@ const SYMBOLIC_QUERY_LINEAR_SCAN_MAX: usize = 16;
 pub(crate) struct SymbolicQuery {
     /// Distinct query tokens, in first-occurrence order.
     tokens: Vec<String>,
-    /// Token -> index into `tokens`; only built for large queries.
-    index: Option<std::collections::HashMap<String, usize>>,
+    /// [`token_key`] and byte length of each entry in `tokens`.
+    keys: Vec<u64>,
+    lens: Vec<usize>,
+    /// Open-addressed token index: `slots[i]` holds a token's index into
+    /// `tokens` plus one, or 0 when the slot is empty. At most half the slots
+    /// are used, so a probe sequence always reaches an empty slot.
+    slots: Vec<u32>,
 }
 
 impl SymbolicQuery {
@@ -371,24 +419,33 @@ impl SymbolicQuery {
                 tokens.push(token);
             }
         }
-        let index = (tokens.len() > SYMBOLIC_QUERY_LINEAR_SCAN_MAX).then(|| {
-            tokens
+        Self::from_tokens(tokens)
+    }
+
+    fn from_tokens(tokens: Vec<String>) -> Self {
+        let slot_count = tokens.len().saturating_mul(2).next_power_of_two().max(4);
+        let mut this = Self {
+            keys: tokens
                 .iter()
-                .enumerate()
-                .map(|(i, token)| (token.clone(), i))
-                .collect()
-        });
-        Self { tokens, index }
+                .map(|token| token_key(token.as_bytes()))
+                .collect(),
+            lens: tokens.iter().map(|token| token.len()).collect(),
+            tokens,
+            slots: vec![0; slot_count],
+        };
+        for index in 0..this.tokens.len() {
+            // Tokens are distinct, so this is the first empty slot.
+            let slot = this.slot_of(&this.tokens[index], this.keys[index]);
+            this.slots[slot] = index as u32 + 1;
+        }
+        this
     }
 
     /// Keep the marker intact in the SQL pre-cap scorer and final ranker.
     /// Ordinary tokenization never produces a token beginning with '#'.
     pub(crate) fn for_retrieval(query: &str) -> Self {
         match crate::noise::short_number_reference(query) {
-            Some(reference) => Self {
-                tokens: vec![reference.to_string()],
-                index: None,
-            },
+            Some(reference) => Self::from_tokens(vec![reference.to_string()]),
             None => Self::new(query),
         }
     }
@@ -405,11 +462,32 @@ impl SymbolicQuery {
         self.tokens.len()
     }
 
-    fn position(&self, token: &str) -> Option<usize> {
-        match &self.index {
-            Some(index) => index.get(token).copied(),
-            None => self.tokens.iter().position(|t| t == token),
+    /// Slot holding `token`, or the first empty slot on its probe sequence.
+    /// `key` is `token`'s [`token_key`].
+    fn slot_of(&self, token: &str, key: u64) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut slot = token_slot(key) as usize & mask;
+        let bytes = token.as_bytes();
+        let len = bytes.len();
+        while let Some(index) = self.slots[slot].checked_sub(1) {
+            let index = index as usize;
+            // Key and length together identify every token that fits in the
+            // key; only longer ones compare their remaining bytes.
+            if self.keys[index] == key
+                && self.lens[index] == len
+                && (len <= TOKEN_KEY_BYTES
+                    || self.tokens[index].as_bytes()[TOKEN_KEY_BYTES..] == bytes[TOKEN_KEY_BYTES..])
+            {
+                break;
+            }
+            slot = (slot + 1) & mask;
         }
+        slot
+    }
+
+    fn position(&self, token: &str) -> Option<usize> {
+        let stored = self.slots[self.slot_of(token, token_key(token.as_bytes()))];
+        (stored != 0).then(|| stored as usize - 1)
     }
 
     pub(crate) fn score_entry(&self, entry: &MemoryEntry) -> f64 {
@@ -452,7 +530,14 @@ impl SymbolicQuery {
         if total == 0 {
             return 0.0;
         }
-        let mut matched = vec![false; total];
+        let mut matched_inline = [false; SYMBOLIC_MATCHED_INLINE_MAX];
+        let mut matched_heap: Vec<bool>;
+        let matched: &mut [bool] = if total <= matched_inline.len() {
+            &mut matched_inline[..total]
+        } else {
+            matched_heap = vec![false; total];
+            &mut matched_heap
+        };
         let mut remaining = total;
         let mut mark = |token: &str| {
             if let Some(i) = self.position(token) {
@@ -524,6 +609,14 @@ pub(crate) fn symbolic_score_stored_entry(
     keywords_json: &str,
     entities_json: &str,
 ) -> f64 {
+    // This runs once per candidate row, so the arrays are borrowed rather
+    // than decoded while they hold no escape sequence.
+    if let (Ok(keywords), Ok(entities)) = (
+        json_string_elements(keywords_json),
+        json_string_elements(entities_json),
+    ) {
+        return query.score_fields(fields, keywords, entities);
+    }
     let keywords = serde_json::from_str::<Vec<String>>(keywords_json).unwrap_or_default();
     let entities = serde_json::from_str::<Vec<String>>(entities_json).unwrap_or_default();
     query.score_fields(
@@ -531,6 +624,67 @@ pub(crate) fn symbolic_score_stored_entry(
         keywords.iter().map(String::as_str),
         entities.iter().map(String::as_str),
     )
+}
+
+/// Strings of a JSON string array, borrowed from `text`. Invalid JSON is an
+/// empty list, which is what decoding it to `Vec<String>` falls back to.
+/// `Err` when a string holds an escape sequence, whose text only decoding
+/// can give.
+pub(super) fn json_string_elements(text: &str) -> Result<Vec<&str>, ()> {
+    let bytes = text.as_bytes();
+    let skip_whitespace = |mut at: usize| {
+        while matches!(bytes.get(at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            at += 1;
+        }
+        at
+    };
+    let mut at = skip_whitespace(0);
+    let mut elements = Vec::new();
+    if bytes.get(at) != Some(&b'[') {
+        return Ok(elements);
+    }
+    at += 1;
+    // After a comma only a string may follow: no trailing comma.
+    let mut element_required = false;
+    loop {
+        at = skip_whitespace(at);
+        let start = match bytes.get(at) {
+            Some(b'"') => at + 1,
+            Some(b']') if !element_required => {
+                at += 1;
+                break;
+            }
+            _ => return Ok(Vec::new()),
+        };
+        let mut end = start;
+        while !matches!(bytes.get(end), None | Some(b'"' | b'\\') | Some(0..=0x1f)) {
+            end += 1;
+        }
+        match bytes.get(end) {
+            Some(b'"') => {}
+            Some(b'\\') => return Err(()),
+            _ => return Ok(Vec::new()),
+        }
+        elements.push(&text[start..end]);
+        at = skip_whitespace(end + 1);
+        match bytes.get(at) {
+            Some(b',') => {
+                at += 1;
+                element_required = true;
+            }
+            Some(b']') => {
+                at += 1;
+                break;
+            }
+            _ => return Ok(Vec::new()),
+        }
+    }
+    // Anything but whitespace after the array makes the document invalid.
+    if skip_whitespace(at) == bytes.len() {
+        Ok(elements)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 /// The pre-streaming implementation (per-entry `HashSet<String>` of every

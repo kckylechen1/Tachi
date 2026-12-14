@@ -5,7 +5,7 @@ use crate::error::MemoryError;
 use crate::types::MemoryEntry;
 
 use super::{
-    escape_like_pattern, row_to_entry, IN_BATCH_SIZE, MEMORY_EMBEDDING_COLUMN_INDEX,
+    escape_like_pattern, row_to_entry_indexed, IN_BATCH_SIZE, MEMORY_EMBEDDING_COLUMN_INDEX,
     MEMORY_SELECT_COLUMNS, MEMORY_SELECT_COLUMNS_QUALIFIED,
 };
 
@@ -30,7 +30,7 @@ pub(crate) fn get_active_resource_entry(
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params![id])?;
     rows.next()?
-        .map(row_to_entry)
+        .map(row_to_entry_indexed)
         .transpose()
         .map_err(Into::into)
 }
@@ -168,11 +168,14 @@ pub(crate) fn fetch_by_ids_with_vector_table(
                 placeholders
             )
         };
+        // Unary `+` keeps the lookup on the `id` index. Without statistics an
+        // equality on the low-selectivity `archived` index looks cheaper, and
+        // the planner turned an id-list fetch into a scan of every active row.
         if !include_archived {
             if has_vector_table {
-                sql.push_str(" AND m.archived = 0");
+                sql.push_str(" AND +m.archived = 0");
             } else {
-                sql.push_str(" AND archived = 0");
+                sql.push_str(" AND +archived = 0");
             }
         }
         // Empty unless the caller both is the Wiki store and asked for the
@@ -185,7 +188,7 @@ pub(crate) fn fetch_by_ids_with_vector_table(
 
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(batch.iter()), |row| {
-            let mut entry = row_to_entry(row)?;
+            let mut entry = row_to_entry_indexed(row)?;
             if has_vector_table {
                 entry.vector =
                     decode_embedding_column(row, MEMORY_EMBEDDING_COLUMN_INDEX, &entry.id)?;
@@ -301,7 +304,7 @@ pub fn get_all(
         )
     };
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![limit as i64], row_to_entry)?;
+    let rows = stmt.query_map(params![limit as i64], row_to_entry_indexed)?;
 
     let mut out = Vec::new();
     for r in rows {
@@ -328,7 +331,9 @@ pub fn find_exact_path_text_id(
     text: &str,
 ) -> Result<Option<String>, MemoryError> {
     conn.query_row(
-        "SELECT id FROM memories WHERE path = ?1 AND text = ?2 AND archived = 0 \
+        // Unary `+` keeps the lookup on the `path` index; see the note in
+        // `fetch_by_ids_with_vector_table`.
+        "SELECT id FROM memories WHERE path = ?1 AND text = ?2 AND +archived = 0 \
          AND id NOT LIKE 'wiki-rem:%' \
          ORDER BY timestamp DESC LIMIT 1",
         params![path, text],
@@ -379,7 +384,10 @@ pub fn list_by_path(
     };
 
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![normalized, like_prefix, limit as i64], row_to_entry)?;
+    let rows = stmt.query_map(
+        params![normalized, like_prefix, limit as i64],
+        row_to_entry_indexed,
+    )?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r?);
@@ -476,7 +484,10 @@ pub fn list_by_path_active_unsuperseded(
     );
 
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![normalized, like_prefix, limit as i64], row_to_entry)?;
+    let rows = stmt.query_map(
+        params![normalized, like_prefix, limit as i64],
+        row_to_entry_indexed,
+    )?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r?);
@@ -510,7 +521,10 @@ pub fn list_user_facing_wiki_entries(
          LIMIT ?3"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![normalized, like_prefix, limit as i64], row_to_entry)?;
+    let rows = stmt.query_map(
+        params![normalized, like_prefix, limit as i64],
+        row_to_entry_indexed,
+    )?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
@@ -604,7 +618,10 @@ fn list_by_path_recent_with_policy(
     };
 
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![normalized, like_prefix, limit as i64], row_to_entry)?;
+    let rows = stmt.query_map(
+        params![normalized, like_prefix, limit as i64],
+        row_to_entry_indexed,
+    )?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r?);
@@ -691,7 +708,7 @@ pub fn list_wiki_duplicate_candidates(
             corpus_like,
             i64::from(guide_corpus)
         ],
-        row_to_entry,
+        row_to_entry_indexed,
     )?;
     let mut out = Vec::new();
     for row in rows {
@@ -721,7 +738,7 @@ pub fn find_active_wiki_entry_by_path(
            LIMIT 1"#
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query_map(params![path], row_to_entry)?;
+    let mut rows = stmt.query_map(params![path], row_to_entry_indexed)?;
     match rows.next() {
         Some(row) => Ok(Some(row?)),
         None => Ok(None),
@@ -755,6 +772,6 @@ pub fn list_active_wiki_ingest_predecessors(
                     id ASC"#
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![path, topic], row_to_entry)?;
+    let rows = stmt.query_map(params![path, topic], row_to_entry_indexed)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }

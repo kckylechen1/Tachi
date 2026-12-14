@@ -1128,6 +1128,7 @@ impl MemoryStore {
                     "fresh database has no initialized physical identity: {db_path}"
                 ))
             })?;
+            let fts_orphans_purged = db::fts_orphans_purged(&conn);
             drop(reserved_reference_write);
             drop(conn);
             return Self::reopen_initialized_file_store(
@@ -1136,6 +1137,7 @@ impl MemoryStore {
                 path_validation,
                 initialized_identity,
                 busy_timeout,
+                fts_orphans_purged,
             );
         }
         db::install_exact_reader_progress(&mut conn, &reserved_reference_write)?;
@@ -1161,6 +1163,7 @@ impl MemoryStore {
         path_validation: bool,
         initialized_identity: String,
         busy_timeout: Option<Duration>,
+        fts_orphans_purged: bool,
     ) -> Result<Self, MemoryError> {
         let before_reopen = physical_db_identity_at_open(db_path).ok_or_else(|| {
             MemoryError::InvalidArg(format!(
@@ -1237,6 +1240,11 @@ impl MemoryStore {
             identity.profile,
         )?;
         db::install_authority_row_guards(&conn, &reserved_reference_write)?;
+        // The initializing transaction this reopen follows committed the FTS
+        // orphan passes of this very file, unless the symbolic one was skipped.
+        if fts_orphans_purged {
+            db::mark_fts_orphans_purged(&conn);
+        }
         let vec_available = db::try_load_sqlite_vec(&conn);
         let opened_physical_db_identity =
             validate_physical_db_identity_across_open(&conn, db_path, Some(before_reopen))?;

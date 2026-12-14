@@ -146,8 +146,15 @@ pub(crate) fn with_composable_write<T>(
     }
 }
 
-fn json_string_array_column(row: &rusqlite::Row<'_>, entry_id: &str, column: &str) -> Vec<String> {
-    let raw = match row.get::<_, String>(column) {
+// `column` names the value for the fallback log; `at` is where it is read.
+
+fn json_string_array_column<I: rusqlite::RowIndex>(
+    row: &rusqlite::Row<'_>,
+    entry_id: &str,
+    column: &str,
+    at: I,
+) -> Vec<String> {
+    let raw = match row.get::<_, String>(at) {
         Ok(raw) => raw,
         Err(err) => {
             tracing::warn!(entry_id, column, error = %err, "memory row text column fallback");
@@ -163,8 +170,13 @@ fn json_string_array_column(row: &rusqlite::Row<'_>, entry_id: &str, column: &st
     }
 }
 
-fn optional_text_column(row: &rusqlite::Row<'_>, entry_id: &str, column: &str) -> String {
-    row.get::<_, String>(column).unwrap_or_else(|err| {
+fn optional_text_column<I: rusqlite::RowIndex>(
+    row: &rusqlite::Row<'_>,
+    entry_id: &str,
+    column: &str,
+    at: I,
+) -> String {
+    row.get::<_, String>(at).unwrap_or_else(|err| {
         tracing::warn!(entry_id, column, error = %err, "memory row text column fallback");
         String::new()
     })
@@ -177,55 +189,133 @@ pub(super) fn decode_memory_metadata(id: &str, raw: &str) -> serde_json::Value {
     })
 }
 
-pub fn row_to_entry(row: &rusqlite::Row<'_>) -> SqlResult<MemoryEntry> {
-    let id: String = row.get("id")?;
-    let metadata_str: String = row.get("metadata")?;
+/// Builds the entry from `row`, reading each column through `at`. The reads
+/// marked tolerant fall back on a NULL or a value of another type; addressed
+/// by name, also on a statement that does not project the column.
+fn entry_from_row<I: rusqlite::RowIndex>(
+    row: &rusqlite::Row<'_>,
+    at: impl Fn(&'static str) -> I,
+) -> SqlResult<MemoryEntry> {
+    let id: String = row.get(at("id"))?;
+    let metadata_str: String = row.get(at("metadata"))?;
     let metadata = decode_memory_metadata(&id, &metadata_str);
 
-    let last_access = row.get("last_access").unwrap_or(None);
+    let last_access = row.get(at("last_access")).unwrap_or(None);
 
     Ok(MemoryEntry {
         id: id.clone(),
-        path: row.get("path")?,
-        summary: row.get("summary")?,
-        text: row.get("text")?,
-        importance: row.get("importance")?,
-        timestamp: row.get("timestamp")?,
+        path: row.get(at("path"))?,
+        summary: row.get(at("summary"))?,
+        text: row.get(at("text"))?,
+        importance: row.get(at("importance"))?,
+        timestamp: row.get(at("timestamp"))?,
         valid_from: {
-            let vf: Option<String> = row.get("valid_from").unwrap_or(None);
+            let vf: Option<String> = row.get(at("valid_from")).unwrap_or(None);
             match vf {
                 Some(s) if !s.trim().is_empty() => s,
-                _ => row.get("timestamp").unwrap_or_default(),
+                _ => row.get(at("timestamp")).unwrap_or_default(),
             }
         },
-        valid_until: row.get("valid_until").unwrap_or(None),
-        category: row.get("category")?,
-        topic: row.get("topic")?,
-        keywords: json_string_array_column(row, &id, "keywords"),
-        persons: json_string_array_column(row, &id, "persons"),
-        entities: json_string_array_column(row, &id, "entities"),
-        location: optional_text_column(row, &id, "location"),
-        source: row.get("source")?,
-        scope: row.get("scope")?,
-        archived: row.get("archived")?,
-        access_count: row.get("access_count")?,
-        scored_count: row.get("scored_count").unwrap_or(0),
+        valid_until: row.get(at("valid_until")).unwrap_or(None),
+        category: row.get(at("category"))?,
+        topic: row.get(at("topic"))?,
+        keywords: json_string_array_column(row, &id, "keywords", at("keywords")),
+        persons: json_string_array_column(row, &id, "persons", at("persons")),
+        entities: json_string_array_column(row, &id, "entities", at("entities")),
+        location: optional_text_column(row, &id, "location", at("location")),
+        source: row.get(at("source"))?,
+        scope: row.get(at("scope"))?,
+        archived: row.get(at("archived"))?,
+        access_count: row.get(at("access_count"))?,
+        scored_count: row.get(at("scored_count")).unwrap_or(0),
         last_access,
         // tachi#1446. Same tolerant read as `last_access` above: a SELECT that
         // does not project the column (or a DB opened before `ensure_column`
         // ran) yields None rather than failing the whole row.
-        last_use_at: row.get("last_use_at").unwrap_or(None),
-        revision: row.get("revision").unwrap_or(1),
-        retention_policy: row.get("retention_policy").unwrap_or(None),
-        domain: row.get("domain").unwrap_or(None),
+        last_use_at: row.get(at("last_use_at")).unwrap_or(None),
+        revision: row.get(at("revision")).unwrap_or(1),
+        retention_policy: row.get(at("retention_policy")).unwrap_or(None),
+        domain: row.get(at("domain")).unwrap_or(None),
         metadata,
         vector: None,
-        recall_count: row.get("recall_count").unwrap_or(0),
-        query_diversity: row.get("query_diversity").unwrap_or(0),
+        recall_count: row.get(at("recall_count")).unwrap_or(0),
+        query_diversity: row.get(at("query_diversity")).unwrap_or(0),
         tier: row
-            .get::<_, String>("tier")
+            .get::<_, String>(at("tier"))
             .unwrap_or_else(|_| "raw".to_string()),
     })
+}
+
+pub fn row_to_entry(row: &rusqlite::Row<'_>) -> SqlResult<MemoryEntry> {
+    entry_from_row(row, |column| column)
+}
+
+/// [`row_to_entry`] for a statement that projects
+/// [`super::memory_crud::MEMORY_SELECT_COLUMNS`]. rusqlite finds a column
+/// named in `get` by scanning the statement's column names, which costs more
+/// than reading the value does.
+pub(crate) fn row_to_entry_indexed(row: &rusqlite::Row<'_>) -> SqlResult<MemoryEntry> {
+    entry_from_row(row, select_column)
+}
+
+/// Position of a column in [`super::memory_crud::MEMORY_SELECT_COLUMNS`];
+/// `select_column_matches_the_projection` holds the two together.
+fn select_column(column: &str) -> usize {
+    match column {
+        "id" => 0,
+        "path" => 1,
+        "summary" => 2,
+        "text" => 3,
+        "importance" => 4,
+        "timestamp" => 5,
+        "valid_from" => 6,
+        "valid_until" => 7,
+        "category" => 8,
+        "topic" => 9,
+        "keywords" => 10,
+        "persons" => 11,
+        "entities" => 12,
+        "location" => 13,
+        "source" => 14,
+        "scope" => 15,
+        "archived" => 16,
+        "access_count" => 17,
+        "scored_count" => 18,
+        "last_access" => 19,
+        "last_use_at" => 20,
+        "revision" => 21,
+        "metadata" => 22,
+        "retention_policy" => 23,
+        "domain" => 24,
+        "recall_count" => 25,
+        "query_diversity" => 26,
+        "tier" => 27,
+        _ => unreachable!("{column} is not a column row_to_entry reads"),
+    }
+}
+
+/// Sets boolean client-data flag `key` on `conn`. What is stored is the
+/// address of a static byte; only its presence is ever read.
+pub(crate) fn set_connection_flag(conn: &Connection, key: &'static std::ffi::CStr) {
+    static SENTINEL: u8 = 1;
+    // SAFETY: `conn.handle()` is this live connection's `sqlite3*`. The key is
+    // a NUL-terminated static string and the value the address of a `'static`
+    // byte with no destructor, so SQLite only ever reads them. A failed set
+    // (SQLITE_NOMEM) leaves the flag unset, which callers have to tolerate.
+    let _ = unsafe {
+        rusqlite::ffi::sqlite3_set_clientdata(
+            conn.handle(),
+            key.as_ptr(),
+            std::ptr::addr_of!(SENTINEL).cast_mut().cast(),
+            None,
+        )
+    };
+}
+
+/// Whether [`set_connection_flag`] set `key` on `conn`.
+pub(crate) fn connection_flag_set(conn: &Connection, key: &std::ffi::CStr) -> bool {
+    // SAFETY: as above for the handle and the key; SQLite only reads the key.
+    !unsafe { rusqlite::ffi::sqlite3_get_clientdata(conn.handle(), key.as_ptr()) }.is_null()
 }
 
 // ─── tachi#1432: canonical timestamp shape contracts ───────────────────────
@@ -412,5 +502,73 @@ mod tests {
              +00:00 form of the identical instant ('.' > '+'), proving a raw \
              string compare cannot treat them as equal: canonical={canonical:?} bare={bare:?}"
         );
+    }
+
+    /// `select_column` addresses columns by position, so every column of the
+    /// projection has to sit where it says.
+    #[test]
+    fn select_column_matches_the_projection() {
+        for (position, column) in super::super::memory_crud::MEMORY_SELECT_COLUMNS
+            .split(',')
+            .enumerate()
+        {
+            let name = column.rsplit(" AS ").next().unwrap().trim();
+            assert_eq!(select_column(name), position, "{name}");
+        }
+    }
+
+    /// The two readers must produce the same entry, column for column, on a
+    /// row where every column holds a distinct value and on one where the
+    /// tolerant columns hold NULL or malformed text.
+    #[test]
+    fn indexed_reader_matches_named_reader() {
+        let conn = Connection::open_in_memory().expect("open memory db");
+        conn.execute_batch(
+            "CREATE TABLE memories (
+                id TEXT, path TEXT, summary TEXT, text TEXT, importance REAL, timestamp TEXT,
+                valid_from TEXT, valid_until TEXT, category TEXT, topic TEXT, keywords TEXT,
+                entities TEXT, source TEXT, scope TEXT, archived INTEGER, access_count INTEGER,
+                scored_count INTEGER, last_access TEXT, last_use_at TEXT, revision INTEGER,
+                metadata TEXT, retention_policy TEXT, domain TEXT, recall_count INTEGER,
+                query_diversity INTEGER, tier TEXT
+            );
+            INSERT INTO memories VALUES (
+                'id-set', '/p/set', 'summary set', 'text set', 0.25, '2026-01-02T03:04:05.000Z',
+                '2026-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z', 'category set', 'topic set',
+                '[\"keyword set\"]', '[\"entity set\"]', 'source set', 'scope set', 1, 7, 9,
+                '2026-02-02T00:00:00.000Z', '2026-03-03T00:00:00.000Z', 4, '{\"set\":true}',
+                'policy set', 'domain set', 5, 6, 'consolidated');
+            INSERT INTO memories VALUES (
+                'id-defaults', '/p/defaults', '', '', 1.0, '2026-01-02T03:04:05.000Z',
+                '', NULL, 'category defaults', 'topic defaults',
+                NULL, 'not json', 'source defaults', 'scope defaults', 0, 3, NULL,
+                NULL, NULL, NULL, 'not json', NULL, NULL, NULL, NULL, NULL);",
+        )
+        .expect("create fixture");
+        super::super::memory_crud::assert_memories_fixture_matches_select_columns(
+            &conn,
+            "row readers",
+        );
+        let sql = format!(
+            "SELECT {} FROM memories ORDER BY id",
+            super::super::memory_crud::MEMORY_SELECT_COLUMNS
+        );
+        let entries = conn
+            .prepare(&sql)
+            .expect("prepare")
+            .query_map([], |row| {
+                Ok((row_to_entry(row)?, row_to_entry_indexed(row)?))
+            })
+            .expect("query")
+            .collect::<SqlResult<Vec<_>>>()
+            .expect("rows");
+        assert_eq!(entries.len(), 2);
+        for (named, indexed) in entries {
+            assert_eq!(
+                serde_json::to_value(&named).unwrap(),
+                serde_json::to_value(&indexed).unwrap(),
+                "{named:?}"
+            );
+        }
     }
 }

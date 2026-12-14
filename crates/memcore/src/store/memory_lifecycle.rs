@@ -789,10 +789,12 @@ fn read_memory_in_tx(
     tx: &rusqlite::Transaction<'_>,
     id: &str,
 ) -> Result<Option<MemoryEntry>, MemoryError> {
-    use crate::db::{row_to_entry, MEMORY_SELECT_COLUMNS};
+    use crate::db::{row_to_entry_indexed, MEMORY_SELECT_COLUMNS};
     let sql = format!("SELECT {MEMORY_SELECT_COLUMNS} FROM memories WHERE id = ?1");
     let mut stmt = tx.prepare(&sql)?;
-    let entry = stmt.query_row(params![id], row_to_entry).optional()?;
+    let entry = stmt
+        .query_row(params![id], row_to_entry_indexed)
+        .optional()?;
     Ok(entry)
 }
 

@@ -56,7 +56,7 @@ fn init_schema_for_profile(
     // with Portable, without creating a file or an identity.
     let repair_legacy_rows =
         super::version_policy::VersionHeader::read(&tx)?.needs_legacy_row_repair();
-    init_schema_inner(&tx, profile, repair_legacy_rows)?;
+    let fts_orphans_purged = init_schema_inner(&tx, profile, repair_legacy_rows)?;
     crate::db::migrations::run_data_migrations_in_tx(
         &tx,
         "global",
@@ -83,6 +83,9 @@ fn init_schema_for_profile(
         }
     }
     tx.commit()?;
+    if fts_orphans_purged {
+        super::fts_projection::mark_fts_orphans_purged(conn);
+    }
     Ok(())
 }
 
@@ -1409,7 +1412,8 @@ fn init_schema_with_label_mut_inner(
     // tachi#1990: authoritative private-partition refusal on the in-transaction
     // state (a stamp committed in the window), before any DDL or stamp.
     funnel.admit_private_partition_stamp(&tx)?;
-    init_schema_inner(&tx, identity.profile, header.needs_legacy_row_repair())?;
+    let fts_orphans_purged =
+        init_schema_inner(&tx, identity.profile, header.needs_legacy_row_repair())?;
     stamp_store_identity_in_tx(&tx, &identity, ctx)?;
     #[cfg(test)]
     test_hooks::fail_after_legacy_work_before_stamp()?;
@@ -1471,6 +1475,11 @@ fn init_schema_with_label_mut_inner(
     test_hooks::pause_after_schema_stamp_before_commit(&tx);
     funnel.check_before_commit(&tx)?;
     tx.commit()?;
+    // Both orphan passes of `ensure_fts_backfilled` are durable from here on,
+    // unless the symbolic one was skipped.
+    if fts_orphans_purged {
+        super::fts_projection::mark_fts_orphans_purged(conn);
+    }
     #[cfg(test)]
     test_hooks::run_window_hook(test_hooks::Window::AfterSchemaCommit, current_db_path);
 
@@ -1907,7 +1916,7 @@ fn init_schema_inner(
     conn: &Connection,
     profile: crate::db::StoreProfile,
     repair_legacy_rows: bool,
-) -> Result<(), MemoryError> {
+) -> Result<bool, MemoryError> {
     execute_schema_chunks(conn, ddl::BASE_SCHEMA_CHUNKS, profile)?;
 
     // Legacy recall-cache rows predate database-authoritative generation
@@ -2074,7 +2083,7 @@ fn init_schema_inner(
     // the bump commit together. A later memories-table rebuild may drop these
     // triggers; the second ensure below reinstalls and validates them.
     crate::db::search_generation::ensure_search_generation_schema(conn)?;
-    ensure_fts_backfilled(conn)?;
+    let fts_orphans_purged = ensure_fts_backfilled(conn)?;
 
     #[cfg(test)]
     inventory::before_enum_rebuild(conn)?;
@@ -2091,7 +2100,9 @@ fn init_schema_inner(
 
     // NOTE: sqlite-vec virtual table (memories_vec) is created separately after
     // the extension is loaded by the caller via register_sqlite_vec().
-    Ok(())
+    // Whether both orphan passes of `ensure_fts_backfilled` ran; the callers
+    // mark the connection only then.
+    Ok(fts_orphans_purged)
 }
 
 /// Evolutionary columns on PRODUCT tables, plus the one pre-index repair that
@@ -3432,7 +3443,10 @@ const SYMBOLIC_FTS_DELETE_ORPHANS_SQL: &str = r#"DELETE FROM memories_symbolic_f
    WHERE id IS NULL
       OR id NOT IN (SELECT id FROM memories WHERE id IS NOT NULL)"#;
 
-fn ensure_fts_backfilled(conn: &Connection) -> Result<(), MemoryError> {
+/// `false` when the symbolic orphan pass could not run, so the caller must
+/// not mark the connection as purged. The lexical pass never skips: its
+/// errors propagate.
+fn ensure_fts_backfilled(conn: &Connection) -> Result<bool, MemoryError> {
     // Bare schema callers also need the function. Store connection setup
     // registers it even for identity-bound/maintenance opens that skip init.
     super::fts_projection::register(conn)?;
@@ -3453,23 +3467,24 @@ fn ensure_fts_backfilled(conn: &Connection) -> Result<(), MemoryError> {
     // Content refreshes after path/data migrations are owned by v22's full
     // rebuild (`migrate_v22_memories_symbolic_fts`) so this early backfill
     // cannot permanently freeze pre-migration field values.
-    let symbolic_fts_present: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories_symbolic_fts'",
-            [],
-            |_| Ok(true),
-        )
-        .unwrap_or(false);
-    if symbolic_fts_present {
-        projection_changes += conn.execute(SYMBOLIC_FTS_DELETE_ORPHANS_SQL, [])?;
-        projection_changes += conn.execute(SYMBOLIC_FTS_BACKFILL_MISSING_SQL, [])?;
-    }
+    // A failed presence probe still only skips the pass (the next open
+    // retries it), but leaves the symbolic orphans unknown.
+    let symbolic_orphans_purged = match super::fts_projection::symbolic_fts_present(conn) {
+        Ok(present) => {
+            if present {
+                projection_changes += conn.execute(SYMBOLIC_FTS_DELETE_ORPHANS_SQL, [])?;
+                projection_changes += conn.execute(SYMBOLIC_FTS_BACKFILL_MISSING_SQL, [])?;
+            }
+            true
+        }
+        Err(_) => false,
+    };
 
     if projection_changes > 0 {
         crate::db::search_generation::bump_search_generation(conn)?;
     }
 
-    Ok(())
+    Ok(symbolic_orphans_purged)
 }
 
 // tachi#1585 D5: `crate::kernel_policy::migration_backup_retain_count` — a

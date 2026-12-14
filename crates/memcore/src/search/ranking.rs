@@ -991,22 +991,15 @@ fn apply_lexical_overlap_boost(
         return;
     }
     // One tokenization per candidate: the document-frequency pass keeps each
-    // entry's soft-token set for the scoring pass instead of re-tokenizing
-    // the same text (audit B3).
-    let mut query_token_document_frequencies = HashMap::new();
-    let mut entry_token_sets: HashMap<&str, HashSet<String>> =
-        HashMap::with_capacity(entries_ref.len());
-    for (id, entry) in entries_ref {
-        let entry_tokens = soft_token_set(&lexical_overlap_bag_text(entry));
-        for token in q_tokens.intersection(&entry_tokens) {
-            *query_token_document_frequencies
-                .entry(token.clone())
-                .or_insert(0_usize) += 1;
-        }
-        entry_token_sets.insert(id.as_str(), entry_tokens);
-    }
+    // entry's hits for the scoring pass instead of re-tokenizing the same
+    // text (audit B3).
+    let candidates: Vec<(&str, &MemoryEntry)> = entries_ref
+        .iter()
+        .map(|(id, entry)| (id.as_str(), *entry))
+        .collect();
+    let hits = query_token_hits(&q_tokens, candidates.iter().map(|(_, entry)| *entry));
 
-    for (id, entry) in entries_ref {
+    for (position, (id, entry)) in candidates.iter().copied().enumerate() {
         // Unscoped mixed search: do not let dense wiki/guide bags steal paraphrase
         // boost from notes (ops-audit adjacent-wiki + golden summary).
         if entry.is_wiki() && !wiki_scoped {
@@ -1015,18 +1008,12 @@ fn apply_lexical_overlap_boost(
         if entry.is_guide() && !guide_scoped {
             continue;
         }
-        let Some(e_tokens) = entry_token_sets.get(id.as_str()) else {
-            continue;
-        };
-        // An empty token set has no discriminative overlap, so the check
-        // below also covers the former "no tokens and no n-grams" skip.
-        let has_discriminative_token_overlap = q_tokens.intersection(e_tokens).any(|token| {
-            query_token_document_frequencies
-                .get(token)
-                .is_some_and(|frequency| {
-                    frequency.saturating_mul(DISCRIMINATIVE_TOKEN_DOCUMENT_FREQUENCY_DENOMINATOR)
-                        <= entries_ref.len()
-                })
+        // An empty hit set has no discriminative overlap, so the check below
+        // also covers the former "no tokens and no n-grams" skip.
+        let has_discriminative_token_overlap = hits.tokens(position).any(|token| {
+            hits.document_frequency[token]
+                .saturating_mul(DISCRIMINATIVE_TOKEN_DOCUMENT_FREQUENCY_DENOMINATOR)
+                <= entries_ref.len()
         });
         if !has_discriminative_token_overlap {
             continue;
@@ -1038,7 +1025,7 @@ fn apply_lexical_overlap_boost(
         let token_cov = if q_tokens.is_empty() {
             0.0
         } else {
-            q_tokens.intersection(e_tokens).count() as f64 / q_tokens.len() as f64
+            hits.tokens(position).count() as f64 / q_tokens.len() as f64
         };
         let jaccard = if q_ngrams.is_empty() || e_ngrams.is_empty() {
             0.0
@@ -1153,41 +1140,133 @@ fn apply_production_boost_sequence<O: BoostSequenceObserver>(
     );
 }
 
-fn soft_token_set(text: &str) -> std::collections::HashSet<String> {
-    crate::scorer::tokenize(text)
-        .into_iter()
-        .map(|t| soft_stem_token(&t))
-        .filter(|t| t.chars().count() >= 2)
-        .collect()
+/// Distinct soft-stemmed tokens of `text` that are at least two characters.
+fn soft_token_set(text: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    crate::scorer::for_each_token(text, |token| {
+        let stem = soft_stem(token);
+        if stem.chars().count() >= 2 && !tokens.iter().any(|known| known == stem.as_ref()) {
+            tokens.push(stem.into_owned());
+        }
+        true
+    });
+    tokens
 }
 
-fn soft_stem_token(token: &str) -> String {
-    let mut s = token.to_ascii_lowercase();
-    if !s.chars().all(|c| c.is_ascii_alphabetic()) {
-        return s;
+/// Which of the query's soft tokens each candidate contains.
+struct QueryTokenHits {
+    /// One bit per query token, 64 bits per word and `words` words per
+    /// candidate, in candidate order.
+    hits: Vec<u64>,
+    words: usize,
+    /// Candidates containing each query token.
+    document_frequency: Vec<usize>,
+}
+
+impl QueryTokenHits {
+    /// Indices of the query tokens candidate `position` contains.
+    fn tokens(&self, position: usize) -> impl Iterator<Item = usize> + '_ {
+        self.hits[position * self.words..(position + 1) * self.words]
+            .iter()
+            .enumerate()
+            .flat_map(|(word, &bits)| {
+                (0..64)
+                    .filter(move |&bit| bits >> bit & 1 == 1)
+                    .map(move |bit| word * 64 + bit)
+            })
     }
-    for _ in 0..2 {
-        let before = s.clone();
-        if s.len() > 5 && s.ends_with("tion") {
-            s.truncate(s.len() - 4);
-        } else if s.len() > 5 && s.ends_with("ing") {
-            s.truncate(s.len() - 3);
-        } else if s.len() > 5 && s.ends_with("ies") {
-            s.truncate(s.len() - 3);
-            s.push('y');
-        } else if s.len() > 4 && (s.ends_with("ed") || s.ends_with("es")) {
-            s.truncate(s.len() - 2);
-        } else if s.len() > 5 && s.ends_with("ure") {
-            // failure → fail
-            s.truncate(s.len() - 3);
-        } else if s.len() > 3 && s.ends_with('s') {
-            s.truncate(s.len() - 1);
+}
+
+/// Tokenizes each candidate once, straight from the fields
+/// [`lexical_overlap_bag_text`] joins with separators, and keeps only the
+/// tokens that are query tokens.
+fn query_token_hits<'a>(
+    q_tokens: &[String],
+    entries: impl Iterator<Item = &'a MemoryEntry>,
+) -> QueryTokenHits {
+    let words = q_tokens.len().div_ceil(64);
+    let token_bit: HashMap<&str, usize> = q_tokens
+        .iter()
+        .enumerate()
+        .map(|(bit, token)| (token.as_str(), bit))
+        .collect();
+    let mut document_frequency = vec![0; q_tokens.len()];
+    let mut hits = Vec::new();
+    let mut scratch = vec![0_u64; words];
+    for entry in entries {
+        scratch.fill(0);
+        let mut found = 0;
+        let mut on_token = |token: &str| {
+            // Every query token has at least two characters, so a shorter
+            // stem is never one of them.
+            let stem = soft_stem(token);
+            if let Some(&bit) = token_bit.get(stem.as_ref()) {
+                let mask = 1_u64 << (bit % 64);
+                if scratch[bit / 64] & mask == 0 {
+                    scratch[bit / 64] |= mask;
+                    found += 1;
+                }
+            }
+            found < q_tokens.len()
+        };
+        for field in std::iter::once(entry.summary.as_str())
+            .chain(std::iter::once(entry.text.as_str()))
+            .chain(entry.keywords.iter().map(String::as_str))
+        {
+            if !crate::scorer::for_each_token(field, &mut on_token) {
+                break;
+            }
         }
-        if s == before {
+        for (word, &bits) in scratch.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                document_frequency[word * 64 + bits.trailing_zeros() as usize] += 1;
+                bits &= bits - 1;
+            }
+        }
+        hits.extend_from_slice(&scratch);
+    }
+    QueryTokenHits {
+        hits,
+        words,
+        document_frequency,
+    }
+}
+
+/// Stem of a token as `for_each_token` emits it (already lowercased): the
+/// token itself unless it is all ASCII letters, then up to two suffixes
+/// taken off. The stem is a prefix of the token, with a trailing `y` where
+/// `ies` stood.
+fn soft_stem(token: &str) -> std::borrow::Cow<'_, str> {
+    if !token.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return std::borrow::Cow::Borrowed(token);
+    }
+    let mut end = token.len();
+    for _ in 0..2 {
+        let head = &token[..end];
+        if end > 5 && head.ends_with("tion") {
+            end -= 4;
+        } else if end > 5 && head.ends_with("ing") {
+            end -= 3;
+        } else if end > 5 && head.ends_with("ies") {
+            // No rule matches a word ending in `y`, so the second round
+            // would stop here.
+            let mut stem = String::with_capacity(end - 2);
+            stem.push_str(&token[..end - 3]);
+            stem.push('y');
+            return std::borrow::Cow::Owned(stem);
+        } else if end > 4 && (head.ends_with("ed") || head.ends_with("es")) {
+            end -= 2;
+        } else if end > 5 && head.ends_with("ure") {
+            // failure → fail
+            end -= 3;
+        } else if end > 3 && head.ends_with('s') {
+            end -= 1;
+        } else {
             break;
         }
     }
-    s
+    std::borrow::Cow::Borrowed(&token[..end])
 }
 
 /// The text the lexical-overlap boost tokenizes for one candidate.

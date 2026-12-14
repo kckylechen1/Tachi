@@ -3,7 +3,7 @@
 //! This is a read primitive, not an authorization decision. Hosts must derive
 //! filters from their admitted agent/session context and retain output admission.
 
-use crate::db::{row_to_entry, MEMORY_SELECT_COLUMNS};
+use crate::db::{row_to_entry_indexed, MEMORY_SELECT_COLUMNS};
 use crate::error::MemoryError;
 use crate::{MemoryEntry, MemoryStore};
 use rusqlite::{params_from_iter, types::Value};
@@ -72,7 +72,8 @@ impl MemoryStore {
     ) -> Result<Vec<MemoryEntry>, MemoryError> {
         let (sql, parameters) = recent_sql(query, self.is_wiki_corpus_store())?;
         let mut statement = self.conn.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(parameters.iter()), row_to_entry)?;
+        let rows =
+            statement.query_map(params_from_iter(parameters.iter()), row_to_entry_indexed)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }

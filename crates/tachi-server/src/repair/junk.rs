@@ -9,18 +9,25 @@
 
 use super::{DbContext, Finding, RepairError, RepairRule, RuleReport};
 use memcore::namespace::FOUNDRY_RECALL_CACHE_SOURCE;
-use rusqlite::TransactionBehavior;
+use rusqlite::{OptionalExtension, TransactionBehavior};
 
 pub struct JunkCleanup;
 
-fn has_table(ctx: &DbContext, name: &str) -> bool {
-    ctx.conn
+/// A failed probe is an error, never absence: taking it for absence skips a
+/// projection delete and leaves an orphan behind the `memories` delete. Call
+/// it on the writer transaction: an answer taken before `BEGIN IMMEDIATE`
+/// can be stale by the time the deletes run, and a table created in between
+/// would be skipped.
+fn has_table(conn: &rusqlite::Connection, name: &str) -> Result<bool, RepairError> {
+    let present: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
             [name],
             |row| row.get::<_, i64>(0),
         )
-        .is_ok()
+        .optional()
+        .map_err(RepairError::from)?;
+    Ok(present.is_some())
 }
 
 // Invariant: R8 may physically delete only active, non-protected rows that
@@ -82,14 +89,16 @@ impl RepairRule for JunkCleanup {
 
     fn apply(&self, ctx: &mut DbContext) -> Result<RuleReport, RepairError> {
         let mut report = self.dry_run(ctx)?;
-        let has_memories_fts = has_table(ctx, "memories_fts");
-        let has_memories_symbolic_fts = has_table(ctx, "memories_symbolic_fts");
-        let has_memories_vec = has_table(ctx, "memories_vec");
-        let has_access_history = has_table(ctx, "access_history");
-        let has_memory_edges = has_table(ctx, "memory_edges");
         let tx = ctx
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Probed under the write lock the deletes run in: the schema cannot
+        // change between these answers and the deletes they govern.
+        let has_memories_fts = has_table(&tx, "memories_fts")?;
+        let has_memories_symbolic_fts = has_table(&tx, "memories_symbolic_fts")?;
+        let has_memories_vec = has_table(&tx, "memories_vec")?;
+        let has_access_history = has_table(&tx, "access_history")?;
+        let has_memory_edges = has_table(&tx, "memory_edges")?;
         let targets = {
             let mut stmt = tx.prepare(&rerank_cache_sql())?;
             let targets = stmt

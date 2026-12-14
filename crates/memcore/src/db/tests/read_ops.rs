@@ -1,5 +1,7 @@
 use super::*;
 use crate::db::{find_active_wiki_entry_by_path, insert_if_absent, list_user_facing_wiki_entries};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 #[test]
 fn fetch_by_ids_returns_entries() {
@@ -13,6 +15,152 @@ fn fetch_by_ids_returns_entries() {
     assert!(result.contains_key("fid-1"));
     assert!(result.contains_key("fid-3"));
     assert!(!result.contains_key("fid-2"));
+}
+
+/// Without statistics the planner preferred the low-selectivity `archived`
+/// index for this id-list fetch, which scanned every active row. Both SQL
+/// shapes are measured.
+#[test]
+fn fetch_by_ids_work_is_independent_of_store_size() {
+    fn fetch(conn: &mut rusqlite::Connection, ids: &[String], has_vector_table: bool) -> usize {
+        crate::db::fetch_by_ids_with_vector_table(conn, ids, false, false, has_vector_table)
+            .unwrap()
+            .len()
+    }
+    const WANTED: u64 = 200;
+    const FILLER_ROWS: u64 = 1_500;
+    let mut conn = make_conn();
+    let steps = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&steps);
+    conn.progress_handler(
+        1,
+        Some(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            false
+        }),
+    )
+    .unwrap();
+    let has_vector_table: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'memories_vec')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut shapes = vec![("plain", false)];
+    if has_vector_table {
+        shapes.push(("vector-join", true));
+    }
+    let ids: Vec<String> = (0..WANTED).map(|index| format!("wanted-{index}")).collect();
+    for id in &ids {
+        upsert(&mut conn, &make_entry(id, "wanted body"), false).unwrap();
+    }
+    let mut small = Vec::new();
+    for (shape, has_vector_table) in &shapes {
+        let before = steps.load(Ordering::SeqCst);
+        assert_eq!(
+            fetch(&mut conn, &ids, *has_vector_table),
+            WANTED as usize,
+            "{shape}: every wanted row is fetched"
+        );
+        small.push(steps.load(Ordering::SeqCst) - before);
+    }
+    for index in 0..FILLER_ROWS {
+        upsert(
+            &mut conn,
+            &make_entry(&format!("filler-{index}"), "filler body"),
+            false,
+        )
+        .unwrap();
+    }
+    for ((shape, has_vector_table), small) in shapes.into_iter().zip(small) {
+        let before = steps.load(Ordering::SeqCst);
+        assert_eq!(
+            fetch(&mut conn, &ids, has_vector_table),
+            WANTED as usize,
+            "{shape}: every wanted row is fetched"
+        );
+        let large = steps.load(Ordering::SeqCst) - before;
+        assert!(
+            large <= small + FILLER_ROWS,
+            "fetching {WANTED} ids through the {shape} shape grew with the store: {small} \
+             instructions over {WANTED} rows, {large} over {} rows",
+            WANTED + FILLER_ROWS
+        );
+    }
+}
+
+/// Lookups by exact path or id that filter archived rows. Without statistics
+/// the planner prefers the low-selectivity `archived` index, which scans every
+/// active row. Each lookup has to keep finding its row.
+#[test]
+fn path_lookups_are_independent_of_store_size() {
+    type Lookup = fn(&rusqlite::Connection) -> Option<String>;
+    /// The VM instructions the lookup ran, and whether it found its row.
+    fn instructions(conn: &rusqlite::Connection, steps: &AtomicU64, lookup: Lookup) -> (u64, bool) {
+        let before = steps.load(Ordering::SeqCst);
+        let found = lookup(conn).is_some();
+        (steps.load(Ordering::SeqCst) - before, found)
+    }
+    const WANTED: u64 = 200;
+    const FILLER_ROWS: u64 = 1_500;
+    let lookups: &[(&str, Lookup)] = &[
+        ("get_active_resource_entry", |conn| {
+            crate::db::get_active_resource_entry(conn, "wanted-0")
+                .unwrap()
+                .map(|entry| entry.id)
+        }),
+        ("find_exact_path_text_id", |conn| {
+            crate::db::find_exact_path_text_id(conn, "/lookups/wanted", "wanted body").unwrap()
+        }),
+        ("find_active_wiki_entry_by_path", |conn| {
+            crate::db::find_active_wiki_entry_by_path(conn, "/wiki/wanted")
+                .unwrap()
+                .map(|entry| entry.id)
+        }),
+    ];
+    let mut conn = make_conn();
+    let steps = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&steps);
+    conn.progress_handler(
+        1,
+        Some(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            false
+        }),
+    )
+    .unwrap();
+    for index in 0..WANTED {
+        let mut entry = make_entry(&format!("wanted-{index}"), "wanted body");
+        entry.path = "/lookups/wanted".into();
+        upsert(&mut conn, &entry, false).unwrap();
+    }
+    let mut wiki = make_entry("wiki-wanted", "wiki body");
+    wiki.path = "/wiki/wanted".into();
+    upsert(&mut conn, &wiki, false).unwrap();
+    let mut small = Vec::new();
+    for (name, lookup) in lookups {
+        let (instructions, found) = instructions(&conn, &steps, *lookup);
+        assert!(found, "{name} finds its row over {WANTED} rows");
+        small.push(instructions);
+    }
+    for index in 0..FILLER_ROWS {
+        let mut entry = make_entry(&format!("filler-{index}"), "filler body");
+        entry.path = format!("/fillers/{index}");
+        upsert(&mut conn, &entry, false).unwrap();
+    }
+    for ((name, lookup), small) in lookups.iter().zip(small) {
+        let (large, found) = instructions(&conn, &steps, *lookup);
+        assert!(
+            found,
+            "{name} finds its row over {} rows",
+            WANTED + FILLER_ROWS
+        );
+        assert!(
+            large <= small + FILLER_ROWS,
+            "{name}: path lookup grew with the store: {small} -> {large} instructions"
+        );
+    }
 }
 
 #[test]
