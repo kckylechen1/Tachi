@@ -61,8 +61,9 @@ pub(crate) fn should_replace_dedup_result(
     candidate: &memcore::SearchResult,
     current: &memcore::SearchResult,
 ) -> bool {
-    canonical_rank(&candidate.entry)
-        .cmp(&canonical_rank(&current.entry))
+    (!candidate.graph_injected)
+        .cmp(&(!current.graph_injected))
+        .then_with(|| canonical_rank(&candidate.entry).cmp(&canonical_rank(&current.entry)))
         .then_with(|| candidate.entry.timestamp.cmp(&current.entry.timestamp))
         .then_with(|| {
             candidate
@@ -811,5 +812,64 @@ mod tests {
         assert_eq!(rows[2]["score"]["final"], json!(0.428));
         assert_eq!(rows[3]["relevance"], json!(0.42));
         assert!(rows[4].get("relevance").is_none());
+    }
+
+    #[test]
+    fn dedup_search_results_never_replaces_direct_hit_with_graph_injected_neighbor() {
+        let mut direct = test_entry("direct-seed", "Direct query match");
+        direct.path = "/wiki/agent/shared".to_string();
+        direct.domain = Some("wiki".to_string());
+        direct.timestamp = "2026-01-01T00:00:00Z".to_string();
+
+        let mut injected = test_entry("graph-neighbor", "Newer neighbor without query match");
+        injected.path = "/wiki/agent/shared".to_string();
+        injected.domain = Some("wiki".to_string());
+        injected.timestamp = "2026-06-01T00:00:00Z".to_string();
+
+        let deduped = dedup_search_results(
+            vec![
+                (
+                    memcore::SearchResult {
+                        entry: direct,
+                        score: memcore::HybridScore {
+                            vector: 0.0,
+                            fts: 0.45,
+                            symbolic: 0.5,
+                            decay: 0.25,
+                            final_score: 0.8,
+                        },
+                        superseded_by: None,
+                        graph_injected: false,
+                        graph_provenance: None,
+                    },
+                    DbScope::Global,
+                ),
+                (
+                    memcore::SearchResult {
+                        entry: injected,
+                        score: memcore::HybridScore {
+                            vector: 0.0,
+                            fts: 0.0,
+                            symbolic: 0.0,
+                            decay: 0.0,
+                            final_score: 0.1,
+                        },
+                        superseded_by: None,
+                        graph_injected: true,
+                        graph_provenance: Some(memcore::GraphInjectionProvenance {
+                            via_edge: "related_to".to_string(),
+                            from_id: "direct-seed".to_string(),
+                            activation: 0.3,
+                            distance: 1,
+                        }),
+                    },
+                    DbScope::Global,
+                ),
+            ],
+            5,
+        );
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].0.entry.id, "direct-seed");
+        assert!(!deduped[0].0.graph_injected);
     }
 }

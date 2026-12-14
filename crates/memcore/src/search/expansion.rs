@@ -265,7 +265,7 @@ fn fts_mixed_ascii_subject_query(query: &str) -> Option<String> {
         }
         return Some(expr);
     }
-    if has_short_term || !crate::scorer::IdentifierEvidence::new(query).has_explicit_constraint() {
+    if has_short_term {
         return None;
     }
     Some(ascii_terms.join(" "))

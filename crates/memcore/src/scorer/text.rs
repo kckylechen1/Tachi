@@ -115,6 +115,7 @@ pub(crate) struct CjkLexicalEvidence {
     phrases: HashSet<String>,
     other: SymbolicQuery,
     aliases: Vec<SymbolicQuery>,
+    requires_non_cjk_subject: bool,
 }
 
 impl CjkLexicalEvidence {
@@ -165,23 +166,39 @@ impl CjkLexicalEvidence {
             .filter(|token| !token.chars().any(is_cjk) && !fragments.contains(token))
             .collect::<Vec<_>>()
             .join(" ");
+        let requires_non_cjk_subject = !pairs.is_empty()
+            && query
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
+                .any(|span| {
+                    !span.contains(['_', '-'])
+                        && span.bytes().all(|b| b.is_ascii_alphabetic())
+                        && span.as_bytes().windows(2).any(|pair| {
+                            pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase()
+                        })
+                });
         Self {
             pairs,
             phrases,
             other: SymbolicQuery::new(&other),
             aliases,
+            requires_non_cjk_subject,
         }
     }
 
-    pub(crate) fn matches(&self, entry: &MemoryEntry) -> bool {
-        if self.pairs.is_empty()
-            || self.other.score_entry(entry) > 0.0
+    pub(crate) fn matches_non_cjk(&self, entry: &MemoryEntry) -> bool {
+        self.other.score_entry(entry) > 0.0
             || self
                 .aliases
                 .iter()
                 .any(|alias| alias.score_entry(entry) == 1.0)
-        {
+    }
+
+    pub(crate) fn matches(&self, entry: &MemoryEntry) -> bool {
+        if self.pairs.is_empty() || self.matches_non_cjk(entry) {
             return true;
+        }
+        if self.requires_non_cjk_subject {
+            return false;
         }
         let fields: Vec<&str> = [
             entry.id.as_str(),
@@ -196,12 +213,11 @@ impl CjkLexicalEvidence {
         .collect();
         // When a long mixed query also carried non-CJK terms that this entry
         // missed completely, one 3-Han question boilerplate span ("为什么",
-        // "的记录") is not enough to bypass the pair-coverage floor.
-        let required_phrases = if self.pairs.len() > 5 && self.other.distinct_token_count() > 0 {
-            2
-        } else {
-            1
-        };
+        // "的记录") or scattered two-character pairs are not enough to bypass
+        // the subject miss.
+        let missed_non_cjk_in_long_query =
+            self.pairs.len() > 5 && self.other.distinct_token_count() > 0;
+        let required_phrases = if missed_non_cjk_in_long_query { 2 } else { 1 };
         if self
             .phrases
             .iter()
@@ -211,6 +227,9 @@ impl CjkLexicalEvidence {
             >= required_phrases
         {
             return true;
+        }
+        if missed_non_cjk_in_long_query {
+            return false;
         }
         // Preserve short-query partial recall (up to six contiguous Han chars).
         let required = if self.pairs.len() <= 5 {

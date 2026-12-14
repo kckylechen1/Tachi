@@ -1152,3 +1152,75 @@ async fn short_number_reference_is_local_only_even_with_two_rerank_candidates() 
     .unwrap()
     .is_empty());
 }
+
+#[tokio::test]
+async fn post_search_seed_filtering_drops_orphaned_graph_neighbors() {
+    let server = make_server();
+    server
+        .with_global_store(|store| {
+            let mut snapshot_seed = entry(Some("agent"), "/agent/checkpoints/2026-12-01-handoff");
+            snapshot_seed.id = "hidden-checkpoint-seed".into();
+            snapshot_seed.category = "experience".into();
+            snapshot_seed.text = "HiddenCheckpointSentinel99123 handoff record".into();
+            store.upsert(&snapshot_seed).map_err(|e| e.to_string())?;
+
+            let mut orphan_neighbor = entry(Some("notes"), "/notes/orphan-neighbor");
+            orphan_neighbor.id = "orphan-neighbor".into();
+            orphan_neighbor.text = "Ordinary architectural note without the sentinel".into();
+            store.upsert(&orphan_neighbor).map_err(|e| e.to_string())?;
+
+            let mut live_seed = entry(Some("notes"), "/notes/live-seed");
+            live_seed.id = "live-seed".into();
+            live_seed.text = "VisibleSeedSentinel88456 design decision".into();
+            store.upsert(&live_seed).map_err(|e| e.to_string())?;
+
+            let mut live_neighbor = entry(Some("notes"), "/notes/live-neighbor");
+            live_neighbor.id = "live-neighbor".into();
+            live_neighbor.text = "Companion follow-up note linked by graph edge".into();
+            store.upsert(&live_neighbor).map_err(|e| e.to_string())?;
+
+            let created_at = memcore::time_compat::rfc3339_compat(jiff::Timestamp::now());
+            for (source_id, target_id) in [
+                ("hidden-checkpoint-seed", "orphan-neighbor"),
+                ("live-seed", "live-neighbor"),
+            ] {
+                store
+                    .add_edge(&memcore::MemoryEdge {
+                        source_id: source_id.into(),
+                        target_id: target_id.into(),
+                        relation: "references".into(),
+                        weight: 0.9,
+                        metadata: serde_json::json!({}),
+                        created_at: created_at.clone(),
+                        valid_from: String::new(),
+                        valid_to: None,
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let mut hidden_req = params("HiddenCheckpointSentinel99123");
+    hidden_req.project = None;
+    hidden_req.graph_expand_hops = 1;
+    let hidden_rows = super::rows::search_memory_rows(&server, hidden_req, false)
+        .await
+        .unwrap();
+    assert!(
+        hidden_rows.is_empty(),
+        "filtered checkpoint seed must not leave orphaned graph neighbors behind: {hidden_rows:?}"
+    );
+
+    let mut live_req = params("VisibleSeedSentinel88456");
+    live_req.project = None;
+    live_req.graph_expand_hops = 1;
+    let live_rows = super::rows::search_memory_rows(&server, live_req, false)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = live_rows
+        .iter()
+        .filter_map(|row| row.get("id").and_then(serde_json::Value::as_str))
+        .collect();
+    assert_eq!(ids, vec!["live-seed", "live-neighbor"], "{live_rows:?}");
+}

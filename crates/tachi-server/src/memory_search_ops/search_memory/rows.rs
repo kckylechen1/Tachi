@@ -32,6 +32,23 @@ pub(crate) struct WikiStoreSearchCandidate {
     pub(crate) recall_quality: Option<serde_json::Value>,
 }
 
+fn retain_graph_results_with_surviving_seeds(results: &mut Vec<(memcore::SearchResult, DbScope)>) {
+    let surviving_seeds: HashSet<(String, &'static str)> = results
+        .iter()
+        .filter(|(result, _)| !result.graph_injected)
+        .map(|(result, scope)| (result.entry.id.clone(), scope.as_str()))
+        .collect();
+    results.retain(|(result, scope)| {
+        !result.graph_injected
+            || match result.graph_provenance.as_ref() {
+                Some(provenance) => {
+                    surviving_seeds.contains(&(provenance.from_id.clone(), scope.as_str()))
+                }
+                None => !surviving_seeds.is_empty(),
+            }
+    });
+}
+
 fn sandbox_role(params: &SearchMemoryParams) -> Option<&str> {
     params
         .agent_role
@@ -191,6 +208,7 @@ pub(crate) async fn search_wiki_store_candidates(
             })
             .map(|result| (result, db_scope))
             .collect::<Vec<_>>();
+        retain_graph_results_with_surviving_seeds(&mut scoped);
         apply_guide_context_boosts(
             &mut scoped,
             params.file_context.as_deref(),
@@ -841,6 +859,7 @@ async fn search_memory_rows_inner(
             DbScope::Global => true,
         });
     }
+    retain_graph_results_with_surviving_seeds(&mut combined_results);
 
     apply_guide_context_boosts(
         &mut combined_results,
