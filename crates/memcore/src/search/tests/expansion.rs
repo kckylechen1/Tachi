@@ -666,3 +666,129 @@ fn mixed_acronym_at_the_expansion_limit_still_needs_the_complete_group() {
     assert!(hits.iter().any(|hit| hit.entry.id == "adapter"));
     assert!(hits.iter().all(|hit| hit.entry.id != "fragment"));
 }
+
+#[test]
+fn mixed_language_technical_subject_survives_dense_cjk_distractor_pool() {
+    let mut conn = setup();
+    for idx in 0..55 {
+        insert(
+            &mut conn,
+            &format!("zh-bg-{idx:02}"),
+            &format!("系统归档索引定期巡检与存储快照报告，批次 {idx}"),
+            &[],
+        );
+    }
+    // Five selective Chinese boilerplate distractors (matching three bigrams
+    // "为什", "什么", "服务" within `or_query`'s 8-term budget across 5/70 rows)
+    // saturate `or_query`'s 5-row FTS cap ahead of single-term ASCII rows,
+    // while carrying only one 3-Han span ("为什么").
+    for idx in 0..5 {
+        insert(
+            &mut conn,
+            &format!("zh-noise-{idx:02}"),
+            &format!("为什么备份归档在夜间重启服务，现场排查记录 {idx}"),
+            &[],
+        );
+    }
+    for idx in 0..8 {
+        insert(
+            &mut conn,
+            &format!("en-peer-{idx:02}"),
+            &format!(
+                "QuartzLedgerCutover recall_eval_gate MCP background appendix {idx} {}",
+                "detail ".repeat(20)
+            ),
+            &[],
+        );
+    }
+    for (id, text, keywords) in [
+        (
+            "quartz-en",
+            "QuartzLedgerCutover connection retry guide",
+            &["quartzledgercutover"][..],
+        ),
+        (
+            "mcp-literal",
+            "MCP adapter connection timeout handbook",
+            &["mcp"][..],
+        ),
+        (
+            "snake-en",
+            "recall_eval_gate threshold configuration reference",
+            &["recall_eval_gate"][..],
+        ),
+        (
+            "generic-project",
+            "Tachi architecture overview and module boundaries",
+            &["tachi"][..],
+        ),
+    ] {
+        insert(&mut conn, id, text, keywords);
+    }
+
+    let opts = SearchOptions {
+        top_k: 5,
+        candidates_per_channel: 5,
+        record_access: false,
+        ..Default::default()
+    };
+
+    for (query, expected_id) in [
+        (
+            "为什么服务里的 QuartzLedgerCutover 在升级后连接失败",
+            "quartz-en",
+        ),
+        ("为什么服务里的 MCP 在升级后连接失败", "mcp-literal"),
+        (
+            "为什么服务里的 recall_eval_gate 在升级后连接失败",
+            "snake-en",
+        ),
+    ] {
+        let (candidates, receipt) =
+            collect_candidates(&conn, query, &opts, false, None, true, None).unwrap();
+        assert!(
+            candidates.fts_scores.contains_key(expected_id),
+            "FTS starved {expected_id}: {query}"
+        );
+        assert!(
+            candidates.candidate_ids.iter().any(|id| id == expected_id),
+            "candidate pool starved {expected_id}: {query}"
+        );
+        let fallback_groups: Vec<_> = receipt
+            .unwrap()
+            .fts_groups
+            .into_iter()
+            .filter(|group| group.is_fallback)
+            .collect();
+        assert_eq!(
+            fallback_groups
+                .iter()
+                .map(|group| group.idx)
+                .collect::<Vec<_>>(),
+            vec![0, 1],
+            "both OR fallback and ASCII-subject rescue must execute for {query}"
+        );
+        let target_fts = candidates.fts_scores[expected_id];
+        let min_distractor_fts = (0..5)
+            .map(|idx| candidates.fts_scores[&format!("zh-noise-{idx:02}")])
+            .reduce(f64::min)
+            .expect("five selective Chinese distractors saturate OR fallback");
+        assert!(
+            target_fts < min_distractor_fts,
+            "rescued subject score {target_fts} must stay below OR fallback floor {min_distractor_fts} for {query}"
+        );
+        let hits = hybrid_search(&conn, query, &opts).unwrap();
+        assert!(
+            hits.iter().any(|hit| hit.entry.id == expected_id),
+            "hybrid search missed {expected_id}: {hits:?}"
+        );
+    }
+
+    // An ordinary project/common noun in a mixed CJK query must still require
+    // topical pair/CJK evidence rather than matching every English project row.
+    let unrelated = hybrid_search(&conn, "Tachi 量子隐形传态原理", &opts).unwrap();
+    assert!(
+        unrelated.is_empty(),
+        "generic noun leaked on negative control: {unrelated:?}"
+    );
+}

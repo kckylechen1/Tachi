@@ -644,7 +644,7 @@ pub(crate) fn search_symbolic_candidates_with_relevance_and_domain(
     symbolic_fts_available: bool,
     domain: Option<&str>,
 ) -> Result<Vec<String>, MemoryError> {
-    search_symbolic_candidate_rows(
+    let mut primary = search_symbolic_candidate_rows(
         conn,
         query,
         relevance_query,
@@ -658,7 +658,75 @@ pub(crate) fn search_symbolic_candidates_with_relevance_and_domain(
         symbolic_fts_available,
         domain,
         &SYMBOLIC_ID_ROWS,
-    )
+    )?;
+    if primary.len() >= limit
+        && limit >= 4
+        && crate::noise::short_number_reference(relevance_query).is_none()
+    {
+        let all_terms = symbolic_terms(query);
+        let non_cjk_trigram_terms: Vec<String> = all_terms
+            .iter()
+            .filter(|term| !term.chars().any(crate::noise::is_cjk) && term.chars().count() >= 3)
+            .cloned()
+            .collect();
+        if !non_cjk_trigram_terms.is_empty() && non_cjk_trigram_terms.len() < all_terms.len() {
+            let non_cjk_relevance = crate::scorer::tokenize(relevance_query)
+                .into_iter()
+                .filter(|token| !token.chars().any(crate::noise::is_cjk))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !non_cjk_relevance.is_empty() {
+                ensure_symbolic_score_function(conn)?;
+                let wiki_gate = WikiCorpusGate::resolve(wiki_corpus_store, path_prefix);
+                let path_like =
+                    path_prefix.map(|prefix| format!("{}%", escape_like_pattern(prefix)));
+                let anchor_limit = (limit / 4).max(1);
+                let anchors = if symbolic_fts_available {
+                    search_symbolic_via_trigram(
+                        conn,
+                        &non_cjk_trigram_terms,
+                        &non_cjk_relevance,
+                        anchor_limit,
+                        include_archived,
+                        include_superseded,
+                        path_like.as_deref(),
+                        as_of_utc,
+                        surface,
+                        wiki_gate,
+                        domain,
+                        &SYMBOLIC_ID_ROWS,
+                    )?
+                } else {
+                    search_symbolic_via_table_scan(
+                        conn,
+                        &non_cjk_trigram_terms,
+                        &non_cjk_relevance,
+                        anchor_limit,
+                        include_archived,
+                        include_superseded,
+                        path_like.as_deref(),
+                        as_of_utc,
+                        surface,
+                        wiki_gate,
+                        domain,
+                        &SYMBOLIC_ID_ROWS,
+                    )?
+                };
+                let existing: std::collections::HashSet<&str> =
+                    primary.iter().map(String::as_str).collect();
+                let missing: Vec<String> = anchors
+                    .into_iter()
+                    .filter(|id| !existing.contains(id.as_str()))
+                    .collect();
+                if !missing.is_empty() {
+                    let keep = limit.saturating_sub(missing.len());
+                    primary.truncate(keep);
+                    primary.extend(missing);
+                }
+            }
+        }
+    }
+    Ok(primary)
 }
 
 /// The projection a symbolic candidate query returns. Only the SELECT list

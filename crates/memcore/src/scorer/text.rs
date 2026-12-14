@@ -194,10 +194,21 @@ impl CjkLexicalEvidence {
         .chain(entry.keywords.iter().map(String::as_str))
         .chain(entry.entities.iter().map(String::as_str))
         .collect();
+        // When a long mixed query also carried non-CJK terms that this entry
+        // missed completely, one 3-Han question boilerplate span ("为什么",
+        // "的记录") is not enough to bypass the pair-coverage floor.
+        let required_phrases = if self.pairs.len() > 5 && self.other.distinct_token_count() > 0 {
+            2
+        } else {
+            1
+        };
         if self
             .phrases
             .iter()
-            .any(|phrase| fields.iter().any(|field| field.contains(phrase.as_str())))
+            .filter(|phrase| fields.iter().any(|field| field.contains(phrase.as_str())))
+            .take(required_phrases)
+            .count()
+            >= required_phrases
         {
             return true;
         }
@@ -220,31 +231,47 @@ impl CjkLexicalEvidence {
 /// Ordinary words, acronyms and two-part proper names are deliberately left to
 /// the existing lexical/vector evidence rules. This is not semantic abstention.
 pub(crate) struct IdentifierEvidence {
-    identifiers: Vec<String>,
+    identifiers: Vec<IdentifierConstraint>,
+    versions: HashSet<String>,
+}
+
+struct IdentifierConstraint {
+    text: String,
+    swap_hyphen_underscore: bool,
 }
 
 impl IdentifierEvidence {
     pub(crate) fn new(query: &str) -> Self {
         let query = query.trim();
+        let versions: HashSet<String> = query_release_versions(query).map(str::to_owned).collect();
         // Bare identifier lookup already ranks exact matches above partial
-        // symbolic siblings. Keep that contract; this gate protects contextual
-        // questions from letting their generic words replace the named object.
+        // symbolic siblings. Keep that contract for ordinary symbols while
+        // still enforcing explicit release versions.
         if is_explicit_identifier(query.strip_prefix("::").unwrap_or(query)) {
             return Self {
                 identifiers: Vec::new(),
+                versions,
             };
         }
-        let mut identifiers = Vec::new();
-        let mut add = |identifier: &str| {
-            let identifier = identifier.to_ascii_lowercase();
-            if !identifiers.contains(&identifier) {
-                identifiers.push(identifier);
+        let mut identifiers: Vec<IdentifierConstraint> = Vec::new();
+        let mut add = |identifier: &str, swap_hyphen_underscore: bool| {
+            let text = identifier.to_ascii_lowercase();
+            if let Some(existing) = identifiers.iter_mut().find(|item| item.text == text) {
+                existing.swap_hyphen_underscore |= swap_hyphen_underscore;
+            } else {
+                identifiers.push(IdentifierConstraint {
+                    text,
+                    swap_hyphen_underscore,
+                });
             }
         };
         for token in query.split(|ch: char| !is_identifier_char(ch) && ch != ':') {
             let token = token.trim_matches(':');
             if is_explicit_identifier(token) {
-                add(token);
+                let swap = !token.contains("::")
+                    && uuid::Uuid::parse_str(token).is_err()
+                    && token.contains('_');
+                add(token, swap);
             }
         }
         // Single backticks can make a short symbol explicit. Unmatched or
@@ -262,19 +289,35 @@ impl IdentifierEvidence {
                 && symbol.bytes().any(|byte| byte.is_ascii_alphabetic())
                 && symbol.chars().all(|ch| is_identifier_char(ch) || ch == ':')
             {
-                add(symbol);
+                let swap = !symbol.contains("::")
+                    && uuid::Uuid::parse_str(symbol).is_err()
+                    && (symbol.contains('_') || symbol.contains('-'));
+                add(symbol, swap);
             }
         }
-        Self { identifiers }
+        Self {
+            identifiers,
+            versions,
+        }
+    }
+
+    pub(crate) fn has_explicit_constraint(&self) -> bool {
+        !self.identifiers.is_empty() || !self.versions.is_empty()
+    }
+
+    pub(crate) fn requires_exact_scope(&self) -> bool {
+        !self.versions.is_empty()
     }
 
     pub(crate) fn matches(&self, entry: &MemoryEntry) -> bool {
-        if self.identifiers.is_empty() {
+        let mut object_found = self.identifiers.is_empty();
+        let mut version_found = self.versions.is_empty();
+        if object_found && version_found {
             return true;
         }
-        // Multiple requested objects are alternatives here: a comparison may
-        // need separate records for each object. Each ranked candidate must
-        // identify at least one, not purport to prove the entire question.
+        // Multiple requested objects or versions are alternatives within each
+        // constraint class; object and release-version classes are independent
+        // constraints and may match across different fields.
         [
             entry.id.as_str(),
             entry.path.as_str(),
@@ -286,15 +329,155 @@ impl IdentifierEvidence {
         .chain(entry.keywords.iter().map(String::as_str))
         .chain(entry.entities.iter().map(String::as_str))
         .any(|field| {
-            self.identifiers
-                .iter()
-                .any(|identifier| contains_identifier(field, identifier))
+            object_found = object_found
+                || self
+                    .identifiers
+                    .iter()
+                    .any(|identifier| contains_identifier(field, identifier));
+            version_found = version_found
+                || entry_release_versions(field).any(|version| self.versions.contains(version));
+            object_found && version_found
         })
     }
 }
 
 fn is_identifier_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
+}
+
+/// Iterate non-URL prose slices of `text` so URL query/path tags such as
+/// `https://example.test/?tag=v1.2.3` do not manufacture standalone release
+/// constraints while adjacent prose (`<https://example.test>发布v1.2.3` or
+/// `[note](https://example.test)v1.2.3`) remains visible.
+fn non_url_spans(text: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find("://") {
+        let colon_pos = cursor + rel;
+        let mut scheme_start = colon_pos;
+        while scheme_start > cursor {
+            let prev = text.as_bytes()[scheme_start - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        if scheme_start == colon_pos || !text.as_bytes()[scheme_start].is_ascii_alphabetic() {
+            let step = colon_pos + 3;
+            spans.push(&text[cursor..step]);
+            cursor = step;
+            continue;
+        }
+        if scheme_start > cursor {
+            spans.push(&text[cursor..scheme_start]);
+        }
+        let after_scheme = colon_pos + 3;
+        let mut url_end = text.len();
+        let mut in_host = true;
+        let mut paren_depth = 0usize;
+        for (off, ch) in text[after_scheme..].char_indices() {
+            let pos = after_scheme + off;
+            if ch.is_whitespace()
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    '<' | '>'
+                        | '"'
+                        | '`'
+                        | '，'
+                        | '。'
+                        | '；'
+                        | '：'
+                        | '（'
+                        | '）'
+                        | '【'
+                        | '】'
+                        | '《'
+                        | '》'
+                        | '、'
+                        | '！'
+                        | '？'
+                        | '“'
+                        | '”'
+                        | '‘'
+                        | '’'
+                )
+            {
+                url_end = pos;
+                break;
+            }
+            if ch == '(' {
+                paren_depth += 1;
+                continue;
+            }
+            if ch == ')' {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                    continue;
+                }
+                url_end = pos;
+                break;
+            }
+            if in_host {
+                if matches!(ch, '/' | '?' | '#') {
+                    in_host = false;
+                } else if !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | ':' | '[' | ']'))
+                {
+                    url_end = pos;
+                    break;
+                }
+            }
+        }
+        cursor = url_end;
+    }
+    if cursor < text.len() {
+        spans.push(&text[cursor..]);
+    }
+    spans
+}
+
+fn parse_three_part_version(digits: &str) -> Option<&str> {
+    let digits = digits.strip_suffix('.').unwrap_or(digits);
+    let mut parts = digits.split('.');
+    for _ in 0..3 {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(digits)
+}
+
+fn is_version_token_delimiter(ch: char) -> bool {
+    is_cjk(ch)
+        || !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | '+' | '.' | '/' | '#' | '@' | ':'))
+}
+
+fn query_release_versions(text: &str) -> impl Iterator<Item = &str> {
+    non_url_spans(text)
+        .into_iter()
+        .flat_map(|span| span.split(is_version_token_delimiter))
+        .filter_map(|token| {
+            let token = token.strip_suffix(':').unwrap_or(token);
+            let token = token.rsplit_once(':').map_or(token, |(_, rhs)| rhs);
+            let digits = token.strip_prefix(['v', 'V'])?;
+            parse_three_part_version(digits)
+        })
+}
+
+fn entry_release_versions(text: &str) -> impl Iterator<Item = &str> {
+    non_url_spans(text)
+        .into_iter()
+        .flat_map(|span| span.split(is_version_token_delimiter))
+        .filter_map(|token| {
+            let token = token.strip_suffix(':').unwrap_or(token);
+            let digits = match token.rsplit_once(':') {
+                Some((_, rhs)) => rhs.strip_prefix(['v', 'V'])?,
+                None => token.strip_prefix(['v', 'V']).unwrap_or(token),
+            };
+            parse_three_part_version(digits)
+        })
 }
 
 fn is_explicit_identifier(token: &str) -> bool {
@@ -336,15 +519,37 @@ fn is_explicit_identifier(token: &str) -> bool {
             == 2
 }
 
-fn contains_identifier(field: &str, identifier: &str) -> bool {
+fn identifier_bytes_match(
+    field_span: &[u8],
+    id_bytes: &[u8],
+    swap_hyphen_underscore: bool,
+) -> bool {
+    if !swap_hyphen_underscore {
+        return field_span.eq_ignore_ascii_case(id_bytes);
+    }
+    field_span.len() == id_bytes.len()
+        && field_span
+            .iter()
+            .zip(id_bytes.iter())
+            .all(|(&a, &b)| match (a, b) {
+                (b'_' | b'-', b'_' | b'-') => true,
+                _ => a.eq_ignore_ascii_case(&b),
+            })
+}
+
+fn contains_identifier(field: &str, constraint: &IdentifierConstraint) -> bool {
+    let identifier = constraint.text.as_str();
     let bytes = field.as_bytes();
     let qualified = identifier.contains("::");
     bytes
         .windows(identifier.len())
         .enumerate()
         .any(|(start, span)| {
-            span.eq_ignore_ascii_case(identifier.as_bytes())
-                && (start == 0 || !is_identifier_char(bytes[start - 1] as char))
+            identifier_bytes_match(
+                span,
+                identifier.as_bytes(),
+                constraint.swap_hyphen_underscore,
+            ) && (start == 0 || !is_identifier_char(bytes[start - 1] as char))
                 && (start + span.len() == bytes.len()
                     || !is_identifier_char(bytes[start + span.len()] as char))
                 && (!qualified
