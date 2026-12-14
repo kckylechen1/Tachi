@@ -83,7 +83,8 @@ pub(in crate::memory_search_ops::save_memory) fn lookup_existing_entry(
     }
 }
 
-/// Mark `id` as **used** — tachi#1446 signal D's only production call site.
+/// Mark `id` as **used** on a caller-initiated save. Verified successful
+/// completions separately mark explicit memory citations in `evidence_refs`.
 ///
 /// # What counts as "a save references a memory id"
 ///

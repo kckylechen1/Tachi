@@ -165,73 +165,53 @@ pub(crate) fn record_complete_outcome(
     // insert a sibling row instead of completing it — see
     // `memcore::upsert_outcome_reconciling_terminal_placeholder`'s docs for
     // the full mechanism.
-    let write_result = if let Some(project) = params.project.as_deref().filter(|s| !s.is_empty()) {
-        server.with_named_project_store(project, |store| {
-            let row = store
-                .upsert_dispatch_outcome(&new_outcome)
-                .map_err(|e| e.to_string())?;
-            // Re-read the CANONICAL row under the same lock, and mint while
-            // it is held: the delivery payload mirrors exactly what the
-            // canonical store holds at this instant, and a concurrent
-            // reconciliation cannot slip between the read and the global
-            // mint.
-            let canonical = memcore::get_outcome(store.connection(), &row.outcome_id)
-                .map_err(|e| e.to_string())?
-                .unwrap_or(row);
-            crate::delivery_ops::mint_delivery_for_managed_outcome(
-                server,
-                &canonical,
-                format!("memory:{eval_memory_id}"),
-            );
-            Ok(canonical)
-        })
-    } else if scope == crate::DbScope::Global {
-        // The global store lock is non-reentrant: the delivery spine lives
-        // here too, so the mint uses the in-store core directly.
-        server.with_global_store(|store| {
-            let row = store
-                .upsert_dispatch_outcome(&new_outcome)
-                .map_err(|e| e.to_string())?;
-            let canonical = memcore::get_outcome(store.connection(), &row.outcome_id)
-                .map_err(|e| e.to_string())?
-                .unwrap_or(row);
+    let key = memcore::derive_idempotency_key(dispatch_id, new_outcome.task_type.as_deref());
+    let write = |store: &mut memcore::MemoryStore, global: bool| {
+        // A terminal placeholder is not a report. Reconciliation assigns
+        // it the completion's key, so subsequent reports match this lookup.
+        let replayed: bool = store
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM dispatch_outcomes
+             WHERE idempotency_key = ?1 AND reported_outcome IS NOT NULL)",
+                [&key],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let row = store
+            .upsert_dispatch_outcome(&new_outcome)
+            .map_err(|e| e.to_string())?;
+        // Read and mint under the same lock; the global lock is non-reentrant.
+        let canonical = memcore::get_outcome(store.connection(), &row.outcome_id)
+            .map_err(|e| e.to_string())?
+            .unwrap_or(row);
+        if global {
             crate::delivery_ops::mint_delivery_for_managed_outcome_in_store(
                 store,
                 &canonical,
                 format!("memory:{eval_memory_id}"),
             );
-            Ok(canonical)
-        })
-    } else {
-        server.with_store_for_scope(scope, |store| {
-            let row = store
-                .upsert_dispatch_outcome(&new_outcome)
-                .map_err(|e| e.to_string())?;
-            let canonical = memcore::get_outcome(store.connection(), &row.outcome_id)
-                .map_err(|e| e.to_string())?
-                .unwrap_or(row);
-            // Project-store scope: the mint acquires the global store
-            // (delivery spine topology) — different lock, safe to nest.
+        } else {
             crate::delivery_ops::mint_delivery_for_managed_outcome(
                 server,
                 &canonical,
                 format!("memory:{eval_memory_id}"),
             );
-            Ok(canonical)
-        })
+        }
+        Ok((canonical, replayed))
+    };
+    let write_result = if let Some(project) = params.project.as_deref().filter(|s| !s.is_empty()) {
+        server.with_named_project_store(project, |store| write(store, false))
+    } else if scope == crate::DbScope::Global {
+        server.with_global_store(|store| write(store, true))
+    } else {
+        server.with_store_for_scope(scope, |store| write(store, false))
     };
 
     match write_result {
-        Ok(row) => {
+        Ok((row, replayed)) => {
             json!({
-                "recorded": true,
-                "outcome_id": row.outcome_id,
-                "dispatch_id": row.dispatch_id,
-                "idempotency_key": row.idempotency_key,
-                "vendor": row.vendor,
-                "identity_attribution_basis": row.identity_attribution_basis,
-                "identity_receipt": row.identity_receipt,
-                "scope": scope.as_str(),
+                "replayed": replayed,
                 "recorded": true,
                 "outcome_id": row.outcome_id,
                 "dispatch_id": row.dispatch_id,
