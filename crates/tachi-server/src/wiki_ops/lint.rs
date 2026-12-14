@@ -30,6 +30,8 @@ fn store_db_label(store_ref: &StoreRef) -> &'static str {
 
 // ─── Wiki Lint ──────────────────────────────────────────────────────────────
 
+const HYGIENE_LIMIT: usize = 25;
+
 /// Count-only Wiki hygiene for agent alerts/briefing.
 pub(crate) async fn wiki_hygiene_counts(
     server: &MemoryServer,
@@ -43,7 +45,7 @@ pub(crate) async fn wiki_hygiene_counts(
                 "stale".to_string(),
                 "duplicates".to_string(),
             ],
-            limit: 25,
+            limit: HYGIENE_LIMIT,
             stale_days: 90,
             missing_edge_threshold: 0.72,
             contradiction_threshold: 0.75,
@@ -128,15 +130,11 @@ pub(crate) async fn handle_wiki_lint(
 
     let mut connected_ids = HashMap::<StoreRef, HashMap<String, HashSet<String>>>::new();
     let mut semantic_stale_targets = HashMap::<StoreRef, HashSet<String>>::new();
-    for node in &nodes {
+    let check_orphans = checks.iter().any(|check| check == "orphans");
+    let mut index_edges = |node: &StoredWikiEntry, edges: Vec<memcore::MemoryEdge>| {
         let entry = &node.entry;
         let store_ref = &node.store;
-        let edges = with_wiki_store_read(server, store_ref, |store| {
-            store
-                .get_edges(&entry.id, "both", None)
-                .map_err(|e| format!("wiki_lint get edges: {e}"))
-        })?;
-        if checks.iter().any(|check| check == "orphans") && edges.is_empty() {
+        if check_orphans && edges.is_empty() {
             orphans.push(json!({
                 "id": entry.id,
                 "path": entry.path,
@@ -163,6 +161,34 @@ pub(crate) async fn handle_wiki_lint(
                     .insert(edge.source_id);
             }
         }
+    };
+
+    // Each named checkout opens a separate connection to verify the role stamp.
+    // Bound the read gate to one hygiene page, retaining the physical identity
+    // checks around the batch and per-node checkouts for write-back lint.
+    for group in nodes.chunk_by(|a, b| a.store == b.store) {
+        let store_ref = &group[0].store;
+        let batch_size =
+            if !params.persist_stale && matches!(store_ref, StoreRef::NamedProject { .. }) {
+                HYGIENE_LIMIT
+            } else {
+                1
+            };
+        for batch in group.chunks(batch_size) {
+            with_wiki_store_read(server, store_ref, |store| {
+                for node in batch {
+                    let edges = store
+                        .get_edges(&node.entry.id, "both", None)
+                        .map_err(|e| format!("wiki_lint get edges: {e}"))?;
+                    index_edges(node, edges);
+                }
+                Ok(())
+            })?;
+        }
+    }
+    for node in &nodes {
+        let entry = &node.entry;
+        let store_ref = &node.store;
         if check_stale {
             if let Some(ts) = crate::utils::Rfc3339Stamp::order_key(&entry.timestamp) {
                 if stale_cutoff.is_some_and(|cutoff| ts < cutoff)
