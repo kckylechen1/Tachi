@@ -108,17 +108,10 @@ mod compact_section_tests {
     }
 }
 
-async fn compact_health_summary(server: &MemoryServer, wiki_counts: Value) -> Value {
-    // Health-only consumer: derive the compact health block from the typed
-    // digest (`collect_agent_health_digest`) — the SAME authoritative
-    // snapshot and warning assembly the agent status surface reports —
-    // instead of building the full status payload and round-tripping it
-    // through stringify/parse. The blocking snapshot collection runs on
-    // Tokio's blocking pool. On failure this keeps the exact pre-existing
-    // degradation shape (score 0, empty warnings) — no new warning lines.
-    let digest = crate::status_ops::collect_agent_health_digest(server)
-        .await
-        .unwrap_or_default();
+fn compact_health_summary(
+    digest: crate::status_ops::AgentHealthDigest,
+    wiki_counts: Value,
+) -> Value {
     json!({
         "health_score": digest.health_score,
         "warnings": digest.warnings,
@@ -554,10 +547,14 @@ async fn handle_memory_briefing_inner(
     } else {
         slim_memory_rows(wiki_rows)
     };
-    let (alert_health, board_res, checkpoints_res, wiki_counts_res) = tokio::join!(
+    // Both snapshots already run on the blocking pool. Start the selected one
+    // alongside board, checkpoints and Wiki, then fold in this request's counts.
+    let (health, board_res, checkpoints_res, wiki_counts_res) = tokio::join!(
         async {
             if compact {
-                crate::status_ops::AgentHealthDigest::default()
+                crate::status_ops::collect_agent_health_digest(server)
+                    .await
+                    .unwrap_or_default()
             } else {
                 crate::status_ops::collect_alert_health(server).await
             }
@@ -611,12 +608,12 @@ async fn handle_memory_briefing_inner(
     // a full status-warning list (#1761 review: empty wiki + dropped
     // warning is silent degradation).
     warnings.extend(priority_warnings.iter().cloned());
-    warnings.extend(alert_health.warnings);
     let mut health_summary = if compact {
-        compact_health_summary(server, wiki_counts).await
+        compact_health_summary(health, wiki_counts)
     } else {
+        warnings.extend(health.warnings);
         json!({
-            "health_score": alert_health.health_score,
+            "health_score": health.health_score,
             "warnings": warnings.iter().take(6).cloned().collect::<Vec<_>>(),
             "wiki": wiki_counts,
         })

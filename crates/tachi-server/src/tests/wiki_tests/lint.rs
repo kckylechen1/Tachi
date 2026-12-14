@@ -318,6 +318,13 @@ async fn wiki_lint_explicit_named_store_is_strict_and_reports_store_identity() {
 
     server
         .with_named_project_store("named-lint", |store| {
+            // Exercise a second checkout with a partial final batch.
+            for i in 0..25 {
+                let mut entry = make_entry(&format!("wiki-lint-page-{i}"));
+                entry.path = format!("/wiki/lint/page-{i}");
+                entry.text = format!("independent{i} article{i}");
+                store.upsert(&entry).map_err(|error| error.to_string())?;
+            }
             store.upsert(&named).map_err(|error| error.to_string())
         })
         .expect("seed named lint store");
@@ -352,6 +359,11 @@ async fn wiki_lint_explicit_named_store_is_strict_and_reports_store_identity() {
             .all(|row| row["id"] != json!("wiki-lint-global-decoy")),
         "RED: explicit named lint must not append global/workspace findings: {orphans:?}"
     );
+    assert_eq!(orphans.len(), 26);
+    for i in 0..25 {
+        let id = format!("wiki-lint-page-{i}");
+        assert!(orphans.iter().any(|row| row["id"] == id), "missing {id}");
+    }
     let named_row = orphans
         .iter()
         .find(|row| row["id"] == json!("wiki-lint-named-only"))
