@@ -792,3 +792,82 @@ fn mixed_language_technical_subject_survives_dense_cjk_distractor_pool() {
         "generic noun leaked on negative control: {unrelated:?}"
     );
 }
+
+#[test]
+fn mixed_language_camelcase_acronym_and_conjunctive_subjects_enforce_subject_presence() {
+    let mut conn = setup();
+    for idx in 0..55 {
+        insert(
+            &mut conn,
+            &format!("zh-bg-{idx:02}"),
+            &format!("系统归档索引定期巡检与存储快照报告，批次 {idx}"),
+            &[],
+        );
+    }
+    for idx in 0..5 {
+        insert(
+            &mut conn,
+            &format!("zh-noise-{idx:02}"),
+            &format!("为什么备份归档在夜间重启服务，现场排查记录 {idx}"),
+            &[],
+        );
+    }
+    insert(
+        &mut conn,
+        "zh-overlap",
+        "记忆系统里多智能体协作与多会话状态同步的架构经验总结",
+        &[],
+    );
+    insert(
+        &mut conn,
+        "opencode-en",
+        "OpenCode session WAL checkpoint and sidecar isolation contract",
+        &["opencode"],
+    );
+    insert(
+        &mut conn,
+        "wal-en",
+        "WAL sidecar recovery requires an existing shared-memory index",
+        &["wal"],
+    );
+    insert(
+        &mut conn,
+        "voyage-rerank-en",
+        "Voyage rerank fallback preserves tie-break ordering on timeout",
+        &["voyage", "rerank"],
+    );
+
+    let opts = SearchOptions {
+        top_k: 5,
+        candidates_per_channel: 5,
+        record_access: false,
+        ..Default::default()
+    };
+
+    for (query, expected_id) in [
+        ("为什么服务里的 OpenCode 在升级后连接失败", "opencode-en"),
+        ("为什么服务里的 WAL 在升级后连接失败", "wal-en"),
+        (
+            "为什么服务里的 voyage rerank 在升级后连接失败",
+            "voyage-rerank-en",
+        ),
+    ] {
+        let hits = hybrid_search(&conn, query, &opts).unwrap();
+        assert!(
+            hits.iter().any(|hit| hit.entry.id == expected_id),
+            "missed {expected_id} for {query}: {hits:?}"
+        );
+        assert!(
+            hits.iter().all(|hit| hit.entry.id != "zh-overlap"),
+            "unrelated Chinese overlap leaked on {query}: {hits:?}"
+        );
+    }
+
+    // Absent MixedCase technical subject must abstain even when a Chinese record
+    // shares multiple 3-Han phrases ("记忆系统里", "多会话状态同步").
+    let absent = hybrid_search(&conn, "记忆系统里 MemGPT 的多会话状态同步怎么配置", &opts).unwrap();
+    assert!(
+        absent.is_empty(),
+        "absent MixedCase subject leaked generic Chinese phrases: {absent:?}"
+    );
+}

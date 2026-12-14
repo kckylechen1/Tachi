@@ -101,6 +101,16 @@ fn has_single_technical_subject_in_cjk_query(
     identifiers.has_explicit_constraint()
         || expansion_groups(subject).any(|parts| parts.len() > 1)
         || subject.bytes().any(|b| b.is_ascii_digit())
+        || query
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|span| span.eq_ignore_ascii_case(subject))
+            .any(|span| {
+                (span.len() >= 2 && span.bytes().all(|b| b.is_ascii_uppercase()))
+                    || span
+                        .as_bytes()
+                        .windows(2)
+                        .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+            })
 }
 
 impl SymbolicEvidenceQuery {
@@ -710,7 +720,9 @@ fn below_minimum_retrieval_evidence(
         .unwrap_or(0.0);
     let has_minimum_symbolic_coverage = symbolic + f64::EPSILON
         >= evidence.minimum_symbolic_coverage
-        || (evidence.single_technical_subject && symbolic > 0.0);
+        || (evidence.single_technical_subject
+            && symbolic > 0.0
+            && evidence.lexical.matches_non_cjk(entry));
     if has_fts_evidence
         && (!evidence.requires_pair_evidence
             || has_minimum_symbolic_coverage

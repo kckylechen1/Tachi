@@ -32,6 +32,37 @@ pub(crate) struct WikiStoreSearchCandidate {
     pub(crate) recall_quality: Option<serde_json::Value>,
 }
 
+fn retain_graph_results_with_surviving_seeds(results: &mut Vec<(memcore::SearchResult, DbScope)>) {
+    let surviving_seeds: HashSet<String> = results
+        .iter()
+        .filter(|(result, _)| !result.graph_injected)
+        .map(|(result, _)| result.entry.id.clone())
+        .collect();
+    results.retain(|(result, _)| {
+        !result.graph_injected
+            || result
+                .graph_provenance
+                .as_ref()
+                .is_some_and(|provenance| surviving_seeds.contains(&provenance.from_id))
+    });
+}
+
+fn retain_sourced_graph_results_with_surviving_seeds(
+    results: &mut Vec<(memcore::SearchResult, DbScope, usize)>,
+) {
+    let surviving_seeds: HashSet<(usize, String)> = results
+        .iter()
+        .filter(|(result, _, _)| !result.graph_injected)
+        .map(|(result, _, source_id)| (*source_id, result.entry.id.clone()))
+        .collect();
+    results.retain(|(result, _, source_id)| {
+        !result.graph_injected
+            || result.graph_provenance.as_ref().is_some_and(|provenance| {
+                surviving_seeds.contains(&(*source_id, provenance.from_id.clone()))
+            })
+    });
+}
+
 fn sandbox_role(params: &SearchMemoryParams) -> Option<&str> {
     params
         .agent_role
@@ -191,12 +222,31 @@ pub(crate) async fn search_wiki_store_candidates(
             })
             .map(|result| (result, db_scope))
             .collect::<Vec<_>>();
+        retain_graph_results_with_surviving_seeds(&mut scoped);
         apply_guide_context_boosts(
             &mut scoped,
             params.file_context.as_deref(),
             params.error_context.as_deref(),
         );
-        let scoped = dedup_search_results(scoped, per_store_budget);
+        let mut scoped = dedup_search_results(scoped, per_store_budget);
+        scoped.truncate(per_store_budget);
+        if let Some((role, rules)) = &sandbox_rules {
+            scoped.retain(|(result, _)| {
+                let (allowed, matching_rule) =
+                    memcore::db::evaluate_sandbox_access(rules, role, &result.entry.path, "read");
+                if !allowed {
+                    tracing::debug!(
+                        role,
+                        path = %result.entry.path,
+                        store = ?store,
+                        matching_rule = ?matching_rule,
+                        "sandbox denied wiki search row"
+                    );
+                }
+                allowed
+            });
+            retain_graph_results_with_surviving_seeds(&mut scoped);
+        }
         if scoped.is_empty() {
             continue;
         }
@@ -209,21 +259,7 @@ pub(crate) async fn search_wiki_store_candidates(
             None => store_quality,
         };
 
-        for (result, _) in scoped.into_iter().take(per_store_budget) {
-            if let Some((role, rules)) = &sandbox_rules {
-                let (allowed, matching_rule) =
-                    memcore::db::evaluate_sandbox_access(rules, role, &result.entry.path, "read");
-                if !allowed {
-                    tracing::debug!(
-                        role,
-                        path = %result.entry.path,
-                        store = ?store,
-                        matching_rule = ?matching_rule,
-                        "sandbox denied wiki search row"
-                    );
-                    continue;
-                }
-            }
+        for (result, _) in scoped {
             candidates.push(WikiStoreSearchCandidate {
                 result,
                 store: store.clone(),
@@ -537,7 +573,13 @@ async fn search_memory_rows_inner(
         }
     }
 
-    let mut combined_results: Vec<(memcore::SearchResult, DbScope)> = Vec::new();
+    let mut combined_results: Vec<(memcore::SearchResult, DbScope, usize)> = Vec::new();
+    let mut next_source_id = 0usize;
+    let mut push_sourced = |rows: Vec<memcore::SearchResult>, scope: DbScope| {
+        let source_id = next_source_id;
+        next_source_id += 1;
+        combined_results.extend(rows.into_iter().map(|r| (r, scope, source_id)));
+    };
     let mut source_resource_links: HashMap<String, rmcp::model::Resource> = HashMap::new();
 
     let mut searched_named = false;
@@ -567,7 +609,7 @@ async fn search_memory_rows_inner(
         } else {
             DbScope::Project
         };
-        combined_results.extend(results.into_iter().map(|result| (result, scope)));
+        push_sourced(results, scope);
     } else {
         if let Some(ref project_name) = params.project {
             if crate::memory_search_ops::search_helpers::named_project_db_exists(
@@ -598,7 +640,7 @@ async fn search_memory_rows_inner(
                         format!("Search failed in project DB '{project_name}'"),
                     )?
                 };
-                combined_results.extend(project_results.into_iter().map(|r| (r, DbScope::Project)));
+                push_sourced(project_results, DbScope::Project);
                 searched_named = true;
                 if !project_only {
                     let global_results = with_global_search(
@@ -609,8 +651,7 @@ async fn search_memory_rows_inner(
                         false,
                         "Search failed in global DB",
                     )?;
-                    combined_results
-                        .extend(global_results.into_iter().map(|r| (r, DbScope::Global)));
+                    push_sourced(global_results, DbScope::Global);
                 }
             } else if !project_only {
                 return Err(format!(
@@ -635,8 +676,7 @@ async fn search_memory_rows_inner(
                 "Search failed in default wiki project DB",
             ) {
                 Ok(wiki_results) => {
-                    combined_results
-                        .extend(wiki_results.into_iter().map(|r| (r, DbScope::Project)));
+                    push_sourced(wiki_results, DbScope::Project);
                     searched_default_wiki = true;
                 }
                 Err(e) => {
@@ -674,8 +714,7 @@ async fn search_memory_rows_inner(
                                 false,
                                 "Search failed in workspace project DB",
                             )?;
-                            combined_results
-                                .extend(project_results.into_iter().map(|r| (r, DbScope::Project)));
+                            push_sourced(project_results, DbScope::Project);
                         }
 
                         if named_path.is_some() {
@@ -689,8 +728,7 @@ async fn search_memory_rows_inner(
                                 false,
                                 format!("Search failed in named project DB '{project_name}'"),
                             )?;
-                            combined_results
-                                .extend(project_results.into_iter().map(|r| (r, DbScope::Project)));
+                            push_sourced(project_results, DbScope::Project);
                         }
                     } else if server.has_project_db() {
                         let project_results = with_project_search(
@@ -701,8 +739,7 @@ async fn search_memory_rows_inner(
                             false,
                             "Search failed in workspace project DB",
                         )?;
-                        combined_results
-                            .extend(project_results.into_iter().map(|r| (r, DbScope::Project)));
+                        push_sourced(project_results, DbScope::Project);
                     }
                 } else if server.has_project_db() {
                     let project_results = with_project_search(
@@ -713,8 +750,7 @@ async fn search_memory_rows_inner(
                         false,
                         "Search failed in workspace project DB",
                     )?;
-                    combined_results
-                        .extend(project_results.into_iter().map(|r| (r, DbScope::Project)));
+                    push_sourced(project_results, DbScope::Project);
                 }
             } else {
                 let inferred_project = if wiki_path_prefix {
@@ -742,7 +778,7 @@ async fn search_memory_rows_inner(
                     false,
                     "Search failed in global DB",
                 )?;
-                combined_results.extend(global_results.into_iter().map(|r| (r, DbScope::Global)));
+                push_sourced(global_results, DbScope::Global);
 
                 if let Some(ref project_name) = inferred_project {
                     if project_name == "wiki" && searched_default_wiki {
@@ -760,9 +796,7 @@ async fn search_memory_rows_inner(
                             format!("Search failed in inferred project DB '{project_name}'"),
                         ) {
                             Ok(project_results) => {
-                                combined_results.extend(
-                                    project_results.into_iter().map(|r| (r, DbScope::Project)),
-                                );
+                                push_sourced(project_results, DbScope::Project);
                             }
                             Err(e) => {
                                 tracing::warn!(
@@ -780,8 +814,7 @@ async fn search_memory_rows_inner(
                         false,
                         "Search failed in project DB",
                     )?;
-                    combined_results
-                        .extend(project_results.into_iter().map(|r| (r, DbScope::Project)));
+                    push_sourced(project_results, DbScope::Project);
                 }
             }
         }
@@ -794,7 +827,7 @@ async fn search_memory_rows_inner(
     // search response unchanged, but withhold its ResourceLink.
     let ambiguous_resource_ids: HashSet<String> = if resource_project.is_some() {
         let mut counts = HashMap::<String, usize>::new();
-        for (result, _) in &combined_results {
+        for (result, _, _) in &combined_results {
             *counts.entry(result.entry.id.clone()).or_default() += 1;
         }
         counts
@@ -806,24 +839,24 @@ async fn search_memory_rows_inner(
     };
 
     if !training_recall_opted_in(&params) {
-        combined_results.retain(|(result, _)| !is_training_seed(&result.entry));
+        combined_results.retain(|(result, _, _)| !is_training_seed(&result.entry));
     }
     if !recall_cache_recall_opted_in(params.path_prefix.as_deref()) {
-        combined_results.retain(|(result, _)| !memcore::is_recall_cache_entry(&result.entry));
+        combined_results.retain(|(result, _, _)| !memcore::is_recall_cache_entry(&result.entry));
     }
     if !eval_recall_opted_in(&params) {
-        combined_results.retain(|(result, _)| !is_eval_entry(&result.entry));
+        combined_results.retain(|(result, _, _)| !is_eval_entry(&result.entry));
     }
     // #1073 D2 containment (cross-vendor review finding 1): a pending
     // lesson-candidate row must not influence ordinary recall before
     // establishment — same shape as the eval/training exclusions above.
     if !lesson_candidate_recall_opted_in(&params) {
-        combined_results.retain(|(result, _)| !is_lesson_candidate_entry(&result.entry));
+        combined_results.retain(|(result, _, _)| !is_lesson_candidate_entry(&result.entry));
     }
     // #2305 finding 3: retired ledger cards and dated agent checkpoints stay
     // out of default recall behind a path_prefix opt-in (see filters.rs).
     if !ledger_snapshot_recall_opted_in(&params) {
-        combined_results.retain(|(result, _)| !is_ledger_snapshot_entry(&result.entry));
+        combined_results.retain(|(result, _, _)| !is_ledger_snapshot_entry(&result.entry));
     }
     if let Some(project_name) = project_filter_name(
         &server.tachi_home_dir(),
@@ -831,7 +864,7 @@ async fn search_memory_rows_inner(
         project_only,
         &routing_config,
     ) {
-        combined_results.retain(|(result, db_scope)| match db_scope {
+        combined_results.retain(|(result, db_scope, _)| match db_scope {
             DbScope::Project => project_scope_allows_memory_with_config(
                 &project_name,
                 &params,
@@ -841,6 +874,7 @@ async fn search_memory_rows_inner(
             DbScope::Global => true,
         });
     }
+    retain_sourced_graph_results_with_surviving_seeds(&mut combined_results);
 
     apply_guide_context_boosts(
         &mut combined_results,
@@ -867,17 +901,15 @@ async fn search_memory_rows_inner(
     combined_results = dedup_search_results(combined_results, top_k);
 
     let mut seen_ids = HashSet::new();
-    let mut deduped_results: Vec<(memcore::SearchResult, DbScope)> = Vec::new();
-    for (result, db_scope) in combined_results {
+    let mut deduped_results: Vec<(memcore::SearchResult, DbScope, usize)> = Vec::new();
+    for (result, db_scope, source_id) in combined_results {
         if seen_ids.insert(result.entry.id.clone()) {
-            deduped_results.push((result, db_scope));
+            deduped_results.push((result, db_scope, source_id));
         }
         if deduped_results.len() >= top_k {
             break;
         }
     }
-
-    normalize_search_relevance(&mut deduped_results);
 
     // Sandbox enforcement: rules are stored in the global policy DB and apply
     // to rows from every searched DB. This keeps repo/project memories from
@@ -887,11 +919,11 @@ async fn search_memory_rows_inner(
     if let Some(role) = sandbox_role(&params) {
         let rules = load_sandbox_rules(server, role)?;
         let mut allowed_results = Vec::with_capacity(deduped_results.len());
-        for (result, db_scope) in deduped_results {
+        for (result, db_scope, source_id) in deduped_results {
             let (allowed, matching_rule) =
                 memcore::db::evaluate_sandbox_access(&rules, role, &result.entry.path, "read");
             if allowed {
-                allowed_results.push((result, db_scope));
+                allowed_results.push((result, db_scope, source_id));
             } else {
                 tracing::debug!(
                     role,
@@ -904,21 +936,31 @@ async fn search_memory_rows_inner(
         }
         deduped_results = allowed_results;
     }
+    if let Some(scope) = params.conversation_scope.as_deref() {
+        deduped_results.retain(|(result, _, _)| {
+            crate::memory_search_ops::multi_evidence::in_conversation_scope(
+                &result.entry.path,
+                scope,
+            )
+        });
+    }
+    retain_sourced_graph_results_with_surviving_seeds(&mut deduped_results);
+    normalize_search_relevance(&mut deduped_results);
 
     let global_recall_quality = deduped_results
         .iter()
-        .any(|(_, db_scope)| *db_scope == DbScope::Global)
+        .any(|(_, db_scope, _)| *db_scope == DbScope::Global)
         .then(|| recall_quality_for_global(server))
         .flatten();
     let project_recall_quality = deduped_results
         .iter()
-        .any(|(_, db_scope)| *db_scope == DbScope::Project)
+        .any(|(_, db_scope, _)| *db_scope == DbScope::Project)
         .then(|| recall_quality_for_project(server, &params, named_project_reads))
         .flatten();
 
     let mut output: Vec<serde_json::Value> = deduped_results
         .iter()
-        .map(|(r, db_scope)| {
+        .map(|(r, db_scope, _)| {
             let mut row = slim_search_result(r, *db_scope, params.include_metadata);
             if let Some(store) = &only_store {
                 row["store"] = json!(store);
@@ -976,7 +1018,7 @@ async fn search_memory_rows_inner(
     if !pipeline_rule_sources.is_empty() {
         let mut existing_ids: HashSet<String> = deduped_results
             .iter()
-            .map(|(r, _)| r.entry.id.clone())
+            .map(|(r, _, _)| r.entry.id.clone())
             .collect();
 
         for source in pipeline_rule_sources {
@@ -1018,7 +1060,7 @@ async fn search_memory_rows_inner(
     let resource_links = if resource_project.is_some() {
         deduped_results
             .iter()
-            .filter_map(|(result, _)| {
+            .filter_map(|(result, _, _)| {
                 (!ambiguous_resource_ids.contains(&result.entry.id))
                     .then(|| source_resource_links.remove(&result.entry.id))
                     .flatten()
