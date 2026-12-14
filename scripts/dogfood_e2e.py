@@ -2279,13 +2279,26 @@ def native_session_supervision_and_mailbox(ctx: Context) -> None:
         ok, payload, raw = session.call("tachi_staff", action="status", dispatch_id=dispatch, format="json")
         return payload if ok and isinstance(payload, dict) else {"error": raw}
 
-    def wait(session, dispatch, predicate, seconds=25):
+    def wait(session, dispatch, predicate, seconds=25, *, watch=None):
         deadline = time.monotonic() + seconds
+        watch = watch or daemon.app_home / "runs" / dispatch / "status.json"
         status = {}
+        previous = None
+        refresh = 0
         while time.monotonic() < deadline:
-            status = read_status(session, dispatch)
-            if predicate(status):
-                return status
+            # File changes only wake a real HTTP read. Refresh periodically even
+            # on coarse filesystems and keep the original cadence near timeout.
+            try:
+                info = watch.stat()
+                stamp = (info.st_ino, info.st_mtime_ns)
+            except OSError:
+                stamp = None
+            if stamp != previous or time.monotonic() >= refresh:
+                previous = stamp
+                status = read_status(session, dispatch)
+                if predicate(status):
+                    return status
+                refresh = min(time.monotonic() + 0.3, deadline - 0.3)
             time.sleep(0.03)
         return status
 
@@ -2441,7 +2454,8 @@ def native_session_supervision_and_mailbox(ctx: Context) -> None:
 
         auth_failure = start(owner, "[auth-cleanup-fail] [hold] Keep the active turn until cancellation.")
         auth_home = daemon.app_home / "runs" / auth_failure / "runtime/home"
-        auth_status = wait(owner, auth_failure, lambda value: (auth_home / ".codex/auth.json").is_dir())
+        auth_path = auth_home / ".codex/auth.json"
+        auth_status = wait(owner, auth_failure, lambda value: auth_path.is_dir(), watch=auth_path)
         ok, cancelled_auth, raw = owner.call("tachi_staff", action="cancel", dispatch_id=auth_failure,
                                            expected_status_revision=revision(auth_status), format="json")
         ctx.check("native credential cleanup failure prevents cancellation confirmation",
@@ -2548,7 +2562,8 @@ def native_session_supervision_and_mailbox(ctx: Context) -> None:
 
         queued = start(owner, "[hold] Complete this turn before reading the mailbox.")
         queued_home = daemon.app_home / "runs" / queued / "runtime/home"
-        wait(owner, queued, lambda value: (queued_home / "turn.json").exists())
+        turn_path = queued_home / "turn.json"
+        wait(owner, queued, lambda value: turn_path.exists(), watch=turn_path)
         ok, _, raw = owner.call("tachi_a2a", action="send", recipient_agent_identity_id=f"staff:{queued}",
                                subject_ref=f"coordination:queued-{ctx.tag}", text="Context for the following turn.",
                                idempotency_key=f"queued-{ctx.tag}", ttl_days=1)

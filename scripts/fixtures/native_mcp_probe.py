@@ -4,9 +4,7 @@ They exercise what a real worker can do inside the sandbox: run a shell and
 call the injected tachi MCP with the launch-bound identity. No vendor calls.
 """
 import json
-import subprocess
 import tempfile
-import urllib.request
 from pathlib import Path
 
 
@@ -24,6 +22,8 @@ def publish_turn(home, snapshot):
 
 def shell_ok(cwd):
     """A real shell can write device sinks and run git in the managed workspace."""
+    import subprocess
+
     try:
         result = subprocess.run(["/bin/sh", "-c", "echo probe > /dev/null && git status --short > /dev/null"],
                                 cwd=cwd, capture_output=True, timeout=30)
@@ -33,6 +33,8 @@ def shell_ok(cwd):
 
 
 def _post(url, headers, body, session):
+    import urllib.request
+
     request_headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **headers}
     if session:
         request_headers["Mcp-Session-Id"] = session
