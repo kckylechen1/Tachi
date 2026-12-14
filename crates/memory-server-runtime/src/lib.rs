@@ -728,6 +728,7 @@ pub struct DbRuntime {
     pub global_db_path: Arc<PathBuf>,
     pub global_vec_available: bool,
     pub project_db: Arc<StdRwLock<Option<ProjectDbState>>>,
+    pub project_cache_budget: ProjectCacheBudget,
     pub attached_project_dbs: Arc<StdRwLock<HashMap<PathBuf, AttachedProjectEntry>>>,
     pub project_attach_init_gate: Arc<StdMutex<()>>,
     /// Test-only: when set, an attaching thread signals `parked_tx` and then
@@ -897,7 +898,7 @@ impl DbRuntime {
         let conferral = StoreLabel::inferred(&db_path);
         let state = ProjectDbState::open(
             db_path.clone(),
-            configured_memory_read_pool_size(),
+            self.project_cache_budget.read_pool_size,
             &self.schema_migration,
             conferral,
             &self.kernel_policy,
@@ -990,7 +991,7 @@ impl DbRuntime {
                     // newest, so it may evict something else — fine.
                     Self::evict_lru_if_needed(
                         &mut attached,
-                        ATTACHED_PROJECT_DBS_MAX_ENTRIES,
+                        self.project_cache_budget.max_entries,
                         &demoted_key,
                     );
                     attached.insert(demoted_key, AttachedProjectEntry::new(demoted_state));
@@ -1350,7 +1351,7 @@ impl DbRuntime {
         let migration = self.named_project_write_migration_authority(&key);
         let state = ProjectDbState::open(
             key.clone(),
-            configured_memory_read_pool_size(),
+            self.project_cache_budget.read_pool_size,
             &migration,
             conferral,
             &self.kernel_policy,
@@ -1374,7 +1375,7 @@ impl DbRuntime {
             .attached_project_dbs
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        Self::evict_lru_if_needed(&mut guard, ATTACHED_PROJECT_DBS_MAX_ENTRIES, &key);
+        Self::evict_lru_if_needed(&mut guard, self.project_cache_budget.max_entries, &key);
         Ok(guard
             .entry(key)
             .or_insert_with(|| AttachedProjectEntry::new(state))
@@ -2317,24 +2318,57 @@ pub struct ProjectDbState {
     pub vec_available: bool,
 }
 
-/// Maximum number of distinct project DBs the daemon keeps warm
-/// (live SQLite read pool + rw_gate) in `attached_project_dbs` before
-/// evicting the least-recently-used entry. Bounds the daemon's fd/memory
-/// footprint against unbounded distinct project-DB paths (kckylechen1/tachi#969);
-/// 32 mirrors `MAX_MEMORY_READ_POOL_SIZE`'s ceiling and comfortably covers a
-/// single agent's realistic number of concurrently-active repos/worktrees
-/// without keeping every project a daemon has ever touched attached forever.
-///
-/// This cap is a leak bound, not a working-set guarantee: the background WAL
-/// checkpoint task (`spawn_wal_checkpoint` in
-/// `tachi-server/src/bootstrap/serve/background.rs`) iterates and reopens
-/// *every* named project on each checkpoint pass, independent of this cache.
-/// On an installation with more than `ATTACHED_PROJECT_DBS_MAX_ENTRIES`
-/// distinct named project DBs, that periodic sweep will itself churn this
-/// cache (attach → evict → reattach) every pass. If that usage profile
-/// materializes, raise the cap or decouple the checkpoint sweep from the
-/// attach cache rather than growing this constant blindly.
+/// Upper bound on the warm attached working set. A checkpoint sweep over
+/// more projects than the effective budget will churn the cache.
 pub const ATTACHED_PROJECT_DBS_MAX_ENTRIES: usize = 32;
+
+/// Startup snapshot shared by the attach and bound-project demotion paths.
+/// A soft limit only: live gates stay pinned even when every slot is busy.
+#[derive(Clone, Copy, Debug)]
+pub struct ProjectCacheBudget {
+    pub fd_soft_limit: Option<usize>,
+    pub fd_used_at_init: Option<usize>,
+    pub estimated_fds_per_db: usize,
+    read_pool_size: usize,
+    max_entries: usize,
+}
+
+impl ProjectCacheBudget {
+    pub fn new(
+        fd_soft_limit: Option<usize>,
+        fd_used_at_init: Option<usize>,
+        read_pool_size: usize,
+    ) -> Self {
+        let read_pool_size = read_pool_size.clamp(1, MAX_MEMORY_READ_POOL_SIZE);
+        // Main + WAL per reader, plus writer, shared memory and slack.
+        let estimated_fds_per_db = 2 * read_pool_size + 4;
+        // Allow for global and bound pools (even if not yet bound) and
+        // baseline runtime files. Count inherited FDs if the snapshot is
+        // larger. A miss opens before eviction, so reserve that pool too,
+        // plus 64 descriptors for sockets, direct reads and temporary files.
+        let baseline = fd_used_at_init
+            .unwrap_or_default()
+            .max(16 + 2 * estimated_fds_per_db);
+        let reserve = baseline.saturating_add(64 + estimated_fds_per_db);
+        let max_entries = fd_soft_limit
+            .map(|limit| {
+                (limit.saturating_sub(reserve) / estimated_fds_per_db)
+                    .clamp(1, ATTACHED_PROJECT_DBS_MAX_ENTRIES)
+            })
+            .unwrap_or(ATTACHED_PROJECT_DBS_MAX_ENTRIES);
+        Self {
+            fd_soft_limit,
+            fd_used_at_init,
+            estimated_fds_per_db,
+            read_pool_size,
+            max_entries,
+        }
+    }
+
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+}
 
 /// Cache entry for a per-project DB attachment: the shared, `Arc`-backed
 /// `ProjectDbState` plus a last-used timestamp used for LRU eviction.
@@ -2812,6 +2846,11 @@ mod tests {
             global_db_path: Arc::new(global_db),
             global_vec_available: false,
             project_db: Arc::new(StdRwLock::new(None)),
+            project_cache_budget: ProjectCacheBudget::new(
+                None,
+                None,
+                configured_memory_read_pool_size(),
+            ),
             attached_project_dbs: Arc::new(StdRwLock::new(HashMap::new())),
             project_attach_init_gate: Arc::new(StdMutex::new(())),
             attach_pause_hook: Arc::new(StdMutex::new(None)),
@@ -3943,6 +3982,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn low_fd_budget_limits_rotation_and_demotion_without_splitting_live_gates() {
+        let temp = unique_temp_dir("project-fd-budget");
+        let mut runtime = test_runtime(temp.join("global.db"));
+        runtime.project_cache_budget = ProjectCacheBudget::new(Some(256), Some(28), 4);
+        let cap = runtime.project_cache_budget.max_entries();
+        assert_eq!(cap, 11);
+        assert_eq!(
+            ProjectCacheBudget::new(Some(1024), Some(28), 4).max_entries(),
+            32
+        );
+        assert!(ProjectCacheBudget::new(Some(256), Some(28), 8).max_entries() < cap);
+        assert!(ProjectCacheBudget::new(Some(256), Some(100), 4).max_entries() < cap);
+
+        let pinned = temp.join("live.db");
+        let live = runtime
+            .attached_project_state(&pinned, StoreLabel::inferred(&pinned))
+            .unwrap();
+        for i in 0..20 {
+            runtime
+                .with_path_store(&temp.join(format!("project-{i}.db")), |_| Ok(()))
+                .unwrap();
+        }
+        assert_eq!(runtime.attached_project_dbs.read().unwrap().len(), cap);
+        runtime.activate_project_db(temp.join("first.db")).unwrap();
+        runtime.activate_project_db(temp.join("second.db")).unwrap();
+        assert_eq!(runtime.attached_project_dbs.read().unwrap().len(), cap);
+        let again = runtime
+            .attached_project_state(&pinned, StoreLabel::inferred(&pinned))
+            .unwrap();
+        assert!(Arc::ptr_eq(&live.rw_gate, &again.rw_gate));
+        assert_eq!(again.read_pool.inner.stores.len(), 4);
+        drop((again, live, runtime));
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]
