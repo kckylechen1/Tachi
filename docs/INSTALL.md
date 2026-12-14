@@ -152,6 +152,20 @@ rm -f ~/Library/LaunchAgents/com.kckylechen.tachi.daemon.plist
 Logs live under `~/.tachi/logs/launchd-daemon.out.log` and
 `~/.tachi/logs/launchd-daemon.err.log`.
 
+For high concurrency, you can set `TACHI_DAEMON_SQLITE_MEMSTATUS=0` in the
+daemon's launch environment before starting `tachi --daemon` or
+`tachi-server --daemon` (with or without `serve`). Only the exact value `0`
+opts in. Startup reads it before dotenv, SQLite initialization and worker
+threads. Look for `SQLITE_CONFIG_MEMSTATUS=0` on stderr. If SQLite rejects
+the setting, startup logs the error code and continues with the defaults.
+
+Use this only if the daemon and its extensions can run without SQLite
+[allocation statistics](https://sqlite.org/c3ref/c_config_covering_index_scan.html#sqliteconfigmemstatus)
+(`sqlite3_memory_used`, `sqlite3_memory_highwater`, `sqlite3_status64`) and
+[soft and hard heap limits](https://www.sqlite.org/c3ref/hard_heap_limit64.html).
+SQLite cannot enforce those limits with accounting off. Unset the variable
+and restart the daemon to restore the defaults.
+
 Homebrew remains the recommended way to install and upgrade the binary. The
 release formula update script also emits a `service do` block so the tap can
 support `brew services restart tachi` once the formula is published with the
