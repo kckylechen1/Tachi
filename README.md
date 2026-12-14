@@ -147,8 +147,9 @@ Host-specific config paths and advanced setup are in [`docs/INSTALL.md`](docs/IN
 ### Find the original discussion
 
 With permission to read local conversations, run the CLI on the host that
-has the original checkout. It reads Antigravity's existing v3 conversation
-index and Codex session files without opening Tachi stores or starting a
+has the original checkout. It reads Antigravity's v3 conversation index,
+Claude Code project transcripts, Codex session files and OpenCode v2's local
+session database (`opencode.db`) without opening Tachi stores or starting a
 daemon. There is no remote history endpoint or background transcript import.
 
 ```sh
@@ -164,20 +165,21 @@ Search requires each filter to match the same visible step. The workspace
 is an exact directory and defaults to the current directory. Use a quoted
 issue number, `owner/repo#42` or a GitHub issue URL. Time filters take RFC 3339
 instants with an inclusive `--since` and an exclusive `--until`. Check
-`time_basis` before inferring when someone spoke. Codex uses message time
-and Antigravity only provides conversation activity time.
+`time_basis` before inferring when someone spoke. Claude Code, Codex and OpenCode
+use message time (`utterance`); Antigravity only provides conversation activity
+time (`conversation_activity`).
 
 The JSON report gives the newest matches and per-source `coverage`.
 Inspect unavailable sources, skipped records and truncation before concluding
 that nothing was discussed. Codex scans newest files first. An older date filter still applies within
-the scan budget. Narrow a busy result set with `--source codex`
-or `--source antigravity`. Pass a result's `reference` to `--expand` for
-neighboring visible steps in their original order. Codex step numbers are
-physical JSONL lines and Antigravity retains its sparse step numbers. Use
+the scan budget. Narrow results with `--source antigravity|claude|codex|opencode`.
+Pass a result's `reference` to `--expand` for neighboring visible steps in their
+original order. Steps are physical JSONL line numbers for Claude Code and Codex,
+message sequence numbers for OpenCode and sparse indices for Antigravity. Use
 `--offset` with an expanded step's `next_offset` to continue long text.
 
 If one long conversation fills the page, use `--by-session` to see the
-newest matching step from each conversation across both sources. Grouping
+newest matching step from each conversation across all sources. Grouping
 happens before `--limit`. Each result includes `session_id` and the number
 of matching steps in that session (`session_matches`). The report and each
 available source count matching steps in `matched` and matching conversations
@@ -186,7 +188,8 @@ were found than fit on the page.
 
 To find an earlier discussion outside the nearby steps, take `source` and
 `session_id` from the same grouped result. Pass both to a new search with
-the filters you need. The session ID must be a lowercase, hyphenated UUID.
+the filters you need. `--session-id` takes a `ses_...` ID for OpenCode and a
+lowercase, hyphenated UUID for Antigravity, Claude Code and Codex.
 The workspace check and result limit still apply. This looks up the current
 session. To verify a specific step and inspect its neighbors, pass only its
 `reference` and the project to a separate `--expand` command.

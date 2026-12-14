@@ -14,13 +14,13 @@ pub struct HistoryArgs {
     /// Exact local workspace directory. Defaults to the current directory.
     #[arg(long)]
     pub project: Option<PathBuf>,
-    /// Limit to one source. By default search both installed readers.
-    #[arg(long, value_parser = ["antigravity", "codex"])]
+    /// Limit to one source. By default search all installed readers.
+    #[arg(long, value_parser = ["antigravity", "claude", "codex", "opencode"])]
     pub source: Option<String>,
-    /// Search one session from --source using its lowercase, hyphenated UUID.
+    /// Search one session from --source using its canonical session ID.
     #[arg(
         long,
-        value_name = "UUID",
+        value_name = "ID",
         requires = "source",
         conflicts_with = "expand"
     )]
@@ -91,7 +91,7 @@ pub struct RecallCoverageArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
-    /// Search local Antigravity and Codex discussions as JSON without opening Tachi stores.
+    /// Search local Antigravity, Claude Code, Codex and OpenCode discussions as JSON without opening Tachi stores.
     History(Box<HistoryArgs>),
     /// Start MCP Server (default when no subcommand is provided)
     Serve,

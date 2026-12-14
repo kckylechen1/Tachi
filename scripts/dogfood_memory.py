@@ -660,7 +660,8 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
 
         def history(*args, project=repo):
             return subprocess.run([str(ctx.daemon.tachi), "history", *args, "--project", str(project)],
-                                  env={**ctx.daemon.env, "HOME": str(home), "TACHI_HOME": str(empty)}, cwd=home,
+                                  env={**ctx.daemon.env, "HOME": str(home), "TACHI_HOME": str(empty),
+                                       "XDG_DATA_HOME": str(home / ".local" / "share")}, cwd=home,
                                   text=True, capture_output=True, timeout=20)
 
         def results(*args, project=repo):
@@ -873,6 +874,101 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
         missing = history("--expand", uri)
         ctx.check("missing evidence cannot be expanded from a retained copy",
                   missing.returncode != 0 and needle not in missing.stdout + missing.stderr, missing.stderr)
+
+        ext_needle = f"opaltrace{ctx.tag}"
+        claude_id = "00000000-0000-4000-8000-000000000003"
+        opencode_id = "ses_0123456789Abcdefghij"
+        prompt = f"Can we reproduce {ext_needle}?"
+        reply = f"Verified {ext_needle}."
+        decoy = f"Hidden {ext_needle}"
+        demo = home / ".claude" / "projects" / "demo"
+        agents = demo / claude_id / "subagents"
+        agents.mkdir(parents=True)
+        turns = [
+            {"type": "session-owner", "sessionId": claude_id},
+            {"type": "user", "sessionId": claude_id, "cwd": str(repo), "timestamp": "2026-01-03T12:00:00Z",
+             "message": {"role": "user", "content": [{"type": "text", "text": prompt},
+                                                     {"type": "tool_result", "text": decoy}]}},
+            {"type": "assistant", "sessionId": claude_id, "cwd": str(repo), "timestamp": "2026-01-03T12:01:00Z",
+             "message": {"role": "assistant", "content": [{"type": "thinking", "text": decoy},
+                                                          {"type": "text", "text": reply}]}},
+        ]
+        (demo / f"{claude_id}.jsonl").write_text("".join(json.dumps(t) + "\n" for t in turns), encoding="utf-8")
+        (agents / "agent-1.jsonl").write_text(json.dumps(turns[1]) + "\n", encoding="utf-8")
+
+        oc = home / ".local" / "share" / "opencode"
+        oc.mkdir(parents=True)
+        with closing(sqlite3.connect(oc / "opencode.db")) as db, db:
+            db.executescript("""
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory, parent_id, time_archived, time_updated);
+                CREATE TABLE session_message(session_id, id, type, seq, time_created, data);
+                CREATE TABLE session_part(session_id, message_id, type, ordinal, data);
+                CREATE TABLE credential(dummy);
+                INSERT INTO credential VALUES('unused');
+            """)
+            for sid, parent, archived in [(opencode_id, None, None), (opencode_id + "C", opencode_id, None),
+                                          (opencode_id + "A", None, 1)]:
+                db.execute("INSERT INTO session_v2 VALUES(?,?,?,?,1)", (sid, str(repo), parent, archived))
+                db.execute("INSERT INTO session_message VALUES(?,'u','user',1,1000,?)",
+                           (sid, json.dumps({"text": prompt if sid == opencode_id else decoy})))
+            db.execute("INSERT INTO session_message VALUES(?,'a','assistant',4,4000,'{}')", (opencode_id,))
+            for kind, ordinal, text in [("text", 2, "Confirmed."), ("reasoning", 1, decoy), ("text", 0, reply)]:
+                db.execute("INSERT INTO session_part VALUES(?,'a',?,?,?)",
+                           (opencode_id, kind, ordinal, json.dumps({"text": text})))
+
+        sidecars = [oc / f"opencode.db-{suffix}" for suffix in ("wal", "shm")]
+        ctx.require("closed OpenCode fixture has no sidecars", not any(p.exists() for p in sidecars),
+                    [p.name for p in sidecars if p.exists()])
+        visible = results(ext_needle)
+        ctx.check("Claude and OpenCode return only visible root turns",
+                  sorted((r["source"], r["step"], r["text"]) for r in visible)
+                  == [("claude", 2, prompt), ("claude", 3, reply),
+                      ("opencode", 1, prompt), ("opencode", 4, reply + "\nConfirmed.")], visible)
+        grouped = results(ext_needle, "--by-session")
+        ctx.require("both new sources group by session and use message timestamps",
+                    sorted((r["source"], r["session_id"], r["session_matches"], r["time_basis"]) for r in grouped)
+                    == [("claude", claude_id, 2, "utterance"), ("opencode", opencode_id, 2, "utterance")]
+                    and all(r["at"] and r["speaker"] == "assistant" for r in grouped), grouped)
+        ext_refs = []
+        for row in grouped:
+            source, sid, ref = row["source"], row["session_id"], row["reference"]
+            ext_refs.append(ref)
+            target = ["--source", source, "--session-id", sid]
+            focused = results(*target)
+            ctx.require(f"{source} session selection returns its two cited steps",
+                        ref.startswith(f"tachi-history://v1/{source}/{sid}/") and len(focused) == 2
+                        and focused == [r for r in visible if r["source"] == source]
+                        and focused[0]["reference"] == ref, focused)
+            wrong = history("--source", source, "--session-id", opencode_id if sid == claude_id else claude_id)
+            ctx.check(f"{source} rejects the other ID format", wrong.returncode != 0 and not wrong.stdout, wrong.stderr)
+            prior = results(before, ref)
+            around = results("--expand", ref)
+            ctx.check(f"{source} pages and expands in original order", prior == focused[1:]
+                      and around == [focused[1], dict(focused[0], anchor=True)], around)
+            denied = history("--expand", ref, project=foreign)
+            ctx.check(f"{source} enforces checkout isolation", not results(*target, project=foreign)
+                      and denied.returncode != 0 and not denied.stdout, denied.stderr)
+            ok, _, raw = ctx.session.call("tachi_memory", **save, storage_scope="global", references=[ref],
+                                          path=f"/scratch/history/{ctx.tag}/invalid-{source}")
+            ctx.check(f"global memory rejects {source} evidence", not ok, raw)
+        ctx.check("OpenCode scans create no WAL sidecars", not any(p.exists() for p in sidecars),
+                  [p.name for p in sidecars if p.exists()])
+        ext_conclusion = f"Require a reproducible build for review {ctx.tag}."
+        ok, saved, raw = ctx.session.call("tachi_memory", action="save", kind="memory", text=ext_conclusion,
+                                          format="json", storage_scope="project", references=ext_refs,
+                                          path=f"/scratch/history/{ctx.tag}/reproduction")
+        ext_id = find_key(saved, "id")
+        ctx.require("project memory accepts both native references", ok and bool(ext_id), raw)
+        ok, got, raw = ctx.session.call("tachi_memory", action="get", id=ext_id, format="json")
+        refs = (find_key(got, "metadata") or {}).get("evidence_refs_v1", [])
+        ctx.check("project memory retains both locators without transcript text",
+                  ok and got.get("db") == "project" and ext_conclusion in raw and ext_needle not in raw
+                  and {r["ref"] for r in refs} == set(ext_refs), raw)
+        ok, hits, raw = ctx.session.call("tachi_memory", action="search", query=ext_needle, format="json",
+                                        content_scope="memory", enable_rerank=False)
+        ctx.check("Claude and OpenCode transcript terms stay out of memory search",
+                  ok and hits.get("status") == "completed" and not any(s["rows"] for s in hits["sections"]), raw)
         ctx.done()
 
     @scenario("memory", "checkpoint-freshness")

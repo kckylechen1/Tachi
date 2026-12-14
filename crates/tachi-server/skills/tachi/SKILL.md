@@ -97,7 +97,7 @@ The live schema defines available actions and required fields, not this table:
 
 When the task calls for original discussions and the host permits local
 history access, run `tachi history "phrase" --project /absolute/checkout`.
-Filter by `--source antigravity|codex`, `--speaker user|assistant`,
+Filter by `--source antigravity|claude|codex|opencode`, `--speaker user|assistant`,
 `--since`, `--until`, `--issue`, `--file` or `--symbol`. Check coverage and
 time_basis. Antigravity gives conversation activity time. When one thread
 fills the page, use `--by-session` for the latest hit per conversation.
