@@ -82,6 +82,13 @@ pub(super) async fn serve_http_daemon(
     let port = local_addr.port();
     server.set_published_daemon_mcp_url(format!("http://{bind_addr}/mcp"));
 
+    let budget = server.db.project_cache_budget;
+    eprintln!(
+        "[fd-budget] soft_limit={:?} used_at_init={:?} read_pool={} estimated_fds_per_db={} attached_soft_cap={}",
+        budget.fd_soft_limit, budget.fd_used_at_init, server.db.global_read_pool_size(),
+        budget.estimated_fds_per_db, budget.max_entries(),
+    );
+
     // Warm only the admitted daemon's existing provider pool, never a CLI
     // one-shot or a failed bind. Startup and the first query do not await it.
     // Cancellation ends the optional work when the daemon shuts down.

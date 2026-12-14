@@ -28,6 +28,40 @@ thread_local! {
     };
 }
 
+fn project_cache_budget(read_pool_size: usize) -> memory_server_runtime::ProjectCacheBudget {
+    #[cfg(unix)]
+    let soft_limit = {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: limit is a live, writable rlimit for the duration of the call.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+            Some(usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX))
+        } else {
+            None
+        }
+    };
+    #[cfg(not(unix))]
+    let soft_limit = None;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let used = {
+        let path = if cfg!(target_os = "macos") {
+            "/dev/fd"
+        } else {
+            "/proc/self/fd"
+        };
+        // The directory enumerator itself takes one transient descriptor.
+        std::fs::read_dir(path)
+            .ok()
+            .map(|entries| entries.count().saturating_sub(1))
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let used = None;
+    memory_server_runtime::ProjectCacheBudget::new(soft_limit, used, read_pool_size)
+}
+
 fn env_truthy(name: &str) -> bool {
     std::env::var(name)
         .map(|value| {
@@ -351,6 +385,7 @@ impl MemoryServer {
             global_db_path: Arc::new(global_db_path),
             global_vec_available,
             project_db: Arc::new(StdRwLock::new(project_db_state)),
+            project_cache_budget: project_cache_budget(read_pool_size),
             attached_project_dbs: Arc::new(StdRwLock::new(HashMap::new())),
             project_attach_init_gate: Arc::new(StdMutex::new(())),
             schema_migration,

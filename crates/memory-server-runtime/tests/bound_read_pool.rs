@@ -64,6 +64,7 @@ impl Fixture {
             global_db_path: Arc::new(global),
             global_vec_available,
             project_db: Arc::new(RwLock::new(Some(state))),
+            project_cache_budget: memory_server_runtime::ProjectCacheBudget::new(None, None, 1),
             attached_project_dbs: Arc::new(RwLock::new(HashMap::new())),
             project_attach_init_gate: Arc::new(Mutex::new(())),
             schema_migration: MigrationAuthority::Deny,
