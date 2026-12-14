@@ -1179,10 +1179,25 @@ async fn post_search_seed_filtering_drops_orphaned_graph_neighbors() {
             live_neighbor.text = "Companion follow-up note linked by graph edge".into();
             store.upsert(&live_neighbor).map_err(|e| e.to_string())?;
 
+            let mut restricted_seed = entry(Some("secret"), "/restricted/secret-seed");
+            restricted_seed.id = "restricted-seed".into();
+            restricted_seed.text = "RestrictedSeedSentinel77321 confidential record".into();
+            store.upsert(&restricted_seed).map_err(|e| e.to_string())?;
+
+            let mut allowed_neighbor = entry(Some("notes"), "/notes/allowed-neighbor");
+            allowed_neighbor.id = "allowed-neighbor".into();
+            allowed_neighbor.text = "Public note linked from a restricted seed".into();
+            store.upsert(&allowed_neighbor).map_err(|e| e.to_string())?;
+
+            store
+                .set_sandbox_rule("restricted-reader", "/restricted/*", "deny")
+                .map_err(|e| e.to_string())?;
+
             let created_at = memcore::time_compat::rfc3339_compat(jiff::Timestamp::now());
             for (source_id, target_id) in [
                 ("hidden-checkpoint-seed", "orphan-neighbor"),
                 ("live-seed", "live-neighbor"),
+                ("restricted-seed", "allowed-neighbor"),
             ] {
                 store
                     .add_edge(&memcore::MemoryEdge {
@@ -1223,4 +1238,28 @@ async fn post_search_seed_filtering_drops_orphaned_graph_neighbors() {
         .filter_map(|row| row.get("id").and_then(serde_json::Value::as_str))
         .collect();
     assert_eq!(ids, vec!["live-seed", "live-neighbor"], "{live_rows:?}");
+
+    let mut sandbox_req = params("RestrictedSeedSentinel77321");
+    sandbox_req.project = None;
+    sandbox_req.graph_expand_hops = 1;
+    sandbox_req.agent_role = Some("restricted-reader".into());
+    let sandbox_rows = super::rows::search_memory_rows(&server, sandbox_req, false)
+        .await
+        .unwrap();
+    assert!(
+        sandbox_rows.is_empty(),
+        "sandbox-denied seed must not leak allowed graph neighbors: {sandbox_rows:?}"
+    );
+
+    let mut scoped_req = params("RestrictedSeedSentinel77321");
+    scoped_req.project = None;
+    scoped_req.graph_expand_hops = 1;
+    scoped_req.conversation_scope = Some("/notes".into());
+    let scoped_rows = super::rows::search_memory_rows(&server, scoped_req, false)
+        .await
+        .unwrap();
+    assert!(
+        scoped_rows.is_empty(),
+        "out-of-scope seed must not leak in-scope graph neighbors: {scoped_rows:?}"
+    );
 }

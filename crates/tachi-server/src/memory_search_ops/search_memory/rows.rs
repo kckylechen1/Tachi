@@ -214,7 +214,25 @@ pub(crate) async fn search_wiki_store_candidates(
             params.file_context.as_deref(),
             params.error_context.as_deref(),
         );
-        let scoped = dedup_search_results(scoped, per_store_budget);
+        let mut scoped = dedup_search_results(scoped, per_store_budget);
+        scoped.truncate(per_store_budget);
+        if let Some((role, rules)) = &sandbox_rules {
+            scoped.retain(|(result, _)| {
+                let (allowed, matching_rule) =
+                    memcore::db::evaluate_sandbox_access(rules, role, &result.entry.path, "read");
+                if !allowed {
+                    tracing::debug!(
+                        role,
+                        path = %result.entry.path,
+                        store = ?store,
+                        matching_rule = ?matching_rule,
+                        "sandbox denied wiki search row"
+                    );
+                }
+                allowed
+            });
+            retain_graph_results_with_surviving_seeds(&mut scoped);
+        }
         if scoped.is_empty() {
             continue;
         }
@@ -227,21 +245,7 @@ pub(crate) async fn search_wiki_store_candidates(
             None => store_quality,
         };
 
-        for (result, _) in scoped.into_iter().take(per_store_budget) {
-            if let Some((role, rules)) = &sandbox_rules {
-                let (allowed, matching_rule) =
-                    memcore::db::evaluate_sandbox_access(rules, role, &result.entry.path, "read");
-                if !allowed {
-                    tracing::debug!(
-                        role,
-                        path = %result.entry.path,
-                        store = ?store,
-                        matching_rule = ?matching_rule,
-                        "sandbox denied wiki search row"
-                    );
-                    continue;
-                }
-            }
+        for (result, _) in scoped {
             candidates.push(WikiStoreSearchCandidate {
                 result,
                 store: store.clone(),
@@ -896,8 +900,6 @@ async fn search_memory_rows_inner(
         }
     }
 
-    normalize_search_relevance(&mut deduped_results);
-
     // Sandbox enforcement: rules are stored in the global policy DB and apply
     // to rows from every searched DB. This keeps repo/project memories from
     // bypassing role rules just because the result came from another store.
@@ -923,6 +925,8 @@ async fn search_memory_rows_inner(
         }
         deduped_results = allowed_results;
     }
+    retain_graph_results_with_surviving_seeds(&mut deduped_results);
+    normalize_search_relevance(&mut deduped_results);
 
     let global_recall_quality = deduped_results
         .iter()

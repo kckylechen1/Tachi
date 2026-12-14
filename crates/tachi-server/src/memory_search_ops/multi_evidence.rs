@@ -114,6 +114,38 @@ pub(crate) fn apply_multi_evidence_pack(rows: &mut Vec<Value>, opts: &MultiEvide
     }
     if let Some(scope) = opts.explicit_scope.as_deref() {
         rows.retain(|row| in_scope(row_path(row), scope));
+        let surviving_seeds: HashSet<(String, String)> = rows
+            .iter()
+            .filter(|row| row.get("graph_injected").and_then(Value::as_bool) != Some(true))
+            .filter_map(|row| {
+                Some((
+                    row.get("id")?.as_str()?.to_string(),
+                    row.get("db")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                ))
+            })
+            .collect();
+        rows.retain(|row| {
+            if row.get("graph_injected").and_then(Value::as_bool) != Some(true) {
+                return true;
+            }
+            match row
+                .get("graph_provenance")
+                .and_then(|p| p.get("from_id"))
+                .and_then(Value::as_str)
+            {
+                Some(from_id) => surviving_seeds.contains(&(
+                    from_id.to_string(),
+                    row.get("db")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                )),
+                None => !surviving_seeds.is_empty(),
+            }
+        });
     }
     if !opts.enabled {
         rows.truncate(top_k);
