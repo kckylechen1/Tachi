@@ -329,6 +329,84 @@ class HandoffTests(unittest.TestCase):
         self.cli("notify", "github", stdin="x" * 129 + "\n", fail=True)
         self.assertEqual(self.calls.read_text(), before)
 
+    def test_newer_failed_run_without_acceptance_blocks_older_green(self):
+        self.cli("submit", "--head", HEAD)
+        self.cli("review", "--head", HEAD, "--base", BASE)
+        path = self.root / "responses"
+        feed = json.loads(path.read_text())
+        prefix = f"repos/{REPO}"
+        runs = feed[f"{prefix}/actions/workflows/ci.yml/runs"][1]
+        older, = runs["workflow_runs"]
+        # Run 101 succeeded with `acceptance`, then a newer Run 102 failed before
+        # creating an `acceptance` check-run. GitHub's latest `acceptance` check
+        # still points to Run 101, which must not be promoted as green.
+        newer = dict(older, id=102, run_number=102, check_suite_id=112,
+                     status="completed", conclusion="failure")
+        deleted_fork = dict(older, id=99, run_number=99, check_suite_id=109,
+                            head_repository=None, pull_requests=[])
+        runs.update(total_count=3, workflow_runs=[newer, older, deleted_fork])
+        feed[f"{prefix}/actions/runs/102/attempts/1/jobs"] = [
+            dict(per_page="100"),
+            dict(total_count=1, jobs=[dict(id=1021, run_id=102, run_attempt=1, name="Rust workspace",
+                                           head_sha=HEAD, status="completed", conclusion="failure")]),
+        ]
+        older_gate = dict(id=1011, run_id=101, run_attempt=1, name="acceptance", head_sha=HEAD,
+                          status="completed", conclusion="success",
+                          check_suite=dict(id=111), app=dict(id=15368))
+        feed[f"{prefix}/commits/{HEAD}/check-runs"] = [
+            dict(check_name="acceptance", filter="latest", per_page="100"),
+            dict(total_count=1, check_runs=[older_gate]),
+        ]
+        path.write_text(json.dumps(feed))
+        state = self.cli("reconcile")
+        self.assertEqual((state["decision"], state["reason"]), ("needs_triage", "missing_acceptance"))
+        self.assertEqual(state["observed"]["ci"]["run"], 102)
+
+        # If a later rerun of an older run started after Run 102 and failed before
+        # `acceptance`, run_started_at prevents Run 102's green from winning.
+        older.update(run_attempt=2, conclusion="failure", run_started_at="2026-12-13T12:00:00Z")
+        newer.update(conclusion="success", run_started_at="2026-12-13T11:00:00Z")
+        feed[f"{prefix}/actions/runs/101/attempts/2/jobs"] = [
+            dict(per_page="100"),
+            dict(total_count=1, jobs=[dict(id=1012, run_id=101, run_attempt=2, name="Rust workspace",
+                                           head_sha=HEAD, status="completed", conclusion="failure")]),
+        ]
+        newer_gate = dict(id=1022, run_id=102, run_attempt=1, name="acceptance", head_sha=HEAD,
+                          status="completed", conclusion="success",
+                          check_suite=dict(id=112), app=dict(id=15368))
+        feed[f"{prefix}/commits/{HEAD}/check-runs"][1]["check_runs"] = [older_gate, newer_gate]
+        feed[f"{prefix}/commits/{HEAD}/check-runs"][1]["total_count"] = 2
+        path.write_text(json.dumps(feed))
+        rerun = self.cli("reconcile")
+        self.assertEqual((rerun["decision"], rerun["reason"]), ("needs_triage", "missing_acceptance"))
+        self.assertEqual(rerun["observed"]["ci"]["run"], 101)
+        self.assertEqual(rerun["observed"]["ci"]["attempt"], 2)
+
+        # When both suites have completed acceptance checks and Run 102 is genuinely
+        # newer, selecting by check ID avoids permanent ambiguity.
+        older.update(run_started_at="2026-12-13T10:00:00Z")
+        feed[f"{prefix}/actions/runs/102/attempts/1/jobs"][1]["jobs"] = [
+            dict(id=1022, run_id=102, run_attempt=1, name="acceptance", head_sha=HEAD,
+                 status="completed", conclusion="success")
+        ]
+        feed[f"{prefix}/actions/jobs/1022/logs"] = [
+            {}, dict(schema_version=1, scope="source_identity_only", acceptance_granted=False,
+                     requested_head=HEAD, base=BASE, checkout_sha="d" * 40, checkout_tree="e" * 40)
+        ]
+        path.write_text(json.dumps(feed))
+        ok = self.cli("reconcile")
+        self.assertEqual(ok["decision"], "needs_authorization")
+        self.assertEqual(ok["observed"]["ci"]["job"], 1022)
+
+    def test_mismatched_review_preserves_verified_readback_state(self):
+        self.cli("submit", "--head", HEAD)
+        self.assertEqual(self.cli("reconcile")["decision"], "needs_review")
+        self.cli("review", "--head", NEXT, "--base", BASE, fail=True)
+        status = self.cli("status")
+        self.assertFalse(status["needs_reconcile"])
+        self.assertEqual(status["decision"], "needs_review")
+        self.assertIsNone(status["review"])
+
 
 if __name__ == "__main__":
     unittest.main()
