@@ -350,7 +350,9 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                 "tachi_memory", action="search", query=term, content_scope="memory",
                 format="json", top_k=5, enable_rerank=False, **options,
             )
-            ctx.require(f"search completed with {options or 'default routing'}",
+            # Check names are comparison keys across independent fixture homes.
+            route = "explicit project" if "project" in options else options or "default routing"
+            ctx.require(f"search completed with {route}",
                         ok and isinstance(found, dict) and found.get("status") == "completed", raw)
             return found.get("library_coverage"), [row for section in found["sections"] for row in section["rows"]]
 
@@ -666,7 +668,9 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
 
         def results(*args, project=repo):
             run = history(*args, project=project)
-            ctx.require(f"history {args[0]} succeeds in {project.parent.name}", run.returncode == 0, run.stderr)
+            operation = args[0].removesuffix(ctx.tag)
+            checkout = "fixture" if project == repo else "foreign"
+            ctx.require(f"history {operation} succeeds in {checkout} checkout", run.returncode == 0, run.stderr)
             return json.loads(run.stdout)["results"]
 
         merged = results(needle)
