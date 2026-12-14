@@ -238,10 +238,11 @@ fn fts_mixed_ascii_subject_query(query: &str) -> Option<String> {
     if !query.chars().any(is_cjk) {
         return None;
     }
+    let subject_query = crate::scorer::strip_query_release_versions(query);
     let mut ascii_terms = Vec::new();
     let mut ascii = String::new();
     let mut has_short_term = false;
-    for ch in query.chars().chain(std::iter::once(' ')) {
+    for ch in subject_query.chars().chain(std::iter::once(' ')) {
         if ch.is_ascii_alphanumeric() {
             ascii.push(ch.to_ascii_lowercase());
         } else {
