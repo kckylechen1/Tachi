@@ -77,6 +77,35 @@ fn target_discovery_previews_shared_artifacts_without_redirecting_deletion() {
         run(&["linked/target", "--force"], None, false);
         run(&["linked/target/", "--force"], None, false);
         assert!(root.join("outside/target/debug").exists());
+
+        // Non-"target" symlink names pointing to an external target or repo root,
+        // relative paths traversing a symlinked ancestor, and symlinked build
+        // subdirectories must all stay report-only.
+        std::os::unix::fs::symlink(
+            root.join("outside/target"),
+            root.join("linked/custom-target"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), root.join("linked-repo")).unwrap();
+        run(&["linked/custom-target", "--force"], None, false);
+        run(&["linked-repo", "--force"], None, false);
+        run(&["linked-repo/target", "--force"], None, false);
+        run(
+            &[root.join("linked-repo/target").to_str().unwrap(), "--force"],
+            None,
+            false,
+        );
+        assert!(root.join("outside/target/debug").exists());
+
+        fs::create_dir_all(root.join("sub-linked/target/release")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("outside/target/debug"),
+            root.join("sub-linked/target/debug"),
+        )
+        .unwrap();
+        run(&["sub-linked", "--force"], None, false);
+        assert!(root.join("sub-linked/target/debug").is_symlink());
+        assert!(root.join("outside/target/debug").exists());
     }
     for dir in [&shared, &configured] {
         assert_eq!(fs::read(dir.join("debug/active")).unwrap(), b"build");

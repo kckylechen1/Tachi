@@ -162,6 +162,33 @@ fn resolve_target_dir(path: Option<&Path>) -> Result<(PathBuf, bool), String> {
         a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
     }
 
+    /// True if `raw` is a relative path that traverses a symlink component from
+    /// the current working directory. System root symlinks above `cwd` (such as
+    /// macOS `/var` -> `/private/var`) are intentionally outside this walk.
+    fn relative_traverses_symlink(raw: &Path) -> Result<bool, String> {
+        if !raw.is_relative() {
+            return Ok(false);
+        }
+        let mut cursor = std::env::current_dir()
+            .map_err(|e| format!("cannot resolve current directory: {e}"))?;
+        for component in raw.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    cursor.push("..");
+                }
+                std::path::Component::Normal(part) => {
+                    cursor.push(part);
+                    if cursor.is_symlink() {
+                        return Ok(true);
+                    }
+                }
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+            }
+        }
+        Ok(false)
+    }
+
     let cargo = std::env::var_os("CARGO_TARGET_DIR")
         .filter(|value| !value.is_empty())
         .map(|value| absolute(Path::new(&value)))
@@ -176,14 +203,21 @@ fn resolve_target_dir(path: Option<&Path>) -> Result<(PathBuf, bool), String> {
         return Ok((dir.clone(), true));
     }
     let configured = [cargo.as_ref(), shared.as_ref().ok()];
+    let requested_is_symlink = requested.is_symlink();
     if configured
         .into_iter()
         .flatten()
         .any(|dir| same_dir(&requested, dir))
-        || (requested.ends_with("target") && requested.is_symlink())
+        || (requested.ends_with("target") && requested_is_symlink)
     {
         return Ok((requested, true));
     }
+    let traversed_symlink = requested_is_symlink
+        || requested.parent().is_some_and(Path::is_symlink)
+        || path
+            .map(relative_traverses_symlink)
+            .transpose()?
+            .unwrap_or(false);
 
     let root = requested
         .canonicalize()
@@ -215,7 +249,12 @@ fn resolve_target_dir(path: Option<&Path>) -> Result<(PathBuf, bool), String> {
         .into_iter()
         .flatten()
         .any(|dir| overlaps(dir) || dir.canonicalize().is_ok_and(|real| overlaps(&real)));
-    let preview_only = protected || local.is_symlink() || local.join("release").is_symlink();
+    let linked_artifact = artifacts.iter().any(|(path, _)| path.is_symlink());
+    let preview_only = protected
+        || traversed_symlink
+        || local.is_symlink()
+        || local.join("release").is_symlink()
+        || linked_artifact;
     Ok((local, preview_only))
 }
 
