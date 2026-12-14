@@ -84,21 +84,11 @@ fn read(
         return Err(Error::InvalidQuery);
     }
     let mut coverage = Coverage::default();
-    let count: u32 = tx.query_row(
-        "SELECT count(*) FROM (SELECT 1 FROM session_v2 WHERE (?1 IS NULL OR id = ?1)
-         AND parent_id IS NULL AND time_archived IS NULL LIMIT ?2)",
-        params![target, MAX_SESSIONS + 1],
-        |r| r.get(0),
-    )?;
-    if count > MAX_SESSIONS {
-        coverage.truncated = true;
-        return Ok(coverage);
-    }
     let mut sessions = tx.prepare(
         "SELECT s.id, s.directory, EXISTS (SELECT 1 FROM session_message m
          WHERE m.session_id = s.id AND m.type = 'location-switched') AS has_switch
          FROM session_v2 s WHERE (?1 IS NULL OR s.id = ?1) AND s.parent_id IS NULL
-         AND s.time_archived IS NULL ORDER BY s.time_updated DESC, s.id ASC",
+         AND s.time_archived IS NULL ORDER BY s.time_updated DESC, s.id ASC LIMIT ?2",
     )?;
     let mut messages = tx.prepare_cached(
         "SELECT id, type, seq, time_created, data FROM session_message WHERE session_id = ?1
@@ -114,8 +104,13 @@ fn read(
          ORDER BY seq ASC LIMIT 1",
     )?;
     let mut budget = MAX_SCAN_BYTES;
-    let mut rows = sessions.query([target])?;
-    while let Some(row) = rows.next()? {
+    let mut rows = sessions.query(params![target, MAX_SESSIONS + 1])?;
+    for seen_rows in 0..=MAX_SESSIONS {
+        let Some(row) = rows.next()? else { break };
+        if seen_rows == MAX_SESSIONS {
+            coverage.truncated = true;
+            break;
+        }
         match conversation(
             row,
             workspace,
@@ -268,7 +263,9 @@ fn conversation(
             _ => return Err(Error::InvalidQuery),
         };
         if !text.is_empty() {
-            let at = jiff::Timestamp::from_millisecond(msg.get(3)?).ok();
+            let at = msg
+                .get::<_, Option<i64>>(3)?
+                .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok());
             steps.push(Step {
                 index,
                 speaker,
@@ -343,6 +340,39 @@ pub(super) mod tests {
                 .sessions,
             0
         );
+    }
+
+    #[test]
+    fn session_limit_keeps_newest_turns_even_without_timestamps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let db = fixture(&root, &root);
+        db.execute(
+            "UPDATE session_message SET time_created=NULL WHERE type='user'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "WITH RECURSIVE older(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM older WHERE n < ?1)
+             INSERT INTO session_v2 SELECT ?2 || n, ?3, NULL, NULL, -n FROM older",
+            params![MAX_SESSIONS, ID, root.to_str().unwrap()],
+        )
+        .unwrap();
+        let mut newest = None;
+        let c = scan(&root, &root, None, &mut |chat| {
+            if newest.is_none() {
+                newest = Some(chat);
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            (c.sessions, c.skipped, c.truncated),
+            (MAX_SESSIONS as usize, 0, true)
+        );
+        let chat = newest.unwrap();
+        assert_eq!(chat.id, ID);
+        assert_eq!(chat.steps[0].text, "question");
+        assert!(chat.steps[0].at.is_none());
     }
 
     #[test]

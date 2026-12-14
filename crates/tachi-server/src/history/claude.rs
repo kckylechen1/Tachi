@@ -53,7 +53,8 @@ pub(super) fn scan(
             let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".jsonl")) else {
                 continue;
             };
-            if !kind.is_file() || !valid_session_id("claude", id) {
+            if !kind.is_file() || target.is_some_and(|t| t != id) || !valid_session_id("claude", id)
+            {
                 continue;
             }
             let candidate = (
@@ -64,14 +65,14 @@ pub(super) fn scan(
                 files.insert(id.to_owned(), candidate);
             }
         }
+        if dir == root {
+            dirs.sort_unstable();
+        }
     }
     let mut files: Vec<_> = files.into_iter().collect();
     files.sort_unstable_by(|a, b| b.1.cmp(&a.1));
     let mut budget = TOTAL;
     for (id, (_, path)) in files {
-        if target.is_some_and(|t| t != id) {
-            continue;
-        }
         match read_session(&path, &id, workspace, &mut budget, &mut coverage) {
             Ok(Some(session)) => {
                 coverage.sessions += 1;
@@ -107,10 +108,22 @@ fn read_session(
     if !metadata.is_file() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let limit = metadata.len().min(SESSION).min(*budget);
-    *budget -= limit;
-    coverage.truncated |= limit < metadata.len();
-    let mut reader = BufReader::new(file.take(limit));
+    let cap = metadata.len().min(SESSION).min(*budget);
+    let mut reader = BufReader::new(file.take(cap));
+    let result = parse_session(&mut reader, id, workspace, coverage);
+    // Charge read-ahead even on rejection, but not the unread tail of a foreign file.
+    let left = reader.get_ref().limit();
+    *budget -= cap - left;
+    coverage.truncated |= cap < metadata.len() && left == 0;
+    result
+}
+
+fn parse_session(
+    reader: &mut impl BufRead,
+    id: &str,
+    workspace: &Path,
+    coverage: &mut Coverage,
+) -> io::Result<Option<Conversation>> {
     let mut buf = Vec::new();
     let mut steps = Vec::new();
     let mut admitted = false;
@@ -130,13 +143,17 @@ fn read_session(
             coverage.skipped += 1;
             continue;
         };
-        if row["sessionId"].as_str().is_some_and(|sid| sid != id) {
+        if !row["sessionId"].is_null() && row["sessionId"].as_str() != Some(id) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        if let Some(cwd) = row["cwd"].as_str().map(Path::new) {
-            if !cwd.is_absolute() {
+        if !row["cwd"].is_null() {
+            let Some(cwd) = row["cwd"]
+                .as_str()
+                .map(Path::new)
+                .filter(|p| p.is_absolute())
+            else {
                 return Err(io::ErrorKind::InvalidData.into());
-            }
+            };
             if !same_workspace(cwd, workspace) {
                 if !admitted {
                     return Ok(None);
@@ -232,6 +249,43 @@ pub(super) mod tests {
         })
         .unwrap();
         assert_eq!((c.sessions, c.skipped, c.truncated), (1, 0, true));
+    }
+
+    #[test]
+    fn rejected_files_charge_only_actual_reads_and_leave_room_for_local_turns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let foreign = root.join("foreign.jsonl");
+        let local = root.join("local.jsonl");
+        let mut budget = 64 * 1024;
+        let mut coverage = Coverage::default();
+        let turn = json!({"cwd":root,"type":"user","message":{"role":"user","content":"local"}});
+        fs::write(&local, format!("{turn}\n")).unwrap();
+        for row in [
+            json!({"cwd":root.join("other")}),
+            json!({"cwd":42}),
+            json!({"sessionId":false}),
+        ] {
+            let before = budget;
+            fs::write(
+                &foreign,
+                format!("{row}\n{turn}\n{}", "x".repeat(128 * 1024)),
+            )
+            .unwrap();
+            let result = read_session(&foreign, ID, root, &mut budget, &mut coverage);
+            if row["cwd"].is_string() {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+            }
+            assert!(budget > 0 && budget < before);
+            assert!(!coverage.truncated);
+        }
+        let chat = read_session(&local, ID, root, &mut budget, &mut coverage)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chat.steps[0].text, "local");
+        assert!(!coverage.truncated);
     }
 
     #[test]
