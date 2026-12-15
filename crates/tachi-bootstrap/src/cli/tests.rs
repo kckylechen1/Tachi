@@ -1739,6 +1739,21 @@ fn harness_status_is_read_only_and_rejects_mutation_subcommands_and_flags() {
 }
 
 #[test]
+fn harness_compare_has_only_one_source_for_the_peer() {
+    let compare = |args: &[&str]| {
+        Cli::try_parse_from(
+            ["tachi", "harness", "compare"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    assert!(compare(&["base.json", "--home", "fixture", "--check"]).is_ok());
+    assert!(compare(&["--json", "--", "-base.json", "-peer.json"]).is_ok());
+    let err = compare(&["base.json", "peer.json", "--home", "fixture"]).unwrap_err();
+    assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+#[test]
 fn harness_plan_and_sync_parse_bounded_flags() {
     let plan = Cli::try_parse_from([
         "tachi",

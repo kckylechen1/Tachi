@@ -269,7 +269,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: McpAction,
     },
-    /// Inspect host instruction files projected from Tachi harness guidance
+    /// Audit agent configurations and manage Tachi host instructions
     Harness {
         #[command(subcommand)]
         action: HarnessAction,

@@ -187,6 +187,62 @@ Default bundle directory: `<home>/.tachi/instructions/` (override with
   `tachi:instruction-sync v1` stamps as `managed` (flagging local edits as
   `instruction_sync_local_edit_drift`).
 
+### 3.5 Compare two machines offline
+
+Use `tachi harness snapshot` on the reference machine. Copy only the resulting
+private file to the peer through a trusted channel. The peer can compare in
+memory, without producing another file or installing an agent.
+
+```bash
+# Reference machine
+tachi harness snapshot --output reference.json
+
+# Peer, in the directory containing the copy
+tachi harness compare reference.json
+
+# Alternatively, snapshot the peer and compare both files offline on either host
+tachi harness snapshot --output peer.json
+tachi harness compare reference.json peer.json --json --check
+```
+
+Both commands run the same Python 3.11+ standard-library collector on macOS
+and Linux. A machine without this Tachi build can run
+`python3 -I -B -S scripts/tachi_harness_audit.py compare reference.json`
+or use its `snapshot` subcommand. A local scan accepts `--home PATH`.
+Supplying two files skips the local scan and excludes `--home`. Neither
+command contacts a daemon, opens a Tachi store, executes helpers from the
+inventory, or applies changes. `--output` creates a new file with mode
+`0600` and refuses to overwrite it. Without it, snapshot JSON goes to stdout.
+
+- `tachi.harness_snapshot.v1` contains the UTC capture time, logical names,
+  SHA-256 fingerprints, release link pins and fixed issue codes. Names reveal
+  installed capabilities and low-entropy settings can be guessed from hashes.
+  Keep these files private. No configuration bodies, host paths, MCP commands,
+  arguments, URLs, headers, environment or account values are exported.
+- The allowlist in `scripts/tachi_harness_audit.py` covers global instructions,
+  role files, visible one-level skills' `SKILL.md`, selected registry files and
+  executable helpers. Markdown references to the scanned home are normalized.
+  The collector verifies the rendered v1 body before removing its stamp and
+  trailing machine layer. Selected settings include model preferences, Codex
+  feature, plugin and skill switches, Claude plugin switches, OpenCode roles
+  and MCP registration names, enabled state and transport class. This does
+  not check executable versions, project overrides, endpoint behavior, runtime
+  defaults or the contents of whole skill and plugin packages.
+- `tachi.harness_comparison.v1` reports shared keys missing on the peer,
+  present only there, or changed, plus an equal count. Context and concurrency
+  limits, `machine.local.md` and release link differences are informational.
+  Pins describe link targets only. The actual content determines equality.
+- `aligned` requires matching shared entries and at least one observed entry.
+  `different` means shared drift. `incomplete` takes precedence when both
+  inventories have no shared entries or an item could not be checked.
+  Affected keys are excluded from drift counts. Missing optional files are
+  normal. Invalid settings, edited stamps, unsupported links and files over
+  2 MiB are unverified. `--check` exits nonzero for either drift or incomplete
+  coverage. Invalid input snapshots fail even without `--check`.
+
+A snapshot cannot be used as a sync bundle. Review differences against the
+configuration's source before deciding which version belongs on each host.
+
 ## 4. Future transport integration
 
 Once Slice 1 is stable on local bundles, the same `instructions/` directory
