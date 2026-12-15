@@ -21,6 +21,10 @@ concurrency:
 jobs:
   build-seat-setup:
     name: Build seat setup policy
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     # Standard hosted VMs; retain owner/event admission for every required job.
     if: >-
       ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
@@ -38,6 +42,8 @@ jobs:
       profile: ${{ steps.scope.outputs.profile }}
       run_rust: ${{ steps.scope.outputs.run_rust }}
       checkout_tree: ${{ steps.scope.outputs.checkout_tree }}
+      rust: ${{ steps.pr_evidence.outputs.rust }}
+      rust-linux: ${{ steps.pr_evidence.outputs.rust-linux }}
 
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -53,6 +59,13 @@ jobs:
           python3 scripts/candidate_identity.py --requested-head "$PR_HEAD_SHA" --base "$PR_BASE_SHA" --fetch-missing
           python3 .github/scripts/ci_scope.py --github-output
 
+      - name: Look up the landed PR's full nextest results
+        id: pr_evidence
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ci_nextest.py --discover
+
       - name: Verify cross-language release versions
         run: |
           python3 scripts/check_release_versions.py
@@ -60,6 +73,7 @@ jobs:
           python3 -m unittest scripts.test_tachi_ci_queue
           python3 -m unittest discover -s .github/scripts -p "test_ci_scope.py" -v
           python3 -m unittest discover -s .github/scripts -p "test_ci_affected_crates.py" -v
+          python3 -m unittest discover -s .github/scripts -p "test_ci_nextest.py" -v
           python3 -m unittest discover -s .github/scripts -p "test_ci_upload.py" -v
 
       - name: Validate setup and CI supply-chain policy
@@ -499,9 +513,18 @@ jobs:
         if: ${{ !cancelled() && steps.nextest_bind.outcome == 'success' }}
         run: python3 .github/scripts/verify_nextest_retry_policy.py
 
+      - name: Compare nextest inputs
+        id: nextest_identity
+        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' && steps.nextest_install.outcome == 'success' && steps.nextest_bind.outcome == 'success' }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_EVIDENCE: ${{ needs.build-seat-setup.outputs.rust }}
+        run: python3 .github/scripts/ci_nextest.py
       - name: Run workspace tests
         id: workspace_tests
-        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' && steps.nextest_install.outcome == 'success' && steps.nextest_bind.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' && steps.nextest_install.outcome == 'success' && steps.nextest_bind.outcome == 'success' && steps.nextest_identity.outputs.source == '' }}
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
@@ -519,9 +542,17 @@ jobs:
               scope_args=(--workspace)
             fi
             "${AUDITED_NEXTEST:?}" nextest run "${scope_args[@]}" --locked --profile ci
+            if [[ "${#scope_args[@]}" == 1 && "${scope_args[0]}" == --workspace && -n "${GITHUB_OUTPUT:-}" ]]; then
+              echo 'full=true' >> "$GITHUB_OUTPUT"
+            fi
           else
             "${AUDITED_NEXTEST:?}" nextest run --workspace --locked --profile ci
           fi
+      - name: Full nextest v1 ${{ steps.nextest_identity.outputs.key }}
+        if: >-
+          github.event_name == 'pull_request' && steps.nextest_identity.outputs.key != '' &&
+          steps.workspace_tests.outcome == 'success' && steps.workspace_tests.outputs.full == 'true'
+        run: echo "Full workspace nextest passed on this runner."
 
       - name: Diagnose legacy copy failures on the same runner
         if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' && steps.workspace_tests.outcome == 'failure' }}
@@ -571,7 +602,8 @@ jobs:
       - name: Save Rust cache
         if: >-
           ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-              steps.rust_cache.outputs.cache-hit != 'true' }}
+              steps.rust_cache.outputs.cache-hit != 'true' &&
+              (steps.workspace_tests.outcome == 'success' || steps.rust_cache.outputs.cache-matched-key == '') }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -904,9 +936,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           /usr/bin/bwrap --ro-bind / / --dev /dev --proc /proc -- /bin/true
+      - name: Compare nextest inputs
+        id: nextest_identity
+        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' && steps.nextest_install.outcome == 'success' && steps.nextest_bind.outcome == 'success' && steps.bwrap_setup.outcome == 'success' }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_EVIDENCE: ${{ needs.build-seat-setup.outputs.rust-linux }}
+        run: python3 .github/scripts/ci_nextest.py
       - name: Run workspace tests
         id: workspace_tests
-        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' && steps.nextest_install.outcome == 'success' && steps.nextest_bind.outcome == 'success' && steps.bwrap_setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' && steps.nextest_install.outcome == 'success' && steps.nextest_bind.outcome == 'success' && steps.bwrap_setup.outcome == 'success' && steps.nextest_identity.outputs.source == '' }}
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
@@ -924,9 +965,17 @@ jobs:
               scope_args=(--workspace)
             fi
             "${AUDITED_NEXTEST:?}" nextest run "${scope_args[@]}" --locked --profile ci
+            if [[ "${#scope_args[@]}" == 1 && "${scope_args[0]}" == --workspace && -n "${GITHUB_OUTPUT:-}" ]]; then
+              echo 'full=true' >> "$GITHUB_OUTPUT"
+            fi
           else
             "${AUDITED_NEXTEST:?}" nextest run --workspace --locked --profile ci
           fi
+      - name: Full nextest v1 ${{ steps.nextest_identity.outputs.key }}
+        if: >-
+          github.event_name == 'pull_request' && steps.nextest_identity.outputs.key != '' &&
+          steps.workspace_tests.outcome == 'success' && steps.workspace_tests.outputs.full == 'true'
+        run: echo "Full workspace nextest passed on this runner."
       - name: Verify portable-kernel feature boundary
         id: portable
         if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' }}
@@ -946,7 +995,8 @@ jobs:
       - name: Save Rust cache
         if: >-
           ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-              steps.rust_cache.outputs.cache-hit != 'true' }}
+              steps.rust_cache.outputs.cache-hit != 'true' &&
+              (steps.workspace_tests.outcome == 'success' || steps.rust_cache.outputs.cache-matched-key == '') }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
