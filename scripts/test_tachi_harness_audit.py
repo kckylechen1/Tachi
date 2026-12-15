@@ -180,6 +180,62 @@ enabled = false
         })
         self.assertEqual(report["missing"], [])
 
+    def test_gemini_http_and_sse_and_opencode_command_vectors(self):
+        for home, key in ((self.a, "httpUrl"), (self.b, "url")):
+            put(home, ".gemini/settings.json", json.dumps({
+                "mcpServers": {"tachi": {key: "http://localhost/mcp"}},
+            }))
+            put(home, ".config/opencode/opencode.json", json.dumps({
+                "mcp": {"servers": {"tools": {"type": "local", "command": ["run", home.name]}}},
+            }))
+        first = self.save(self.a, "a.json")
+        result = self.invoke("compare", first, "--home", self.b, "--json")
+        report = json.loads(result.stdout)
+        self.assertEqual(report["changed"], ["gemini/config/mcp/tachi"])
+        self.assertEqual(report["equal"], 1)
+        put(self.b, ".gemini/settings.json", '{"mcpServers":{"tachi":{}}}')
+        put(self.b, ".codex/config.toml", "[mcp_servers.tachi]\ncommand = []")
+        result = self.invoke("compare", first, "--home", self.b, "--json", "--check", ok=False)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["issues"]["peer"], {"gemini/config": "invalid", "codex/config": "invalid"})
+        self.assertFalse(report["missing"])
+
+    def test_mistyped_limits_cannot_pass_as_local_differences(self):
+        for home in (self.a, self.b):
+            put(home, ".codex/config.toml", 'model = "same"')
+            put(home, ".claude/CLAUDE.md", "shared")
+        first = self.save(self.a, "a.json")
+        for limit in ['"wrong"', "true"]:
+            put(self.b, ".codex/config.toml", f'model = "same"\nmodel_context_window = {limit}')
+            result = self.invoke("compare", first, "--home", self.b, "--json", "--check", ok=False)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["status"], "incomplete")
+            self.assertEqual(report["issues"]["peer"], {"codex/config": "invalid"})
+            self.assertFalse(report["local_differences"])
+
+    def test_missing_child_of_foreign_directory_is_unverified(self):
+        put(self.a, ".codex/skills/review/SKILL.md", "installed")
+        foreign = self.root / "other"
+        foreign.mkdir()
+        (self.b / ".codex/skills").mkdir(parents=True)
+        (self.b / ".codex/skills/review").symlink_to(foreign)
+        first = self.save(self.a, "a.json")
+        result = self.invoke("compare", first, "--home", self.b, "--json", "--check", ok=False)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["issues"]["peer"], {"codex/skill/review": "unsafe_link"})
+        self.assertFalse(report["missing"])
+
+    def test_normalize_bare_home_without_folding_a_neighbour_directory(self):
+        for home in (self.a, self.b):
+            put(home, ".codex/AGENTS.md", f"Root {home}\nSee {home}/docs\n")
+            put(home, ".claude/CLAUDE.md", f"Other {home}-archive/docs\n")
+        first = self.save(self.a, "a.json")
+        result = self.invoke("compare", first, "--home", self.b, "--json")
+        report = json.loads(result.stdout)
+        self.assertEqual(report["changed"], ["claude/rule/CLAUDE.md"])
+        self.assertEqual(report["equal"], 1)
+
     def test_untrusted_reports_and_output_collisions(self):
         base = self.save(self.a, "-reference")
         peer = self.save(self.b, "-book")

@@ -147,6 +147,7 @@ def approved(physical, logical):
 def read_target(home, relative, *, directory=False):
     logical = Path(relative)
     requested = home / logical
+    missing = False
     try:
         resolved = requested.resolve(strict=True)
     except FileNotFoundError:
@@ -157,11 +158,16 @@ def read_target(home, relative, *, directory=False):
             if current.is_symlink() and not current.exists():
                 raise Problem("broken_link") from None
             current = current.parent
-        return None
+        # A valid parent link can still leave the allowlist even when its
+        # optional child is absent. Check the resolved prefix in that case.
+        resolved = requested.resolve(strict=False)
+        missing = True
     if not resolved.is_relative_to(home):
         raise Problem("unsafe_link")
     physical = resolved.relative_to(home)
     pin = approved(physical, logical)
+    if missing:
+        return None
     # Walk the *resolved* components without following any further links.
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open(home, flags | os.O_DIRECTORY)
@@ -198,7 +204,8 @@ def instruction(data, home):
         if data.endswith(END_OVERLAY) and data.count(OVERLAY) == 1:
             data = data.partition(OVERLAY)[0]
         return data.replace(os.fsencode(home), b"{{HOME}}")
-    return data.replace(os.fsencode(home) + b"/", b"{{HOME}}/")
+    boundary = rb"(?=$|[/\s\x60'\"),;:>\]}])"
+    return re.sub(re.escape(os.fsencode(home)) + boundary, b"{{HOME}}", data)
 
 
 def mapping(value):
@@ -207,10 +214,39 @@ def mapping(value):
     return value
 
 
-def switch(value):
-    if not isinstance(value, bool):
+def typed(value, kind):
+    if type(value) is not kind:
         raise ValueError
     return value
+
+
+def mcp_transport(scope, server):
+    """Classify the descriptor, without carrying its command or address forward."""
+    fields = server.keys() & {"command", "httpUrl", "serverUrl", "url"}
+    if len(fields) != 1:
+        raise ValueError
+    field = fields.pop()
+    value = server[field]
+    if field == "command" and scope == "opencode/config" and isinstance(value, list):
+        if not value or not all(isinstance(arg, str) for arg in value):
+            raise ValueError
+        value = value[0]
+    if not typed(value, str).strip():
+        raise ValueError
+    if field == "command":
+        transport = "stdio"
+    elif field == "url":
+        transport = "sse" if scope == "gemini/config" or server.get("type") == "sse" else "http"
+    elif (scope, field) in {("gemini/config", "httpUrl"), ("antigravity/config", "serverUrl")}:
+        transport = "http"
+    else:
+        raise ValueError
+    declared = server.get("type", transport)
+    if scope == "opencode/config" and declared == ("local" if field == "command" else "remote"):
+        return transport
+    if declared != transport:
+        raise ValueError
+    return transport
 
 
 def preferences(scope, data):
@@ -221,20 +257,20 @@ def preferences(scope, data):
         for name in ("model", "model_reasoning_effort", "model_verbosity", "personality",
                      "service_tier", "developer_instructions"):
             if name in cfg:
-                shared[name] = cfg[name]
+                shared[name] = typed(cfg[name], str)
         for name in ("model_context_window", "model_auto_compact_token_limit"):
             if name in cfg:
-                local[name] = cfg[name]
+                local[name] = typed(cfg[name], int)
         agents = mapping(cfg.get("agents", {}))
         for name in ("default_subagent_model", "default_subagent_reasoning_effort"):
             if name in agents:
-                shared["agents/" + name] = agents[name]
+                shared["agents/" + name] = typed(agents[name], str)
         if "max_concurrent_threads_per_session" in agents:
-            local["agents/max_concurrent_threads_per_session"] = agents["max_concurrent_threads_per_session"]
+            limit = agents["max_concurrent_threads_per_session"]
+            local["agents/max_concurrent_threads_per_session"] = typed(limit, int)
         for key, feature in mapping(cfg.get("features", {})).items():
-            shared["feature/" + identifier(key)] = switch(
-                feature.get("enabled", True) if isinstance(feature, dict) else feature
-            )
+            enabled = feature.get("enabled", True) if isinstance(feature, dict) else feature
+            shared["feature/" + identifier(key)] = typed(enabled, bool)
         skills = mapping(cfg.get("skills", {})).get("config", [])
         if not isinstance(skills, list):
             raise ValueError
@@ -244,45 +280,43 @@ def preferences(scope, data):
             name = identifier(path.parent.name if path.name == "SKILL.md" else path.name)
             if "skill/" + name in shared:
                 raise ValueError
-            shared["skill/" + name] = switch(entry.get("enabled", True))
+            shared["skill/" + name] = typed(entry.get("enabled", True), bool)
     if scope == "claude/config":
         for name in ("model", "effortLevel", "autoCompactEnabled"):
             if name in cfg:
-                shared[name] = cfg[name]
+                shared[name] = typed(cfg[name], bool if name == "autoCompactEnabled" else str)
         for model, entry in mapping(cfg.get("modelSettings", {})).items():
             if "effortLevel" in mapping(entry):
-                shared["effort/" + identifier(model)] = entry["effortLevel"]
+                shared["effort/" + identifier(model)] = typed(entry["effortLevel"], str)
     if scope == "opencode/config":
         for name in ("model", "default_agent"):
             if name in cfg:
-                shared[name] = cfg[name]
+                shared[name] = typed(cfg[name], str)
         for name, role in mapping(cfg.get("agents", {})).items():
             for field in ("model", "mode", "hidden", "system"):
                 if field in mapping(role):
-                    shared[f"role/{identifier(name)}/{field}"] = role[field]
+                    kind = bool if field == "hidden" else str
+                    shared[f"role/{identifier(name)}/{field}"] = typed(role[field], kind)
         plugins = cfg.get("plugins", [])
         if not isinstance(plugins, list):
             raise ValueError
         for item in plugins:
             package = item.get("package") if isinstance(item, dict) else item
             shared["plugin/" + identifier(package)] = True
-    if not all(type(v) in (str, int, bool) for v in [*shared.values(), *local.values()]):
-        raise ValueError
     if scope in {"codex/config", "claude/config"}:
         key = "plugins" if scope == "codex/config" else "enabledPlugins"
         for plugin, entry in mapping(cfg.get(key, {})).items():
             enabled = mapping(entry).get("enabled", True) if key == "plugins" else entry
-            shared["plugin/" + identifier(plugin)] = switch(enabled)
+            shared["plugin/" + identifier(plugin)] = typed(enabled, bool)
     servers = cfg.get("mcp_servers" if scope == "codex/config" else "mcpServers", {})
     if scope == "opencode/config":
         mcp = mapping(cfg.get("mcp", {}))
         servers = mcp.get("servers", mcp)
     for name, server in mapping(servers).items():
         server = mapping(server)
-        enabled, disabled = switch(server.get("enabled", True)), switch(server.get("disabled", False))
-        transport = ("stdio" if "command" in server else
-                     "url" if "url" in server or "serverUrl" in server else "other")
-        shared["mcp/" + identifier(name)] = [enabled and not disabled, transport]
+        enabled = typed(server.get("enabled", True), bool)
+        disabled = typed(server.get("disabled", False), bool)
+        shared["mcp/" + identifier(name)] = [enabled and not disabled, mcp_transport(scope, server)]
     return shared, local
 
 

@@ -225,8 +225,10 @@ inventory, or applies changes. `--output` creates a new file with mode
   The collector verifies the rendered v1 body before removing its stamp and
   trailing machine layer. Selected settings include model preferences, Codex
   feature, plugin and skill switches, Claude plugin switches, OpenCode roles
-  and MCP registration names, enabled state and transport class. This does
-  not check executable versions, project overrides, endpoint behavior, runtime
+  and MCP registration names, enabled state and transport class. For example,
+  Gemini CLI uses `httpUrl` for HTTP and `url` for SSE. Unknown or conflicting
+  transport fields leave the settings file unverified. The check excludes
+  executable versions, project overrides, endpoint behavior, runtime
   defaults or the contents of whole skill and plugin packages.
 - `tachi.harness_comparison.v1` reports shared keys missing on the peer,
   present only there, or changed, plus an equal count. Context and concurrency
