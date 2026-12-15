@@ -229,6 +229,12 @@ workspace run followed by a successful `Full nextest v1` marker. A scoped
 the checked-out merge tree, the runner image and architecture, the Rust and
 nextest tools, the test profile settings and, on Linux, bubblewrap.
 
+GitHub may report a failed workflow despite a successful `acceptance`.
+Reuse then requires every non-successful job to be a completed failure
+of an identified observer in the acceptance plan. A failed Linux observer
+cannot supply a Linux result. Raw failures remain visible. A cancelled
+or unexplained failure forces fresh tests.
+
 Each main job compares its own clean checkout and tools to that evidence.
 A match links the source run in the job summary. No PR cache, log or test
 artifact is imported. A reused step produces no new JUnit timings. On a

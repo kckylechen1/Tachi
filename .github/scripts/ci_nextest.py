@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 
+from ci_acceptance import classify_jobs, decode
 from ci_scope import git
 
 
@@ -42,6 +43,23 @@ def passed(row):
     return row["status"] == "completed" and row["conclusion"] == "success"
 
 
+def only_observers_failed(rows):
+    # Actions reports a failed workflow even when acceptance explicitly
+    # excludes an observer. Reject unexplained failures and partial runs.
+    plan = Path(__file__).resolve().parents[1] / "acceptance-plan.json"
+    _, observers = classify_jobs(decode(plan.read_text(encoding="utf-8")))
+    allowed = set()
+    if "rust-linux" in observers:
+        allowed.add(JOBS["rust-linux"])
+    if "physical-db-identity-windows" in observers:
+        allowed.update(f"Physical DB identity fallback (Windows, {crate})"
+                       for crate in ("tachi-server", "memcore", "tachi-clean"))
+    failed = [j for j in rows if not passed(j)]
+    return (bool(failed) and len({j["name"] for j in rows}) == len(rows)
+            and all(j["name"] in allowed and j["status"] == "completed"
+                    and j["conclusion"] == "failure" for j in failed))
+
+
 def discover(env, read=api):
     """Select one merged PR, one unambiguous run, and jobs from that attempt."""
     repo, commit = env["GITHUB_REPOSITORY"], env["GITHUB_SHA"]
@@ -59,7 +77,8 @@ def discover(env, read=api):
     run, = response["workflow_runs"]
     run_id, attempt = run["id"], run["run_attempt"]
     require(response["total_count"] == 1 and type(run_id) is int and run_id > 0
-            and type(attempt) is int and attempt > 0 and passed(run)
+            and type(attempt) is int and attempt > 0 and run["status"] == "completed"
+            and run["conclusion"] in ("success", "failure")
             and run["event"] == "pull_request" and run["path"] == ".github/workflows/ci.yml"
             and run["repository"]["full_name"] == run["head_repository"]["full_name"] == repo
             and run["head_sha"] == head and run["head_branch"] == pr["head"]["ref"]
@@ -75,6 +94,7 @@ def discover(env, read=api):
         j["run_id"] == run_id and j["run_attempt"] == attempt and j["head_sha"] == head for j in rows))
     gate, = (j for j in rows if j["name"] == "acceptance")
     require(passed(gate))
+    require(passed(run) or only_observers_failed(rows))
     evidence = {}
     for job, name in JOBS.items():
         matches = [j for j in rows if j["name"] == name]
@@ -94,7 +114,8 @@ def discover(env, read=api):
         current = read(route)
         latest, = current["workflow_runs"]
         require(current["total_count"] == 1 and latest["id"] == run_id
-                and latest["run_attempt"] == attempt and passed(latest))
+                and latest["run_attempt"] == attempt and latest["status"] == "completed"
+                and latest["conclusion"] == run["conclusion"])
     return evidence
 
 

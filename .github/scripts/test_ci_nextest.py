@@ -120,6 +120,32 @@ class NextestReuse(unittest.TestCase):
                     ci.main()
                 self.assertEqual(output.read_text(), "")
 
+    def test_accepted_run_with_a_failed_observer_keeps_only_proven_platforms(self):
+        self.record()
+        run = self.runs["workflow_runs"][0]
+        run["conclusion"] = "failure"
+        windows = dict(self.jobs[0], name="Physical DB identity fallback (Windows, tachi-clean)",
+                       conclusion="failure")
+        self.jobs.append(windows)
+        self.assertEqual(set(self.lookup()), {"rust"})
+        self.jobs.pop()
+        linux = self.jobs[2]
+        linux.update(conclusion="failure", steps=[self.suite, self.marker])
+        self.assertEqual(set(self.lookup()), {"rust"})
+        # A display name alone cannot authorize an exclusion.
+        with patch.object(ci, "classify_jobs", return_value=(["rust-linux"], [])), self.assertRaises(ValueError):
+            self.lookup()
+        with patch.dict(linux, conclusion="cancelled"), self.assertRaises(ValueError):
+            self.lookup()
+        with patch.dict(self.jobs[0], conclusion="failure"), self.assertRaises(ValueError):
+            self.lookup()
+        with patch.dict(linux, name="Secret scan (gitleaks)"), self.assertRaises(ValueError):
+            self.lookup()
+        with patch.dict(linux, conclusion="success"), self.assertRaises(ValueError):
+            self.lookup()
+        with self.assertRaises(ValueError):
+            self.lookup(dict(total_count=1, workflow_runs=[dict(run, conclusion="cancelled")]))
+
     def test_real_steps_record_only_successful_workspace_runs(self):
         scripts = (ROOT / ".github/workflows/ci.yml").read_text().split("      - name: Run workspace tests\n")[1:]
         self.assertEqual(len(scripts), 2)
