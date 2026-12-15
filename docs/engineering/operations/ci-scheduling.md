@@ -9,7 +9,7 @@ Required PR and main workflows use standard GitHub-hosted VMs. Full CI's
 Rust workspace runs on `macos-15` (Darwin arm64); its setup, secret scan
 and acceptance jobs run on `ubuntu-24.04`. The Windows observation matrix
 continues on `windows-latest`. Owner/event admission, scope profiles and
-same-run platform evidence remain unchanged.
+same-run job requirements remain unchanged.
 
 The TypeScript CLI and OpenClaw plugin are retired. Their dedicated `node` job
 family and `node_cache` applicability profile are removed. The native Node
@@ -31,10 +31,9 @@ incremental state. It does not cache Cargo credentials/configuration, installed
 tools, JUnit reports or acceptance receipts. Cache keys separate runner OS,
 architecture, VM image version, pinned toolchain, manifests/lockfile, Cargo
 configuration and the owning workflow/setup action. A source-SHA suffix records
-each successful build; fallback stays within the same build inputs. Cargo still
-checks source freshness, and every required command runs on both hits and misses.
-Only a successful main job saves a cache. Cache transport or eviction never substitutes
-for checks; Windows jobs keep their existing isolated cold-build behavior.
+each saved build. Fallback stays within the same build inputs. Cargo still
+checks source freshness. Only a successful main job saves a cache. A cache
+hit cannot authorize test reuse. Windows jobs keep isolated cold builds.
 
 A public repository can use these standard hosted runners without consuming
 private-repository minutes. Larger paid runners are not selected. A runner
@@ -134,7 +133,7 @@ Labels, PR descriptions and caller-written path lists never select a profile.
 
 | Profile | Eligibility | Execution retained |
 | --- | --- | --- |
-| `full` | Default; every unclassified or mixed change, Rust-embedded or governance-locked docs (`RUST_OR_GOVERNANCE_LOCKED_DOCS`), non-Markdown fixtures, shared/build/security paths, unproven/non-merge pushes and all manual events | Existing complete matrix (`main` and `workflow_dispatch` always run full `--workspace` tests and `portable-kernel` boundary checks) |
+| `full` | Default; every unclassified or mixed change, Rust-embedded or governance-locked docs (`RUST_OR_GOVERNANCE_LOCKED_DOCS`), non-Markdown fixtures, shared/build/security paths, unproven/non-merge pushes and all manual events | Complete matrix. Main requires full workspace evidence and fresh `portable-kernel` boundary checks. Manual runs execute both. |
 | `docs_prose` | PRs that only add, modify, delete, or rename regular non-executable, non-symlink `.md` files under `docs/**/*.md`, `wiki/**/*.md`, or `cards/**/*.md` outside `RUST_OR_GOVERNANCE_LOCKED_DOCS` | Setup policy, applicability/acceptance/crate-scope tests, release-version checks, secret scan, unconditional observational Windows matrix; no Rust job |
 | `archive_prose`, `operational_prose` | Retained schema-4 prose profiles (also exclude only `rust`) | Same retained checks as `docs_prose`; no Rust job |
 
@@ -189,8 +188,8 @@ The setup job publishes the profile and checkout tree; acceptance independently
 recomputes the profile from its checkout and always requires a matching
 successful producer, including when the recomputed profile is `full`.
 Non-full profiles also require the same valid checkout-tree identity; two
-missing identities cannot match. Full/manual events retain full test execution
-without requiring a narrowing tree. A permitted skipped job is reported as
+missing identities cannot match. Manual runs always execute the full suite.
+A permitted skipped job is reported as
 `not_applicable`, with the profile and Git identity, never as a test PASS.
 Failures, cancellations, unknown outcomes, or missing/extra job rows still
 refuse acceptance. Windows remains unconditional and observational with its
@@ -207,8 +206,8 @@ PRs plus a lightweight `post_merge` profile on main).
 - A PR's current head must pass `acceptance` before merge. A PR is **not**
   required to be up to date with `main`, so another merge advancing the base
   does not force a rebuild of every open PR.
-- Every push to `main`, which is every merge, runs the full matrix. Main is
-  where merged results are integration-tested, including semantic conflicts
+- Every push to `main` runs the full job matrix. A merge that changes the
+  tested tree always runs the workspace tests again. This covers interactions
   between PRs that were each green on their own base. There is no
   `post_merge` profile.
 - A red `main` is fixed or reverted promptly. CI cancels superseded PR runs;
@@ -219,10 +218,31 @@ PRs plus a lightweight `post_merge` profile on main).
   off. No additional human review count is imposed; the independent review
   requirements in `dispatch-lifecycle.md` remain in force.
 
-Rollout order: merge this change first so `main` runs full checks, then turn
-off strict up-to-date in the ruleset. Never relax the ruleset while `main`
-still skips applicable required jobs. `workflow_dispatch` remains a full lane, and
-deployment and release verification obligations are unchanged.
+### Reusing a full workspace test on main
+
+The first main run can reuse the `nextest run --workspace --locked --profile ci`
+step independently on macOS and Linux. The setup job reads GitHub's commit,
+workflow run and job records for a single merged, same-repository owner PR.
+The PR must have passed `acceptance` and its platform job, including an actual
+workspace run followed by a successful `Full nextest v1` marker. A scoped
+`-p` selection cannot emit that marker. The marker binds the PR number and head,
+the checked-out merge tree, the runner image and architecture, the Rust and
+nextest tools, the test profile settings and, on Linux, bubblewrap.
+
+GitHub may report a failed workflow despite a successful `acceptance`.
+Reuse then requires every non-successful job to be a completed failure
+of an identified observer in the acceptance plan. A failed Linux observer
+cannot supply a Linux result. Raw failures remain visible. A cancelled
+or unexplained failure forces fresh tests.
+
+Each main job compares its own clean checkout and tools to that evidence.
+A match links the source run in the job summary. No PR cache, log or test
+artifact is imported. A reused step produces no new JUnit timings. On a
+cold cache the other builds still seed a main cache. A reuse hit preserves
+an existing warm cache. The other jobs and acceptance checks run normally.
+Missing, ambiguous or stale evidence and API errors select fresh execution.
+Re-run the main workflow or use `workflow_dispatch` to force fresh tests.
+Deployment and release verification obligations are unchanged.
 
 ## Hand off a PR to a local observer
 
