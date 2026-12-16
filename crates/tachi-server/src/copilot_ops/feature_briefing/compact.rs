@@ -410,18 +410,6 @@ fn slim_clean_board_and_staff_for_budget(response: &mut Value) {
             }
             if let Some(rw_val) = me.get_mut("reported_work") {
                 preview_fields(rw_val, &[("summary", 120)]);
-                if let Some(rw) = rw_val.as_object_mut() {
-                    for null_key in ["cwd", "flow_id", "issue_ref"] {
-                        if rw.get(null_key).is_some_and(Value::is_null) {
-                            rw.remove(null_key);
-                        }
-                    }
-                    if scope_project.as_deref().is_some()
-                        && rw.get("project").and_then(Value::as_str) == scope_project.as_deref()
-                    {
-                        rw.remove("project");
-                    }
-                }
             }
             if me.get("identity_configured") == Some(&json!(true))
                 || me.get("project_bound") == Some(&json!(true))
