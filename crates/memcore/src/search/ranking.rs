@@ -60,8 +60,36 @@ pub(super) struct SymbolicEvidenceQuery {
     lexical: CjkLexicalEvidence,
     identifiers: IdentifierEvidence,
     requires_pair_evidence: bool,
-    single_technical_subject: bool,
+    single_technical_subject: Option<SingleTechnicalSubject>,
     minimum_coverage: f64,
+}
+
+/// Literal/complete-alias matcher for the single non-CJK technical subject of a
+/// mixed CJK query. Relaxing `minimum_symbolic_coverage` requires matching this
+/// subject itself, never merely an incidental CJK glyph or alias fragment.
+struct SingleTechnicalSubject {
+    literal: SymbolicQuery,
+    aliases: Vec<SymbolicQuery>,
+}
+
+impl SingleTechnicalSubject {
+    fn new(subject: &str) -> Self {
+        let aliases = expansion_groups(subject)
+            .map(|parts| SymbolicQuery::new(&parts.join(" ")))
+            .collect();
+        Self {
+            literal: SymbolicQuery::new(subject),
+            aliases,
+        }
+    }
+
+    fn matches(&self, entry: &MemoryEntry) -> bool {
+        self.literal.score_entry(entry) > 0.0
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.score_entry(entry) == 1.0)
+    }
 }
 
 fn has_single_char_ascii_alnum(query: &str) -> bool {
@@ -79,29 +107,33 @@ fn has_single_char_ascii_alnum(query: &str) -> bool {
     false
 }
 
-fn has_single_technical_subject_in_cjk_query(
+fn single_technical_subject_in_cjk_query(
     query: &str,
     identifiers: &IdentifierEvidence,
-) -> bool {
-    if !query.chars().any(crate::noise::is_cjk) || has_single_char_ascii_alnum(query) {
-        return false;
+) -> Option<SingleTechnicalSubject> {
+    if !query.chars().any(crate::noise::is_cjk) {
+        return None;
+    }
+    let subject_query = crate::scorer::strip_query_release_versions(query);
+    if has_single_char_ascii_alnum(&subject_query) {
+        return None;
     }
     let mut non_cjk = Vec::new();
-    for token in crate::scorer::tokenize(query) {
+    for token in crate::scorer::tokenize(&subject_query) {
         if !token.chars().any(crate::noise::is_cjk) && !non_cjk.contains(&token) {
             non_cjk.push(token);
             if non_cjk.len() > 1 {
-                return false;
+                return None;
             }
         }
     }
     let [subject] = non_cjk.as_slice() else {
-        return false;
+        return None;
     };
-    identifiers.has_explicit_constraint()
+    let is_technical = identifiers.has_explicit_constraint()
         || expansion_groups(subject).any(|parts| parts.len() > 1)
         || subject.bytes().any(|b| b.is_ascii_digit())
-        || query
+        || subject_query
             .split(|ch: char| !ch.is_ascii_alphanumeric())
             .filter(|span| span.eq_ignore_ascii_case(subject))
             .any(|span| {
@@ -110,7 +142,8 @@ fn has_single_technical_subject_in_cjk_query(
                         .as_bytes()
                         .windows(2)
                         .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
-            })
+            });
+    is_technical.then(|| SingleTechnicalSubject::new(subject))
 }
 
 impl SymbolicEvidenceQuery {
@@ -140,8 +173,11 @@ impl SymbolicEvidenceQuery {
             required_symbolic_matches / expanded.distinct_token_count().max(1) as f64;
         let lexical = CjkLexicalEvidence::new(query, &expanded, expansion_groups);
         let identifiers = IdentifierEvidence::new(query);
-        let single_technical_subject = expanded.number_reference().is_none()
-            && has_single_technical_subject_in_cjk_query(query, &identifiers);
+        let single_technical_subject = expanded
+            .number_reference()
+            .is_none()
+            .then(|| single_technical_subject_in_cjk_query(query, &identifiers))
+            .flatten();
         Self {
             expanded_text,
             expanded,
@@ -251,7 +287,7 @@ pub(super) fn rank_candidate_entries(
         recall_config: recall_config(opts),
         minimum_symbolic_coverage: symbolic.minimum_coverage,
         requires_pair_evidence: symbolic.requires_pair_evidence,
-        single_technical_subject: symbolic.single_technical_subject,
+        single_technical_subject: symbolic.single_technical_subject.as_ref(),
         lexical: &symbolic.lexical,
         identifiers: &symbolic.identifiers,
     };
@@ -677,7 +713,7 @@ struct RetrievalEvidence<'a> {
     recall_config: &'a crate::RecallConfig,
     minimum_symbolic_coverage: f64,
     requires_pair_evidence: bool,
-    single_technical_subject: bool,
+    single_technical_subject: Option<&'a SingleTechnicalSubject>,
     lexical: &'a CjkLexicalEvidence,
     identifiers: &'a IdentifierEvidence,
 }
@@ -720,9 +756,9 @@ fn below_minimum_retrieval_evidence(
         .unwrap_or(0.0);
     let has_minimum_symbolic_coverage = symbolic + f64::EPSILON
         >= evidence.minimum_symbolic_coverage
-        || (evidence.single_technical_subject
-            && symbolic > 0.0
-            && evidence.lexical.matches_non_cjk(entry));
+        || evidence
+            .single_technical_subject
+            .is_some_and(|subject| subject.matches(entry));
     if has_fts_evidence
         && (!evidence.requires_pair_evidence
             || has_minimum_symbolic_coverage
@@ -820,7 +856,7 @@ pub(super) fn normal_candidates_have_final_retrieval_evidence(
         recall_config: recall_config(opts),
         minimum_symbolic_coverage: symbolic.minimum_coverage,
         requires_pair_evidence: symbolic.requires_pair_evidence,
-        single_technical_subject: symbolic.single_technical_subject,
+        single_technical_subject: symbolic.single_technical_subject.as_ref(),
         lexical: &symbolic.lexical,
         identifiers: &symbolic.identifiers,
     };
@@ -1744,7 +1780,7 @@ pub(super) mod attribution {
             recall_config: recall_config(opts),
             minimum_symbolic_coverage: symbolic.minimum_coverage,
             requires_pair_evidence: symbolic.requires_pair_evidence,
-            single_technical_subject: symbolic.single_technical_subject,
+            single_technical_subject: symbolic.single_technical_subject.as_ref(),
             lexical: &symbolic.lexical,
             identifiers: &symbolic.identifiers,
         };

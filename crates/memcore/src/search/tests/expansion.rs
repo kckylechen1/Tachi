@@ -871,3 +871,86 @@ fn mixed_language_camelcase_acronym_and_conjunctive_subjects_enforce_subject_pre
         "absent MixedCase subject leaked generic Chinese phrases: {absent:?}"
     );
 }
+
+#[test]
+fn mixed_query_with_release_version_keeps_ascii_rescue_and_recalls_bare_release() {
+    let mut conn = setup();
+    for idx in 0..55 {
+        insert(
+            &mut conn,
+            &format!("zh-bg-{idx:02}"),
+            &format!("系统归档索引定期巡检与存储快照报告，批次 {idx}"),
+            &[],
+        );
+    }
+    for idx in 0..5 {
+        insert(
+            &mut conn,
+            &format!("zh-noise-{idx:02}"),
+            &format!("为什么备份归档在夜间重启服务，现场排查记录 {idx}"),
+            &[],
+        );
+    }
+    insert(
+        &mut conn,
+        "quartz-bare-release",
+        "QuartzLedgerCutover 1.2.3 connection retry guide",
+        &["quartzledgercutover"],
+    );
+    insert(
+        &mut conn,
+        "quartz-wrong-release",
+        "QuartzLedgerCutover 1.2.4 connection retry guide",
+        &["quartzledgercutover"],
+    );
+    insert(
+        &mut conn,
+        "snake-bare-release",
+        "recall_eval_gate 1.2.3 threshold configuration reference",
+        &["recall_eval_gate"],
+    );
+
+    let opts = SearchOptions {
+        top_k: 5,
+        candidates_per_channel: 5,
+        record_access: false,
+        ..Default::default()
+    };
+
+    for (query, expected_id) in [
+        (
+            "为什么服务里的 QuartzLedgerCutover v1.2.3 在升级后连接失败",
+            "quartz-bare-release",
+        ),
+        (
+            "为什么服务里的 recall_eval_gate v1.2.3 在升级后连接失败",
+            "snake-bare-release",
+        ),
+    ] {
+        let (candidates, receipt) =
+            collect_candidates(&conn, query, &opts, false, None, true, None).unwrap();
+        assert!(
+            candidates.fts_scores.contains_key(expected_id),
+            "version digits starved ASCII FTS rescue for {expected_id}: {query}"
+        );
+        let fallback_groups: Vec<_> = receipt
+            .unwrap()
+            .fts_groups
+            .into_iter()
+            .filter(|group| group.is_fallback)
+            .map(|group| group.idx)
+            .collect();
+        assert_eq!(
+            fallback_groups,
+            vec![0, 1],
+            "ASCII-subject FTS rescue must still run when query carries vX.Y.Z: {query}"
+        );
+        let hits = hybrid_search(&conn, query, &opts).unwrap();
+        let hit_ids: Vec<&str> = hits.iter().map(|hit| hit.entry.id.as_str()).collect();
+        assert_eq!(
+            hit_ids,
+            vec![expected_id],
+            "expected exact bare-release recall without wrong release or noise: {query}"
+        );
+    }
+}

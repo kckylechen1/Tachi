@@ -766,3 +766,54 @@ fn engineering_query_corpus_release_boundaries_apply_across_urls_markdown_and_ve
         assert_eq!(rows.len(), 1, "unexpected release constraint for {query}");
     }
 }
+
+#[test]
+fn single_technical_subject_relaxation_requires_matching_the_subject() {
+    let mut conn = setup();
+    insert(&mut conn, "cjk-single-glyph", "系统表结构说明", &[]);
+    insert(&mut conn, "alias-fragment", "model 样本说明", &[]);
+    insert(
+        &mut conn,
+        "sqlite3-target",
+        "SQLite3 busy timeout lock notes",
+        &["sqlite3"],
+    );
+    insert(
+        &mut conn,
+        "mcp-alias-target",
+        "Model Context Protocol adapter guide",
+        &[],
+    );
+    insert(&mut conn, "tachi-release", "Tachi 1.2.3 upgrade notes", &[]);
+    insert(&mut conn, "other-release", "其他组件 v1.2.3 说明", &[]);
+
+    let sqlite_hits = hybrid_search(&conn, "查 SQLite3 锁、表、页、行", &options()).unwrap();
+    assert_eq!(
+        sqlite_hits
+            .iter()
+            .map(|r| r.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sqlite3-target"],
+        "single-glyph CJK noise must not bypass coverage floor via SQLite3 subject"
+    );
+
+    let mcp_hits = hybrid_search(&conn, "查 MCP 锁、表、页、行", &options()).unwrap();
+    assert_eq!(
+        mcp_hits
+            .iter()
+            .map(|r| r.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["mcp-alias-target"],
+        "alias fragment must not bypass coverage floor via MCP subject"
+    );
+
+    let release_hits = hybrid_search(&conn, "查 Tachi v1.2.3 锁、表、页、行", &options()).unwrap();
+    assert_eq!(
+        release_hits
+            .iter()
+            .map(|r| r.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tachi-release"],
+        "version token v1 alone must not satisfy single technical subject Tachi"
+    );
+}

@@ -364,12 +364,12 @@ fn is_identifier_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
 }
 
-/// Iterate non-URL prose slices of `text` so URL query/path tags such as
+/// Iterate non-URL prose byte ranges of `text` so URL query/path tags such as
 /// `https://example.test/?tag=v1.2.3` do not manufacture standalone release
 /// constraints while adjacent prose (`<https://example.test>发布v1.2.3` or
 /// `[note](https://example.test)v1.2.3`) remains visible.
-fn non_url_spans(text: &str) -> Vec<&str> {
-    let mut spans = Vec::new();
+fn non_url_byte_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
     let mut cursor = 0usize;
     while let Some(rel) = text[cursor..].find("://") {
         let colon_pos = cursor + rel;
@@ -384,12 +384,12 @@ fn non_url_spans(text: &str) -> Vec<&str> {
         }
         if scheme_start == colon_pos || !text.as_bytes()[scheme_start].is_ascii_alphabetic() {
             let step = colon_pos + 3;
-            spans.push(&text[cursor..step]);
+            ranges.push((cursor, step));
             cursor = step;
             continue;
         }
         if scheme_start > cursor {
-            spans.push(&text[cursor..scheme_start]);
+            ranges.push((cursor, scheme_start));
         }
         let after_scheme = colon_pos + 3;
         let mut url_end = text.len();
@@ -451,9 +451,16 @@ fn non_url_spans(text: &str) -> Vec<&str> {
         cursor = url_end;
     }
     if cursor < text.len() {
-        spans.push(&text[cursor..]);
+        ranges.push((cursor, text.len()));
     }
-    spans
+    ranges
+}
+
+fn non_url_spans(text: &str) -> Vec<&str> {
+    non_url_byte_ranges(text)
+        .into_iter()
+        .map(|(start, end)| &text[start..end])
+        .collect()
 }
 
 fn parse_three_part_version(digits: &str) -> Option<&str> {
@@ -473,16 +480,70 @@ fn is_version_token_delimiter(ch: char) -> bool {
         || !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | '+' | '.' | '/' | '#' | '@' | ':'))
 }
 
+/// If `token` ends with an explicit `vX.Y.Z` release version (optionally after
+/// a `:` prefix and/or followed by a trailing `:`), return the byte offset of
+/// the `vX.Y.Z` portion within `token` and the normalized `X.Y.Z` digits.
+fn query_release_version_part(token: &str) -> Option<(usize, &str)> {
+    let trimmed = token.strip_suffix(':').unwrap_or(token);
+    let (offset, rhs) = match trimmed.rsplit_once(':') {
+        Some((lhs, rhs)) => (lhs.len() + 1, rhs),
+        None => (0, trimmed),
+    };
+    let digits = rhs.strip_prefix(['v', 'V'])?;
+    Some((offset, parse_three_part_version(digits)?))
+}
+
 fn query_release_versions(text: &str) -> impl Iterator<Item = &str> {
     non_url_spans(text)
         .into_iter()
         .flat_map(|span| span.split(is_version_token_delimiter))
-        .filter_map(|token| {
-            let token = token.strip_suffix(':').unwrap_or(token);
-            let token = token.rsplit_once(':').map_or(token, |(_, rhs)| rhs);
-            let digits = token.strip_prefix(['v', 'V'])?;
-            parse_three_part_version(digits)
-        })
+        .filter_map(|token| query_release_version_part(token).map(|(_, version)| version))
+}
+
+/// Returns `text` with explicit query release versions (`vX.Y.Z`) blanked to a
+/// space so mixed-query technical-subject detectors do not treat single-digit
+/// version components (such as `2` or `3` in `v1.2.3`) as disqualifying short
+/// terms or separate subjects. Release boundaries remain enforced by
+/// [`IdentifierEvidence`].
+pub(crate) fn strip_query_release_versions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (range_start, range_end) in non_url_byte_ranges(text) {
+        if range_start > cursor {
+            out.push_str(&text[cursor..range_start]);
+        }
+        let span = &text[range_start..range_end];
+        let mut span_cursor = 0usize;
+        let mut tok_start: Option<usize> = None;
+        for (off, ch) in span.char_indices() {
+            if is_version_token_delimiter(ch) {
+                if let Some(start) = tok_start.take() {
+                    let token = &span[start..off];
+                    if let Some((ver_offset, _)) = query_release_version_part(token) {
+                        out.push_str(&span[span_cursor..start + ver_offset]);
+                        out.push(' ');
+                        span_cursor = off;
+                    }
+                }
+            } else if tok_start.is_none() {
+                tok_start = Some(off);
+            }
+        }
+        if let Some(start) = tok_start {
+            let token = &span[start..];
+            if let Some((ver_offset, _)) = query_release_version_part(token) {
+                out.push_str(&span[span_cursor..start + ver_offset]);
+                out.push(' ');
+                span_cursor = span.len();
+            }
+        }
+        out.push_str(&span[span_cursor..]);
+        cursor = range_end;
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out
 }
 
 fn entry_release_versions(text: &str) -> impl Iterator<Item = &str> {
