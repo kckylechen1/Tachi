@@ -271,6 +271,27 @@ fn classify_one_with_provider_mode(
         };
     }
 
+    // Valid non-Tachi SQLite file (neither `memories` nor `chunks`). Never
+    // classify foreign SQLite stores as Healthy or WalOrphan so `doctor --fix`
+    // cannot checkpoint or mutate unrelated host/application databases.
+    if !has_memories && !has_chunks {
+        return DoctorFinding {
+            path: path_str,
+            classification: DbClassification::ForeignSqlite,
+            file_size,
+            has_wal,
+            mem_count: None,
+            vec_rowid_count: None,
+            none_domain_count: None,
+            cross_domain_suspect_count: None,
+            cross_domain_suspect_sample: Vec::new(),
+            jobs: JobBreakdown::default(),
+            schema_kind,
+            error: None,
+            scope_hint,
+        };
+    }
+
     // Healthy / vec-missing detail probe: try reading vec rowid count.
     let mut vec_rowid_count: Option<usize> = None;
     let mut classification = DbClassification::Healthy;

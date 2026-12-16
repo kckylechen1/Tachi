@@ -1105,3 +1105,79 @@ fn freelist_bloat_distinguishes_copies_and_deduplicates_aliases() {
         assert!(warning.remediation.contains("tachi repair vacuum --db"));
     }
 }
+
+#[test]
+fn foreign_sqlite_with_large_wal_is_not_classified_as_healthy_or_wal_orphan_or_autofixed() {
+    let dir = tempdir().unwrap();
+    let foreign_db = dir.path().join("conversation_summaries.db");
+    let conn = rusqlite::Connection::open(&foreign_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE summaries (id TEXT PRIMARY KEY, body TEXT);
+         INSERT INTO summaries (id, body) VALUES ('c1', 'unrelated host IDE state');",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Attach a >4KB -wal sidecar that would trigger WalOrphan on a Tachi DB.
+    let wal = dir.path().join("conversation_summaries.db-wal");
+    fs::write(&wal, vec![0u8; 8192]).unwrap();
+
+    let f = classify_one(&foreign_db);
+    assert_eq!(f.classification, DbClassification::ForeignSqlite);
+    assert_eq!(f.schema_kind, "unknown");
+
+    let quarantine = dir.path().join("quarantine");
+    let report = scan(
+        &[dir.path().to_path_buf()],
+        &quarantine,
+        ScanOptions {
+            auto_fix: true,
+            max_depth: 5,
+        },
+    );
+    assert_eq!(report.summary.healthy, 0);
+    assert_eq!(report.summary.wal_orphan, 0);
+    assert_eq!(report.summary.foreign_sqlite, 1);
+    assert!(
+        report.auto_fix_actions.is_empty(),
+        "doctor --fix must never checkpoint or mutate foreign SQLite files: {:?}",
+        report.auto_fix_actions
+    );
+}
+
+#[test]
+fn antigravity_scan_skips_ide_conversation_dbs_but_keeps_tachi_memory_dbs() {
+    let home = tempdir().unwrap();
+    let agy = home.path().join(".gemini/antigravity");
+    let conv_dir = agy.join("conversations");
+    let nested_tachi = agy.join("plugins/custom/.tachi");
+    fs::create_dir_all(&conv_dir).unwrap();
+    fs::create_dir_all(&nested_tachi).unwrap();
+
+    // Foreign Antigravity IDE SQLite files that must be ignored during candidate collection.
+    for foreign in [
+        conv_dir.join("d4259524-c664-452a-994f-5294783ff57d.db"),
+        agy.join("conversation_summaries.db"),
+    ] {
+        let conn = rusqlite::Connection::open(&foreign).unwrap();
+        conn.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY, text TEXT);")
+            .unwrap();
+    }
+
+    // Real Tachi DBs placed under ~/.gemini/antigravity that must still be discovered.
+    let root_memory = agy.join("memory.db");
+    let plugin_tachi_db = nested_tachi.join(memcore::MEMORY_DB_FILENAME);
+    make_healthy_db(&root_memory);
+    make_healthy_db(&plugin_tachi_db);
+
+    let quarantine = home.path().join("quarantine");
+    let roots = default_scan_roots(home.path(), None);
+    let report = scan(&roots, &quarantine, ScanOptions::default());
+    assert_eq!(report.summary.healthy, 2, "{:#?}", report.findings);
+    assert_eq!(report.summary.foreign_sqlite, 0, "{:#?}", report.findings);
+    let paths: Vec<&str> = report.findings.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths.iter().any(|p| p.ends_with("/antigravity/memory.db")));
+    assert!(paths
+        .iter()
+        .any(|p| p.ends_with("/plugins/custom/.tachi/tachi-memory.db")));
+}

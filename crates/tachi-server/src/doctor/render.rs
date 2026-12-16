@@ -19,7 +19,7 @@ pub fn render_report(report: &DoctorReport) -> String {
         report.summary.total_memories,
         report.summary.total_jobs,
     ));
-    lines.push(format!(
+    let mut class_line = format!(
         "  ✅ healthy={} 🟡 vec_missing={} 🟠 wal_orphan={} 🔴 corrupt={} 🟣 legacy={} ⚪ placeholder={} 📦 backup={}",
         report.summary.healthy,
         report.summary.vec_extension_missing,
@@ -28,7 +28,11 @@ pub fn render_report(report: &DoctorReport) -> String {
         report.summary.legacy_schema,
         report.summary.placeholder,
         report.summary.backup,
-    ));
+    );
+    if report.summary.foreign_sqlite > 0 {
+        class_line.push_str(&format!(" 🔹 foreign={}", report.summary.foreign_sqlite));
+    }
+    lines.push(class_line);
     lines.push(String::new());
 
     if !report.physical_stores.is_empty() {
