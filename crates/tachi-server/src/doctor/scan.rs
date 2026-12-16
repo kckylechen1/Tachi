@@ -73,6 +73,41 @@ fn path_is_under(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
+fn is_antigravity_host_tree_outside_tachi(path: &Path) -> bool {
+    let parts: Vec<&str> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    let Some(pos) = parts
+        .windows(2)
+        .position(|pair| pair == [".gemini", "antigravity"])
+    else {
+        return false;
+    };
+    !parts[pos + 2..]
+        .iter()
+        .any(|part| matches!(*part, ".tachi" | ".sigil"))
+}
+
+fn is_tachi_owned_db_candidate_filename(name: &str) -> bool {
+    if name.ends_with(".migration-marker") {
+        return false;
+    }
+    if name
+        .strip_suffix(".lock")
+        .unwrap_or(name)
+        .strip_suffix(".connections.json")
+        .is_some_and(memcore::is_memory_db_filename)
+    {
+        return false;
+    }
+    memcore::is_memory_db_filename(name)
+        || name == "tachi-wiki.db"
+        || name.starts_with("memory.db.")
+        || name.starts_with(&format!("{}.", memcore::MEMORY_DB_FILENAME))
+        || name.starts_with("tachi-wiki.db.")
+}
+
 fn walk_one(root: &Path, out: &mut Vec<PathBuf>, max_depth: usize) {
     if !root.exists() {
         return;
@@ -80,6 +115,7 @@ fn walk_one(root: &Path, out: &mut Vec<PathBuf>, max_depth: usize) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
+    let in_antigravity_host = is_antigravity_host_tree_outside_tachi(root);
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -88,8 +124,13 @@ fn walk_one(root: &Path, out: &mut Vec<PathBuf>, max_depth: usize) {
         let is_symlink = fs::symlink_metadata(&path)
             .map(|metadata| metadata.file_type().is_symlink())
             .unwrap_or(false);
-        if path.is_file() || (is_symlink && is_db_candidate_filename(name)) {
-            if is_db_candidate_filename(name) {
+        let candidate_match = if in_antigravity_host {
+            is_tachi_owned_db_candidate_filename(name)
+        } else {
+            is_db_candidate_filename(name)
+        };
+        if path.is_file() || (is_symlink && candidate_match) {
+            if candidate_match {
                 out.push(path);
             }
             continue;
@@ -97,6 +138,23 @@ fn walk_one(root: &Path, out: &mut Vec<PathBuf>, max_depth: usize) {
         if path.is_dir() && max_depth > 0 {
             // Skip obvious noise dirs to bound the walk.
             if matches!(name, "node_modules" | "target" | ".git" | "__pycache__") {
+                continue;
+            }
+            // Skip Antigravity IDE conversation/state subtrees unless nested under .tachi/.sigil.
+            if in_antigravity_host
+                && matches!(
+                    name,
+                    "conversations"
+                        | "brain"
+                        | "context_state"
+                        | "browser_recordings"
+                        | "implicit"
+                        | "annotations"
+                        | "code_tracker"
+                        | "knowledge"
+                        | "mcp"
+                )
+            {
                 continue;
             }
             walk_one(&path, out, max_depth - 1);
@@ -318,6 +376,7 @@ fn scan_with_open_mode(
             DbClassification::LegacySchema => summary.legacy_schema += 1,
             DbClassification::Placeholder => summary.placeholder += 1,
             DbClassification::Backup => summary.backup += 1,
+            DbClassification::ForeignSqlite => summary.foreign_sqlite += 1,
         }
         if let Some(c) = f.mem_count {
             summary.total_memories += c;

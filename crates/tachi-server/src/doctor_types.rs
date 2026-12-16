@@ -16,6 +16,7 @@ pub enum DbClassification {
     LegacySchema,
     Placeholder,
     Backup,
+    ForeignSqlite,
 }
 
 impl DbClassification {
@@ -28,6 +29,7 @@ impl DbClassification {
             Self::LegacySchema => "legacy_schema",
             Self::Placeholder => "placeholder",
             Self::Backup => "backup",
+            Self::ForeignSqlite => "foreign_sqlite",
         }
     }
 
@@ -40,6 +42,7 @@ impl DbClassification {
             Self::LegacySchema => "🟣",
             Self::Placeholder => "⚪",
             Self::Backup => "📦",
+            Self::ForeignSqlite => "🔹",
         }
     }
 }
@@ -154,6 +157,8 @@ pub struct SummaryByClass {
     pub legacy_schema: usize,
     pub placeholder: usize,
     pub backup: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub foreign_sqlite: usize,
     pub total_databases: usize,
     /// Resolved discovered aliases belonging to a physical store. Unresolved
     /// paths are deliberately excluded. Retained as a compatibility field;
@@ -166,4 +171,8 @@ pub struct SummaryByClass {
     pub path_appearances: usize,
     pub total_memories: usize,
     pub total_jobs: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
