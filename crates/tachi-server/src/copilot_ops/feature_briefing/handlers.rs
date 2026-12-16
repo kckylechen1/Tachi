@@ -2,7 +2,8 @@ use super::super::*;
 use super::board::{feature_board, feature_needles, feature_run_artifacts};
 use super::compact::{compact_feature_previews, compact_feature_structure};
 use super::docs::{
-    build_feature_doc_index, canonical_doc_refs, feature_briefing_query, project_work_records,
+    build_feature_doc_index, canonical_doc_refs, feature_briefing_query,
+    has_explicit_feature_briefing_selector, project_work_records,
 };
 use super::markdown::format_feature_briefing_markdown;
 use super::stage::infer_feature_stage;
@@ -121,13 +122,13 @@ pub(crate) async fn feature_briefing(
         p.flow_id = crate::task_lifecycle::ownership::normalize_flow_id(p.flow_id.as_deref());
         p
     };
-    let staff = crate::staffing_ops::presence::task_roster(
-        server,
-        params.project.as_deref(),
-        params.flow_id.as_deref(),
-        20,
-    );
     if let Some(section) = crate::task_lifecycle::scoped_work_read_section(server, params) {
+        let staff = crate::staffing_ops::presence::task_roster(
+            server,
+            params.project.as_deref(),
+            params.flow_id.as_deref(),
+            20,
+        );
         let a2a_responses = if consume_mailbox {
             consume_a2a_responses_for_briefing(server)?
         } else {
@@ -219,6 +220,7 @@ pub(crate) async fn feature_briefing(
         Vec::new()
     };
     let query = feature_briefing_query(params);
+    let use_recent_orientation = !has_explicit_feature_briefing_selector(params);
     let wiki_plan = WikiReadPlan::from_project(params.project.as_deref())?;
     let project_work_record = project_work_records(params);
     let mut readable_params = params.clone();
@@ -264,9 +266,8 @@ pub(crate) async fn feature_briefing(
             None,
             false,
         ),
-        search_memory_rows(
-            server,
-            SearchMemoryParams {
+        async {
+            let mem_search = SearchMemoryParams {
                 query: query.clone(),
                 query_vec: None,
                 top_k,
@@ -293,9 +294,17 @@ pub(crate) async fn feature_briefing(
                 include_test: false,
                 include_metadata: true,
                 format: None,
-            },
-            !params.include_global,
-        ),
+            };
+            if use_recent_orientation {
+                crate::memory_search_ops::recent_orientation_memory_rows(
+                    server,
+                    &mem_search,
+                    !params.include_global,
+                )
+            } else {
+                search_memory_rows(server, mem_search, !params.include_global).await
+            }
+        },
         search_memory_rows(
             server,
             SearchMemoryParams {
@@ -342,6 +351,17 @@ pub(crate) async fn feature_briefing(
     let eval_rows = eval_rows?;
 
     let current_stage = infer_feature_stage(&run_artifacts, &board);
+    let staff =
+        if board.get("staff").is_some() && board.get("flow_id") == Some(&json!(params.flow_id)) {
+            board["staff"].clone()
+        } else {
+            crate::staffing_ops::presence::task_roster(
+                server,
+                params.project.as_deref(),
+                params.flow_id.as_deref(),
+                20,
+            )
+        };
     let guide_hits = feature_guide_hits(server, params, &query, &current_stage, top_k);
     let feedback_stage = params
         .stage
@@ -391,6 +411,11 @@ pub(crate) async fn feature_briefing(
     let kind = "feature_briefing";
     // This legacy advisory path is reached only without admitted project claims.
     // Its stage describes observed board/artifact state, not acceptance.
+    let is_compact = params.compact.unwrap_or(true);
+    let presence_non_empty = presence_board["count"].as_u64().unwrap_or(0) > 0
+        || presence_warnings
+            .as_array()
+            .is_some_and(|warnings| !warnings.is_empty());
     let mut response = json!({
         "status": "ok",
         "kind": kind,
@@ -414,31 +439,42 @@ pub(crate) async fn feature_briefing(
         "feedback_rules": feedback_rules_trace,
         "memory_fragments": memory_fragments,
         "eval_evidence": eval_evidence,
-        "wiki_warning": wiki_warning,
         "doc_index": doc_index,
-        "presence": {
-            "board": presence_board,
-            "warnings": presence_warnings,
-        },
-        "layering": {
-            "project_work_record": "GitHub issues/PRs and linked flow state; source of truth for active work",
-            "docs": "canonical repo specs/design docs; source of truth for feature/API truth",
-            "wiki": "project-specific durable decisions and lessons; advisory unless promoted back to docs/issues",
-            "guide": "global workflow/SOP and skill loadout guidance; playbook authority",
-            "feedback_rules": "behavior patches that shape future agent prompts",
-            "eval": "verification and reviewer usefulness evidence",
-            "runtime_artifacts": "dispatch/run files; runtime state, not canonical product truth",
-            "principle": "Project facts first. Global playbook second. Feedback rules and eval pitfalls as behavior patches."
-        },
     });
-    if !top_level_wiki_hits.is_empty() {
-        response
-            .as_object_mut()
-            .expect("feature briefing response object")
-            .insert("wiki_hits".to_string(), json!(top_level_wiki_hits));
+    if let Some(obj) = response.as_object_mut() {
+        if wiki_warning.is_some() || !is_compact {
+            obj.insert("wiki_warning".to_string(), json!(wiki_warning));
+        }
+        if presence_non_empty || !is_compact {
+            obj.insert(
+                "presence".to_string(),
+                json!({
+                    "board": presence_board,
+                    "warnings": presence_warnings,
+                }),
+            );
+        }
+        if !is_compact {
+            obj.insert(
+                "layering".to_string(),
+                json!({
+                    "project_work_record": "GitHub issues/PRs and linked flow state; source of truth for active work",
+                    "docs": "canonical repo specs/design docs; source of truth for feature/API truth",
+                    "wiki": "project-specific durable decisions and lessons; advisory unless promoted back to docs/issues",
+                    "guide": "global workflow/SOP and skill loadout guidance; playbook authority",
+                    "feedback_rules": "behavior patches that shape future agent prompts",
+                    "eval": "verification and reviewer usefulness evidence",
+                    "runtime_artifacts": "dispatch/run files; runtime state, not canonical product truth",
+                    "principle": "Project facts first. Global playbook second. Feedback rules and eval pitfalls as behavior patches."
+                }),
+            );
+        }
+        if !top_level_wiki_hits.is_empty() {
+            obj.insert("wiki_hits".to_string(), json!(top_level_wiki_hits));
+        }
     }
 
-    if params.compact.unwrap_or(true) {
+    if is_compact {
         compact_feature_previews(&mut response);
         compact_feature_structure(&mut response);
     }

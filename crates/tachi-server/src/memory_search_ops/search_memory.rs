@@ -29,8 +29,8 @@ pub(crate) use handlers::{
 pub(crate) use object::{handoff_entries, HandoffObject};
 pub(crate) use rows::{
     annotate_wiki_exact_token_matches, literal_reference, memory_query_skip_reason,
-    search_memory_rows, search_memory_rows_with_recall_config, search_wiki_store_candidates,
-    WikiStoreSearchCandidate,
+    recent_orientation_memory_rows, search_memory_rows, search_memory_rows_with_recall_config,
+    search_wiki_store_candidates, WikiStoreSearchCandidate,
 };
 #[cfg(test)]
 pub(crate) use similar::handle_find_similar_memory;

@@ -12,8 +12,8 @@ use super::evidence_format::{
 };
 use crate::agent_markdown;
 use crate::memory_search_ops::{
-    handle_search_memory, list_available_named_projects, require_named_project_exists,
-    resolve_effective_named_project,
+    handle_search_memory, list_available_named_projects, recent_orientation_memory_rows,
+    require_named_project_exists, resolve_effective_named_project,
 };
 use crate::tool_params::*;
 use crate::MemoryServer;
@@ -332,6 +332,9 @@ async fn handle_memory_briefing_inner(
     // response's `project` echo, checkpoint/board scoping, the binding
     // receipt) resolves the SAME identity the guard validated. Empty-after-
     // trim is a loud typed error, not a silent fallback to "unnamed".
+    if let Some(request) = params.metadata.as_ref().and_then(|m| m.get("handoff")) {
+        return super::handoff::read(server, params, request);
+    }
     let normalized_project = match params.project.as_deref() {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -345,13 +348,6 @@ async fn handle_memory_briefing_inner(
     };
     let mut normalized_params = params.clone();
     normalized_params.project = normalized_project;
-    if let Some(request) = normalized_params
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("handoff"))
-    {
-        return super::handoff::read(server, &normalized_params, request);
-    }
     let knowledge_request = super::knowledge_context::Request::parse(&normalized_params)?;
     if knowledge_request.is_some() {
         // A selection prefix is independent of retained knowledge. Root means
@@ -375,12 +371,33 @@ async fn handle_memory_briefing_inner(
     } else {
         Vec::new()
     };
-    let query = params
+    let explicit_query = params
         .query
-        .clone()
-        .or_else(|| params.topic.clone())
-        .or_else(|| params.title.clone())
-        .unwrap_or_else(|| default_briefing_query(named_project.as_deref()));
+        .as_deref()
+        .or(params.topic.as_deref())
+        .or(params.title.as_deref())
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_string);
+    let use_recent_orientation = explicit_query.is_none()
+        && knowledge_request.is_none()
+        && context_symbols.is_empty()
+        && params
+            .file_context
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        && params
+            .error_context
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        && params.as_of.is_none()
+        && !params.include_archived
+        && !params.include_superseded;
+    let query = explicit_query.unwrap_or_else(|| default_briefing_query(named_project.as_deref()));
     let compact = params.compact;
     let top_k = params.top_k.max(1).min(if compact { 6 } else { 12 });
     let include_wiki = !matches!(
@@ -478,8 +495,16 @@ async fn handle_memory_briefing_inner(
         None
     };
 
-    let (memories_result, wiki_result) =
-        tokio::join!(handle_search_memory(server, mem_params, true), async {
+    let (memories_result, wiki_result) = tokio::join!(
+        async {
+            if use_recent_orientation {
+                let rows = recent_orientation_memory_rows(server, &mem_params, true)?;
+                serde_json::to_string(&rows).map_err(|e| format!("serialize recent memories: {e}"))
+            } else {
+                handle_search_memory(server, mem_params, true).await
+            }
+        },
+        async {
             if let Some(wp) = wiki_params.clone() {
                 let plan = WikiReadPlan::from_project(wp.project.as_deref())?;
                 crate::wiki_ops::search_wiki_rows_for_plan(server, wp, &plan, None, false)
@@ -488,7 +513,8 @@ async fn handle_memory_briefing_inner(
             } else {
                 Ok(vec![])
             }
-        },);
+        },
+    );
 
     let memory_rows = parse_evidence_array(memories_result?);
     let mut memory_rows = if compact {
@@ -947,6 +973,88 @@ mod tests {
                 .iter()
                 .any(|warning| warning.as_str() == Some("wiki recall unavailable: leftover schema")),
             "a later capped push must not evict the leftover wiki refuse: {warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unqueried_project_briefing_returns_freshest_active_memories_across_languages() {
+        let (server, _home) = crate::tests::make_server_with_temp_home();
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("recent-orientation-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let project = server
+            .resolve_or_register_workspace_root(repo.to_str().unwrap())
+            .unwrap();
+        server
+            .with_named_project_store(&project, |store| {
+                let mut stale_english = crate::tests::make_entry("june-english-fossil");
+                stale_english.path = "/engineering/tachi/cycle-plan".into();
+                stale_english.summary =
+                    "Current task recent decisions blockers next steps from June".into();
+                stale_english.text = stale_english.summary.clone();
+                stale_english.timestamp = "2026-06-28T14:26:31Z".into();
+                stale_english.valid_from = stale_english.timestamp.clone();
+                store.upsert(&stale_english).map_err(|e| e.to_string())?;
+
+                let mut superseded_recent = crate::tests::make_entry("dec-superseded");
+                superseded_recent.path = "/decisions/sigil/old".into();
+                superseded_recent.summary = "已被取代的 12 月旧结论".into();
+                superseded_recent.text = superseded_recent.summary.clone();
+                superseded_recent.timestamp = "2026-12-14T10:00:00Z".into();
+                superseded_recent.valid_from = superseded_recent.timestamp.clone();
+                store
+                    .upsert(&superseded_recent)
+                    .map_err(|e| e.to_string())?;
+
+                let mut eval_noise = crate::tests::make_entry("dec-eval-noise");
+                eval_noise.path = "/eval/2026-12-15/run-1".into();
+                eval_noise.summary = "评测噪声不应混入常规记忆区".into();
+                eval_noise.text = eval_noise.summary.clone();
+                eval_noise.timestamp = "2026-12-15T06:00:00Z".into();
+                eval_noise.valid_from = eval_noise.timestamp.clone();
+                store.upsert(&eval_noise).map_err(|e| e.to_string())?;
+
+                let mut fresh_chinese = crate::tests::make_entry("dec-chinese-fresh");
+                fresh_chinese.path = "/eng/ci/nextest-reuse".into();
+                fresh_chinese.summary =
+                    "2026-12-15 同树 PR 与 main 复用全量 nextest 结果并校验 acceptance 标记".into();
+                fresh_chinese.text = fresh_chinese.summary.clone();
+                fresh_chinese.timestamp = "2026-12-15T07:15:22Z".into();
+                fresh_chinese.valid_from = fresh_chinese.timestamp.clone();
+                store.upsert(&fresh_chinese).map_err(|e| e.to_string())?;
+                store
+                    .supersede_memory("dec-superseded", "dec-chinese-fresh")
+                    .map_err(|e| e.to_string())
+                    .map(|_| ())
+            })
+            .unwrap();
+
+        let params: TachiMemoryParams = serde_json::from_value(json!({
+            "action": "briefing",
+            "project": project,
+            "compact": true,
+            "scope": "memory",
+            "format": "json"
+        }))
+        .unwrap();
+        let raw = crate::facade_memory_ops::handle_tachi_memory(&server, params)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        let ids: Vec<&str> = body["memories"]
+            .as_array()
+            .expect("memories array")
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids.first().copied(),
+            Some("dec-chinese-fresh"),
+            "freshest active CJK project memory must lead unqueried orientation: {body:#}"
+        );
+        assert!(
+            !ids.contains(&"dec-superseded") && !ids.contains(&"dec-eval-noise"),
+            "superseded and eval rows must stay excluded: {ids:?}"
         );
     }
 }

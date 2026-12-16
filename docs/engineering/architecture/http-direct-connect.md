@@ -88,15 +88,22 @@ workspace-only server and showed the global URL when both files defined
 In [Antigravity App](https://antigravity.google/docs/mcp/), open
 **Customizations → Installed** and select **Copy Config File Path** in the
 **MCP Servers** section to locate the file managed by the app.
-Antigravity App 2.39.0's desktop `language_server` was observed opening both
-`~/.gemini/config/mcp_config.json` and `~/.gemini/antigravity/mcp_config.json`.
-File opens establish neither precedence nor which entry the app used. Replaying
-an unscoped user entry sends no workspace header. The generated project entry
-sends a fixed workspace header. Neither replay proves that the app supplies
-dynamic workspace context. With multiple enabled entries, compare the names of
-the configured headers with `binding.http.headers` on the connected client.
-Identical header sets cannot distinguish the files. A header match alone does
-not establish precedence or automatic workspace switching.
+Antigravity's built-in customization specification (`agy-customizations/docs/mcp_servers.md`)
+discovers MCP servers only from `~/.gemini/config/mcp_config.json` (global) and
+`plugins/<plugin_name>/mcp_config.json` (enabled plugins). On an owner Mac with
+an active repository open in Antigravity Desktop while all three files defined
+distinct header sets for `tachi` (`.agents/mcp_config.json` with
+`x-tachi-client` + `x-tachi-workspace-root`; `~/.gemini/antigravity/mcp_config.json`
+with `x-tachi-client` + `x-tachi-profile` + `x-tachi-agent-identity`; and
+`~/.gemini/config/mcp_config.json` with `x-tachi-client` alone), the connected
+desktop session reported `"http":{"headers":["x-tachi-client"],"roots_advertised":false}`,
+confirming that `~/.gemini/config/mcp_config.json` is the active configuration,
+neither `.agents/mcp_config.json` nor `~/.gemini/antigravity/mcp_config.json`
+overrides it, and the desktop app does not advertise MCP `Roots` (#2509). To
+keep one global `~/.gemini/config/mcp_config.json` working across multiple
+repositories with per-call dynamic workspace admission (`project`, `cwd`,
+`files`), pass `--config-scope user --agent-identity antigravity` when
+generating the global entry.
 
 Run the installer in dry-run mode from the affected checkout with
 `--agent antigravity` or `--agent cursor`. It warns when an unscoped user entry
@@ -133,10 +140,15 @@ an explicit `project`, and unrelated tools do not request Roots. A write's
 or persist a Roots-derived session binding, so list changes need no server cache.
 The existing AgentIdentity, WorkClaim and storage admission rules still apply.
 
-Antigravity's documented project configuration is supported; automatic Roots or
-dynamic workspace reporting by its global configuration requires a real-client
-check. Memory resource reads retain their explicit project/workspace context
-requirement. Model-supplied `cwd` in task reporting remains advisory.
+Antigravity CLI's project configuration (`.agents/mcp_config.json`) is supported
+when no global `tachi` entry shadows it; in Antigravity Desktop, the real-client
+check (#2509) confirmed that `~/.gemini/config/mcp_config.json` wins, MCP `Roots`
+is not advertised (`roots_advertised=false`), and an unscoped global entry returns
+`recall_status="partial"` with `coverage_warning` on default reads while explicit
+`project="/absolute/workspace"` recovers project coverage per call. Memory
+resource reads retain their explicit project/workspace context requirement.
+Model-supplied `cwd` in task reporting remains advisory unless the connection has
+an admitted local `X-Tachi-Agent-Identity`.
 
 ### Recovering missing project recall
 

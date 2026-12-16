@@ -100,6 +100,10 @@ def parse_args(argv=None):
         help="HTTP registered project identity instead of a workspace-root binding",
     )
     parser.add_argument(
+        "--agent-identity",
+        help="Optional stable X-Tachi-Agent-Identity header for local multi-workspace HTTP admission",
+    )
+    parser.add_argument(
         "--command",
         help="Retired process-launch option; configure the resident HTTP daemon instead",
     )
@@ -204,7 +208,8 @@ def workspace_for_args(args):
 
 
 def build_entry(agent_name, command=None, args=None, env_overrides=None, *,
-                transport="http", url=None, workspace=None, project=None):
+                transport="http", url=None, workspace=None, project=None,
+                agent_identity=None):
     if transport != "http":
         raise ValueError("Tachi MCP stdio has been retired; use --transport http --url http://127.0.0.1:6919/mcp")
     if transport == "http":
@@ -213,6 +218,11 @@ def build_entry(agent_name, command=None, args=None, env_overrides=None, *,
         if command or args or env_overrides:
             raise ValueError("Command, args and daemon environment options are retired; configure the resident HTTP daemon")
         headers = {"x-tachi-client": agent_name}
+        if agent_identity is not None:
+            cleaned_identity = agent_identity.strip()
+            if not cleaned_identity or any(ord(c) < 32 or ord(c) == 127 for c in cleaned_identity):
+                raise ValueError("--agent-identity must be a nonempty identity without control characters")
+            headers["x-tachi-agent-identity"] = cleaned_identity
         if project:
             headers["x-tachi-project"] = project
         elif workspace is not None:
@@ -339,6 +349,11 @@ def main(argv=None):
         workspace = workspace_for_args(args)
         if args.project is not None and (not args.project.strip() or any(c in args.project for c in "\r\n")):
             raise ValueError("--project must be a nonempty project identity without line breaks")
+        if args.agent_identity is not None and (
+            not args.agent_identity.strip()
+            or any(ord(c) < 32 or ord(c) == 127 for c in args.agent_identity)
+        ):
+            raise ValueError("--agent-identity must be a nonempty identity without control characters")
         validate_http_url(args.url)
         if args.command or args.arg or env_overrides:
             raise ValueError("Process launch and daemon environment options are retired; HTTP clients use the resident daemon configuration")
@@ -404,7 +419,7 @@ def main(argv=None):
             desired_entry = build_entry(
                 agent_name, args.command, args.arg, env_overrides,
                 transport=args.transport, url=args.url, workspace=workspace,
-                project=args.project,
+                project=args.project, agent_identity=args.agent_identity,
             )
             existing_entry = mcp_servers.get(server_key, {})
             merged_entry = merge_entry(existing_entry, desired_entry)

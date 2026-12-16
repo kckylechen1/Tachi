@@ -9,7 +9,12 @@ const COMPACT_TARGET_BYTES: usize = 4 * 1024;
 /// Only descriptive recall fields become previews. State, references, errors,
 /// policy instructions and A2A delivery bodies retain their complete values.
 pub(super) fn compact_feature_previews(response: &mut Value) {
-    for section in ["wiki_hits", "memory_fragments", "eval_evidence"] {
+    for section in [
+        "wiki_hits",
+        "guide_hits",
+        "memory_fragments",
+        "eval_evidence",
+    ] {
         if let Some(rows) = response.get_mut(section) {
             compact_recall_rows(rows);
         }
@@ -31,6 +36,36 @@ pub(super) fn compact_feature_previews(response: &mut Value) {
         for group in groups {
             match group["name"].as_str() {
                 Some("project_wiki") => compact_recall_rows(&mut group["items"]),
+                Some("global_guide") => {
+                    if let Some(items) = group["items"].as_array_mut() {
+                        for (index, item) in items.iter_mut().enumerate() {
+                            if let Some(item) = item.as_object_mut() {
+                                for field in ["summary", "topic", "excerpt"] {
+                                    item.remove(field);
+                                }
+                                item.insert(
+                                    "detail_ref".into(),
+                                    json!(format!("/guide_hits/{index}")),
+                                );
+                            }
+                        }
+                    }
+                }
+                Some("feedback_rules") => {
+                    if let Some(items) = group["items"].as_array_mut() {
+                        for (index, item) in items.iter_mut().enumerate() {
+                            if let Some(item) = item.as_object_mut() {
+                                for field in ["summary", "prompt_patch", "excerpt"] {
+                                    item.remove(field);
+                                }
+                                item.insert(
+                                    "detail_ref".into(),
+                                    json!(format!("/feedback_rules/rules/{index}")),
+                                );
+                            }
+                        }
+                    }
+                }
                 Some("eval_evidence") => {
                     if let Some(items) = group["items"].as_array_mut() {
                         for (index, item) in items.iter_mut().enumerate() {
@@ -87,6 +122,17 @@ pub(super) fn compact_feature_structure(response: &mut Value) {
         }
     }
     if response.get("compact_detail").is_some() {
+        if let Some(groups) = response
+            .get_mut("doc_index")
+            .and_then(|index| index.get_mut("groups"))
+            .and_then(Value::as_array_mut)
+        {
+            for group in groups {
+                if let Some(obj) = group.as_object_mut() {
+                    obj.remove("rule");
+                }
+            }
+        }
         finish_compact_budget(response);
     }
 }
@@ -107,7 +153,459 @@ fn json_bytes(value: &impl serde::Serialize) -> usize {
     counter.0
 }
 
+fn slim_recall_row_for_budget(row: &mut Value) {
+    let Some(obj) = row.as_object_mut() else {
+        return;
+    };
+    obj.remove("score");
+    obj.remove("store");
+    obj.remove("scope");
+    if obj.get("valid_from") == obj.get("timestamp") {
+        obj.remove("valid_from");
+    }
+    if obj.get("source_refs") == obj.get("references")
+        || obj
+            .get("source_refs")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+    {
+        obj.remove("source_refs");
+    }
+    if let Some(refs) = obj.get_mut("references").and_then(Value::as_array_mut) {
+        if refs.len() > 2 {
+            refs.truncate(2);
+            obj.insert("references_truncated".into(), json!(true));
+        }
+    }
+    let has_non_empty_summary = obj
+        .get("summary")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_non_empty_summary {
+        obj.remove("excerpt");
+        let drop_truncated = if let Some(tf) = obj
+            .get_mut("truncated_fields")
+            .and_then(Value::as_object_mut)
+        {
+            tf.remove("excerpt");
+            tf.is_empty()
+        } else {
+            false
+        };
+        if drop_truncated {
+            obj.remove("truncated_fields");
+        }
+    }
+}
+
+fn slim_clean_board_and_staff_for_budget(response: &mut Value) {
+    let scope_project = response
+        .pointer("/scope/project")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    if let Some(board) = response
+        .get_mut("board_state")
+        .and_then(Value::as_object_mut)
+    {
+        let clean_board = board.get("incomplete") == Some(&json!(false))
+            && board.get("warning").is_none_or(Value::is_null);
+        if clean_board {
+            for key in [
+                "flow_fetch_truncated",
+                "kanban_fetch_limit",
+                "kanban_fetch_truncated",
+                "limit",
+                "limit_incomplete",
+                "run_fallback_incomplete",
+                "run_scan_inspected",
+                "run_scan_invalid_entries",
+                "run_scan_limit",
+                "run_scan_truncated",
+                "warning",
+                "incomplete_reasons",
+            ] {
+                board.remove(key);
+            }
+            for zero_key in [
+                "folded_total",
+                "kanban_count",
+                "omitted_matching_tasks",
+                "omitted_unfocused_tasks",
+                "run_count",
+            ] {
+                if board.get(zero_key) == Some(&json!(0)) {
+                    board.remove(zero_key);
+                }
+            }
+            if board.get("flow_id").is_some_and(Value::is_null) {
+                board.remove("flow_id");
+            }
+        }
+    }
+
+    if let Some(scope) = response.get_mut("scope").and_then(Value::as_object_mut) {
+        for null_key in ["flow_id", "issue_ref", "pr_ref"] {
+            if scope.get(null_key).is_some_and(Value::is_null) {
+                scope.remove(null_key);
+            }
+        }
+    }
+
+    if let Some(groups) = response
+        .get_mut("doc_index")
+        .and_then(|idx| idx.get_mut("groups"))
+        .and_then(Value::as_array_mut)
+    {
+        for group in groups {
+            let is_empty_group = group.get("count") == Some(&json!(0))
+                && group
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty);
+            if is_empty_group {
+                if let Some(obj) = group.as_object_mut() {
+                    obj.remove("authority");
+                    obj.remove("layer");
+                }
+            }
+        }
+    }
+
+    if let Some(staff) = response.get_mut("staff").and_then(Value::as_object_mut) {
+        if staff.get("claim_error").is_some_and(Value::is_null) {
+            staff.remove("claim_error");
+        }
+        if staff.get("claims_available") == Some(&json!(false))
+            && staff.get("claims_truncated") == Some(&json!(false))
+        {
+            staff.remove("claims_truncated");
+        }
+        if scope_project.as_deref().is_some()
+            && staff.get("project").and_then(Value::as_str) == scope_project.as_deref()
+        {
+            staff.remove("project");
+        }
+        if let Some(items) = staff.get_mut("items").and_then(Value::as_array_mut) {
+            let before = items.len();
+            items.retain(|row| {
+                let is_client = row.get("kind") == Some(&json!("client"));
+                let no_overflow_or_dispatches = row.get("assignment_overflow").unwrap_or(&json!(0))
+                    == &json!(0)
+                    && row.get("active_dispatch_overflow").unwrap_or(&json!(0)) == &json!(0)
+                    && row
+                        .get("active_dispatch_ids")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty);
+                let unassigned_client = is_client
+                    && no_overflow_or_dispatches
+                    && row.get("reported_work").is_none_or(Value::is_null)
+                    && row
+                        .get("assignments")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty);
+                // `staff.self` already carries the caller's own session_report;
+                // fold a self client mirror unless it holds real claims/dispatches.
+                let self_report_only_mirror = is_client
+                    && row.get("is_self") == Some(&json!(true))
+                    && no_overflow_or_dispatches
+                    && row
+                        .get("assignments")
+                        .and_then(Value::as_array)
+                        .is_some_and(|assignments| {
+                            assignments
+                                .iter()
+                                .all(|a| a.get("source") == Some(&json!("session_report")))
+                        });
+                !(unassigned_client || self_report_only_mirror)
+            });
+            let folded_clients = before - items.len();
+            let remaining = items.len();
+            for row in items.iter_mut() {
+                if let Some(assignments) = row.get_mut("assignments").and_then(Value::as_array_mut)
+                {
+                    for assignment in assignments {
+                        preview_fields(assignment, &[("summary", 120)]);
+                    }
+                }
+                if let Some(rw) = row.get_mut("reported_work") {
+                    preview_fields(rw, &[("summary", 120)]);
+                }
+                let Some(obj) = row.as_object_mut() else {
+                    continue;
+                };
+                for null_key in [
+                    "accepts_new_work",
+                    "agent_identity_id",
+                    "client",
+                    "dispatch_id",
+                    "harness",
+                    "ready_observed_at",
+                    "reported_work",
+                ] {
+                    if obj.get(null_key).is_some_and(Value::is_null) {
+                        obj.remove(null_key);
+                    }
+                }
+                if !obj.contains_key("agent_identity_id") {
+                    obj.remove("identity_trust");
+                }
+                if obj.get("active_dispatch_overflow") == Some(&json!(0))
+                    && obj
+                        .get("active_dispatch_ids")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                {
+                    obj.remove("active_dispatch_ids");
+                    obj.remove("active_dispatch_overflow");
+                }
+                if obj.get("assignment_overflow") == Some(&json!(0))
+                    && obj
+                        .get("assignments")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                {
+                    obj.remove("assignments");
+                    obj.remove("assignment_overflow");
+                }
+            }
+            if folded_clients > 0 {
+                staff.insert("omitted_unassigned_clients".into(), json!(folded_clients));
+                staff.insert("displayed_count".into(), json!(remaining));
+            }
+        }
+        if staff.get("incomplete") != Some(&json!(true)) {
+            for static_key in [
+                "advisory",
+                "client_ttl_seconds",
+                "controller_epoch",
+                "source",
+            ] {
+                staff.remove(static_key);
+            }
+            for zero_key in [
+                "disconnected_count",
+                "foldable_inactive_count",
+                "overflow",
+                "registry_omitted",
+                "stale_count",
+                "total_count",
+            ] {
+                if staff.get(zero_key) == Some(&json!(0)) {
+                    staff.remove(zero_key);
+                }
+            }
+        }
+        if let Some(me) = staff.get_mut("self").and_then(Value::as_object_mut) {
+            for null_key in [
+                "agent_identity_id",
+                "client",
+                "report_error",
+                "reported_work",
+                "session_id",
+            ] {
+                if me.get(null_key).is_some_and(Value::is_null) {
+                    me.remove(null_key);
+                }
+            }
+            if let Some(rw_val) = me.get_mut("reported_work") {
+                preview_fields(rw_val, &[("summary", 120)]);
+                if let Some(rw) = rw_val.as_object_mut() {
+                    for null_key in ["cwd", "flow_id", "issue_ref"] {
+                        if rw.get(null_key).is_some_and(Value::is_null) {
+                            rw.remove(null_key);
+                        }
+                    }
+                    if scope_project.as_deref().is_some()
+                        && rw.get("project").and_then(Value::as_str) == scope_project.as_deref()
+                    {
+                        rw.remove("project");
+                    }
+                }
+            }
+            if me.get("identity_configured") == Some(&json!(true))
+                || me.get("project_bound") == Some(&json!(true))
+            {
+                me.remove("identity_header");
+                me.remove("workspace_header");
+            }
+        }
+    }
+}
+
+fn shed_recall_bloat_for_budget(response: &mut Value) -> usize {
+    const BUDGET_ENVELOPE_RESERVE: usize = 190;
+    if json_bytes(response) + BUDGET_ENVELOPE_RESERVE <= COMPACT_TARGET_BYTES {
+        return 0;
+    }
+
+    for section in [
+        "wiki_hits",
+        "guide_hits",
+        "memory_fragments",
+        "eval_evidence",
+    ] {
+        if let Some(rows) = response.get_mut(section).and_then(Value::as_array_mut) {
+            for row in rows {
+                slim_recall_row_for_budget(row);
+            }
+        }
+    }
+    if let Some(groups) = response
+        .get_mut("doc_index")
+        .and_then(|idx| idx.get_mut("groups"))
+        .and_then(Value::as_array_mut)
+    {
+        for group in groups {
+            if matches!(
+                group.get("name").and_then(Value::as_str),
+                Some("project_wiki" | "global_guide" | "eval_evidence")
+            ) {
+                if let Some(items) = group.get_mut("items").and_then(Value::as_array_mut) {
+                    for item in items {
+                        slim_recall_row_for_budget(item);
+                    }
+                }
+            }
+        }
+    }
+
+    if json_bytes(response) + BUDGET_ENVELOPE_RESERVE > COMPACT_TARGET_BYTES {
+        slim_clean_board_and_staff_for_budget(response);
+    }
+
+    let mut trimmed_rows = 0usize;
+    while json_bytes(response) + BUDGET_ENVELOPE_RESERVE > COMPACT_TARGET_BYTES {
+        let eval_len = response
+            .get("eval_evidence")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let guide_len = response
+            .get("guide_hits")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let wiki_group_len = response
+            .pointer("/doc_index/groups")
+            .and_then(Value::as_array)
+            .and_then(|groups| groups.iter().find(|g| g["name"] == "project_wiki"))
+            .and_then(|g| g.get("items"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let wiki_top_len = response
+            .get("wiki_hits")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let mem_len = response
+            .get("memory_fragments")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+
+        // Keep at least the #1 top hit of every non-empty recall section;
+        // prefer trimming older eval/guide/wiki tail rows before project memory hits.
+        let candidates = [
+            ("eval", eval_len),
+            ("guide", guide_len),
+            ("project_wiki", wiki_group_len),
+            ("wiki_hits", wiki_top_len),
+            ("memory", mem_len),
+        ];
+        let Some((target, _)) = candidates
+            .into_iter()
+            .filter(|(_, len)| *len > 1)
+            .max_by_key(|(_, len)| *len)
+        else {
+            break;
+        };
+
+        match target {
+            "eval" => {
+                if let Some(rows) = response
+                    .get_mut("eval_evidence")
+                    .and_then(Value::as_array_mut)
+                {
+                    rows.pop();
+                    let new_len = rows.len();
+                    if let Some(groups) = response
+                        .get_mut("doc_index")
+                        .and_then(|idx| idx.get_mut("groups"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        if let Some(group) =
+                            groups.iter_mut().find(|g| g["name"] == "eval_evidence")
+                        {
+                            if let Some(items) =
+                                group.get_mut("items").and_then(Value::as_array_mut)
+                            {
+                                items.truncate(new_len);
+                            }
+                            group["count"] = json!(new_len);
+                        }
+                    }
+                }
+            }
+            "guide" => {
+                if let Some(rows) = response.get_mut("guide_hits").and_then(Value::as_array_mut) {
+                    rows.pop();
+                    let new_len = rows.len();
+                    if let Some(groups) = response
+                        .get_mut("doc_index")
+                        .and_then(|idx| idx.get_mut("groups"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        if let Some(group) = groups.iter_mut().find(|g| g["name"] == "global_guide")
+                        {
+                            if let Some(items) =
+                                group.get_mut("items").and_then(Value::as_array_mut)
+                            {
+                                items.truncate(new_len);
+                            }
+                            group["count"] = json!(new_len);
+                        }
+                    }
+                }
+            }
+            "project_wiki" => {
+                if let Some(groups) = response
+                    .get_mut("doc_index")
+                    .and_then(|idx| idx.get_mut("groups"))
+                    .and_then(Value::as_array_mut)
+                {
+                    if let Some(group) = groups.iter_mut().find(|g| g["name"] == "project_wiki") {
+                        let new_len = if let Some(items) =
+                            group.get_mut("items").and_then(Value::as_array_mut)
+                        {
+                            items.pop();
+                            items.len()
+                        } else {
+                            0
+                        };
+                        group["count"] = json!(new_len);
+                    }
+                }
+            }
+            "wiki_hits" => {
+                if let Some(rows) = response.get_mut("wiki_hits").and_then(Value::as_array_mut) {
+                    rows.pop();
+                }
+            }
+            "memory" => {
+                if let Some(rows) = response
+                    .get_mut("memory_fragments")
+                    .and_then(Value::as_array_mut)
+                {
+                    rows.pop();
+                }
+            }
+            _ => unreachable!(),
+        }
+        trimmed_rows += 1;
+    }
+
+    trimmed_rows
+}
+
 fn finish_compact_budget(response: &mut Value) {
+    let trimmed_recall_rows = shed_recall_bloat_for_budget(response);
     // Everything left outside expansion metadata is protected from further
     // clipping, including consumed A2A bodies, errors, identity and live claims.
     let protected = response
@@ -117,13 +615,17 @@ fn finish_compact_budget(response: &mut Value) {
         .filter(|(key, _)| key.as_str() != "compact_detail")
         .collect::<std::collections::BTreeMap<_, _>>();
     let protected_bytes = json_bytes(&protected);
-    response["compact_detail"]["budget"] = json!({
+    let mut budget = json!({
         "target_bytes": COMPACT_TARGET_BYTES,
         "json_bytes": 0,
         "protected_bytes": protected_bytes,
         "status": "within",
         "protected_content_retained": true,
     });
+    if trimmed_recall_rows > 0 {
+        budget["trimmed_recall_rows"] = json!(trimmed_recall_rows);
+    }
+    response["compact_detail"]["budget"] = budget;
     // Equal-length status values keep the byte count stable at the boundary.
     loop {
         let bytes = json_bytes(response);
@@ -602,5 +1104,88 @@ mod structure_tests {
             .unwrap()
             .iter()
             .any(|row| row["summary"] == "UnboundCwdProjectMemory"));
+    }
+
+    #[tokio::test]
+    async fn dense_compact_task_brief_stays_within_4kb_budget_and_restores_full_on_opt_out() {
+        let (server, _home) = crate::tests::make_server_with_temp_home();
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("dense-brief-repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let canonical = server
+            .resolve_or_register_workspace_root(cwd.to_str().unwrap())
+            .unwrap();
+        server
+            .with_named_project_store(&canonical, |store| {
+                for idx in 0..5 {
+                    for (prefix, kind_tag) in [
+                        ("/eng/memory", "mem"),
+                        ("/wiki/eng", "wiki"),
+                        ("/eval/2026-12", "eval"),
+                    ] {
+                        let id = format!("dense-{kind_tag}-{idx}");
+                        let mut entry = crate::tests::make_entry(&id);
+                        entry.path = format!("{prefix}/item-{idx}");
+                        entry.topic = format!("DenseBudgetNeedle {kind_tag} {idx}");
+                        entry.summary = format!(
+                            "DenseBudgetNeedle {kind_tag} {idx}: {}",
+                            "详细验收结论与关键不变量说明 ".repeat(5)
+                        );
+                        entry.text = format!(
+                            "DenseBudgetNeedle {kind_tag} {idx} body: {}",
+                            "完整正文段落与复现命令证据 ".repeat(30)
+                        );
+                        entry.keywords = vec!["DenseBudgetNeedle".into()];
+                        entry.timestamp = format!("2026-12-1{idx}T10:00:00Z");
+                        entry.valid_from = entry.timestamp.clone();
+                        store.upsert(&entry).map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok::<(), String>(())
+            })
+            .unwrap();
+
+        let mut params: crate::tool_params::TachiTaskParams = serde_json::from_value(json!({
+            "action": "brief",
+            "cwd": cwd,
+            "agent_id": "antigravity-hapi",
+            "session_id": "dense-budget-session",
+            "task": "DenseBudgetNeedle",
+            "format": "json"
+        }))
+        .unwrap();
+        let raw_compact = handle_tachi_feature_briefing(&server, &params)
+            .await
+            .unwrap();
+        assert!(
+            raw_compact.len() <= COMPACT_TARGET_BYTES,
+            "compact brief exceeded 4KB inline budget ({} bytes): {raw_compact}",
+            raw_compact.len()
+        );
+        let compact: Value = serde_json::from_str(&raw_compact).unwrap();
+        assert_eq!(compact["compact_detail"]["budget"]["status"], "within");
+        assert!(compact.get("layering").is_none());
+        let eval_group = compact["doc_index"]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"] == "eval_evidence")
+            .unwrap();
+        assert!(eval_group.get("rule").is_none());
+        for ptr_item in eval_group["items"].as_array().unwrap() {
+            let ptr = ptr_item["detail_ref"].as_str().unwrap();
+            assert!(
+                compact.pointer(ptr).is_some(),
+                "dangling detail_ref {ptr} after budget trim"
+            );
+        }
+
+        params.compact = Some(false);
+        let raw_full = handle_tachi_feature_briefing(&server, &params)
+            .await
+            .unwrap();
+        let full: Value = serde_json::from_str(&raw_full).unwrap();
+        assert!(full.get("layering").is_some());
+        assert!(raw_full.len() > COMPACT_TARGET_BYTES);
     }
 }
