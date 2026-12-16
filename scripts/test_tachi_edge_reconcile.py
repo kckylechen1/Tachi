@@ -306,6 +306,56 @@ class ReconciliationTests(unittest.TestCase):
         self.snapshot.write_bytes(b"changed")
         self.inspect(2)
 
+    def test_advisory_failure_still_persists_terminal_state_for_resume_ack(self):
+        manifest = self.state["manifest"]
+        output = (manifest["input_sha256"] + "  -\n").encode()
+        receipt = dict(manifest=manifest, exit_code=0, output_size=len(output),
+                       output_sha256=hashlib.sha256(output).hexdigest())
+        self.journal.write_text(json.dumps(self.state))
+
+        def fake_fetch(_host, _manifest, output_path, wait_seconds=60):
+            output_path.write_bytes(output)
+            return receipt
+
+        def fake_complete(_worker, tool, action, **params):
+            self.assertEqual((tool, action), ("tachi_task", "complete"))
+            return dict(recorded=True, task_id=params["task_id"], outcome=params["outcome"],
+                        evidence_refs=params["evidence_refs"], eval_entry=dict(id="eval-9"))
+
+        class DummyDaemon:
+            def __init__(self, *_args, **_kwargs):
+                self.port = 1234
+                self.env = {}
+                self.url = "http://127.0.0.1:1234/mcp"
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+        transitions = [
+            dict(transition_version=2, lease_expires_at="2099-01-01T00:00:00Z"),
+            dict(transition_version=3),
+        ]
+        with ExitStack() as stack:
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(patch.object(edge, "Daemon", DummyDaemon))
+            stack.enter_context(patch.object(edge, "McpSession", return_value=object()))
+            stack.enter_context(patch.object(edge, "fetch_file", side_effect=fake_fetch))
+            stack.enter_context(patch.object(edge, "transition", side_effect=transitions))
+            stack.enter_context(patch.object(edge, "call", side_effect=fake_complete))
+            stack.enter_context(patch.object(edge, "advisory", side_effect=RuntimeError("observer down")))
+            with self.assertRaisesRegex(RuntimeError, "observer down"):
+                edge.run(Path(sys.executable), self.root, self.node, resume=True)
+
+        persisted = json.loads(self.journal.read_bytes())
+        self.assertEqual((persisted["phase"], persisted["status"], persisted["version"], persisted["eval_id"]),
+                         ("terminal", "verified", 3, "eval-9"))
+        self.state = None
+        report = self.inspect()
+        self.assertEqual(report["next_step"], "resume_ack")
+
 
 if __name__ == "__main__":
     unittest.main()

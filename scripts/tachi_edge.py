@@ -507,10 +507,12 @@ def run_locked(tachi, root, node, job, source, park, resume, project, pin):
             eval_id = done["eval_entry"]["id"]
             print(f"complete {task} eval={eval_id} {outcome} {' '.join(refs)}")
             released = transition(worker, "release", claim, state["version"])
+            # Persist terminal before non-authoritative advisory messaging so a
+            # failed advisory never strands a released Hub claim in `completing`.
+            save("terminal", version=released["transition_version"], status=status, eval_id=eval_id)
             if not project:
                 advisory(worker, connect("pilot-observer"), identity, claim,
                          f"Advisory: {task} {status}. {' '.join(refs)}")
-            save("terminal", version=released["transition_version"], status=status, eval_id=eval_id)
 
     guard()
     receipt = json.loads((root / "receipt.json").read_bytes())

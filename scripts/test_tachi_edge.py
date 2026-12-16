@@ -97,6 +97,18 @@ class EdgeIntegrationTests(unittest.TestCase):
         self.assertFalse((self.root / ("tachi-edge-" + manifest["job_id"])).exists())
         transport.acknowledge(host, manifest)
 
+        # Simulate crash after unlinking receipt.json and before rmdir: empty dir
+        # is cleaned idempotently, whereas a dir with `pending` is still rejected.
+        scratch_dir = self.root / ("tachi-edge-" + manifest["job_id"])
+        scratch_dir.mkdir(mode=0o700)
+        (scratch_dir / "pending").write_text("in-flight")
+        with self.assertRaises(RuntimeError):
+            transport.acknowledge(host, manifest)
+        self.assertTrue(scratch_dir.exists())
+        (scratch_dir / "pending").unlink()
+        transport.acknowledge(host, manifest)
+        self.assertFalse(scratch_dir.exists())
+
     @unittest.skipUnless(os.environ.get("TACHI_EDGE_TEST_BINARY"), "requires local Tachi binary")
     def test_hub_resume_after_cli_killed_before_submit_response(self):
         state = self.root / "state"
