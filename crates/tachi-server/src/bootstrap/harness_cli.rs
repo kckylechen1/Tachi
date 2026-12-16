@@ -1,6 +1,8 @@
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use tachi_bootstrap::cli::HarnessAction;
 
 use super::instruction_drift_sentinel::{build_instruction_drift_report, InstructionDriftReport};
@@ -82,6 +84,30 @@ pub(super) async fn run_harness_command(
     action: HarnessAction,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match action {
+        HarnessAction::Snapshot { home, output } => {
+            let mut command = audit_command("snapshot", home);
+            if let Some(path) = output {
+                command.arg(path_option("--output=", path));
+            }
+            run_audit(command)
+        }
+        HarnessAction::Compare {
+            baseline,
+            peer,
+            home,
+            json,
+            check,
+        } => {
+            let mut command = audit_command("compare", home);
+            if json {
+                command.arg("--json");
+            }
+            if check {
+                command.arg("--check");
+            }
+            command.arg("--").arg(baseline).args(peer);
+            run_audit(command)
+        }
         HarnessAction::Status {
             hosts,
             home,
@@ -146,6 +172,33 @@ pub(super) async fn run_harness_command(
             Ok(())
         }
     }
+}
+
+// Keep paths opaque, even when their first byte is a dash.
+fn path_option(prefix: &str, path: PathBuf) -> OsString {
+    let mut arg = OsString::from(prefix);
+    arg.push(path);
+    arg
+}
+
+fn audit_command(action: &str, home: Option<PathBuf>) -> Command {
+    const SCRIPT: &str = include_str!("../../../../scripts/tachi_harness_audit.py");
+    let mut command = Command::new("python3");
+    command.args(["-I", "-B", "-S", "-c", SCRIPT, action]);
+    if let Some(path) = home {
+        command.arg(path_option("--home=", path));
+    }
+    command
+}
+
+fn run_audit(mut command: Command) -> Result<(), Box<dyn std::error::Error>> {
+    let status = command.status().map_err(|err| {
+        format!("cannot start harness audit (requires Python 3.11+ as python3 on PATH): {err}")
+    })?;
+    if !status.success() {
+        return Err(format!("harness audit failed ({status})").into());
+    }
+    Ok(())
 }
 
 fn build_harness_report(

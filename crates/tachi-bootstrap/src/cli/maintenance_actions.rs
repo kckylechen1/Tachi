@@ -821,6 +821,31 @@ pub enum WikiAction {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum HarnessAction {
+    /// Inventory local agent configuration as JSON (offline, Python 3.11+)
+    Snapshot {
+        /// Scan this home directory instead of the current user's home
+        #[arg(long, value_name = "PATH")]
+        home: Option<PathBuf>,
+        /// Create a new snapshot file instead of writing to stdout
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+    /// Compare a snapshot with this machine or a second snapshot (offline, Python 3.11+)
+    Compare {
+        /// Baseline snapshot file
+        baseline: PathBuf,
+        /// Second snapshot file. Omit to scan the local machine
+        peer: Option<PathBuf>,
+        /// Scan this home directory for the local comparison
+        #[arg(long, value_name = "PATH", conflicts_with = "peer")]
+        home: Option<PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Fail on shared differences or incomplete coverage (ignore local preferences and link pins)
+        #[arg(long)]
+        check: bool,
+    },
     /// Read-only inventory of host AgentMD / workflow files managed by Tachi
     Status {
         /// Limit the scan to one or more hosts. Repeat or comma-separate values.
