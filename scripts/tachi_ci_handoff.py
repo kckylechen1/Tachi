@@ -78,6 +78,14 @@ def branch_head(repo, branch):
     return sha(ref["object"]["sha"])
 
 
+def iso_timestamp(value):
+    if not isinstance(value, str) or not value:
+        return None
+    parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    require(parsed.tzinfo is not None, "expected timezone-aware timestamp")
+    return parsed.astimezone(dt.timezone.utc)
+
+
 def latest_run(repo, pr):
     head = pr["head"]["sha"]
     data = github(repo, f"actions/workflows/ci.yml/runs?head_sha={head}&event=pull_request&per_page=100")
@@ -88,8 +96,10 @@ def latest_run(repo, pr):
         require(run["head_sha"] == head and run["event"] == "pull_request" and run["path"] == WORKFLOW
                 and run["repository"]["full_name"].lower() == repo.lower(),
                 "workflow identity mismatch")
+        head_repo = run.get("head_repository")
         if (run["head_branch"] != pr["head"]["ref"]
-                or run["head_repository"]["full_name"].lower() != repo.lower()):
+                or not isinstance(head_repo, dict)
+                or head_repo.get("full_name", "").lower() != repo.lower()):
             continue
         # A SHA may be used by more than one PR. A run without an association
         # must never expose an older green result as the current attempt.
@@ -101,12 +111,15 @@ def latest_run(repo, pr):
                     and link["head"]["ref"] == pr["head"]["ref"]
                     and all(link[k]["repo"]["id"] == pr[k]["repo"]["id"] for k in ("base", "head")),
                     "workflow pull request mismatch")
-            candidates.append(dict(
+            candidate = dict(
                 number=positive(run["run_number"]), run=positive(run["id"]),
                 suite=positive(run["check_suite_id"]),
                 attempt=positive(run["run_attempt"]), linked_base=sha(link["base"]["sha"]),
                 linked_ref=link["base"]["ref"], status=run["status"], conclusion=run["conclusion"],
-            ))
+            )
+            if run.get("run_started_at"):
+                candidate["started_at"] = run["run_started_at"]
+            candidates.append(candidate)
     require(len({item["number"] for item in candidates}) == len(candidates), "ambiguous workflow links")
     if len(candidates) <= 1:
         return next(iter(candidates), None)
@@ -118,13 +131,35 @@ def latest_run(repo, pr):
     data = github(repo, f"commits/{head}/check-runs?check_name=acceptance&filter=latest&per_page=100")
     checks = data["check_runs"]
     require(len(checks) == data["total_count"], "incomplete commit checks")
+    candidate_suites = {item["suite"]: item for item in candidates}
     matches = [check for check in checks if check["name"] == "acceptance"
                and check["app"]["id"] == 15368 and check["head_sha"] == head]
-    require(len(matches) == 1 and matches[0]["status"] == "completed", "ambiguous current acceptance")
-    check = matches[0]
-    selected = [item for item in candidates if item["suite"] == check["check_suite"]["id"]]
-    require(len(selected) == 1, "acceptance belongs to a different workflow")
-    return dict(selected[0], latest_job=positive(check["id"]), latest_conclusion=check["conclusion"])
+    require(matches and all(check["status"] == "completed" for check in matches),
+            "ambiguous current acceptance")
+    matched = []
+    for check in matches:
+        suite_id = check["check_suite"]["id"]
+        require(suite_id in candidate_suites, "acceptance belongs to a different workflow")
+        matched.append((positive(check["id"]), check, candidate_suites[suite_id]))
+    _, check, chosen = max(matched, key=lambda item: item[0])
+    # A newer run (or later rerun) that failed before creating an `acceptance`
+    # check-run leaves GitHub's latest `acceptance` pointing at an older green
+    # suite. Never promote that older green over a strictly newer run.
+    if check["conclusion"] == "success":
+        chosen_started = iso_timestamp(chosen.get("started_at"))
+        newer = []
+        for item in candidates:
+            if item["suite"] == chosen["suite"]:
+                continue
+            item_started = iso_timestamp(item.get("started_at"))
+            if (chosen["attempt"] == 1 and item["number"] > chosen["number"]) or (
+                chosen_started is not None and item_started is not None and item_started > chosen_started
+            ):
+                newer.append((item_started or dt.datetime.min.replace(tzinfo=dt.timezone.utc),
+                              item["number"], item["attempt"], item))
+        if newer:
+            return max(newer, key=lambda entry: entry[:3])[3]
+    return dict(chosen, latest_job=positive(check["id"]), latest_conclusion=check["conclusion"])
 
 
 def failure_reason(repo, jobs):
@@ -248,11 +283,13 @@ def readback(task, review):
     if task["review"] and task["review"] != scope:
         task["review"] = None
         task["review_invalidated"] = True
+    review_error = None
     if review is not None:
-        require(review == scope and not observed["merged"] and decision not in ("closed_observed", "draft"),
-                "review does not match the open pull request")
-        task["review"] = scope
-        task["review_invalidated"] = False
+        if review == scope and not observed["merged"] and decision not in ("closed_observed", "draft"):
+            task["review"] = scope
+            task["review_invalidated"] = False
+        else:
+            review_error = "review does not match the open pull request"
     if decision is None:
         if task["review"] == scope:
             decision = "auto_merge_observed" if observed["auto_merge"] else "needs_authorization"
@@ -264,6 +301,7 @@ def readback(task, review):
             decision = "needs_review"
     task.update(observed=observed, decision=decision, reason=reason, needs_reconcile=False,
                 checked_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))
+    return review_error
 
 
 def receipt(args):
@@ -343,8 +381,10 @@ def process(args, number, path):
         # network I/O. No stale positive decision survives an interrupted read.
         task.update(needs_reconcile=True, decision="readback_required", reason=None)
         save(path, task)
-        readback(task, review)
+        review_error = readback(task, review)
         save(path, task)
+        if review_error:
+            raise ValueError(review_error)
         return report(task)
 
 
