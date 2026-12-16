@@ -27,6 +27,7 @@ mod rerank_blend;
 
 #[cfg(test)]
 use self::expansion::search_fts_with_expansion_config;
+pub(crate) use self::expansion::token_expansion_variants;
 #[cfg(feature = "admin")]
 use self::filtering::env_truthy;
 #[cfg(test)]

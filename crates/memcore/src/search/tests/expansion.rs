@@ -954,3 +954,52 @@ fn mixed_query_with_release_version_keeps_ascii_rescue_and_recalls_bare_release(
         );
     }
 }
+
+#[test]
+fn mixed_multi_span_subject_outranks_ubiquitous_first_noun_cjk_distractors() {
+    let mut conn = setup();
+    for idx in 0..25 {
+        let mut distractor = memory_entry(
+            &format!("tachi-partial-{idx:02}"),
+            &format!(
+                "在 Tachi 里配置默认路径与后台运行服务架构决策纪要，说明怎么处理默认配置项与回退策略 {idx}"
+            ),
+            &["tachi"],
+        );
+        distractor.category = "decision".into();
+        distractor.tier = "consolidated".into();
+        distractor.importance = 0.92;
+        insert_entry(&mut conn, distractor);
+    }
+    let mut target = memory_entry(
+        "full-two-span-en",
+        "Tachi quartzdaemon launchd plist socket path and daemon startup configuration reference",
+        &["tachi", "quartzdaemon"],
+    );
+    target.category = "fact".into();
+    target.tier = "raw".into();
+    target.importance = 0.6;
+    insert_entry(&mut conn, target);
+
+    let opts = SearchOptions {
+        top_k: 5,
+        candidates_per_channel: 10,
+        record_access: false,
+        mmr_threshold: None,
+        ..Default::default()
+    };
+    let hits = hybrid_search(
+        &conn,
+        "在 Tachi 里怎么配置 quartzdaemon 的默认后台运行路径",
+        &opts,
+    )
+    .unwrap();
+    assert!(
+        !hits.is_empty(),
+        "expected conjunctive two-span target to recall"
+    );
+    assert_eq!(
+        hits[0].entry.id, "full-two-span-en",
+        "two-span English subject match must outrank single-noun CJK distractors: {hits:?}"
+    );
+}

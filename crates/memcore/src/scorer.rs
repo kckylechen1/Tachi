@@ -17,7 +17,7 @@ pub use graph::{
 };
 pub use text::{
     entry_has_exact_query_token, generic_precision_multiplier, is_id_like_exact_query,
-    symbolic_score, symbolic_score_entry, tokenize, PrecisionMatcher,
+    symbolic_score, symbolic_score_entry, tokenize, MixedNonCjkSubject, PrecisionMatcher,
 };
 pub(crate) use text::{
     for_each_token, generic_precision_multiplier_impl_with_config, strip_query_release_versions,

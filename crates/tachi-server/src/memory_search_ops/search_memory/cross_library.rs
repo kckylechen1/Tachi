@@ -82,6 +82,11 @@ pub(crate) fn apply_cross_library_project_preference<R: ScopedSearchRow>(
     )
 }
 
+struct MixedCoverageGate {
+    counts: Vec<usize>,
+    global_candidates: Vec<(usize, f64)>,
+}
+
 /// Boost-parameterized core of [`apply_cross_library_project_preference`],
 /// split out so the `boost <= 0.0` multiplier-skip path (tachi#911 tail
 /// sweep, verdict A) is directly unit-testable: `cross_library_project_boost()`
@@ -117,9 +122,64 @@ fn apply_cross_library_project_preference_with_boost<R: ScopedSearchRow>(
     // the sort that follows is a separate policy and intentionally still
     // applies — see module doc.
     if boost > 0.0 {
+        let effective_query =
+            super::rows::query_with_context_symbols(&params.query, &params.context_symbols);
+        let mixed_subject = memcore::scorer::MixedNonCjkSubject::new(&effective_query);
+        let pool_len = results.len();
+        let coverage_gate: Option<MixedCoverageGate> = mixed_subject.as_ref().and_then(|subj| {
+            let counts: Vec<usize> = results
+                .iter()
+                .map(|row| subj.matched_units(&row.result().entry))
+                .collect();
+            let max_global = results
+                .iter()
+                .zip(counts.iter().copied())
+                .filter(|(row, _)| matches!(row.scope(), DbScope::Global))
+                .map(|(_, c)| c)
+                .max()
+                .unwrap_or(0);
+            if max_global < 2 {
+                return None;
+            }
+            let max_tier_count = counts.iter().filter(|&&c| c >= max_global).count();
+            if pool_len >= 4 && max_tier_count.saturating_mul(4) > pool_len {
+                return None;
+            }
+            let global_candidates: Vec<(usize, f64)> = results
+                .iter()
+                .zip(counts.iter().copied())
+                .filter(|(row, c)| {
+                    matches!(row.scope(), DbScope::Global)
+                        && *c >= 2
+                        && subj.cjk_coherent(&row.result().entry)
+                })
+                .map(|(row, c)| (c, row.result().score.final_score))
+                .filter(|(_, s)| s.is_finite() && *s > 0.0)
+                .collect();
+            (!global_candidates.is_empty()).then_some(MixedCoverageGate {
+                counts,
+                global_candidates,
+            })
+        });
+
         let factor = 1.0 + boost;
-        for row in results.iter_mut() {
+        for (idx, row) in results.iter_mut().enumerate() {
             if matches!(row.scope(), DbScope::Project) {
+                let raw_score = row.result().score.final_score;
+                if let Some(gate) = coverage_gate.as_ref() {
+                    let project_units = gate.counts[idx];
+                    let outcovered_by_stronger_global = gate
+                        .global_candidates
+                        .iter()
+                        .any(|&(g_units, g_score)| g_units > project_units && g_score >= raw_score);
+                    if outcovered_by_stronger_global {
+                        // Do not inflate a partial-subject project hit (e.g.
+                        // matching only a broad repo noun) over a global row
+                        // that matched strictly more explicit non-CJK subject
+                        // spans and already outscored it before project boost.
+                        continue;
+                    }
+                }
                 let result = row.result_mut();
                 let score = result.score.final_score;
                 if score.is_finite() && score > 0.0 {
@@ -413,5 +473,85 @@ mod tests {
         assert!(applied);
         assert_eq!(results[0].0.entry.id, "project-equal");
         assert_eq!(results[1].0.entry.id, "global-equal");
+    }
+
+    #[test]
+    fn partial_mixed_subject_project_row_withholds_boost_when_global_matches_all_spans() {
+        let mut global_full = row("global-full", 0.048, DbScope::Global);
+        global_full.0.entry.text = "Tachi quartzdaemon socket path reference".to_string();
+        let mut project_partial = row("project-partial", 0.033, DbScope::Project);
+        project_partial.0.entry.text = "在 Tachi 里配置默认路径说明".to_string();
+
+        let mut params = bare_params();
+        params.query = "在 Tachi 里怎么配置 quartzdaemon 的默认路径".to_string();
+
+        let mut results = vec![project_partial, global_full];
+        assert!(apply_cross_library_project_preference(
+            &mut results,
+            &params
+        ));
+        assert_eq!(results[0].0.entry.id, "global-full");
+        assert_eq!(results[1].0.entry.id, "project-partial");
+        assert!(
+            (results[1].0.score.final_score - 0.033).abs() < 1e-12,
+            "partial project match must not receive cross-library boost when global matched more spans"
+        );
+
+        // When project ALSO matches both spans, it still earns the 1.85x project preference.
+        let mut global_full = row("global-full", 0.048, DbScope::Global);
+        global_full.0.entry.text = "Tachi quartzdaemon socket path reference".to_string();
+        let mut project_full = row("project-full", 0.033, DbScope::Project);
+        project_full.0.entry.text = "Tachi quartzdaemon project override".to_string();
+        let mut both_full = vec![global_full, project_full];
+        assert!(apply_cross_library_project_preference(
+            &mut both_full,
+            &params
+        ));
+        assert_eq!(both_full[0].0.entry.id, "project-full");
+    }
+
+    #[test]
+    fn project_partial_keeps_boost_when_no_stronger_global_row_outcovers_it() {
+        let mut params = bare_params();
+        params.query = "在 Tachi 里怎么配置 quartzdaemon 的默认路径".to_string();
+
+        // Case 1: Global has a 2-span tail row (1/4 of pool -> discriminative),
+        // but its raw score (0.015) is below the bilingual 1-span Project hit
+        // (0.038), so it must not strip project preference against 1-span Global rows.
+        let mut project_bilingual = row("project-bilingual", 0.038, DbScope::Project);
+        project_bilingual.0.entry.text = "在 Tachi 里配置守护进程默认路径决策".to_string();
+        let mut global_one_span_a = row("global-one-span-a", 0.045, DbScope::Global);
+        global_one_span_a.0.entry.text = "在 Tachi 里配置其它服务路径".to_string();
+        let mut global_one_span_b = row("global-one-span-b", 0.041, DbScope::Global);
+        global_one_span_b.0.entry.text = "在 Tachi 里检查默认路径".to_string();
+        let mut global_weak_tail = row("global-weak-tail", 0.015, DbScope::Global);
+        global_weak_tail.0.entry.text = "Tachi quartzdaemon tail mention".to_string();
+
+        let mut results = vec![
+            global_one_span_a,
+            global_one_span_b,
+            project_bilingual,
+            global_weak_tail,
+        ];
+        assert!(apply_cross_library_project_preference(
+            &mut results,
+            &params
+        ));
+        assert_eq!(results[0].0.entry.id, "project-bilingual");
+
+        // Case 2: Only Project has a 2-span row while Global rows have <= 1 span.
+        let mut project_bilingual = row("project-bilingual", 0.038, DbScope::Project);
+        project_bilingual.0.entry.text = "在 Tachi 里配置守护进程默认路径决策".to_string();
+        let mut project_other_full = row("project-other-full", 0.020, DbScope::Project);
+        project_other_full.0.entry.text = "Tachi quartzdaemon unrelated note".to_string();
+        let mut global_one_span = row("global-one-span", 0.045, DbScope::Global);
+        global_one_span.0.entry.text = "在 Tachi 里配置其它服务路径".to_string();
+        let mut results_proj_only_full =
+            vec![global_one_span, project_bilingual, project_other_full];
+        assert!(apply_cross_library_project_preference(
+            &mut results_proj_only_full,
+            &params
+        ));
+        assert_eq!(results_proj_only_full[0].0.entry.id, "project-bilingual");
     }
 }
