@@ -357,6 +357,37 @@ class SetupAgentMcpTests(unittest.TestCase):
             self.assertEqual(servers["tachi"], {"serverUrl": URL, "headers": {"x-tachi-client": "antigravity"}})
             self.assertEqual(servers["other"], {"command": "keep"})
 
+    def test_optional_agent_identity_enables_local_dynamic_workspace_admission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = root / "mcp_config.json"
+            config.write_text("{}")
+            with patch.dict(setup.AGENT_TARGETS, {"antigravity": {"path": config, "server_key": "tachi"}}):
+                self.assertEqual(
+                    self.run_setup("--agent", "antigravity", "--config-scope", "user",
+                                   "--agent-identity", "  ", "--url", URL, "--apply")[0],
+                    1,
+                )
+                self.assertEqual(
+                    self.run_setup("--agent", "antigravity", "--config-scope", "user",
+                                   "--agent-identity", "bad\nidentity", "--url", URL, "--apply")[0],
+                    1,
+                )
+                self.assertEqual(json.loads(config.read_text()), {})
+                self.assertEqual(
+                    self.run_setup("--agent", "antigravity", "--config-scope", "user",
+                                   "--agent-identity", "antigravity", "--url", URL, "--apply")[0],
+                    0,
+                )
+            servers = json.loads(config.read_text())["mcpServers"]
+            self.assertEqual(servers["tachi"], {
+                "serverUrl": URL,
+                "headers": {
+                    "x-tachi-client": "antigravity",
+                    "x-tachi-agent-identity": "antigravity",
+                },
+            })
+
 
 if __name__ == "__main__":
     unittest.main()

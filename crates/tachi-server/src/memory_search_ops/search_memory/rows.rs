@@ -1073,6 +1073,252 @@ async fn search_memory_rows_inner(
     Ok((output, resource_links))
 }
 
+/// Recent active memories for unqueried session-start orientation (`briefing`
+/// without an explicit query/topic/title/symbol hint, or `tachi_task(brief)`
+/// without an explicit task/issue/PR/flow selector). Avoids feeding agents
+/// months-old English matches for hardcoded placeholder words while enforcing
+/// the same store, temporal, supersession, namespace, domain, and sandbox gates
+/// as ordinary search.
+pub(crate) fn recent_orientation_memory_rows(
+    server: &MemoryServer,
+    params: &SearchMemoryParams,
+    project_only: bool,
+) -> Result<Vec<serde_json::Value>, String> {
+    let desired_top_k = params.top_k;
+    if desired_top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let overfetch = desired_top_k.saturating_mul(16).max(64);
+    let prefix = params.path_prefix.as_deref().unwrap_or("/");
+    let wiki_or_guide_opted_in = params.path_prefix.as_deref().is_some_and(|p| {
+        let p = p.trim_end_matches('/');
+        matches!(p, "/wiki" | "/guide") || p.starts_with("/wiki/") || p.starts_with("/guide/")
+    });
+    let routing_config = server.routing_config().get();
+    let now = crate::utils::timestamp_key(jiff::Timestamp::now());
+    let mut only_store: Option<StoreRef> = None;
+    let mut candidates: Vec<(memcore::MemoryEntry, Option<String>, DbScope)> = Vec::new();
+
+    let mut collect_from_store =
+        |store: &mut memcore::MemoryStore, scope: DbScope| -> Result<(), String> {
+            let rows = store
+                .list_by_path_recent_for_recall(
+                    prefix,
+                    overfetch,
+                    params.include_archived,
+                    params.include_test,
+                )
+                .map_err(|e| format!("recent orientation read failed: {e}"))?;
+            for entry in rows {
+                let superseded_by = store
+                    .supersession_target(&entry.id)
+                    .map_err(|e| format!("recent orientation supersession read failed: {e}"))?
+                    .flatten();
+                if !params.include_superseded && superseded_by.is_some() {
+                    continue;
+                }
+                candidates.push((entry, superseded_by, scope));
+            }
+            Ok(())
+        };
+
+    if project_only {
+        if let Some(project_name) = params.project.as_deref() {
+            if named_project_db_exists(server, project_name) {
+                only_store = Some(StoreRef::named(project_name));
+                server.with_named_project_store_read(project_name, |store| {
+                    collect_from_store(store, DbScope::Project)
+                })?;
+            }
+        } else if server.has_project_db() {
+            only_store = Some(StoreRef::BoundProject);
+            server.with_project_store_read(|store| collect_from_store(store, DbScope::Project))?;
+        }
+    } else if let Some(project_name) = params.project.as_deref() {
+        if named_project_db_exists(server, project_name) {
+            only_store = Some(StoreRef::named(project_name));
+            server.with_named_project_store_read(project_name, |store| {
+                collect_from_store(store, DbScope::Project)
+            })?;
+        }
+    } else {
+        server.with_global_store_read(|store| collect_from_store(store, DbScope::Global))?;
+        if server.has_project_db() {
+            server.with_project_store_read(|store| collect_from_store(store, DbScope::Project))?;
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let requested_domain = params
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
+    let filter_project = project_filter_name(
+        &server.tachi_home_dir(),
+        params,
+        project_only,
+        &routing_config,
+    );
+    let sandbox = match sandbox_role(params) {
+        Some(role) => Some((role, load_sandbox_rules(server, role)?)),
+        None => None,
+    };
+
+    candidates.retain(|(entry, _superseded_by, scope)| {
+        if entry.revision <= 0 {
+            return false;
+        }
+        if !params.include_archived && entry.archived {
+            return false;
+        }
+        let from = if entry.valid_from.trim().is_empty() {
+            entry.timestamp.as_str()
+        } else {
+            entry.valid_from.as_str()
+        };
+        if crate::utils::relaxed_datetime_key(from).is_some_and(|start| start > now) {
+            return false;
+        }
+        if let Some(until) = entry
+            .valid_until
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if !crate::utils::relaxed_datetime_key(until).is_some_and(|end| now < end) {
+                return false;
+            }
+        }
+        if !wiki_or_guide_opted_in && memcore::surface_of(entry) != memcore::Surface::Memory {
+            return false;
+        }
+        if wiki_or_guide_opted_in && memcore::is_non_default_retrievable_wiki_row(entry) {
+            return false;
+        }
+        let p = params.path_prefix.as_deref();
+        let namespace_noise = if !params.include_test || !memcore::is_synthetic_memory_entry(entry)
+        {
+            memcore::is_namespace_search_noise(entry, p)
+        } else {
+            let kanban_scoped = p.is_some_and(|prefix| prefix.starts_with("/kanban"));
+            let handoff_scoped = p.is_some_and(|prefix| prefix.starts_with("/handoff"));
+            let eng_milestone = memcore::path_in_namespace(&entry.path, "/eng");
+            (!memcore::is_recall_cache_entry(entry) && memcore::is_internal_only_row(entry))
+                || (!memcore::path_prefix_opts_into_recall_cache(p)
+                    && memcore::is_recall_cache_entry(entry))
+                || (!kanban_scoped && memcore::is_kanban_entry(entry))
+                || (!handoff_scoped && !eng_milestone && memcore::is_handoff_entry(entry))
+                || (!memcore::path_prefix_opts_into_continuity_projection(&entry.path, p)
+                    && memcore::is_continuity_projection_entry(entry))
+        };
+        if namespace_noise {
+            return false;
+        }
+        if !training_recall_opted_in(params) && is_training_seed(entry) {
+            return false;
+        }
+        if !recall_cache_recall_opted_in(params.path_prefix.as_deref())
+            && memcore::is_recall_cache_entry(entry)
+        {
+            return false;
+        }
+        if !eval_recall_opted_in(params) && is_eval_entry(entry) {
+            return false;
+        }
+        if !lesson_candidate_recall_opted_in(params) && is_lesson_candidate_entry(entry) {
+            return false;
+        }
+        if !ledger_snapshot_recall_opted_in(params) && is_ledger_snapshot_entry(entry) {
+            return false;
+        }
+        if let Some(domain) = requested_domain {
+            if !entry
+                .domain
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(domain))
+            {
+                return false;
+            }
+        }
+        if *scope == DbScope::Project {
+            if let Some(ref project_name) = filter_project {
+                if requested_domain.is_none()
+                    && !super::filters::default_project_scope_allows(
+                        project_name,
+                        entry,
+                        &routing_config,
+                    )
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some((role, ref rules)) = sandbox {
+            let (allowed, _) =
+                memcore::db::evaluate_sandbox_access(rules, role, &entry.path, "read");
+            if !allowed {
+                return false;
+            }
+        }
+        true
+    });
+
+    candidates.sort_by(|(a, _, scope_a), (b, _, scope_b)| {
+        let proj_a = *scope_a == DbScope::Project;
+        let proj_b = *scope_b == DbScope::Project;
+        proj_b
+            .cmp(&proj_a)
+            .then_with(|| {
+                crate::utils::relaxed_datetime_key(&b.timestamp)
+                    .cmp(&crate::utils::relaxed_datetime_key(&a.timestamp))
+            })
+            .then_with(|| b.timestamp.cmp(&a.timestamp))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut seen_ids = HashSet::new();
+    let mut output = Vec::new();
+    for (entry, superseded_by, scope) in candidates {
+        if !seen_ids.insert(entry.id.clone()) {
+            continue;
+        }
+        let sr = memcore::SearchResult {
+            entry,
+            score: memcore::HybridScore {
+                vector: 0.0,
+                fts: 0.0,
+                symbolic: 0.0,
+                decay: 1.0,
+                final_score: 1.0,
+            },
+            superseded_by,
+            graph_injected: false,
+            graph_provenance: None,
+        };
+        let mut row = slim_search_result(&sr, scope, params.include_metadata);
+        if let Some(ref store) = only_store {
+            row["store"] = json!(store);
+        }
+        output.push(row);
+    }
+
+    apply_multi_evidence_pack(
+        &mut output,
+        &MultiEvidencePackOpts {
+            top_k: desired_top_k,
+            enabled: params.multi_evidence_pack,
+            auto_conversation_scope: false,
+            explicit_scope: params.conversation_scope.clone(),
+        },
+    );
+    apply_aggregate_evidence_budget(&mut output);
+    output.truncate(desired_top_k);
+    Ok(output)
+}
+
 /// Test-proven, production-dormant (#1125): the consumer that flips search
 /// sampling on operationally does not exist yet — same dormancy as the whole
 /// receipt API. Lift this gate in the leaf that adds that consumer.

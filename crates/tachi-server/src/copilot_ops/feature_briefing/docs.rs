@@ -131,15 +131,31 @@ pub(super) fn doc_index_group(
     })
 }
 
+pub(super) fn has_explicit_feature_briefing_selector(params: &TachiTaskParams) -> bool {
+    [
+        params.task.as_deref(),
+        params.issue_ref.as_deref(),
+        params.pr_ref.as_deref(),
+        params.flow_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|s| !s.trim().is_empty())
+}
+
 pub(super) fn feature_briefing_query(params: &TachiTaskParams) -> String {
-    params
-        .task
-        .as_deref()
-        .or(params.issue_ref.as_deref())
-        .or(params.pr_ref.as_deref())
-        .or(params.flow_id.as_deref())
-        .unwrap_or("current feature handoff")
-        .to_string()
+    [
+        params.task.as_deref(),
+        params.issue_ref.as_deref(),
+        params.pr_ref.as_deref(),
+        params.flow_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .unwrap_or("current feature handoff")
+    .to_string()
 }
 
 pub(super) fn canonical_doc_refs(params: &TachiTaskParams) -> Vec<Value> {

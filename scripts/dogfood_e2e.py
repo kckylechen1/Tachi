@@ -3723,6 +3723,105 @@ def clean_clone_manifest_init_defers_plan_c_alias(ctx: Context) -> None:
         ctx.done()
 
 
+@scenario("briefing", "agent-ergonomics")
+def unqueried_orientation_and_compact_task_brief_stay_fresh_and_within_4kb(ctx: Context) -> None:
+    erg_root = ctx.daemon.home / f"erg-{ctx.tag}"
+    erg_root.mkdir()
+    repo = make_fixture_repo(erg_root)
+    bound = ctx.connect(X_Tachi_Workspace_Root=str(repo))
+
+    ok, stale_saved, raw = bound.call(
+        "tachi_memory",
+        action="save",
+        storage_scope="project",
+        path="/engineering/cycle-plan",
+        summary="Current task recent decisions blockers next steps from legacy plan",
+        text=f"Current task recent decisions blockers next steps legacy plan {ctx.tag}",
+        format="json",
+    )
+    stale_id = find_key(stale_saved, "id")
+    ctx.require("legacy English memory saved", ok and bool(stale_id), raw)
+
+    needle = f"ErgDense{ctx.tag}"
+    for idx in range(5):
+        time.sleep(0.01)
+        for prefix, label in (("/eng/dense", "mem"), ("/eval/dense", "eval")):
+            ok, saved_dense, raw_dense = bound.call(
+                "tachi_memory",
+                action="save",
+                storage_scope="project",
+                path=f"{prefix}/item-{idx}",
+                topic=f"{needle} {label} {idx}",
+                summary=f"{needle} {label} {idx}: " + ("详细验收结论与关键不变量说明 " * 5),
+                text=f"{needle} {label} {idx} body: " + ("完整正文段落与复现命令证据 " * 25),
+                format="json",
+            )
+            ctx.require(f"dense {label} fixture {idx} saved", ok and bool(find_key(saved_dense, "id")), raw_dense)
+
+    time.sleep(0.02)
+    ok, fresh_saved, raw = bound.call(
+        "tachi_memory",
+        action="save",
+        storage_scope="project",
+        path="/eng/ci/nextest-reuse",
+        summary="2026-12-16 同树 PR 与 main 复用全量 nextest 结果并收口桌面端头部优先级",
+        text="2026-12-16 同树 PR 与 main 复用全量 nextest 结果并收口桌面端头部优先级，附带完整校验锚点。",
+        format="json",
+    )
+    fresh_id = find_key(fresh_saved, "id")
+    ctx.require("freshest CJK project memory saved", ok and bool(fresh_id), raw)
+
+    unbound = ctx.connect(X_Tachi_Client="antigravity")
+    ok, orient, raw_orient = unbound.call(
+        "tachi_memory",
+        action="briefing",
+        project=str(repo),
+        format="json",
+    )
+    memories = orient.get("memories", []) if isinstance(orient, dict) else []
+    first_id = memories[0].get("id") if memories and isinstance(memories[0], dict) else None
+    ctx.check(
+        "unqueried project briefing leads with freshest CJK memory over older English boilerplate",
+        ok and first_id == fresh_id,
+        {"first_id": first_id, "expected": fresh_id, "stale_id": stale_id, "count": len(memories)},
+    )
+
+    ok_handoff, _, raw_handoff = unbound.call(
+        "tachi_memory",
+        action="briefing",
+        project=str(repo),
+        metadata={"handoff": {"object": {"symbol": "Handoff::dir_probe"}, "context_epoch": "dogfood"}},
+        format="json",
+    )
+    ctx.check(
+        "unbound handoff with workspace path reports missing project binding instead of invalid project identity",
+        (not ok_handoff)
+        and ("bound project" in raw_handoff)
+        and ("Invalid project identity" not in raw_handoff),
+        raw_handoff,
+    )
+
+    ok_task, task_brief, raw_task = unbound.call(
+        "tachi_task",
+        action="brief",
+        cwd=str(repo),
+        task=needle,
+        format="json",
+    )
+    task_bytes = len(raw_task.encode("utf-8"))
+    budget = (
+        task_brief.get("compact_detail", {}).get("budget", {})
+        if isinstance(task_brief, dict)
+        else {}
+    )
+    ctx.check(
+        "dense compact tachi_task brief stays within 4096-byte inline budget",
+        ok_task and task_bytes <= 4096 and budget.get("status") == "within",
+        {"bytes": task_bytes, "budget": budget},
+    )
+    ctx.done()
+
+
 def selected(only: set[str] | None) -> list[Scenario]:
     if not only:
         return list(SCENARIOS)

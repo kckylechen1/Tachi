@@ -149,7 +149,27 @@ pub(super) fn read(
     let project = server
         .session_project()
         .ok_or("handoff requires a bound project")?;
-    if params.project.as_ref().is_some_and(|p| p != &project) || !sandbox_policy_clear(server)? {
+    let requested_project = match params.project.as_deref() {
+        Some(raw_project) => {
+            let trimmed = raw_project.trim();
+            if trimmed.is_empty() {
+                return Err("project name cannot be empty".into());
+            }
+            if std::path::Path::new(trimmed).is_absolute() {
+                Some(
+                    server
+                        .resolve_existing_workspace_project(trimmed)
+                        .map_err(|_| {
+                            "handoff unavailable for this project or sandbox".to_string()
+                        })?,
+                )
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+    if requested_project.as_ref().is_some_and(|p| p != &project) || !sandbox_policy_clear(server)? {
         return Err("handoff unavailable for this project or sandbox".into());
     }
     let limit = params.top_k.clamp(1, MAX_ENTRIES);
@@ -258,5 +278,49 @@ mod tests {
             })
             .unwrap();
         assert!(read(&server, &params, &req).is_err());
+    }
+
+    #[tokio::test]
+    async fn handoff_with_workspace_directory_reports_unbound_before_alias_check_and_accepts_bound_root(
+    ) {
+        let (server, _home) = crate::tests::make_server_with_temp_home();
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("handoff-dir-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let canonical = server
+            .resolve_or_register_workspace_root(repo.to_str().unwrap())
+            .unwrap();
+        let mut entry = crate::tests::make_entry("handoff-dir-entry");
+        entry.path = "/memory/decision".into();
+        entry.entities = vec!["Handoff::dir_probe".into()];
+        server
+            .with_named_project_store(&canonical, |store| {
+                store.upsert(&entry).map_err(|e| e.to_string())
+            })
+            .unwrap();
+
+        let params: TachiMemoryParams = serde_json::from_value(json!({
+            "action": "briefing",
+            "project": repo,
+            "metadata": {
+                "handoff": {
+                    "object": {"symbol": "Handoff::dir_probe"},
+                    "context_epoch": "ep-1"
+                }
+            }
+        }))
+        .unwrap();
+
+        let unbound_err = crate::facade_memory_ops::handle_tachi_memory(&server, params.clone())
+            .await
+            .expect_err("unbound handoff must fail");
+        assert_eq!(unbound_err, "handoff requires a bound project");
+
+        server.set_session_identity(None, Some(canonical), None);
+        let raw = crate::facade_memory_ops::handle_tachi_memory(&server, params)
+            .await
+            .expect("bound handoff with matching checkout path should succeed");
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["memories"][0]["id"], "handoff-dir-entry");
     }
 }
