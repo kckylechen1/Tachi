@@ -91,6 +91,7 @@ pub(crate) async fn apply_search_rerank_policy(
     match rerank_gate_decision(
         &rows,
         &high_confidence_exact_token_row_indices(&rows, query),
+        top_k,
     ) {
         RerankGate::SkipExactToken => {
             if let Some(obj) = rows.first_mut().and_then(serde_json::Value::as_object_mut) {
@@ -136,7 +137,36 @@ pub(crate) enum RerankGate {
     Proceed,
 }
 
-pub(crate) fn rerank_gate_decision(rows: &[Value], exact_hc_indices: &[usize]) -> RerankGate {
+const RERANK_AMBIGUITY_GAP: f64 = 0.15;
+const RERANK_THROTTLE_SYMBOLIC_FLOOR: f64 = 0.50;
+const RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR: f64 = 0.55;
+const RERANK_CROSS_SCRIPT_SUBJECT_ABSTENTION_FLOOR: f64 = 0.45;
+
+fn leader_has_strong_lexical_grounding(rows: &[Value]) -> bool {
+    let Some(leader) = rows.first() else {
+        return true;
+    };
+    if leader.get("match_type").and_then(Value::as_str) == Some("exact_token") {
+        return true;
+    }
+    let Some(score) = leader.get("score").and_then(Value::as_object) else {
+        return true;
+    };
+    if !score.contains_key("symbolic")
+        && !score.contains_key("vector")
+        && !score.contains_key("fts")
+    {
+        return true;
+    }
+    let symbolic = score.get("symbolic").and_then(Value::as_f64).unwrap_or(0.0);
+    symbolic >= RERANK_THROTTLE_SYMBOLIC_FLOOR
+}
+
+pub(crate) fn rerank_gate_decision(
+    rows: &[Value],
+    exact_hc_indices: &[usize],
+    top_k: usize,
+) -> RerankGate {
     // Ambiguity is the gap between the two largest scores on a sorted score
     // view — the order WITHIN top_k is caller-visible, so "every candidate
     // fits" is not "no need to rerank", but the display array itself may be
@@ -144,7 +174,7 @@ pub(crate) fn rerank_gate_decision(rows: &[Value], exact_hc_indices: &[usize]) -
     // cannot measure it.
     let mut score_view: Vec<f64> = rows.iter().map(search_score).collect();
     score_view.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-    let ambiguous = score_view.len() >= 2 && score_view[0] - score_view[1] < 0.15;
+    let ambiguous = score_view.len() >= 2 && score_view[0] - score_view[1] < RERANK_AMBIGUITY_GAP;
 
     // Exact-token protection, keyed on the FIRST row (the pre-#2305
     // contract): a high-confidence exact-token leader keeps the skip. The
@@ -157,10 +187,14 @@ pub(crate) fn rerank_gate_decision(rows: &[Value], exact_hc_indices: &[usize]) -
         let exact_competitor_close = exact_hc_indices
             .iter()
             .skip(1)
-            .any(|&index| (leader - search_score(&rows[index])).abs() < 0.15);
+            .any(|&index| (leader - search_score(&rows[index])).abs() < RERANK_AMBIGUITY_GAP);
         if !exact_competitor_close {
             return RerankGate::SkipExactToken;
         }
+    }
+
+    if rows.len() > top_k || !leader_has_strong_lexical_grounding(rows) {
+        return RerankGate::Proceed;
     }
 
     if !ambiguous {
@@ -184,7 +218,7 @@ mod gate_tests {
         // the only other exact row is far away (0.40).
         let rows = [row(1.0), row(0.98), row(0.40)];
         assert_eq!(
-            rerank_gate_decision(&rows, &[0, 2]),
+            rerank_gate_decision(&rows, &[0, 2], 3),
             RerankGate::SkipExactToken
         );
     }
@@ -196,25 +230,44 @@ mod gate_tests {
         // path must proceed (previously this shape wrongly skipped and
         // dropped the exact row).
         let rows = [row(1.0), row(0.97), row(0.94)];
-        assert_eq!(rerank_gate_decision(&rows, &[2]), RerankGate::Proceed);
+        assert_eq!(rerank_gate_decision(&rows, &[2], 3), RerankGate::Proceed);
     }
 
     #[test]
     fn close_exact_pair_releases_the_skip() {
         let rows = [row(0.571), row(0.571), row(0.2)];
-        assert_eq!(rerank_gate_decision(&rows, &[0, 1]), RerankGate::Proceed);
+        assert_eq!(rerank_gate_decision(&rows, &[0, 1], 3), RerankGate::Proceed);
     }
 
     #[test]
     fn clear_leader_keeps_the_throttle() {
         let rows = [row(1.0), row(0.6), row(0.55)];
-        assert_eq!(rerank_gate_decision(&rows, &[]), RerankGate::Throttled);
+        assert_eq!(rerank_gate_decision(&rows, &[], 3), RerankGate::Throttled);
     }
 
     #[test]
     fn near_tie_without_exact_rows_proceeds() {
         let rows = [row(0.9), row(0.88), row(0.5)];
-        assert_eq!(rerank_gate_decision(&rows, &[]), RerankGate::Proceed);
+        assert_eq!(rerank_gate_decision(&rows, &[], 3), RerankGate::Proceed);
+    }
+
+    #[test]
+    fn overflow_tail_or_weak_lexical_leader_proceeds_to_rerank() {
+        let overflow = [row(1.0), row(0.6), row(0.55), row(0.54)];
+        assert_eq!(
+            rerank_gate_decision(&overflow, &[], 3),
+            RerankGate::Proceed,
+            "expanded tail candidates beyond top_k must reach rerank for promotion"
+        );
+        let weak_leader = [
+            json!({"id": "a", "score": {"final": 1.0, "vector": 0.46, "fts": 0.25, "symbolic": 0.18}}),
+            json!({"id": "b", "score": {"final": 0.65, "vector": 0.44, "fts": 0.0, "symbolic": 0.0}}),
+        ];
+        assert_eq!(
+            rerank_gate_decision(&weak_leader, &[], 5),
+            RerankGate::Proceed,
+            "normalized leader with weak lexical symbolic coverage must reach cross-encoder check"
+        );
     }
 }
 
@@ -225,6 +278,74 @@ pub(crate) enum RerankOutcome {
     Applied,
     Fallback,
     NotNeeded,
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B73F
+            | 0x2B740..=0x2B81F
+            | 0x2B820..=0x2CEAF
+            | 0x2CEB0..=0x2EBEF
+            | 0x30000..=0x3134F
+    )
+}
+
+fn extract_ascii_identifier_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            cur.push(ch.to_ascii_lowercase());
+        } else {
+            if cur.len() >= 2 {
+                out.push(cur.clone());
+            }
+            cur.clear();
+        }
+    }
+    out
+}
+
+/// Mixed CJK + ASCII queries targeting a non-CJK record artificially dilute
+/// `score.symbolic` because Han query units cannot match an English document
+/// even when 100% of the query's ASCII technical subject tokens are present.
+fn cross_script_ascii_subject_covered(query: &str, doc: &str) -> bool {
+    if !query.chars().any(is_cjk_char) || doc.chars().any(is_cjk_char) {
+        return false;
+    }
+    let query_tokens = extract_ascii_identifier_tokens(query);
+    if query_tokens.is_empty()
+        || !query_tokens
+            .iter()
+            .any(|t| t.len() >= 4 && t.chars().any(|c| c.is_ascii_alphabetic()))
+    {
+        return false;
+    }
+    let doc_tokens: std::collections::HashSet<String> =
+        extract_ascii_identifier_tokens(doc).into_iter().collect();
+    query_tokens.iter().all(|t| doc_tokens.contains(t))
+}
+
+fn row_requires_cross_encoder_floor(row: &Value) -> bool {
+    if row.get("match_type").and_then(Value::as_str) == Some("exact_token") {
+        return false;
+    }
+    let Some(score) = row.get("score").and_then(Value::as_object) else {
+        return false;
+    };
+    if !score.contains_key("symbolic")
+        && !score.contains_key("vector")
+        && !score.contains_key("fts")
+    {
+        return false;
+    }
+    let symbolic = score.get("symbolic").and_then(Value::as_f64).unwrap_or(0.0);
+    symbolic < RERANK_THROTTLE_SYMBOLIC_FLOOR
 }
 
 /// Run the configured rerank provider over `rows` and merge its ordering with a
@@ -245,20 +366,57 @@ pub(crate) async fn rerank_rows_with_outcome(
     }
 
     let docs = rows.iter().map(build_rerank_document).collect::<Vec<_>>();
-    match server.llm.rerank(query, &docs, top_k).await {
+    match server.llm.rerank(query, &docs, docs.len()).await {
         Ok(order) => {
-            let out = merge_rerank_order_with_hybrid_floor(&rows, &order, top_k);
-            let outcome = if out.is_empty() {
-                RerankOutcome::Fallback
+            if !order.iter().any(|&(index, _)| index < rows.len()) {
+                return (
+                    rows.into_iter().take(top_k).collect(),
+                    RerankOutcome::Fallback,
+                );
+            }
+            let mut provider_scores: std::collections::HashMap<usize, f64> =
+                std::collections::HashMap::with_capacity(order.len());
+            for &(index, score) in &order {
+                if index < rows.len() {
+                    provider_scores.entry(index).or_insert(score);
+                }
+            }
+            let mut surviving_rows = Vec::with_capacity(rows.len());
+            let mut new_index_of = vec![None; rows.len()];
+            for (orig_idx, row) in rows.iter().enumerate() {
+                let floor = if cross_script_ascii_subject_covered(query, &docs[orig_idx]) {
+                    RERANK_CROSS_SCRIPT_SUBJECT_ABSTENTION_FLOOR
+                } else {
+                    RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR
+                };
+                let abstain = row_requires_cross_encoder_floor(row)
+                    && provider_scores
+                        .get(&orig_idx)
+                        .is_some_and(|&score| score < floor);
+                if !abstain {
+                    new_index_of[orig_idx] = Some(surviving_rows.len());
+                    surviving_rows.push(row.clone());
+                }
+            }
+            if surviving_rows.is_empty() {
+                return (Vec::new(), RerankOutcome::Applied);
+            }
+            let remapped_order: Vec<(usize, f64)> = order
+                .iter()
+                .filter_map(|&(orig_idx, score)| {
+                    let mapped = new_index_of.get(orig_idx).copied().flatten()?;
+                    Some((mapped, score))
+                })
+                .collect();
+            let out = merge_rerank_order_with_hybrid_floor(&surviving_rows, &remapped_order, top_k);
+            if out.is_empty() {
+                (
+                    rows.into_iter().take(top_k).collect(),
+                    RerankOutcome::Fallback,
+                )
             } else {
-                RerankOutcome::Applied
-            };
-            let rows = if out.is_empty() {
-                rows.into_iter().take(top_k).collect()
-            } else {
-                out
-            };
-            (rows, outcome)
+                (out, RerankOutcome::Applied)
+            }
         }
         Err(err) => {
             // Runtime provider errors keep graceful hybrid fallback, but the
@@ -274,14 +432,31 @@ pub(crate) async fn rerank_rows_with_outcome(
 }
 
 fn build_rerank_document(row: &Value) -> String {
-    let text = value_text(row);
-    let topic = value_topic(row);
+    let summary = value_str(row, "summary");
+    let text = value_str(row, "text");
+    let body = if text.trim().is_empty() {
+        value_str(row, "excerpt")
+    } else {
+        text
+    };
+    let include_summary = !summary.trim().is_empty() && !body.contains(summary.trim());
+    let topic = value_str(row, "topic");
     let keywords = value_string_array(row, "keywords");
-    let doc = [text, topic, keywords.join(", ")]
-        .into_iter()
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut parts = Vec::with_capacity(4);
+    if include_summary {
+        parts.push(summary);
+    }
+    if !body.trim().is_empty() {
+        parts.push(body);
+    }
+    if !topic.trim().is_empty() {
+        parts.push(topic);
+    }
+    let kw = keywords.join(", ");
+    if !kw.trim().is_empty() {
+        parts.push(kw);
+    }
+    let doc = parts.join("\n");
     // Voyage (and similar) reject empty documents with HTTP 400; fall back to a
     // non-empty placeholder so one blank row cannot poison the whole batch (#876).
     if doc.trim().is_empty() {
@@ -291,17 +466,8 @@ fn build_rerank_document(row: &Value) -> String {
     }
 }
 
-// Value accessors for document assembly (product JSON row shape). Same helpers
-// still exist in foundry for prepend/wiki context; not shared yet.
-fn value_text(row: &Value) -> String {
-    row.get("text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
-}
-
-fn value_topic(row: &Value) -> String {
-    row.get("topic")
+fn value_str(row: &Value, key: &str) -> String {
+    row.get(key)
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string()
@@ -398,6 +564,159 @@ mod execution_tests {
                 .starts_with("rerank_fallback:"));
             assert_eq!(actual[1]["recall_quality"], rows[1]["recall_quality"]);
         }
+        provider.abort();
+    }
+
+    #[tokio::test]
+    async fn weak_lexical_candidates_below_cross_encoder_floor_abstain_cleanly() {
+        let response = Arc::new(Mutex::new(json!({
+            "data": [
+                {"index": 0, "relevance_score": 0.42},
+                {"index": 1, "relevance_score": 0.38}
+            ]
+        })));
+        let app = Router::new()
+            .route(
+                "/rerank",
+                post(|State(body): State<Arc<Mutex<Value>>>| async move {
+                    Json(body.lock().unwrap().clone())
+                }),
+            )
+            .with_state(response.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/rerank", listener.local_addr().unwrap());
+        let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let unused = ChatLaneConfig {
+            base_url: "https://unused.test/v1/chat/completions".into(),
+            model: "unused".into(),
+            api_key_envs: vec![],
+        };
+        let mut server = crate::tests::make_server();
+        server.replace_llm(
+            LlmClient::new_with_config(
+                ProviderRuntimeConfig {
+                    extract: unused.clone(),
+                    summary: unused.clone(),
+                    reasoning: unused.clone(),
+                    distill: unused,
+                    rerank: RerankConfig {
+                        provider: RerankProviderKind::Local,
+                        local_endpoint: Some(endpoint),
+                    },
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let weak_rows = vec![
+            json!({
+                "id": "noise-a",
+                "summary": "Unrelated note A",
+                "text": "Unrelated memory text A",
+                "score": {"final": 1.0, "vector": 0.48, "fts": 0.25, "symbolic": 0.18}
+            }),
+            json!({
+                "id": "noise-b",
+                "summary": "Unrelated note B",
+                "text": "Unrelated memory text B",
+                "score": {"final": 0.65, "vector": 0.45, "fts": 0.0, "symbolic": 0.0}
+            }),
+        ];
+        let (abstained, policy) = apply_search_rerank_policy(
+            &server,
+            "fabricated out of corpus premise query",
+            weak_rows.clone(),
+            5,
+            true,
+        )
+        .await;
+        assert_eq!(policy, SearchRerankPolicy::Applied);
+        assert!(
+            abstained.is_empty(),
+            "weak-lexical candidates scored < 0.55 by cross-encoder must abstain: {abstained:?}"
+        );
+
+        // When an abstained head-floor candidate is dropped pre-merge, valid tail candidates fill top_k.
+        let head_noise_plus_tail = vec![
+            json!({
+                "id": "head-noise",
+                "text": "Unrelated head row",
+                "score": {"final": 1.0, "vector": 0.48, "fts": 0.1, "symbolic": 0.1}
+            }),
+            json!({
+                "id": "valid-1",
+                "text": "Relevant row 1",
+                "score": {"final": 0.9, "vector": 0.46, "fts": 0.1, "symbolic": 0.1}
+            }),
+            json!({
+                "id": "valid-2",
+                "text": "Relevant row 2",
+                "score": {"final": 0.5, "vector": 0.45, "fts": 0.0, "symbolic": 0.1}
+            }),
+        ];
+        *response.lock().unwrap() = json!({
+            "data": [
+                {"index": 2, "relevance_score": 0.82},
+                {"index": 1, "relevance_score": 0.74},
+                {"index": 0, "relevance_score": 0.41}
+            ]
+        });
+        let (promoted, policy2) = apply_search_rerank_policy(
+            &server,
+            "cross lingual semantic query",
+            head_noise_plus_tail,
+            2,
+            true,
+        )
+        .await;
+        assert_eq!(policy2, SearchRerankPolicy::Applied);
+        assert_eq!(
+            promoted
+                .iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["valid-1", "valid-2"],
+            "abstained head candidate must not consume a top_k slot"
+        );
+
+        // Cross-script mixed CJK + ASCII query targeting a pure-English record that covers
+        // 100% of the query's ASCII technical subject survives at >= 0.45 while missing
+        // subject candidates still abstain below 0.55.
+        let cross_script_rows = vec![
+            json!({
+                "id": "en-full-subject",
+                "text": "Preference: always isolate recall_simulate evaluation runs in temporary directories.",
+                "score": {"final": 1.0, "vector": 0.49, "fts": 0.43, "symbolic": 0.125}
+            }),
+            json!({
+                "id": "en-missing-subject",
+                "text": "Unrelated English note about temporary directories.",
+                "score": {"final": 0.37, "vector": 0.44, "fts": 0.10, "symbolic": 0.08}
+            }),
+        ];
+        *response.lock().unwrap() = json!({
+            "data": [
+                {"index": 0, "relevance_score": 0.50},
+                {"index": 1, "relevance_score": 0.50}
+            ]
+        });
+        let (cross_kept, policy3) = apply_search_rerank_policy(
+            &server,
+            "为什么在评测时需要隔离 recall_simulate 的运行目录",
+            cross_script_rows,
+            5,
+            true,
+        )
+        .await;
+        assert_eq!(policy3, SearchRerankPolicy::Applied);
+        assert_eq!(
+            cross_kept
+                .iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["en-full-subject"],
+            "cross-script candidate covering 100% of ASCII subject tokens must use 0.45 floor while missing-subject row abstains"
+        );
         provider.abort();
     }
 }
