@@ -318,9 +318,10 @@ pub enum CleanAction {
     Orphans {
         /// Scan inside an existing parent directory. Repeat --root to select multiple parents.
         ///
-        /// Explicit roots replace all defaults (existing directories among TMPDIR, /private/tmp,
-        /// the system temp directory and ~/.cache). Success covers only the selected scope.
-        /// Missing roots or unreadable entries cause a nonzero exit.
+        /// Explicit roots replace all defaults (existing directories among TACHI_HOME or ~/.tachi,
+        /// ~/.cache/tachi, TACHI_BUILD_SEAT_ROOT and ~/.cache/sigil-targets). Pass --root
+        /// /private/tmp (or --root "$TMPDIR") to inspect shared temporary volumes. Success covers
+        /// only the selected scope; missing roots or unreadable entries cause a nonzero exit.
         ///
         /// Each scan checks levels 1–3 below its root. It stops at directories whose names end
         /// in -target or _target (excluding bare target) or contain cargo-home or cargo_home,

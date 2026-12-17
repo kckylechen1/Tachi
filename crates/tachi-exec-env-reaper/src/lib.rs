@@ -1864,27 +1864,78 @@ pub fn scan_orphan_candidates(
     out
 }
 
-/// Default scan roots: the scratch volumes where dead build artifacts pile up.
+/// Default scan roots: Tachi and Sigil/Cargo managed build-artifact locations
+/// (`TACHI_HOME` or `~/.tachi`, `~/.cache/tachi`, `TACHI_BUILD_SEAT_ROOT`, and
+/// `~/.cache/sigil-targets`).
 ///
-/// Filtered to the ones that actually exist, and that is a *scope* decision, not a
-/// swallowed error: these are opportunistic defaults (`/private/tmp` is a macOS
-/// path, `~/.cache` an XDG one — neither is universal), so a default root that is
-/// not there was never part of the authorized scope. A root the OPERATOR names and
-/// that does not exist is a different animal: it is `RootMissing`, an incomplete
-/// unit, and it costs the run its clean exit.
+/// Shared multi-tenant temporary and umbrella cache roots (`TMPDIR`,
+/// `/private/tmp`, `std::env::temp_dir()`, and `~/.cache` as a whole) are
+/// intentionally excluded from the default set (#2511): unrelated services and
+/// tests routinely place unreadable `0000`/`0700` directories there, which
+/// deterministically trip fail-closed incomplete-scope accounting. Operators
+/// inspect shared scratch volumes explicitly via `--root /private/tmp` (or
+/// `--root "$TMPDIR"`).
+///
+/// Filtered to existing directories, which is a *scope* decision rather than a
+/// swallowed error: an optional managed directory that has never been created on
+/// this machine was never part of the authorized scope, whereas an explicit
+/// `--root` that does not exist remains `RootMissing` and fails closed.
 pub fn default_orphan_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
-        roots.push(PathBuf::from(tmpdir));
+    let var = |key: &str| {
+        std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = var("HOME").or_else(|| var("USERPROFILE"));
+    let tachi_home = var("TACHI_HOME");
+    let build_seat_root = var("TACHI_BUILD_SEAT_ROOT");
+    default_orphan_roots_from(
+        home.as_deref(),
+        tachi_home.as_deref(),
+        build_seat_root.as_deref(),
+    )
+}
+
+pub(crate) fn default_orphan_roots_from(
+    home: Option<&Path>,
+    tachi_home: Option<&Path>,
+    build_seat_root: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let resolved_tachi_home = match tachi_home {
+        Some(path) if path.is_absolute() => Some(path.to_path_buf()),
+        _ => home.filter(|h| h.is_absolute()).map(|h| h.join(".tachi")),
+    };
+    if let Some(path) = resolved_tachi_home {
+        candidates.push(path);
     }
-    roots.push(PathBuf::from("/private/tmp"));
-    roots.push(std::env::temp_dir());
-    if let Some(home) = std::env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join(".cache"));
+    if let Some(home) = home.filter(|h| h.is_absolute()) {
+        candidates.push(home.join(".cache").join("tachi"));
+        candidates.push(home.join(".cache").join("sigil-targets"));
     }
+    if let Some(seat) = build_seat_root.filter(|p| p.is_absolute()) {
+        candidates.push(seat.to_path_buf());
+    }
+
+    candidates.retain(|root| root.is_dir());
+    let mut resolved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for root in candidates {
+        let id = canonicalize_expected(&root).unwrap_or_else(|| root.clone());
+        if resolved.iter().any(|(existing_id, _)| *existing_id == id) {
+            continue;
+        }
+        resolved.push((id, root));
+    }
+    let mut roots: Vec<PathBuf> = resolved
+        .iter()
+        .filter(|(id, _)| {
+            !resolved
+                .iter()
+                .any(|(other_id, _)| other_id != id && id.starts_with(other_id))
+        })
+        .map(|(_, spelling)| spelling.clone())
+        .collect();
     roots.sort();
-    roots.dedup();
-    roots.retain(|root| root.is_dir());
     roots
 }
 
