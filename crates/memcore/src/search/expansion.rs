@@ -19,7 +19,7 @@ fn push_unique(out: &mut Vec<String>, term: &str) {
     out.push(term);
 }
 
-fn token_expansion_variants(token: &str) -> &'static [&'static [&'static str]] {
+pub(crate) fn token_expansion_variants(token: &str) -> &'static [&'static [&'static str]] {
     match token {
         "mcp" => &[&["model", "context", "protocol"]],
         "llm" => &[&["language", "model"]],

@@ -1238,6 +1238,52 @@ fn apply_production_boost_sequence<O: BoostSequenceObserver>(
             scores,
         )
     );
+    apply_step!(
+        "mixed_subject_coverage",
+        apply_mixed_subject_coverage_boost(context.query, context.entries_ref, scores)
+    );
+}
+
+/// Lift candidates that satisfy every independent non-CJK subject span of a
+/// multi-term mixed CJK query over partial distractors that matched only one
+/// high-frequency project/component noun plus scattered single-character CJK
+/// overlap. Full coverage is treated as precision evidence only when it
+/// distinguishes at most a quarter of the candidate pool (matching
+/// `apply_lexical_overlap_boost`), so pairs of ubiquitous repo words cannot
+/// form a boosted wall over bilingual partial-ASCII matches.
+fn apply_mixed_subject_coverage_boost(
+    query: &str,
+    entries_ref: &HashMap<String, &MemoryEntry>,
+    scores: &mut HashMap<String, HybridScore>,
+) {
+    const FULL_MIXED_SUBJECT_BOOST: f64 = 1.65;
+    const DISCRIMINATIVE_SUBJECT_POOL_DENOMINATOR: usize = 4;
+
+    if entries_ref.len() < DISCRIMINATIVE_SUBJECT_POOL_DENOMINATOR {
+        return;
+    }
+    let Some(subject) = crate::scorer::MixedNonCjkSubject::new(query) else {
+        return;
+    };
+    let full_ids: Vec<&String> = entries_ref
+        .iter()
+        .filter_map(|(id, entry)| subject.satisfies_subject(entry).then_some(id))
+        .collect();
+    if full_ids.is_empty()
+        || full_ids
+            .len()
+            .saturating_mul(DISCRIMINATIVE_SUBJECT_POOL_DENOMINATOR)
+            > entries_ref.len()
+    {
+        return;
+    }
+    for id in full_ids {
+        if let Some(score) = scores.get_mut(id) {
+            if score.final_score.is_finite() && score.final_score > 0.0 {
+                score.final_score *= FULL_MIXED_SUBJECT_BOOST;
+            }
+        }
+    }
 }
 
 /// Distinct soft-stemmed tokens of `text` that are at least two characters.

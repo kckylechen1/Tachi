@@ -664,12 +664,32 @@ pub(crate) fn search_symbolic_candidates_with_relevance_and_domain(
         && crate::noise::short_number_reference(relevance_query).is_none()
     {
         let all_terms = symbolic_terms(query);
-        let non_cjk_trigram_terms: Vec<String> = all_terms
+        let mut non_cjk_trigram_terms: Vec<String> = all_terms
             .iter()
             .filter(|term| !term.chars().any(crate::noise::is_cjk) && term.chars().count() >= 3)
             .cloned()
             .collect();
-        if !non_cjk_trigram_terms.is_empty() && non_cjk_trigram_terms.len() < all_terms.len() {
+        // When 12+ multi-character CJK whitespace clauses starve every short
+        // (3..=5 byte) ASCII anchor out of `symbolic_terms`'s byte-length top-12,
+        // recover those truncated non-CJK trigrams from the full tokenizer
+        // without altering queries that already kept non-CJK terms in `all_terms`.
+        let rescued_truncated_ascii =
+            if non_cjk_trigram_terms.is_empty() && query.chars().any(crate::noise::is_cjk) {
+                for token in crate::scorer::tokenize(query) {
+                    if !token.chars().any(crate::noise::is_cjk)
+                        && token.chars().count() >= 3
+                        && !non_cjk_trigram_terms.contains(&token)
+                    {
+                        non_cjk_trigram_terms.push(token);
+                    }
+                }
+                !non_cjk_trigram_terms.is_empty()
+            } else {
+                false
+            };
+        if !non_cjk_trigram_terms.is_empty()
+            && (rescued_truncated_ascii || non_cjk_trigram_terms.len() < all_terms.len())
+        {
             let non_cjk_relevance = crate::scorer::tokenize(relevance_query)
                 .into_iter()
                 .filter(|token| !token.chars().any(crate::noise::is_cjk))

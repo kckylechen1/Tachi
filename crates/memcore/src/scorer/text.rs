@@ -1104,3 +1104,164 @@ pub(crate) fn generic_precision_multiplier_impl_with_config(
         1.0
     }
 }
+
+struct MixedSubjectUnit {
+    literal: SymbolicQuery,
+    aliases: Vec<SymbolicQuery>,
+}
+
+impl MixedSubjectUnit {
+    fn from_tokens(tokens: &[String]) -> Self {
+        let joined = tokens.join(" ");
+        let aliases = if let [single] = tokens {
+            crate::search::token_expansion_variants(single)
+                .iter()
+                .map(|parts| SymbolicQuery::new(&parts.join(" ")))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            literal: SymbolicQuery::new(&joined),
+            aliases,
+        }
+    }
+
+    fn matches(&self, entry: &MemoryEntry) -> bool {
+        self.literal.score_entry(entry) == 1.0
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.score_entry(entry) == 1.0)
+    }
+}
+
+fn is_mixed_ascii_connector(token: &str) -> bool {
+    matches!(
+        token,
+        "in" | "on"
+            | "at"
+            | "to"
+            | "of"
+            | "by"
+            | "or"
+            | "as"
+            | "is"
+            | "be"
+            | "an"
+            | "vs"
+            | "the"
+            | "for"
+            | "and"
+            | "via"
+            | "with"
+            | "from"
+            | "into"
+    )
+}
+
+/// Multi-span non-CJK subject units of a mixed CJK query (2..=4 independent
+/// ASCII/technical spans, such as `<product> + <feature>` in Chinese prose).
+///
+/// A single snake_case or kebab-case identifier (`recall_eval_gate`) is one
+/// span and deliberately returns `None`; this activates only when the query
+/// names at least two independent non-CJK subject units.
+pub struct MixedNonCjkSubject {
+    units: Vec<MixedSubjectUnit>,
+    cjk_pairs: HashSet<String>,
+}
+
+impl MixedNonCjkSubject {
+    pub fn new(query: &str) -> Option<Self> {
+        if !query.chars().any(is_cjk) || crate::noise::short_number_reference(query).is_some() {
+            return None;
+        }
+        let subject_query = strip_query_release_versions(query);
+        let mut alnum_run = 0usize;
+        for ch in subject_query.chars().chain(std::iter::once(' ')) {
+            if ch.is_ascii_alphanumeric() {
+                alnum_run += 1;
+            } else {
+                if alnum_run == 1 {
+                    return None;
+                }
+                alnum_run = 0;
+            }
+        }
+
+        let mut span_tokens_list: Vec<Vec<String>> = Vec::new();
+        for raw_span in subject_query.split(|ch: char| !is_identifier_char(ch)) {
+            let mut toks = Vec::new();
+            for tok in tokenize(raw_span) {
+                if !tok.chars().any(is_cjk) && !toks.contains(&tok) {
+                    toks.push(tok);
+                }
+            }
+            if toks.is_empty() {
+                continue;
+            }
+            if toks.len() == 1 && is_mixed_ascii_connector(&toks[0]) {
+                continue;
+            }
+            if !span_tokens_list.contains(&toks) {
+                span_tokens_list.push(toks);
+                if span_tokens_list.len() > 4 {
+                    return None;
+                }
+            }
+        }
+        if span_tokens_list.len() < 2 {
+            return None;
+        }
+        let total_tokens: usize = span_tokens_list.iter().map(Vec::len).sum();
+        if total_tokens > 6 {
+            return None;
+        }
+        let chars: Vec<char> = query.chars().collect();
+        let cjk_pairs: HashSet<String> = chars
+            .windows(2)
+            .filter(|pair| pair[0] != pair[1] && is_cjk(pair[0]) && is_cjk(pair[1]))
+            .map(|pair| pair.iter().collect())
+            .collect();
+        let units = span_tokens_list
+            .iter()
+            .map(|toks| MixedSubjectUnit::from_tokens(toks))
+            .collect();
+        Some(Self { units, cjk_pairs })
+    }
+
+    pub fn matched_units(&self, entry: &MemoryEntry) -> usize {
+        self.units.iter().filter(|unit| unit.matches(entry)).count()
+    }
+
+    /// Pure non-CJK entries remain eligible for cross-lingual full-subject
+    /// matches, while CJK entries must share at least one 2-Han bigram when the
+    /// query carries Chinese phrases so off-topic Chinese notes cannot hijack
+    /// multi-span ASCII boosts.
+    pub fn cjk_coherent(&self, entry: &MemoryEntry) -> bool {
+        if self.cjk_pairs.len() < 2 {
+            return true;
+        }
+        let fields: Vec<&str> = [
+            entry.id.as_str(),
+            entry.path.as_str(),
+            entry.topic.as_str(),
+            entry.summary.as_str(),
+            entry.text.as_str(),
+        ]
+        .into_iter()
+        .chain(entry.keywords.iter().map(String::as_str))
+        .chain(entry.entities.iter().map(String::as_str))
+        .collect();
+        if !fields.iter().any(|field| field.chars().any(is_cjk)) {
+            return true;
+        }
+        self.cjk_pairs
+            .iter()
+            .any(|pair| fields.iter().any(|field| field.contains(pair.as_str())))
+    }
+
+    pub fn satisfies_subject(&self, entry: &MemoryEntry) -> bool {
+        self.matched_units(entry) == self.units.len() && self.cjk_coherent(entry)
+    }
+}

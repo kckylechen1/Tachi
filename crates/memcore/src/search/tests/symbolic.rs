@@ -725,3 +725,36 @@ fn short_reference_preserves_wiki_numeric_search_and_explicit_eligibility() {
         Vec::<String>::new()
     );
 }
+
+#[test]
+fn symbolic_mixed_query_with_many_cjk_clauses_still_rescues_short_ascii_anchor() {
+    let mut conn = setup();
+    for idx in 0..25 {
+        let mut distractor = memory_entry(
+            &format!("cjk-clause-noise-{idx:02}"),
+            &format!(
+                "第一阶段排查 第二阶段核验 第三阶段归档 第四阶段回放 第五阶段快照 第六阶段巡检 第七阶段审计 第八阶段对账 第九阶段收敛 第十阶段复盘 第十一阶段校验 第十二阶段闭环 记录 {idx}"
+            ),
+            &[],
+        );
+        distractor.timestamp = format!("2026-06-02T00:00:{idx:02}Z");
+        insert_entry(&mut conn, distractor);
+    }
+    let mut target = memory_entry(
+        "wal-anchor-target",
+        "WAL checkpoint sidecar isolation recovery contract",
+        &["wal"],
+    );
+    target.timestamp = "2026-01-01T00:00:00Z".into();
+    insert_entry(&mut conn, target);
+
+    let query = "第一阶段排查 第二阶段核验 第三阶段归档 第四阶段回放 第五阶段快照 第六阶段巡检 第七阶段审计 第八阶段对账 第九阶段收敛 第十阶段复盘 第十一阶段校验 第十二阶段闭环 WAL";
+    let candidates = crate::db::search_symbolic_candidates_with_relevance_and_domain(
+        &conn, query, query, 12, false, false, None, None, None, false, true, None,
+    )
+    .unwrap();
+    assert!(
+        candidates.iter().any(|id| id == "wal-anchor-target"),
+        "12 longer CJK whitespace clauses must not evict 3-char ASCII anchor from symbolic rescue: {candidates:?}"
+    );
+}
