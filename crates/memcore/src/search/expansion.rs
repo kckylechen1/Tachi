@@ -504,10 +504,16 @@ pub(super) fn search_fts_with_expansion_normalized_and_domain(
             }
         }
         let saturated_or_fallback = merged.len() >= limit;
-        if !has_vector_hits && saturated_or_fallback {
-            if let Some(subject_query) = fts_mixed_ascii_subject_query(query)
-                .filter(|subject| or_query.as_deref() != Some(subject.as_str()))
-            {
+        if let Some(subject_query) = fts_mixed_ascii_subject_query(query)
+            .filter(|subject| or_query.as_deref() != Some(subject.as_str()))
+        {
+            let subject_omitted_from_or = has_vector_hits
+                && merged.len() >= recall_config.or_fallback_fts_max_terms
+                && !or_query
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(subject_query.as_str());
+            if saturated_or_fallback || subject_omitted_from_or {
                 let rescue_limit = (limit / 4).max(2).min(limit);
                 let subject_start = sample.then(Instant::now);
                 let subject_hits = search_fts_with_normalized_as_of_and_domain(

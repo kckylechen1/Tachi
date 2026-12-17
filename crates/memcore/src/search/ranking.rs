@@ -735,14 +735,20 @@ fn below_minimum_retrieval_evidence(
     if evidence.typo_evidence.contains(id) {
         return false;
     }
-    let vector_is_strong = evidence.vec_scores.get(id).is_some_and(|score| {
-        score.is_finite() && *score >= evidence.recall_config.vector_only_similarity_floor
-    });
-    if vector_is_strong {
+    let base_vec_floor = evidence.recall_config.vector_only_similarity_floor;
+    let vec_score = evidence
+        .vec_scores
+        .get(id)
+        .copied()
+        .filter(|score| score.is_finite());
+    let effective_vec_floor =
+        if base_vec_floor > 0.0 && evidence.lexical.missed_substantive_non_cjk_subject(entry) {
+            (base_vec_floor + 0.065).min(1.0)
+        } else {
+            base_vec_floor
+        };
+    if vec_score.is_some_and(|score| score >= effective_vec_floor) {
         return false;
-    }
-    if !evidence.lexical.matches(entry) {
-        return true;
     }
     let has_fts_evidence = evidence
         .fts_scores
@@ -759,6 +765,18 @@ fn below_minimum_retrieval_evidence(
         || evidence
             .single_technical_subject
             .is_some_and(|subject| subject.matches(entry));
+    let hybrid_vec_floor =
+        (base_vec_floor - 0.025).max(evidence.recall_config.raw_vector_similarity_floor);
+    if base_vec_floor > 0.0
+        && vec_score.is_some_and(|score| score >= hybrid_vec_floor)
+        && has_minimum_symbolic_coverage
+        && evidence.lexical.has_corroborated_cjk_pair(entry)
+    {
+        return false;
+    }
+    if !evidence.lexical.matches(entry) {
+        return true;
+    }
     if has_fts_evidence
         && (!evidence.requires_pair_evidence
             || has_minimum_symbolic_coverage

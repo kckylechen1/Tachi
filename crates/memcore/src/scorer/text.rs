@@ -112,7 +112,7 @@ fn changes_when_lowercased(ch: char) -> bool {
 /// retain partial-token recall; mixed technical tokens can stand alone.
 pub(crate) struct CjkLexicalEvidence {
     pairs: HashSet<String>,
-    phrases: HashSet<String>,
+    phrases: Vec<(usize, String)>,
     other: SymbolicQuery,
     aliases: Vec<SymbolicQuery>,
     requires_non_cjk_subject: bool,
@@ -130,10 +130,13 @@ impl CjkLexicalEvidence {
             .filter(|pair| pair[0] != pair[1] && is_cjk(pair[0]) && is_cjk(pair[1]))
             .map(|pair| pair.iter().collect())
             .collect();
-        let phrases = chars
+        let phrases: Vec<(usize, String)> = chars
             .windows(3)
-            .filter(|span| span.iter().all(|c| is_cjk(*c)) && span.iter().any(|c| *c != span[0]))
-            .map(|span| span.iter().collect())
+            .enumerate()
+            .filter(|(_, span)| {
+                span.iter().all(|c| is_cjk(*c)) && span.iter().any(|c| *c != span[0])
+            })
+            .map(|(pos, span)| (pos, span.iter().collect()))
             .collect();
         // Keep literal terms and single-token synonyms independent. A
         // truncated multiword alias must not leave a standalone fragment.
@@ -193,6 +196,39 @@ impl CjkLexicalEvidence {
                 .any(|alias| alias.score_entry(entry) == 1.0)
     }
 
+    pub(crate) fn is_pure_cjk(&self) -> bool {
+        !self.pairs.is_empty()
+            && self.other.distinct_token_count() == 0
+            && !self.requires_non_cjk_subject
+    }
+
+    pub(crate) fn missed_substantive_non_cjk_subject(&self, entry: &MemoryEntry) -> bool {
+        self.pairs.len() > 5
+            && self
+                .other
+                .tokens
+                .iter()
+                .any(|token| is_substantive_non_cjk_subject_token(token))
+            && !self.matches(entry)
+    }
+
+    pub(crate) fn has_corroborated_cjk_pair(&self, entry: &MemoryEntry) -> bool {
+        if !self.is_pure_cjk() {
+            return false;
+        }
+        let mut fields = [
+            entry.id.as_str(),
+            entry.path.as_str(),
+            entry.topic.as_str(),
+            entry.summary.as_str(),
+            entry.text.as_str(),
+        ]
+        .into_iter()
+        .chain(entry.keywords.iter().map(String::as_str))
+        .chain(entry.entities.iter().map(String::as_str));
+        fields.any(|field| self.pairs.iter().any(|pair| field.contains(pair.as_str())))
+    }
+
     pub(crate) fn matches(&self, entry: &MemoryEntry) -> bool {
         if self.pairs.is_empty() || self.matches_non_cjk(entry) {
             return true;
@@ -218,15 +254,19 @@ impl CjkLexicalEvidence {
         let missed_non_cjk_in_long_query =
             self.pairs.len() > 5 && self.other.distinct_token_count() > 0;
         let required_phrases = if missed_non_cjk_in_long_query { 2 } else { 1 };
-        if self
-            .phrases
-            .iter()
-            .filter(|phrase| fields.iter().any(|field| field.contains(phrase.as_str())))
-            .take(required_phrases)
-            .count()
-            >= required_phrases
-        {
-            return true;
+        let mut matched_phrases = HashSet::new();
+        let mut next_phrase_pos = 0usize;
+        for (pos, phrase) in &self.phrases {
+            if *pos < next_phrase_pos || matched_phrases.contains(phrase.as_str()) {
+                continue;
+            }
+            if fields.iter().any(|field| field.contains(phrase.as_str())) {
+                matched_phrases.insert(phrase.as_str());
+                if matched_phrases.len() >= required_phrases {
+                    return true;
+                }
+                next_phrase_pos = pos + 3;
+            }
         }
         if missed_non_cjk_in_long_query {
             return false;
@@ -244,6 +284,35 @@ impl CjkLexicalEvidence {
             .count()
             >= required
     }
+}
+
+fn is_substantive_non_cjk_subject_token(token: &str) -> bool {
+    if token.chars().count() < 4 {
+        return false;
+    }
+    !matches!(
+        token,
+        "also"
+            | "been"
+            | "does"
+            | "from"
+            | "have"
+            | "into"
+            | "more"
+            | "only"
+            | "over"
+            | "some"
+            | "than"
+            | "that"
+            | "then"
+            | "this"
+            | "were"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "with"
+    )
 }
 
 /// Literal object evidence for queries with explicit engineering identifiers.

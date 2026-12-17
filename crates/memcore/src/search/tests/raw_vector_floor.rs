@@ -470,3 +470,153 @@ fn cjk_query_keeps_strong_semantic_hit_without_shared_characters() {
         .iter()
         .any(|result| result.entry.id == "semantic-coffee"));
 }
+
+#[test]
+fn mixed_cjk_query_with_missed_substantive_ascii_subject_rejects_marginal_vector_echo() {
+    let mut conn = setup();
+    require_vec_table(&conn);
+
+    const DIM: usize = 1024;
+    let query_vec = vec![0.5_f32; DIM];
+    // delta=0.033 -> distance=1.056 -> similarity=0.472: above default 0.445,
+    // below heightened 0.510 subject-miss floor.
+    let echo_vec = vec![0.533_f32; DIM];
+    insert_with_vector(
+        &mut conn,
+        "cjk-frame-echo",
+        "系统连接池超时重连与凭证回退记录",
+        &[],
+        "consolidated",
+        echo_vec.clone(),
+    );
+    insert_with_vector(
+        &mut conn,
+        "matched-subject",
+        "Supabase connection pool timeout and credential fallback note",
+        &["supabase"],
+        "consolidated",
+        echo_vec,
+    );
+
+    let opts = SearchOptions {
+        top_k: 5,
+        candidates_per_channel: 20,
+        vec_available: true,
+        query_vec: Some(query_vec),
+        record_access: false,
+        mmr_threshold: None,
+        ..Default::default()
+    };
+    let hits = hybrid_search(&conn, "我们之前在 Supabase 里是怎么配置连接池超时的", &opts).unwrap();
+    let ids: Vec<&str> = hits.iter().map(|r| r.entry.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["matched-subject"],
+        "marginal question-frame vector echo without the named ASCII subject must abstain: {ids:?}"
+    );
+}
+
+#[test]
+fn corroborated_hybrid_cjk_bigram_and_vector_survives_below_vector_only_floor() {
+    let mut conn = setup();
+    require_vec_table(&conn);
+
+    const DIM: usize = 1024;
+    let query_vec = vec![0.5_f32; DIM];
+    // delta=0.036 -> distance=1.152 -> similarity=0.424: below 0.445 pure-vector
+    // floor, above 0.420 corroborated hybrid floor.
+    let near_floor_vec = vec![0.536_f32; DIM];
+    insert_with_vector(
+        &mut conn,
+        "corroborated-cjk",
+        "网关证书吊销后的连接断开排查与复盘说明",
+        &[],
+        "raw",
+        near_floor_vec.clone(),
+    );
+    insert_with_vector(
+        &mut conn,
+        "uncorroborated-cjk",
+        "完全无关的缓存索引构建耗时统计",
+        &[],
+        "raw",
+        near_floor_vec,
+    );
+
+    let opts = SearchOptions {
+        top_k: 5,
+        candidates_per_channel: 20,
+        vec_available: true,
+        query_vec: Some(query_vec),
+        record_access: false,
+        mmr_threshold: None,
+        ..Default::default()
+    };
+    let hits = hybrid_search(
+        &conn,
+        "为什么网关在证书更新阶段会出现长连接异常重置的现象",
+        &opts,
+    )
+    .unwrap();
+    let ids: Vec<&str> = hits.iter().map(|r| r.entry.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["corroborated-cjk"],
+        "near-floor vector backed by CJK bigram + symbolic overlap must survive while pure-vector noise abstains: {ids:?}"
+    );
+}
+
+#[test]
+fn mixed_query_late_ascii_subject_rescued_when_vector_hits_truncate_or_fallback() {
+    let mut conn = setup();
+    require_vec_table(&conn);
+
+    const DIM: usize = 1024;
+    let query_vec = vec![0.5_f32; DIM];
+    let distractor_vec = vec![0.5345_f32; DIM];
+    // Target is consolidated decision (imp >= 0.85) at vector similarity 0.406
+    // (below 0.445 pure-vector floor, above 0.35 raw floor), matching the late
+    // single ASCII technical subject in a >8-Han-prefix Chinese question.
+    let target_vec = vec![0.5371_f32; DIM];
+
+    for idx in 0..10 {
+        insert_with_vector(
+            &mut conn,
+            &format!("zh-prefix-{idx}"),
+            &format!("为什么之前在服务架构升级过程中关于配置切换的日常记录 {idx}"),
+            &[],
+            "raw",
+            distractor_vec.clone(),
+        );
+    }
+    let mut target = memory_entry(
+        "en-late-subject-decision",
+        "Quartzbroker failover lease arbitration and fencing token decision",
+        &["quartzbroker"],
+    );
+    target.category = "decision".into();
+    target.tier = "consolidated".into();
+    target.importance = 0.9;
+    target.vector = Some(target_vec);
+    upsert(&mut conn, &target, true).unwrap();
+
+    let opts = SearchOptions {
+        top_k: 15,
+        candidates_per_channel: 45,
+        vec_available: true,
+        query_vec: Some(query_vec),
+        record_access: false,
+        mmr_threshold: None,
+        ..Default::default()
+    };
+    let hits = hybrid_search(
+        &conn,
+        "为什么之前在服务架构升级过程中关于 Quartzbroker 的仲裁策略做了调整",
+        &opts,
+    )
+    .unwrap();
+    assert!(
+        hits.iter().any(|r| r.entry.id == "en-late-subject-decision"),
+        "late ASCII technical subject after >8 Han characters must still receive FTS rescue when vector hits are active"
+    );
+}
