@@ -2683,6 +2683,134 @@ fn every_examined_unit_lands_in_exactly_one_terminal_bucket() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+#[test]
+fn default_orphan_roots_narrows_to_tachi_and_sigil_target_locations_while_preserving_fail_closed_scope(
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = unique_temp_dir("tachi-reaper-default-roots-2511");
+    let fake_home = sandbox.join("home");
+    let dot_tachi = fake_home.join(".tachi");
+    let cache_tachi = fake_home.join(".cache/tachi");
+    let sigil_targets = fake_home.join(".cache/sigil-targets");
+    let foreign_cache_locked = fake_home.join(".cache/foreign-locked");
+    let shared_tmp = sandbox.join("tmp");
+    let shared_tmp_locked = shared_tmp.join("secret-fixture");
+    let external_seat = sandbox.join("external-build-seat");
+
+    for dir in [
+        &dot_tachi,
+        &cache_tachi,
+        &sigil_targets,
+        &foreign_cache_locked,
+        &shared_tmp_locked,
+        &external_seat,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let stale_in_sigil = make_target_dir(&sigil_targets, "stale-slice-target");
+    std::fs::set_permissions(
+        &foreign_cache_locked,
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shared_tmp_locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let defaults = default_orphan_roots_from(Some(&fake_home), None, None);
+    assert_eq!(
+        defaults,
+        vec![
+            sigil_targets.clone(),
+            cache_tachi.clone(),
+            dot_tachi.clone()
+        ],
+        "defaults must exclude umbrella ~/.cache and system temp dirs: {defaults:?}"
+    );
+
+    // Relative env overrides are ignored; nested seat under ~/.cache/tachi does not duplicate;
+    // external absolute TACHI_HOME and TACHI_BUILD_SEAT_ROOT are included cleanly.
+    let custom_tachi_home = sandbox.join("custom-tachi-home");
+    std::fs::create_dir_all(&custom_tachi_home).unwrap();
+    let nested_seat = cache_tachi.join("build-seat/Sigil");
+    std::fs::create_dir_all(&nested_seat).unwrap();
+    let overridden = default_orphan_roots_from(
+        Some(&fake_home),
+        Some(&custom_tachi_home),
+        Some(&nested_seat),
+    );
+    assert_eq!(
+        overridden,
+        vec![
+            custom_tachi_home.clone(),
+            sigil_targets.clone(),
+            cache_tachi.clone()
+        ]
+    );
+    let with_external_seat = default_orphan_roots_from(
+        Some(&fake_home),
+        Some(Path::new("relative-tachi-home")),
+        Some(&external_seat),
+    );
+    assert_eq!(
+        with_external_seat,
+        vec![
+            external_seat.clone(),
+            sigil_targets.clone(),
+            cache_tachi.clone(),
+            dot_tachi.clone(),
+        ]
+    );
+
+    // Running against the narrowed default roots succeeds with balanced books and discovers
+    // the stale candidate under ~/.cache/sigil-targets despite unreadable siblings in ~/.cache
+    // and shared temp; explicitly scanning shared_tmp still fails closed with full JSON accounting.
+    let mut store = open_store(&sandbox);
+    let default_report = reap_sealed(
+        store.connection_mut(),
+        &ReapOptions {
+            roots: defaults,
+            max_age_days: 7,
+            force: false,
+        },
+        aged_now(30),
+        &*unheld_probe(),
+    )
+    .unwrap();
+    assert!(
+        reap_exit_status(&default_report).is_ok(),
+        "{default_report:?}"
+    );
+    assert!(!default_report.incomplete, "{default_report:?}");
+    assert!(default_report.scan.balances(), "{default_report:?}");
+    assert_eq!(default_report.scan.unreadable, 0, "{default_report:?}");
+    assert!(
+        default_report
+            .candidates
+            .iter()
+            .any(|c| Path::new(&c.path) == stale_in_sigil),
+        "candidate under ~/.cache/sigil-targets must be inspected: {:?}",
+        default_report.candidates
+    );
+
+    let explicit_tmp_report = reap_sealed(
+        store.connection_mut(),
+        &opts(&shared_tmp, false),
+        aged_now(30),
+        &*unheld_probe(),
+    )
+    .unwrap();
+    for path in [&foreign_cache_locked, &shared_tmp_locked] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(reap_exit_status(&explicit_tmp_report).is_err());
+    assert!(explicit_tmp_report.incomplete);
+    assert_eq!(explicit_tmp_report.scan.unreadable, 1);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&sandbox);
+}
+
 /// **BUG 4, closed: an ATTEMPTED delete that does not cleanly finish must not
 /// exit 0.** The first cut treated every non-`Ok` outcome from the delete path
 /// the same way — a warning line, run still exits 0 — which conflated "a fence

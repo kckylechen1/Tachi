@@ -1288,13 +1288,28 @@ fn clean_orphans_defaults_to_preview_and_the_shared_age_gate() {
                     ..
                 },
         } => {
-            assert!(root.is_empty(), "roots default to the scratch volumes");
+            assert!(
+                root.is_empty(),
+                "roots default to Tachi and Cargo build-target locations"
+            );
             assert_eq!(max_age_days, DEFAULT_ORPHAN_REAP_MAX_AGE_DAYS);
             // Deleting gigabytes is opt-in: the default run must be a preview.
             assert!(!force, "clean orphans must not delete without --force");
         }
         other => panic!("unexpected command: {other:?}"),
     }
+
+    let err = Cli::try_parse_from(["tachi", "clean", "orphans", "--help"])
+        .expect_err("--help exits via clap DisplayHelp");
+    let help = err
+        .to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        help.contains("sigil-targets") && help.contains("--root /private/tmp"),
+        "clean orphans --help must document narrowed defaults and explicit --root usage: {help}"
+    );
 }
 
 #[test]

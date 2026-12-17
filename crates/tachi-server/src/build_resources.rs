@@ -248,8 +248,9 @@ fn ledger_held_paths(global_db_path: &Path, immutable: bool) -> Result<HashSet<S
         .map_err(|err| format!("query exec_env_resources: {err}"))
 }
 
-/// Scan the reaper's own default orphan roots (`/private/tmp`, `$TMPDIR`,
-/// `~/.cache`, …) for private build-resource directories that look dead:
+/// Scan the reaper's default Tachi and Cargo target roots (`TACHI_HOME` or
+/// `~/.tachi`, `~/.cache/tachi`, `TACHI_BUILD_SEAT_ROOT`, `~/.cache/sigil-targets`)
+/// for private build-resource directories that look dead:
 /// name-shaped like a target dir ([`tachi_exec_env_reaper::classify_orphan_dir_name`]),
 /// not on the blessed allowlist, not ledger-held, not env/process-protected,
 /// stale past `max_age_days`, and with no live holder.
@@ -288,10 +289,10 @@ pub(crate) fn scan_orphan_build_resources_strict(
 /// INJECTED rather than read from `default_orphan_roots()` — a private
 /// "real production path, controlled inputs" seam used only by this module's
 /// tests.
-/// `default_orphan_roots()` always includes real system paths
-/// (`/private/tmp`, `~/.cache`, …) regardless of any env override a test
-/// might set, so a hermetic test of THIS function needs its own seam rather
-/// than trying to redirect those roots (tachi#1184 review C6c).
+/// `default_orphan_roots()` always resolves real host directories
+/// (`~/.tachi`, `~/.cache/tachi`, `~/.cache/sigil-targets`, …) from the
+/// ambient environment, so a hermetic test of THIS function needs its own seam
+/// rather than trying to redirect those roots (tachi#1184 review C6c).
 fn scan_orphan_build_resources_with_roots(
     max_age_days: u64,
     global_db_path: &Path,
@@ -661,9 +662,9 @@ mod tests {
         //
         // Uses `scan_orphan_build_resources_with_roots` (roots injected)
         // rather than the public `scan_orphan_build_resources`
-        // (`default_orphan_roots()` always walks the real machine's
-        // `/private/tmp`/`~/.cache`, which would make this test's output
-        // depend on whatever happens to be on the machine running it).
+        // (`default_orphan_roots()` walks the host's `~/.tachi` /
+        // `~/.cache/tachi` / `~/.cache/sigil-targets`, which would make this
+        // test's output depend on whatever happens to be on the machine running it).
         let dir = tempfile::tempdir().expect("tempdir");
         let scan_root = dir.path().join("scan-root");
         std::fs::create_dir_all(&scan_root).expect("scan root");

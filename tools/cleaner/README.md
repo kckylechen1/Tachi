@@ -23,15 +23,21 @@ For a report on orphaned build artifacts, use the main Tachi CLI. Replace
 the example paths with existing parent directories on your machine.
 
 ```bash
+tachi clean orphans                                                  # Tachi and Sigil/Cargo managed build roots
+tachi clean orphans --root /private/tmp --json                       # inspect shared system temp explicitly
 tachi clean orphans --root /path/to/builds --root /path/to/scratch --json
 ```
 
-Without `--root`, Tachi scans the existing directories among `TMPDIR`,
-`/private/tmp`, the system temp directory and `~/.cache`. One or more
-`--root` options replace that entire list. If the broad scan encounters
-unreadable directories, a separate focused scan can check the selected
-parents. Success covers only that scope. Missing explicit roots and
-unreadable entries still cause a nonzero exit. JSON lists every skipped path.
+Without `--root`, Tachi scans the existing directories among `TACHI_HOME`
+(or `~/.tachi`), `~/.cache/tachi`, `TACHI_BUILD_SEAT_ROOT` and
+`~/.cache/sigil-targets`, avoiding unrelated caches and unreadable foreign
+temporary directories in `/private/tmp`, `TMPDIR` or umbrella `~/.cache`.
+One or more `--root` options replace that entire default list (for example,
+`--root /private/tmp` to inspect unmanaged temporary Cargo targets). If a
+broad `--root` scan encounters unreadable directories, re-run with focused
+readable parents. Success covers only the selected scope. Missing explicit
+roots and unreadable entries still cause a nonzero exit, and JSON lists
+every skipped path.
 
 Each scan checks directories one to three levels below its root. The root
 itself is never a candidate in that scan. Discovery stops at names ending
