@@ -230,10 +230,20 @@ impl MemoryStore {
         // DB writes canonicalize mcp to external:mcp. Accept only those
         // two spellings, never arbitrary external producers. Checkpoints
         // share this origin, even when saved with a custom path and topic.
+        // Enrichment deduplicates tags without regard to case and can
+        // truncate the list. Also recognize the dated checkpoint envelope.
         let checkpoint = namespace::path_in_namespace(&entry.path, "/agent/checkpoints")
-            || ["checkpoint", "agent-session"]
-                .iter()
-                .all(|marker| entry.keywords.iter().any(|keyword| keyword == marker));
+            || (entry.text.starts_with("Checkpoint: ")
+                && entry
+                    .text
+                    .rsplit_once("\n\nRecorded at: ")
+                    .is_some_and(|(_, at)| at.trim().parse::<jiff::Timestamp>().is_ok()))
+            || ["checkpoint", "agent-session"].iter().all(|marker| {
+                entry
+                    .keywords
+                    .iter()
+                    .any(|keyword| keyword.trim().eq_ignore_ascii_case(marker))
+            });
         let ordinary_save = matches!(entry.source.as_str(), "mcp" | "external:mcp")
             && !checkpoint
             && entry.metadata.get("capture_replay_key").is_none()

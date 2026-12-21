@@ -172,6 +172,42 @@ fn seed_entry(id: &str, text: &str, keywords: Vec<String>) -> MemoryEntry {
     }
 }
 
+#[test]
+fn memory_edit_protects_custom_checkpoints_after_keyword_enrichment() {
+    let mut store = memcore::MemoryStore::open_in_memory().unwrap();
+    let tags = vec![
+        "Checkpoint".into(),
+        "AGENT-SESSION".into(),
+        "checkpoint".into(),
+        "agent-session".into(),
+    ];
+    let merged = accepted_metadata_keywords(&tags, vec!["release".into()]).unwrap();
+    assert_eq!(merged, ["Checkpoint", "AGENT-SESSION", "release"]);
+    let many: Vec<_> = (0..MAX_ENRICHED_KEYWORDS)
+        .map(|i| format!("tag{i}"))
+        .collect();
+    let capped = merge_enriched_keywords(&many, &tags);
+    assert_eq!(capped, many);
+    for mut row in [
+        seed_entry("deduped", "Legacy checkpoint with mixed-case tags", merged),
+        seed_entry(
+            "capped",
+            "Checkpoint: release\n\nApproved for launch.\n\nRecorded at: 2026-12-21T08:49:07Z",
+            capped,
+        ),
+    ] {
+        row.source = "mcp".into();
+        store.upsert(&row).unwrap();
+        for body in [Some("unexpected edit"), None] {
+            assert!(matches!(
+                store.edit_active_memory(&row.id, 1, body),
+                Err(memcore::MemoryError::InvalidArg(_))
+            ));
+        }
+        assert_eq!(store.get(&row.id).unwrap().unwrap().revision, 1);
+    }
+}
+
 async fn spawn_recording_mock_extract_llm(
     body: serde_json::Value,
 ) -> (
