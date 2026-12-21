@@ -1,0 +1,477 @@
+//! Portable retrieval. Hosts own credentials, provider deadlines and execution of
+//! blocking store work. No store guard crosses a provider await.
+use memcore::{
+    MemoryEntry, MemoryError, MemoryStore, SearchOptions, SearchResult, VectorBackfillScope,
+};
+use serde::Serialize;
+use serde_json::json;
+use std::sync::{Arc, Mutex, MutexGuard};
+use tachi_model_api::{Embedder, EmbeddingSpec, InputKind, ModelError, Reranker};
+
+pub const NATIVE_DIMENSIONS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RetrievalMode {
+    Offline,
+    Auto,
+    Required,
+}
+
+#[derive(Clone, Default)]
+pub struct RetrievalProviders {
+    pub embedder: Option<Arc<dyn Embedder>>,
+    pub reranker: Option<Arc<dyn Reranker>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RetrievalPolicy {
+    pub mode: RetrievalMode,
+    pub embed_on_save: bool,
+    pub rerank_enabled: bool,
+    pub rerank_candidates: usize,
+    pub max_batch_size: usize,
+    /// Applied by the host when constructing its transport.
+    pub remote_timeout_ms: u64,
+}
+
+impl Default for RetrievalPolicy {
+    fn default() -> Self {
+        Self {
+            mode: RetrievalMode::Auto,
+            embed_on_save: true,
+            rerank_enabled: true,
+            rerank_candidates: 40,
+            max_batch_size: 128,
+            remote_timeout_ms: 10000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct EmbeddingInputPolicy {
+    pub summary_first: bool,
+}
+
+pub fn prepare_document(text: &str, summary: &str, policy: EmbeddingInputPolicy) -> String {
+    let (first, fallback) = if policy.summary_first {
+        (summary, text)
+    } else {
+        (text, summary)
+    };
+    if first.trim().is_empty() {
+        fallback.trim()
+    } else {
+        first.trim()
+    }
+    .to_owned()
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub enum EmbeddingOutcome {
+    Stored { model: String, dimensions: usize },
+    Pending { reason: String },
+    Skipped { reason: String },
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmbeddingStatus {
+    pub mode: RetrievalMode,
+    pub spec: Option<EmbeddingSpec>,
+    pub eligible: usize,
+    pub pending: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BackfillRequest {
+    pub limit: usize,
+    pub batch_size: usize,
+    pub include_cache: bool,
+    pub dry_run: bool,
+}
+
+impl Default for BackfillRequest {
+    fn default() -> Self {
+        Self {
+            limit: 1000,
+            batch_size: 32,
+            include_cache: false,
+            dry_run: false,
+        }
+    }
+}
+
+#[derive(Default, Debug, Serialize)]
+pub struct BackfillReport {
+    pub eligible: usize,
+    pub pending: usize,
+    pub attempted: usize,
+    pub written: usize,
+    pub skipped_revision: usize,
+    pub skipped_policy: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RetrievalError {
+    #[error(transparent)]
+    Model(#[from] ModelError),
+    #[error(transparent)]
+    Store(#[from] MemoryError),
+    #[error("store lock poisoned")]
+    Poisoned,
+    #[error("retrieval offline")]
+    Offline,
+    #[error("batch size must be positive")]
+    InvalidBatch,
+}
+
+fn lock(store: &Mutex<MemoryStore>) -> Result<MutexGuard<'_, MemoryStore>, RetrievalError> {
+    store.lock().map_err(|_| RetrievalError::Poisoned)
+}
+
+#[derive(Clone, Default)]
+pub struct RetrievalService {
+    pub providers: RetrievalProviders,
+    pub policy: RetrievalPolicy,
+    pub input: EmbeddingInputPolicy,
+}
+
+/// Snapshot read back under the same lock as the upsert.
+pub struct SavedDocument {
+    id: String,
+    revision: i64,
+    document: String,
+    input: EmbeddingInputPolicy,
+}
+
+impl SavedDocument {
+    fn write(&self, store: &mut MemoryStore, vector: &[f32]) -> Result<bool, MemoryError> {
+        // A deleted ID can be reinserted at the same revision during the request.
+        let Some(current) = store.get_with_options(&self.id, true)? else {
+            return Ok(false);
+        };
+        if current.revision != self.revision
+            || prepare_document(&current.text, &current.summary, self.input) != self.document
+        {
+            return Ok(false);
+        }
+        store.update_enrichment_fields(&self.id, None, Some(vector), None, None, self.revision)
+    }
+}
+
+pub struct VectorWrite {
+    snapshot: SavedDocument,
+    vector: Vec<f32>,
+    spec: EmbeddingSpec,
+}
+
+impl VectorWrite {
+    pub fn commit(self, store: &mut MemoryStore) -> EmbeddingOutcome {
+        match self.snapshot.write(store, &self.vector) {
+            Ok(true) => EmbeddingOutcome::Stored {
+                model: self.spec.model,
+                dimensions: self.spec.dimensions,
+            },
+            Ok(false) => EmbeddingOutcome::Skipped {
+                reason: "document changed or deleted".into(),
+            },
+            Err(_) => EmbeddingOutcome::Pending {
+                reason: "vector write failed".into(),
+            },
+        }
+    }
+}
+
+impl RetrievalService {
+    fn embedder(&self) -> Result<&dyn Embedder, RetrievalError> {
+        if self.policy.mode == RetrievalMode::Offline {
+            return Err(RetrievalError::Offline);
+        }
+        self.providers
+            .embedder
+            .as_deref()
+            .ok_or(ModelError::NotConfigured.into())
+    }
+
+    fn reranker(&self) -> Option<&dyn Reranker> {
+        self.providers
+            .reranker
+            .as_deref()
+            .filter(|_| self.policy.mode != RetrievalMode::Offline && self.policy.rerank_enabled)
+    }
+
+    async fn embed(
+        &self,
+        texts: &[String],
+        kind: InputKind,
+    ) -> Result<(EmbeddingSpec, Vec<Vec<f32>>), RetrievalError> {
+        let provider = self.embedder()?;
+        let spec = provider.spec();
+        if spec.dimensions != NATIVE_DIMENSIONS {
+            return Err(ModelError::DimensionMismatch {
+                expected: NATIVE_DIMENSIONS,
+                actual: spec.dimensions,
+            }
+            .into());
+        }
+        let vectors = provider.embed(texts, kind).await?;
+        if vectors.len() != texts.len() {
+            return Err(ModelError::InvalidResponse.into());
+        }
+        for vector in &vectors {
+            if vector.len() != spec.dimensions {
+                return Err(ModelError::DimensionMismatch {
+                    expected: spec.dimensions,
+                    actual: vector.len(),
+                }
+                .into());
+            }
+            if !vector.iter().all(|x| x.is_finite()) {
+                return Err(ModelError::InvalidResponse.into());
+            }
+        }
+        Ok((spec, vectors))
+    }
+
+    /// Call immediately after upsert, before releasing the writer's lock.
+    pub fn saved_document(
+        &self,
+        store: &MemoryStore,
+        id: &str,
+    ) -> Result<SavedDocument, EmbeddingOutcome> {
+        if !self.policy.embed_on_save || self.embedder().is_err() {
+            return Err(EmbeddingOutcome::Skipped {
+                reason: "embedding inactive".into(),
+            });
+        }
+        let entry = store
+            .get(id)
+            .map_err(|_| EmbeddingOutcome::Pending {
+                reason: "read failed".into(),
+            })?
+            .ok_or_else(|| EmbeddingOutcome::Skipped {
+                reason: "deleted".into(),
+            })?;
+        let document = self.document(&entry);
+        if memcore::is_anchor_entry(&entry)
+            || memcore::is_recall_cache_entry(&entry)
+            || document.is_empty()
+        {
+            return Err(EmbeddingOutcome::Skipped {
+                reason: "excluded by input policy".into(),
+            });
+        }
+        Ok(SavedDocument {
+            id: entry.id,
+            revision: entry.revision,
+            document,
+            input: self.input,
+        })
+    }
+
+    fn document(&self, entry: &MemoryEntry) -> String {
+        prepare_document(&entry.text, &entry.summary, self.input)
+    }
+
+    pub async fn embed_saved(
+        &self,
+        snapshot: SavedDocument,
+    ) -> Result<VectorWrite, EmbeddingOutcome> {
+        let (spec, mut vectors) = self
+            .embed(
+                std::slice::from_ref(&snapshot.document),
+                InputKind::Document,
+            )
+            .await
+            .map_err(|error| EmbeddingOutcome::Pending {
+                reason: error.to_string(),
+            })?;
+        Ok(VectorWrite {
+            snapshot,
+            vector: vectors.remove(0),
+            spec,
+        })
+    }
+
+    pub async fn save(
+        &self,
+        store: &Mutex<MemoryStore>,
+        entry: &MemoryEntry,
+    ) -> Result<EmbeddingOutcome, RetrievalError> {
+        let snapshot = {
+            let mut db = lock(store)?;
+            db.upsert(entry)?;
+            self.saved_document(&db, &entry.id)
+        };
+        let snapshot = match snapshot {
+            Ok(s) => s,
+            Err(outcome) => return Ok(outcome),
+        };
+        Ok(match self.embed_saved(snapshot).await {
+            Ok(write) => write.commit(&mut *lock(store)?),
+            Err(outcome) => outcome,
+        })
+    }
+
+    /// Prepare once per query, even when the host fans out to several stores.
+    pub async fn prepare_query(
+        &self,
+        query: &str,
+        options: &mut SearchOptions,
+    ) -> Result<(), RetrievalError> {
+        if options.query_vec.is_none() && self.policy.mode != RetrievalMode::Offline {
+            match self.embed(&[query.to_owned()], InputKind::Query).await {
+                Ok((_, mut vectors)) => options.query_vec = vectors.pop(),
+                Err(error) if self.policy.mode == RetrievalMode::Required => return Err(error),
+                Err(_) => {}
+            }
+        }
+        if self.reranker().is_some() {
+            options.top_k = options.top_k.max(self.policy.rerank_candidates);
+            options.candidates_per_channel = options.candidates_per_channel.max(options.top_k);
+        }
+        Ok(())
+    }
+
+    /// Preserve source store indices so only the selected rows are finalized.
+    pub async fn rerank(
+        &self,
+        query: &str,
+        results: &mut Vec<(usize, SearchResult)>,
+        top_k: usize,
+    ) {
+        let Some(provider) = self.reranker() else {
+            return;
+        };
+        results.truncate(top_k.max(self.policy.rerank_candidates));
+        if results.is_empty() {
+            return;
+        }
+        let documents: Vec<_> = results
+            .iter()
+            .map(|(_, r)| self.document(&r.entry))
+            .collect();
+        let Ok(ranked) = provider.rerank(query, &documents, documents.len()).await else {
+            return;
+        };
+        let mut seen = vec![false; results.len()];
+        if ranked.len() != results.len()
+            || ranked.iter().any(|r| {
+                !r.score.is_finite()
+                    || r.index >= seen.len()
+                    || std::mem::replace(&mut seen[r.index], true)
+            })
+        {
+            return;
+        }
+        let order: Vec<_> = ranked.iter().map(|r| (r.index, r.score)).collect();
+        let rows: Vec<_> = results
+            .iter()
+            .enumerate()
+            .map(|(i, (_, r))| json!({"index":i,"score":{"final":r.score.final_score}}))
+            .collect();
+        *results = memcore::search::merge_rerank_order_with_hybrid_floor(&rows, &order, top_k)
+            .into_iter()
+            .map(|row| {
+                let mut winner = results[row["index"].as_u64().unwrap() as usize].clone();
+                winner.1.score.final_score = row["score"]["final"].as_f64().unwrap();
+                winner
+            })
+            .collect();
+    }
+
+    pub async fn search(
+        &self,
+        store: &Mutex<MemoryStore>,
+        query: &str,
+        mut options: SearchOptions,
+    ) -> Result<Vec<SearchResult>, RetrievalError> {
+        let top_k = options.top_k;
+        self.prepare_query(query, &mut options).await?;
+        let (results, plan) = lock(store)?.search_prepare_access(query, Some(options))?;
+        let mut candidates = results.into_iter().map(|r| (0, r)).collect();
+        self.rerank(query, &mut candidates, top_k).await;
+        let mut winners: Vec<_> = candidates.into_iter().take(top_k).map(|(_, r)| r).collect();
+        lock(store)?.finalize_search_access(plan, &mut winners)?;
+        Ok(winners)
+    }
+
+    pub fn status(
+        &self,
+        store: &Mutex<MemoryStore>,
+        include_cache: bool,
+    ) -> Result<EmbeddingStatus, RetrievalError> {
+        let counts = lock(store)?.vector_backfill_counts(VectorBackfillScope { include_cache })?;
+        Ok(EmbeddingStatus {
+            mode: self.policy.mode,
+            spec: self.providers.embedder.as_ref().map(|p| p.spec()),
+            eligible: counts.total,
+            pending: counts.pending,
+        })
+    }
+
+    pub async fn backfill(
+        &self,
+        store: &Mutex<MemoryStore>,
+        request: BackfillRequest,
+    ) -> Result<BackfillReport, RetrievalError> {
+        let scope = VectorBackfillScope {
+            include_cache: request.include_cache,
+        };
+        let counts = lock(store)?.vector_backfill_counts(scope)?;
+        let mut report = BackfillReport {
+            eligible: counts.total,
+            pending: counts.pending,
+            ..Default::default()
+        };
+        if request.dry_run {
+            return Ok(report);
+        }
+        self.embedder()?;
+        let size = request.batch_size.min(self.policy.max_batch_size);
+        if size == 0 {
+            return Err(RetrievalError::InvalidBatch);
+        }
+        let entries =
+            lock(store)?.vector_backfill_entries(scope, Some(request.limit.min(counts.pending)))?;
+        for batch in entries.chunks(size) {
+            let mut rows = Vec::new();
+            let mut texts = Vec::new();
+            for row in batch {
+                let text = prepare_document(&row.text, &row.summary, self.input);
+                if text.is_empty() {
+                    report.skipped_policy += 1;
+                    continue;
+                }
+                rows.push(row);
+                texts.push(text);
+            }
+            if texts.is_empty() {
+                continue;
+            }
+            report.attempted += texts.len();
+            let Ok((_, vectors)) = self.embed(&texts, InputKind::Document).await else {
+                report.failed += texts.len();
+                continue;
+            };
+            for ((row, document), vector) in rows.into_iter().zip(texts).zip(vectors) {
+                let snapshot = SavedDocument {
+                    id: row.id.clone(),
+                    revision: row.revision,
+                    document,
+                    input: self.input,
+                };
+                match snapshot.write(&mut *lock(store)?, &vector) {
+                    Ok(true) => report.written += 1,
+                    Ok(false) => report.skipped_revision += 1,
+                    Err(_) => report.failed += 1,
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests;

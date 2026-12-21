@@ -82,6 +82,7 @@ fn crate_layer_tier(name: &str) -> Option<u8> {
         | "tachi-params" | "tachi-bootstrap" => Some(0),
         // Tier 1: domain (portable kernel, runtime, hub, dispatch, foundry, llm, reaper/cleaner)
         "portable-kernel"
+        | "tachi-retrieval"
         | "memory-server-runtime"
         | "tachi-hub"
         | "tachi-dispatch"

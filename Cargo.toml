@@ -28,6 +28,7 @@ members = [
     "crates/tachi-llm",
     "crates/tachi-model-api",
     "crates/tachi-model-http",
+    "crates/tachi-retrieval",
     # Leaf utilities; dependency contracts forbid server/domain dependencies.
     "crates/tachi-runtime-core",
     # Vault crypto + versioned KDF-parameter format leaf crate, extracted

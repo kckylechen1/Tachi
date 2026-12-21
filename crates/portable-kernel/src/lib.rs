@@ -38,6 +38,10 @@
 //! `docs/engineering/architecture/downstream-sync-surface.md`.
 
 pub use memcore::*;
+#[cfg(feature = "remote-retrieval")]
+pub use tachi_model_api as model_api;
+#[cfg(feature = "remote-retrieval")]
+pub use tachi_retrieval as retrieval;
 
 /// True when this facade was built without the admin surface.
 /// Always true for `portable-kernel` (by construction).

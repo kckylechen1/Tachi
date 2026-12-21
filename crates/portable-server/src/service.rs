@@ -539,6 +539,8 @@ fn per_store_search_options(options: &SearchOptions) -> SearchOptions {
 /// never awaits while the lock is held.
 #[derive(Clone)]
 pub struct PortableServer {
+    #[cfg(feature = "remote-retrieval")]
+    pub(crate) retrieval: portable_kernel::retrieval::RetrievalService,
     stores: StoreSet,
     decay_policy: Option<Arc<dyn DecayPolicy>>,
     decay_policy_name: String,
@@ -561,6 +563,8 @@ impl PortableServer {
         db_path: String,
     ) -> Self {
         Self {
+            #[cfg(feature = "remote-retrieval")]
+            retrieval: Default::default(),
             stores: StoreSet::new(store, db_path.clone(), attached_stores),
             decay_policy,
             decay_policy_name,
@@ -662,15 +666,37 @@ impl PortableServer {
 
         let store = Arc::clone(&target.store);
         let entry_id = id.clone();
-        let (existed, entry) = run_store_work(move || {
+        #[cfg(feature = "remote-retrieval")]
+        let retrieval = self.retrieval.clone();
+        let saved = run_store_work(move || {
             let mut store = store
                 .lock()
                 .map_err(|_| "store lock poisoned".to_string())?;
             let existed = store.get(&entry_id).map_err(|e| e.to_string())?.is_some();
             store.upsert(&entry).map_err(|e| e.to_string())?;
-            Ok((existed, entry))
+            Ok((
+                existed,
+                entry,
+                #[cfg(feature = "remote-retrieval")]
+                retrieval.saved_document(&store, &entry_id),
+            ))
         })
         .await?;
+        #[cfg(feature = "remote-retrieval")]
+        if let Ok(snapshot) = saved.2 {
+            if let Ok(write) = self.retrieval.embed_saved(snapshot).await {
+                let store = target.store.clone();
+                // Enrichment failure must never turn a committed save into a failed save.
+                let _ = run_store_work(move || {
+                    let mut store = store
+                        .lock()
+                        .map_err(|_| "store lock poisoned".to_string())?;
+                    Ok(write.commit(&mut store))
+                })
+                .await;
+            }
+        }
+        let (existed, entry) = (saved.0, saved.1);
         Ok(json!({
             "id": id,
             "path": entry.path,
@@ -713,6 +739,14 @@ impl PortableServer {
         if let Some(weights) = params.weights {
             options.weights = weights.apply_to(options.weights);
         }
+        #[cfg(feature = "remote-retrieval")]
+        let rerank_query = {
+            self.retrieval
+                .prepare_query(&query, &mut options)
+                .await
+                .map_err(|e| e.to_string())?;
+            query.clone()
+        };
         // Same store order and lock sequence as before (one store locked at a
         // time). Prepare performs no access writes; only the merged winners
         // below are finalized as displays.
@@ -747,6 +781,10 @@ impl PortableServer {
         });
         let mut seen = HashSet::new();
         results.retain(|result| seen.insert(result.1.entry.id.clone()));
+        #[cfg(feature = "remote-retrieval")]
+        self.retrieval
+            .rerank(&rerank_query, &mut results, top_k)
+            .await;
         results.truncate(top_k);
 
         let stores = self.stores.clone();
@@ -1104,6 +1142,8 @@ impl ServerHandler for PortableServer {
 mod tests {
     mod mcp_golden;
     mod protocol_boundaries;
+    #[cfg(feature = "remote-retrieval")]
+    mod remote_retrieval;
     mod typed_records;
 
     use super::*;

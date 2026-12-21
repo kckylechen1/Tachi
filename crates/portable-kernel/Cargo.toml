@@ -26,9 +26,13 @@ publish = false
 doctest = false
 
 [dependencies]
+tachi-retrieval = { path = "../tachi-retrieval", optional = true }
+tachi-model-api = { path = "../tachi-model-api", optional = true }
 memcore = { path = "../memcore", default-features = false }
 
 [features]
+default = []
+remote-retrieval = ["dep:tachi-retrieval", "dep:tachi-model-api"]
 # Enables the isolated integration test that proves this facade resolves
 # `memcore` without the full product's `admin` feature. It must not be enabled
 # by the workspace-wide test build, where Cargo intentionally unifies features

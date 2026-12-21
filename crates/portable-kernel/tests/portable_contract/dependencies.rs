@@ -68,14 +68,33 @@ fn portable_manifests_exclude_product_dependencies() {
 fn isolated_portable_graphs_resolve_without_product_or_admin() {
     // Resolve each root separately so feature unification cannot hide a server-only edge.
     for root in ["portable-kernel", "portable-server"] {
-        let tree = cargo(&[
+        let mut args = vec![
             "tree", "-p", root, "--prefix", "none", "--format", "{p}|{f}",
-        ]);
+        ];
+        if cfg!(feature = "remote-retrieval") {
+            args.extend(["--features", "remote-retrieval"]);
+        }
+        let tree = cargo(&args);
         let mut found = false;
         for line in tree.lines() {
             let (package, features) = line.split_once('|').expect("package and features");
             let name = package.split_whitespace().next().unwrap();
             assert!(!PRODUCT.contains(&name), "{root} resolves {line}");
+            if !cfg!(feature = "remote-retrieval") {
+                assert!(
+                    !matches!(
+                        name,
+                        "tachi-retrieval" | "tachi-model-api" | "tachi-model-http"
+                    ),
+                    "{root} resolves {line}"
+                );
+            }
+            if root == "portable-kernel" {
+                assert!(
+                    !matches!(name, "reqwest" | "tachi-model-http"),
+                    "{root} resolves {line}"
+                );
+            }
             if name == "memcore" {
                 found = true;
                 assert!(

@@ -1857,6 +1857,8 @@ dependencies = [
  "memcore",
  "rusqlite",
  "serde_json",
+ "tachi-model-api",
+ "tachi-retrieval",
  "tempfile",
 ]
 
@@ -1873,6 +1875,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tachi-model-http",
  "tokio",
  "uuid",
 ]
@@ -2929,6 +2932,18 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "tachi-retrieval"
+version = "2.2.0"
+dependencies = [
+ "memcore",
+ "serde",
+ "serde_json",
+ "tachi-model-api",
+ "thiserror 2.0.18",
+ "tokio",
 ]
 
 [[package]]
