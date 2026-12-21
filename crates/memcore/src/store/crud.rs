@@ -225,7 +225,17 @@ impl MemoryStore {
             Some(_) => true,
             None => false,
         };
-        if namespace::is_internal_only_row(&entry)
+        // Model receipts and capture replay keys attest to the original
+        // artifact. Only plain MCP saves (including legacy notes) are editable.
+        let ordinary_save = entry.source == "mcp"
+            && entry.metadata.get("capture_replay_key").is_none()
+            && entry.metadata.get("provenance").is_none_or(|p| {
+                p["tool_name"] == "save_memory"
+                    && p["source_kind"] == "memory_write"
+                    && p.get("model_invocation").is_none()
+            });
+        if !ordinary_save
+            || namespace::is_internal_only_row(&entry)
             || namespace::is_continuity_projection_entry(&entry)
             || namespace::is_kanban_entry(&entry)
             || namespace::is_handoff_entry(&entry)

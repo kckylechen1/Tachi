@@ -271,7 +271,7 @@ Send `X-Tachi-Memory-Version: 2` on both discovery and calls to opt in. The defa
 - `{"action":"update","id":"…","expected_revision":1,"text":"Corrected note"}` replaces only the body. Existing summary and tags are retained.
 - `{"action":"forget","id":"…","expected_revision":2}` archives the row. Use `get` with `include_archived=true` to inspect it. Permanent deletion remains a user operation through `tachi delete plan` and `tachi delete apply`.
 
-Use the bound workspace for project edits. Add `"storage_scope":"global"` for a global row and omit `project`. Edits never fall back to another library. Read again after conflicts. Pinned, permanent, Wiki, internal and inactive rows are excluded.
+Use the bound workspace for project edits. Add `"storage_scope":"global"` for a global row and omit `project`. Edits never fall back to another library. Read again after conflicts. Only ordinary MCP notes are editable. Pinned, permanent, Wiki, internal, inactive, session capture and model-receipt rows are excluded.
 
 ### Workspace-first libraries
 
