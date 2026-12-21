@@ -100,6 +100,7 @@ mod recall_impressions;
 pub mod relation_ontology;
 pub mod scorer;
 pub mod search;
+pub mod snapshot_export;
 pub mod store;
 pub use store::crud::{LifecycleAction, LifecycleResult};
 pub mod temporal_normalize;

@@ -1,0 +1,241 @@
+use super::*;
+use crate::{DbOpenContext, DomainFilter, MemoryStore, StoreProfile};
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fs, path::Path};
+
+fn fresh(path: &Path) -> MemoryStore {
+    MemoryStore::open_with_context(
+        path.to_str().unwrap(),
+        &DbOpenContext::create_fresh()
+            .with_exact_profile(StoreProfile::PortableKernel)
+            .with_exact_role("snapshot-test"),
+    )
+    .unwrap()
+}
+
+fn files(path: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+    fs::read_dir(path)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name(),
+                Sha256::digest(fs::read(e.path()).unwrap()).to_vec(),
+            )
+        })
+        .collect()
+}
+
+fn entry(id: &str, path: &str, domain: &str, target: Option<&str>) -> crate::PortableImportEntry {
+    crate::PortableImportEntry {
+        entry: serde_json::from_value(serde_json::json!({
+            "id":id, "path":path, "text":"heliotrope", "domain":domain,
+            "revision":9, "timestamp":"2022-01-02T03:04:05Z"
+        }))
+        .unwrap(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        superseded_by: target.map(str::to_owned),
+    }
+}
+
+#[test]
+fn immutable_v41_to_portable_preserves_source_and_rebuilds_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy ?#.db");
+    let mut store =
+        crate::db::migrations::catalogue::test_support::with_prefix(41, || fresh(&path));
+    store
+        .import_snapshot_batch(&[entry("old", "/archive", "ani", None)])
+        .unwrap();
+    drop(store);
+    let before = files(dir.path());
+    let reader = SnapshotReader::open_strict(&path, ReadOnlyPolicy::Immutable).unwrap();
+    let caps = reader.inspect().unwrap();
+    assert_eq!(caps.schema_version, 41);
+    assert!(caps.has_typed_records && !caps.has_typed_erasure);
+    assert!(matches!(
+        reader.export_entries(&ExportSelection {
+            include_typed_records: true,
+            ..Default::default()
+        }),
+        Err(SnapshotError::TypedRecords(_))
+    ));
+    let (rows, manifest) = reader.export_entries(&ExportSelection::default()).unwrap();
+    drop(reader);
+    assert_eq!(before, files(dir.path()));
+    assert_eq!(rows[0].entry.revision, 9);
+    assert_eq!(rows[0].entry.timestamp, "2022-01-02T03:04:05Z");
+    let mut dest = fresh(&dir.path().join("dest.db"));
+    let mut bad = manifest.clone();
+    bad.active_count += 1;
+    assert!(matches!(
+        import_and_verify_snapshot(&mut dest, &rows, &bad),
+        Err(SnapshotError::VerificationMismatch(_))
+    ));
+    let report = import_and_verify_snapshot(&mut dest, &rows, &manifest).unwrap();
+    assert_eq!(report.active_count, 1);
+    assert_eq!(
+        dest.conn
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        44
+    );
+    assert_eq!(
+        dest.conn
+            .query_row(
+                "SELECT id FROM memories_fts WHERE memories_fts MATCH 'heliotrope'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "old"
+    );
+}
+
+#[test]
+fn strict_wal_and_domain_closure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.db");
+    let mut store = fresh(&path);
+    store
+        .conn
+        .execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    store
+        .import_snapshot_batch(&[
+            entry("a", "/wanted", "ani", Some("b")),
+            entry("b", "/other", "global", None),
+            entry("c", "/wanted", "rei", None),
+        ])
+        .unwrap();
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch("BEGIN; PRAGMA user_version=99;")
+        .unwrap();
+    let wal = dir.path().join("source.db-wal");
+    assert!(wal.metadata().unwrap().len() > 32);
+    let before = files(dir.path());
+    let reader = SnapshotReader::open_strict(&path, ReadOnlyPolicy::StrictReadOnly).unwrap();
+    let mut selection = ExportSelection {
+        domains: DomainFilter::AnyOf(vec!["ani".into(), "global".into()]),
+        ..Default::default()
+    };
+    let (_, manifest) = reader.export_entries(&selection).unwrap();
+    assert_eq!(
+        manifest.domain_counts,
+        BTreeMap::from([("ani".into(), 1), ("global".into(), 1)])
+    );
+    selection.path_prefix = Some("/wanted".into());
+    assert!(matches!(
+        reader.export_entries(&selection),
+        Err(SnapshotError::DanglingReference(..))
+    ));
+    selection.reference_policy = ReferencePolicy::IncludeAuthorizedClosure;
+    assert_eq!(reader.export_entries(&selection).unwrap().0.len(), 2);
+    let after = files(dir.path());
+    assert!(before.keys().eq(after.keys()));
+    for name in ["source.db", "source.db-wal"] {
+        assert_eq!(
+            before[std::ffi::OsStr::new(name)],
+            after[std::ffi::OsStr::new(name)]
+        );
+    }
+    writer.execute_batch("ROLLBACK").unwrap();
+    let mut cross = entry("d", "/cross", "ani", Some("c"));
+    cross.entry.metadata = serde_json::json!({"source_memory_ids":["b","c"]});
+    store.import_snapshot_batch(&[cross]).unwrap();
+    selection.path_prefix = Some("/cross".into());
+    assert!(matches!(
+        reader.export_entries(&selection),
+        Err(SnapshotError::UnauthorizedReference(_))
+    ));
+    selection.reference_policy = ReferencePolicy::ExplicitlyDetach;
+    let (rows, _) = reader.export_entries(&selection).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].superseded_by, None);
+    assert_eq!(
+        rows[0].entry.metadata["source_memory_ids"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn rejects_missing_unsupported_or_incomplete_without_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.db");
+    assert!(matches!(
+        SnapshotReader::open_strict(&path, ReadOnlyPolicy::StrictReadOnly),
+        Err(SnapshotError::MissingFile(_))
+    ));
+    assert!(!path.exists());
+    for sql in [
+        "PRAGMA user_version=99",
+        "PRAGMA user_version=44",
+        "CREATE TABLE memories(id TEXT)",
+    ] {
+        Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+        let before = files(dir.path());
+        let err = SnapshotReader::open_strict(&path, ReadOnlyPolicy::StrictReadOnly)
+            .unwrap()
+            .inspect()
+            .unwrap_err();
+        if sql.ends_with("99") {
+            assert!(matches!(err, SnapshotError::UnsupportedVersion(99)))
+        } else {
+            assert!(matches!(err, SnapshotError::InvalidSchema(_)))
+        }
+        assert_eq!(before, files(dir.path()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_refuses_missing_wal_sidecars_on_read_only_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.db");
+    drop(fresh(&path));
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode=WAL;")
+        .unwrap();
+    assert!(!dir.path().join("snapshot.db-wal").exists());
+    let before = files(dir.path());
+    let saved = dir.path().metadata().unwrap().permissions();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    let strict = SnapshotReader::open_strict(&path, ReadOnlyPolicy::StrictReadOnly);
+    let immutable = SnapshotReader::open_strict(&path, ReadOnlyPolicy::Immutable)
+        .and_then(|reader| reader.export_entries(&ExportSelection::default()));
+    fs::set_permissions(dir.path(), saved).unwrap();
+    assert!(strict.is_err());
+    immutable.unwrap();
+    assert_eq!(before, files(dir.path()));
+}
+
+#[test]
+fn generated_domain_cannot_relabel_unauthorized_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("disguised.db");
+    let mut store = fresh(&path);
+    store
+        .import_snapshot_batch(&[entry("private", "/path", "rei", None)])
+        .unwrap();
+    drop(store);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE memories RENAME COLUMN domain TO original_domain;
+         ALTER TABLE memories ADD COLUMN domain TEXT GENERATED ALWAYS AS ('ani') VIRTUAL;",
+        )
+        .unwrap();
+    let reader = SnapshotReader::open_strict(&path, ReadOnlyPolicy::Immutable).unwrap();
+    let selection = ExportSelection {
+        domains: DomainFilter::One("ani".into()),
+        ..Default::default()
+    };
+    assert!(
+        matches!(reader.export_entries(&selection),Err(SnapshotError::InvalidSchema(message)) if message.contains("memories.domain"))
+    );
+}
