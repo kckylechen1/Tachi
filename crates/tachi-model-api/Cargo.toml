@@ -1,0 +1,11 @@
+[package]
+name = "tachi-model-api"
+version = "2.2.0"
+edition = "2021"
+rust-version = { workspace = true }
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }

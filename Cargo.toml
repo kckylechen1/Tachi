@@ -26,6 +26,8 @@ members = [
     "crates/tachi-exec-env-reaper",
     "crates/tachi-hub",
     "crates/tachi-llm",
+    "crates/tachi-model-api",
+    "crates/tachi-model-http",
     # Leaf utilities; dependency contracts forbid server/domain dependencies.
     "crates/tachi-runtime-core",
     # Vault crypto + versioned KDF-parameter format leaf crate, extracted

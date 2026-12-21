@@ -2,13 +2,12 @@
 //
 // Rerank lives in `rerank.rs` (provider-selectable seam).
 
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
-use serde::{Deserialize, Deserializer};
-use serde_json::json;
+use tachi_model_api::ModelError;
+use tachi_model_http as voyage;
 
 use super::catalog_import::{DeploymentAttribution, ENV_EMBEDDING_LANE};
 use super::embedding_config::EmbeddingConfig;
-use super::helpers::{read_upstream_body, redact_provider_response};
+use super::helpers::redact_provider_response;
 
 /// Voyage API base URL. Defaults to the public endpoint; `VOYAGE_BASE_URL`
 /// overrides it (same `*_BASE_URL` idiom as the chat lanes). This is the seam
@@ -33,102 +32,12 @@ pub(in crate::llm) fn voyage_endpoint(path: &str) -> String {
     format!("{base}{path}")
 }
 
-// Serde's derived structs also accept positional arrays. The Voyage envelope
-// and each item are JSON objects; an array must not stand in for either.
-struct JsonObject<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
-            type Value = JsonObject<T>;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> Result<Self::Value, A::Error> {
-                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(JsonObject)
-            }
-        }
-        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
-    }
-}
-
-#[derive(Deserialize)]
-struct VoyageBatch {
-    data: Vec<JsonObject<VoyageEmbedding>>,
-}
-
-#[derive(Deserialize)]
-struct VoyageEmbedding {
-    // Omission means response order. Explicit null is an invalid index.
-    #[serde(default, deserialize_with = "present_index")]
-    index: Option<u64>,
-    embedding: Vec<f64>,
-}
-
-fn present_index<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
-    u64::deserialize(deserializer).map(Some)
-}
-
-/// Parse a Voyage batch response.
-///
-/// `expected_dimension` is the width the *configured* model declares
-/// ([`super::embedding_config::EmbeddingConfig`]), not a constant: a response
-/// of the wrong width is the observable symptom of an embedding model whose
-/// declaration is wrong, and it has to be caught here — before the vectors
-/// reach a store that would happily write them at the wrong width.
 pub(super) fn parse_voyage_batch_embeddings(
     body: &str,
-    expected_count: usize,
-    expected_dimension: usize,
+    count: usize,
+    dimension: usize,
 ) -> Result<Vec<Vec<f32>>, String> {
-    let JsonObject(VoyageBatch { data }) = serde_json::from_str(body).map_err(|e| {
-        // Typed serde errors may quote the offending provider value. Emit
-        // its location without copying provider-controlled text into logs.
-        format!(
-            "Invalid Voyage batch response at line {}, column {}: expected a data array of numeric embeddings with optional unsigned indexes",
-            e.line(), e.column()
-        )
-    })?;
-    if data.len() != expected_count {
-        return Err(format!(
-            "Voyage batch returned {} embeddings for {} inputs",
-            data.len(),
-            expected_count
-        ));
-    }
-
-    let mut embeddings = Vec::with_capacity(expected_count);
-    for (expected_index, JsonObject(item)) in data.into_iter().enumerate() {
-        if let Some(actual_index) = item.index {
-            if actual_index != expected_index as u64 {
-                return Err(format!(
-                    "Voyage batch response index mismatch: expected {expected_index}, got {actual_index}"
-                ));
-            }
-        }
-
-        if item.embedding.len() != expected_dimension {
-            return Err(format!(
-                "Expected {expected_dimension}-dim embedding, got {}",
-                item.embedding.len()
-            ));
-        }
-        let vec: Vec<f32> = item.embedding.into_iter().map(|v| v as f32).collect();
-        if let Some(coordinate) = vec.iter().position(|v| !v.is_finite()) {
-            return Err(format!(
-                "Invalid Voyage batch response: embedding {expected_index} coordinate {coordinate} exceeds finite f32 range"
-            ));
-        }
-        embeddings.push(vec);
-    }
-
-    Ok(embeddings)
+    voyage::parse_batch(body, count, dimension).map_err(|e| e.to_string())
 }
 
 impl super::LlmClient {
@@ -360,14 +269,9 @@ impl super::LlmClient {
         // embedding model never reaches the wire (#1681 D3).
         let embedding = EmbeddingConfig::from_env()?;
 
-        const VOYAGE_MAX_BATCH: usize = 128;
         let mut all_embeddings: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
-        for chunk in texts.chunks(VOYAGE_MAX_BATCH) {
-            let body = json!({
-                "model": embedding.model(),
-                "input": chunk,
-                "input_type": input_type
-            });
+        for chunk in texts.chunks(voyage::MAX_BATCH) {
+            let body = voyage::embedding_body(embedding.model(), chunk, input_type);
             let mut chunk_embeddings: Option<Vec<Vec<f32>>> = None;
             let mut last_err = String::new();
             // Recall-path bounds (#926): fewer attempts + a per-request deadline
@@ -403,15 +307,14 @@ impl super::LlmClient {
                     endpoint: &endpoint,
                     model: embedding.model(),
                 };
-                let response = self
-                    .http_client()
-                    .post(&endpoint)
-                    .timeout(Self::recall_request_timeout())
-                    .header(CONTENT_TYPE, "application/json")
-                    .header(AUTHORIZATION, format!("Bearer {}", selected.value))
-                    .json(&body)
-                    .send()
-                    .await;
+                let response = voyage::send(
+                    &self.http_client(),
+                    &endpoint,
+                    &selected.value,
+                    Self::recall_request_timeout(),
+                    &body,
+                )
+                .await;
                 let response = match response {
                     // Connect/send outcome only proves headers *might* arrive —
                     // it does not prove the connection is healthy end to end.
@@ -433,22 +336,7 @@ impl super::LlmClient {
                     }
                 };
 
-                let status = response.status();
-                let retry_after = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok());
-                // The raw header for the deployment authority, parsed through
-                // `RetryAfter::parse` so all three RFC 9110 date forms land —
-                // see the same read in `lane_calls.rs` on why it is a second
-                // read rather than a widening of `retry_after`.
-                let retry_after_header = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                let text = read_upstream_body(response).await.map_err(|e| {
+                let response = voyage::read_response(response).await.map_err(|e| {
                     // The body stalled: whatever the status line said, nothing
                     // usable came back.
                     self.note_deployment_unusable_body(attribution);
@@ -468,7 +356,11 @@ impl super::LlmClient {
                 // gating on it would silently skip accounting on the common
                 // 429 rate-limit path (which returns before reaching parse).
                 self.note_recall_provider_outcome(false);
-                if status.as_u16() == 429 {
+                let retry_after = response.retry_after_seconds();
+                let status = response.status;
+                let error = response.error();
+                let text = response.text;
+                if matches!(error, Some(ModelError::RateLimited { .. })) {
                     self.mark_secret_rate_limited(&selected, retry_after, attribution);
                     last_err = format!(
                         "Voyage batch API error: {} - {}",
@@ -480,7 +372,7 @@ impl super::LlmClient {
                     }
                     return Err(last_err);
                 }
-                if status.as_u16() == 401 || status.as_u16() == 403 {
+                if error == Some(ModelError::Unauthorized) {
                     self.mark_secret_auth_failed(
                         &selected,
                         Some(&format!("Voyage batch auth failure {status}")),
@@ -492,13 +384,13 @@ impl super::LlmClient {
                         redact_provider_response(&text)
                     ));
                 }
-                if !status.is_success() {
+                if error.is_some() {
                     // 402, 5xx and the plain refusals — the same gap the chat
                     // lanes had (#1681 D4, codex CP6).
                     self.note_deployment_http_status(
                         attribution,
                         status.as_u16(),
-                        retry_after_header.as_deref(),
+                        response.retry_after_header.as_deref(),
                     );
                     return Err(format!(
                         "Voyage batch API error: {} - {}",

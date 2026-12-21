@@ -2884,10 +2884,34 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tachi-model-api",
+ "tachi-model-http",
  "tempfile",
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "tachi-model-api"
+version = "2.2.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "tachi-model-http"
+version = "2.2.0"
+dependencies = [
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tachi-model-api",
+ "thiserror 2.0.18",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
