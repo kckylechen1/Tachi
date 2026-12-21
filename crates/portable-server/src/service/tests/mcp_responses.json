@@ -1,0 +1,115 @@
+{
+  "save": {
+    "id": "golden",
+    "idempotency_key": null,
+    "operation": "created",
+    "path": "/notes",
+    "persisted": true,
+    "saved": true
+  },
+  "search": [
+    {
+      "entry": {
+        "id": "golden",
+        "path": "/notes",
+        "summary": "",
+        "text": "amber telescope",
+        "importance": 0.6,
+        "timestamp": "<saved>",
+        "valid_from": "<saved>",
+        "valid_until": null,
+        "category": "fact",
+        "topic": "",
+        "keywords": [],
+        "entities": [],
+        "source": "external:portable-server",
+        "scope": "general",
+        "archived": false,
+        "access_count": 1,
+        "scored_count": 1,
+        "last_access": "<displayed>",
+        "revision": 1,
+        "retention_policy": null,
+        "domain": null,
+        "metadata": null,
+        "recall_count": 0,
+        "query_diversity": 0,
+        "tier": "raw"
+      },
+      "score": {
+        "vector": 0.0,
+        "fts": 1.0,
+        "symbolic": 1.0,
+        "decay": 0.6,
+        "final": 0.032785714285714286
+      }
+    }
+  ],
+  "get": {
+    "id": "golden",
+    "path": "/notes",
+    "summary": "",
+    "text": "amber telescope",
+    "importance": 0.6,
+    "timestamp": "<saved>",
+    "valid_from": "<saved>",
+    "valid_until": null,
+    "category": "fact",
+    "topic": "",
+    "keywords": [],
+    "entities": [],
+    "source": "external:portable-server",
+    "scope": "general",
+    "archived": false,
+    "access_count": 1,
+    "scored_count": 1,
+    "last_access": "<displayed>",
+    "revision": 1,
+    "retention_policy": null,
+    "domain": null,
+    "metadata": null,
+    "recall_count": 1,
+    "query_diversity": 1,
+    "tier": "raw"
+  },
+  "status": {
+    "databases": {
+      "attached": [],
+      "global": {
+        "entry_count": 1,
+        "name": "global",
+        "path": ":memory:",
+        "vec_available": true
+      },
+      "project": null
+    },
+    "db_path": ":memory:",
+    "decay_policy": "flat",
+    "entry_count": 1,
+    "profile": "portable",
+    "runtime": {
+      "name": "tachi",
+      "profile": "portable"
+    },
+    "tools": [
+      "save",
+      "search",
+      "get",
+      "status",
+      "hapi_memory",
+      "hapi_save",
+      "hapi_search",
+      "hapi_runtime",
+      "tachi_memory",
+      "tachi_save",
+      "tachi_search",
+      "runtime_info"
+    ],
+    "typed_records": {
+      "enabled": false,
+      "store": "global",
+      "writes_enabled": false
+    },
+    "vec_available": true
+  }
+}

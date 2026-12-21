@@ -16,6 +16,10 @@ use portable_kernel::{
 };
 use tempfile::tempdir;
 
+#[path = "portable_contract/baseline.rs"]
+mod baseline;
+#[path = "portable_contract/dependencies.rs"]
+mod dependencies;
 #[path = "portable_contract/exact_dedupe_contract.rs"]
 mod exact_dedupe_contract;
 #[path = "portable_contract/exact_entity_contract.rs"]
@@ -31,14 +35,16 @@ mod typed_record_contract;
 
 #[test]
 fn portable_build_disables_admin_surface() {
-    assert!(
-        !ADMIN_SURFACE_ENABLED,
-        "portable-kernel must resolve memcore without the product admin surface"
-    );
-    assert!(
-        IS_PORTABLE_BUILD,
-        "portable-kernel must report its portable build"
-    );
+    const {
+        assert!(
+            !ADMIN_SURFACE_ENABLED,
+            "portable-kernel must resolve memcore without the product admin surface"
+        );
+        assert!(
+            IS_PORTABLE_BUILD,
+            "portable-kernel must report its portable build"
+        );
+    }
 }
 
 /// #1119 remediation text, portable branch: memcore built without `admin`

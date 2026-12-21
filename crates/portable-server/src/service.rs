@@ -1102,6 +1102,7 @@ impl ServerHandler for PortableServer {
 
 #[cfg(test)]
 mod tests {
+    mod mcp_golden;
     mod protocol_boundaries;
     mod typed_records;
 

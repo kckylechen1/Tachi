@@ -1,0 +1,577 @@
+{
+  "get": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "id": {
+        "description": "Entry id to fetch.",
+        "type": "string"
+      },
+      "typed": {
+        "default": false,
+        "description": "Read the configured global typed-record table instead of ordinary notes.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "id"
+    ],
+    "type": "object"
+  },
+  "hapi_memory": {
+    "$defs": {
+      "HybridWeightsParams": {
+        "description": "Sparse caller override for the kernel's hybrid scorer. Omitted fields keep\nthe portable kernel defaults rather than becoming accidental zero weights.",
+        "properties": {
+          "decay": {
+            "default": null,
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "fts": {
+            "default": null,
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "semantic": {
+            "default": null,
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "symbolic": {
+            "default": null,
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "use_rrf": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "action": {
+        "type": "string"
+      },
+      "as_of": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "candidates_per_channel": {
+        "default": null,
+        "format": "uint",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "category": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "context_symbols": {
+        "default": null,
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "domain": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "entities": {
+        "default": null,
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "graph_expand_hops": {
+        "default": null,
+        "format": "uint32",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "graph_relation_filter": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "id": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "importance": {
+        "default": null,
+        "format": "double",
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "include_archived": {
+        "default": null,
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "include_test": {
+        "default": null,
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "keywords": {
+        "default": null,
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "metadata": {
+        "default": null
+      },
+      "mmr_threshold": {
+        "default": null,
+        "format": "double",
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "path": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "path_prefix": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "predecessor": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "query": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "query_vec": {
+        "default": null,
+        "items": {
+          "format": "float",
+          "type": "number"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "retention_policy": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "scope": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "summary": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "text": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "top_k": {
+        "default": null,
+        "format": "uint",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "typed_record": {
+        "default": null
+      },
+      "weights": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/HybridWeightsParams"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "type": "object"
+  },
+  "save": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "category": {
+        "default": null,
+        "description": "Category: \"fact\" | \"decision\" | \"experience\" | \"preference\" | \"entity\" | \"other\".",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "domain": {
+        "default": null,
+        "description": "Domain scoping key (e.g. \"domain-pack\"); None = unscoped.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "entities": {
+        "default": null,
+        "description": "Entity names mentioned by the memory. Downstream adapters use this for\ndurable retrieval anchors; portable keeps it domain-neutral.",
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "id": {
+        "default": null,
+        "description": "Optional stable id; when omitted a UUID v4 is generated. Reusing an id updates in place.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "importance": {
+        "default": null,
+        "description": "0.0-1.0 importance score.",
+        "format": "double",
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "keywords": {
+        "default": null,
+        "description": "Keyword tags for recall/FTS.",
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "metadata": {
+        "default": null,
+        "description": "Arbitrary caller metadata, preserved verbatim in the kernel entry."
+      },
+      "path": {
+        "default": null,
+        "description": "Hierarchical path, e.g. \"/trading/notes\".",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "predecessor": {
+        "default": null,
+        "description": "Optional predecessor for an atomic typed supersession append.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "retention_policy": {
+        "default": null,
+        "description": "Retention policy: \"ephemeral\" | \"durable\" | \"permanent\" | \"pinned\".",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "scope": {
+        "default": null,
+        "description": "Scope: \"user\" | \"project\" | \"general\".",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "summary": {
+        "default": null,
+        "description": "Short summary (<=100 chars).",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "text": {
+        "default": null,
+        "description": "Full text content, required for an ordinary note.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "typed_record": {
+        "default": null,
+        "description": "Immutable typed input. Requires trusted startup configuration."
+      }
+    },
+    "type": "object"
+  },
+  "search": {
+    "$defs": {
+      "HybridWeightsParams": {
+        "description": "Sparse caller override for the kernel's hybrid scorer. Omitted fields keep\nthe portable kernel defaults rather than becoming accidental zero weights.",
+        "properties": {
+          "decay": {
+            "default": null,
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "fts": {
+            "default": null,
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "semantic": {
+            "default": null,
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "symbolic": {
+            "default": null,
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "use_rrf": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "as_of": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "candidates_per_channel": {
+        "default": null,
+        "format": "uint",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "context_symbols": {
+        "default": [],
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "domain": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "graph_expand_hops": {
+        "default": 1,
+        "description": "Graph expansion defaults to one hop in the Quant/full-Tachi contract.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "graph_relation_filter": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "include_archived": {
+        "default": false,
+        "type": "boolean"
+      },
+      "include_test": {
+        "default": false,
+        "description": "Include explicitly marked synthetic/test-fixture memories in recall.",
+        "type": "boolean"
+      },
+      "mmr_threshold": {
+        "default": 0.85,
+        "description": "MMR diversity threshold. Omission keeps Quant's 0.85 default; explicit\nnull disables MMR, matching the downstream wire contract.",
+        "format": "double",
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "path": {
+        "default": null,
+        "description": "Optional path-prefix filter, e.g. \"/trading\".",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "path_prefix": {
+        "default": null,
+        "description": "Quant/full-Tachi spelling for `path`; takes precedence when both are\nsupplied so a caller can migrate without rewriting its request shape.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "query": {
+        "description": "Query string (hybrid text + FTS + optional vector).",
+        "type": "string"
+      },
+      "query_vec": {
+        "default": null,
+        "items": {
+          "format": "float",
+          "type": "number"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "top_k": {
+        "default": null,
+        "description": "Max results to return. Defaults to 6, clamped to at most 100.",
+        "format": "uint",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "weights": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/HybridWeightsParams"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "type": "object"
+  },
+  "status": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object"
+  }
+}

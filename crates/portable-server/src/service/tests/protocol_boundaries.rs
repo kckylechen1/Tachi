@@ -3,7 +3,7 @@ use rmcp::ServiceExt;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-struct WirePeer {
+pub(super) struct WirePeer {
     reader: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
     writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     next_id: i64,
@@ -17,7 +17,7 @@ impl WirePeer {
         self.writer.flush().await.expect("flush request");
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Value {
+    pub(super) async fn request(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let id = self.next_id;
         self.send(json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
@@ -98,9 +98,9 @@ async fn assert_legacy_routes(
         .is_some());
 }
 
-#[tokio::test]
-async fn initialized_portable_session_rejects_partial_inline_context_without_mutation() {
-    let server = boot(None, "portable-inline-boundary");
+pub(super) async fn initialized_peer(
+    server: &PortableServer,
+) -> (WirePeer, tokio::task::JoinHandle<()>) {
     let served = server.clone();
     let (client_io, server_io) = tokio::io::duplex(65536);
     let task = tokio::spawn(async move {
@@ -110,7 +110,7 @@ async fn initialized_portable_session_rejects_partial_inline_context_without_mut
             .expect("serve portable")
             .waiting()
             .await
-            .expect("server stopped")
+            .expect("server stopped");
     });
     let (reader, writer) = tokio::io::split(client_io);
     let mut peer = WirePeer {
@@ -133,6 +133,13 @@ async fn initialized_portable_session_rejects_partial_inline_context_without_mut
     );
     peer.send(json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))
         .await;
+    (peer, task)
+}
+
+#[tokio::test]
+async fn initialized_portable_session_rejects_partial_inline_context_without_mutation() {
+    let server = boot(None, "portable-inline-boundary");
+    let (mut peer, task) = initialized_peer(&server).await;
     assert_legacy_routes(&mut peer, &server, "before", json!({})).await;
 
     // These are the SDK's three inline client-context keys, including valid,
