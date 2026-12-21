@@ -477,7 +477,7 @@ pub fn update_enrichment_fields(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // reason=bounded enrichment-receipt argument list shared by the checked and unchecked update callers; expires=2027-06-07; owner=kckylechen1
 pub(crate) fn update_enrichment_checked(
     conn: &mut Connection,
     id: &str,

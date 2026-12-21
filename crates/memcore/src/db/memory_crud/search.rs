@@ -202,7 +202,7 @@ pub fn search_vec_with_domain(
         name.as_ref().map(std::slice::from_ref),
     )
 }
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // reason=bounded vector-channel argument list shared by the hybrid search callers; expires=2027-06-07; owner=kckylechen1
 pub(crate) fn search_vec_with_domains(
     conn: &Connection,
     query_vec: &[f32],

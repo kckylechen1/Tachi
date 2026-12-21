@@ -283,7 +283,7 @@ fn existing_ids_refusing_retired_sticky<'a>(
 /// internal similarity, auto-link, contradiction, auto-ingest and capture
 /// searches all set it so), and `recall_count` moves only for ids present in
 /// `fts_hits`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // reason=bounded access-recording argument list shared by the hybrid search and sticky callers; expires=2027-06-07; owner=kckylechen1
 pub(crate) fn record_access_with_updates(
     conn: &Connection,
     displayed_ids: &[String],
