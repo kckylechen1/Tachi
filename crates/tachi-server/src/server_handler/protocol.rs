@@ -1,4 +1,5 @@
 use super::*;
+use crate::facade_memory_ops::edit;
 
 impl ServerHandler for MemoryServer {
     // rmcp 3.9 routes SEP-2640 `skills/list` and `skills/get` as typed
@@ -279,6 +280,19 @@ impl ServerHandler for MemoryServer {
                 tools,
                 ..Default::default()
             };
+            if edit::enabled(&context) {
+                for tool in &mut result.tools {
+                    if tool.name == "tachi_memory"
+                        && tachi_hub::facade_action_allowed(
+                            "tachi_memory",
+                            Some("update"),
+                            server.active_tool_profile(),
+                        )
+                    {
+                        edit::extend_schema(tool);
+                    }
+                }
+            }
             // Some clients discover once and cache tool descriptions. Keep
             // this hint conditional: a later call can supply its own context.
             if !server.has_project_db()
@@ -433,6 +447,14 @@ impl ServerHandler for MemoryServer {
                 return Ok(tool_action_denied_result(name, action_label, &profile_label).into());
             }
 
+            let memory_edit = name == "tachi_memory"
+                && matches!(action_arg.as_deref(), Some("update" | "forget"));
+            if memory_edit && !edit::enabled(&context) {
+                return Err(rmcp::ErrorData::invalid_params(
+                    "Memory edits require X-Tachi-Memory-Version: 2",
+                    None,
+                ));
+            }
             let global_read = read_selection?;
             let discover_workspace = !global_read && http && server.tool_router.has_route(name);
             let roots_server = if discover_workspace {
@@ -592,7 +614,9 @@ impl ServerHandler for MemoryServer {
 
             let mut result = {
                 // 1. Native tools first (highest priority)
-                if server.tool_router.has_route(name) {
+                if memory_edit && server.tool_router.has_route(name) {
+                    edit::call(server, params.arguments.unwrap_or_default())
+                } else if server.tool_router.has_route(name) {
                     let context =
                         rmcp::handler::server::tool::ToolCallContext::new(server, params, context);
                     match server.tool_router.call(context).await {

@@ -39,3 +39,16 @@ pub(crate) async fn save_eval_memory_with_authorized_reference_mutations(
 ) -> Result<String, String> {
     handler::handle_save_memory_with_authorized_reference_mutations(server, params, mutations).await
 }
+
+pub(crate) fn validate_edit(body: &str, entry: &memcore::MemoryEntry) -> Result<(), String> {
+    let params: crate::tool_params::SaveMemoryParams = serde_json::from_value(serde_json::json!({
+        "text": body, "path": entry.path, "category": entry.category, "domain": entry.domain
+    }))
+    .map_err(|_| "invalid memory attributes".to_owned())?;
+    match validation::validate_save_text(&params, body)? {
+        validation::SaveTextValidation::Accepted(_) => Ok(()),
+        validation::SaveTextValidation::Rejected(_) => {
+            Err("update rejected by memory capture policy".into())
+        }
+    }
+}

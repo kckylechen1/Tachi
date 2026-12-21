@@ -435,3 +435,116 @@ fn attempted_marker_follows_metadata_across_resaves() {
         .collect();
     assert_eq!(pending, vec![tagged.id.clone()]);
 }
+
+#[test]
+fn edit_active_memory_updates_body_and_search_projections_at_one_revision() {
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    let mut store = MemoryStore::open(temp.path().to_str().unwrap()).unwrap();
+    let mut entry = test_entry("editable");
+    entry.text = "obsoleteword".into();
+    entry.metadata = serde_json::json!({"context": {"keep": true}});
+    entry.vector = Some(vec![0.11; 1024]);
+    store.upsert(&entry).unwrap();
+    let before = store.get(&entry.id).unwrap().unwrap();
+    let vector_count = |store: &MemoryStore| -> i64 {
+        store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories_vec WHERE id = 'editable'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    if store.vec_available {
+        assert_eq!(vector_count(&store), 1);
+    }
+    let revision = store
+        .edit_active_memory(&entry.id, before.revision, Some("replacementword"))
+        .unwrap();
+    assert_eq!(revision, before.revision + 1);
+    for text in [Some("stale overwrite"), None] {
+        assert!(matches!(
+            store.edit_active_memory(&entry.id, before.revision, text),
+            Err(MemoryError::InvalidArg(_))
+        ));
+    }
+    let after = store.get(&entry.id).unwrap().unwrap();
+    assert_eq!(after.revision, revision);
+    assert_eq!(after.text, "replacementword");
+    assert_eq!(after.metadata, before.metadata);
+    assert_eq!(after.summary, before.summary);
+    assert_eq!(after.path, before.path);
+    assert_eq!(after.scope, before.scope);
+    assert_eq!(after.source, before.source);
+    assert_eq!(after.domain, before.domain);
+    if store.vec_available {
+        assert_eq!(vector_count(&store), 0);
+    }
+    for (word, count) in [("obsoleteword", 0), ("replacementword", 1)] {
+        let hits: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH ?1 AND id = 'editable'",
+                [word],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, count);
+    }
+}
+
+#[test]
+fn edit_active_memory_forget_is_reversible_and_never_creates_or_revives() {
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    let mut store = MemoryStore::open(temp.path().to_str().unwrap()).unwrap();
+    let mut entry = test_entry("forgettable");
+    entry.retention_policy = None;
+    let try_missing = |store: &mut MemoryStore, revision| {
+        assert!(matches!(
+            store.edit_active_memory(&entry.id, revision, Some("unexpected")),
+            Err(MemoryError::NotFound(_))
+        ));
+    };
+    try_missing(&mut store, 1);
+    assert!(store.get_with_options(&entry.id, true).unwrap().is_none());
+    store.upsert(&entry).unwrap();
+    let revision = store.edit_active_memory(&entry.id, 1, None).unwrap();
+    assert_eq!(revision, 2);
+    try_missing(&mut store, revision);
+    assert!(store.get(&entry.id).unwrap().is_none());
+    assert!(store
+        .restore_archived_if_revision(&entry.id, revision)
+        .unwrap());
+    assert_eq!(store.get(&entry.id).unwrap().unwrap().text, entry.text);
+}
+
+#[test]
+fn edit_active_memory_refuses_protected_and_internal_rows() {
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    let mut store = MemoryStore::open(temp.path().to_str().unwrap()).unwrap();
+    let mut internal = test_entry("internal");
+    internal.path = "/anchors/people/example".into();
+    internal.retention_policy = None;
+    let mut pinned = test_entry("pinned");
+    pinned.retention_policy = Some("pinned".into());
+    let mut permanent = test_entry("permanent");
+    permanent.retention_policy = Some("permanent".into());
+    let mut expired = test_entry("expired");
+    expired.valid_until = Some("2001-01-01T00:00:00Z".into());
+    store.upsert(&expired).unwrap();
+    assert!(matches!(
+        store.edit_active_memory(&expired.id, 1, None),
+        Err(MemoryError::NotFound(_))
+    ));
+    for entry in [internal, pinned, permanent] {
+        store.upsert(&entry).unwrap();
+        for text in [Some("unexpected"), None] {
+            assert!(matches!(
+                store.edit_active_memory(&entry.id, 1, text),
+                Err(MemoryError::InvalidArg(_))
+            ));
+        }
+        assert_eq!(store.get(&entry.id).unwrap().unwrap().revision, 1);
+    }
+}

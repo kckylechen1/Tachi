@@ -264,6 +264,15 @@ Memories live under `path` namespaces such as `/user/preferences` or `/project/a
 
 The default scorer uses reciprocal rank fusion (RRF) for vector, full-text and symbolic matches. Time decay and graph links also influence the final order. Long Chinese queries need proportional phrase coverage, so scattered single-character matches no longer surface as noise.
 
+### Editing active memories over HTTP MCP
+
+Send `X-Tachi-Memory-Version: 2` on both discovery and calls to opt in. The default nine-action contract stays unchanged. A client with the Remember permission outside the delegate profile can call `tachi_memory` with `action="get"` first and check the returned `db`, `id` and `revision`.
+
+- `{"action":"update","id":"…","expected_revision":1,"text":"Corrected note"}` replaces only the body. Existing summary and tags are retained.
+- `{"action":"forget","id":"…","expected_revision":2}` archives the row. Use `get` with `include_archived=true` to inspect it. Permanent deletion remains a user operation through `tachi delete plan` and `tachi delete apply`.
+
+Use the bound workspace for project edits. Add `"storage_scope":"global"` for a global row and omit `project`. Edits never fall back to another library. Read again after conflicts. Pinned, permanent, Wiki, internal and inactive rows are excluded.
+
 ### Workspace-first libraries
 
 The global store lives at `~/.tachi/global/tachi-memory.db`; each project has its own store at `<git-root>/.tachi/tachi-memory.db`. A call is routed to its workspace from the connection header, per-call workspace metadata, or MCP Roots. A search returns the first layer with visible matches. It starts with the workspace, then checks global memory and the shared Wiki according to `content_scope`, then any configured fallback libraries. If the workspace results leave the question open, repeat `tachi_memory` `search` or `ask` with `"read_library": "global"` and omit `project`. Use `"content_scope": "memory"` for global notes or `"content_scope": "wiki"` for shared Wiki pages. [Library routing](docs/engineering/architecture/library-identity-runtime.md#workspace-first-recall-and-writes).
