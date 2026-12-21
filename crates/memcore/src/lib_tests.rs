@@ -452,6 +452,7 @@ fn edit_active_memory_updates_body_and_search_projections_at_one_revision() {
     entry.vector = Some(vec![0.11; 1024]);
     store.upsert(&entry).unwrap();
     let before = store.get(&entry.id).unwrap().unwrap();
+    assert_eq!(before.source, "external:mcp");
     let vector_count = |store: &MemoryStore| -> i64 {
         store
             .conn
@@ -556,7 +557,15 @@ fn edit_active_memory_refuses_protected_and_internal_rows() {
         "tool_name": "save_memory", "source_kind": "memory_write",
         "model_invocation": {"id": "preserved"}
     }});
-    for entry in [internal, pinned, permanent, capture, receipt] {
+    let mut dated = ordinary_mcp_note("dated");
+    dated.path = "/agent/checkpoints/2026-12-21".into();
+    let mut custom = ordinary_mcp_note("custom");
+    custom.keywords = vec!["checkpoint".into(), "agent-session".into()];
+    let mut other = ordinary_mcp_note("other");
+    other.source = "external:mcp_other".into();
+    for entry in [
+        internal, pinned, permanent, capture, receipt, dated, custom, other,
+    ] {
         store.upsert(&entry).unwrap();
         for text in [Some("unexpected"), None] {
             assert!(matches!(

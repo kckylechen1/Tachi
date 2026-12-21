@@ -227,7 +227,15 @@ impl MemoryStore {
         };
         // Model receipts and capture replay keys attest to the original
         // artifact. Only plain MCP saves (including legacy notes) are editable.
-        let ordinary_save = entry.source == "mcp"
+        // DB writes canonicalize mcp to external:mcp. Accept only those
+        // two spellings, never arbitrary external producers. Checkpoints
+        // share this origin, even when saved with a custom path and topic.
+        let checkpoint = namespace::path_in_namespace(&entry.path, "/agent/checkpoints")
+            || ["checkpoint", "agent-session"]
+                .iter()
+                .all(|marker| entry.keywords.iter().any(|keyword| keyword == marker));
+        let ordinary_save = matches!(entry.source.as_str(), "mcp" | "external:mcp")
+            && !checkpoint
             && entry.metadata.get("capture_replay_key").is_none()
             && entry.metadata.get("provenance").is_none_or(|p| {
                 p["tool_name"] == "save_memory"

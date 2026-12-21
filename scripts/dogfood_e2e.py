@@ -1155,6 +1155,25 @@ def versioned_memory_edits(ctx: Context) -> None:
         ctx.check("normal lookup misses", ok and find_key(missing, "found") is False, raw)
         ok, kept, raw = session.call("tachi_memory", action="get", include_archived=True, **key)
         ctx.check("archived body retained", ok and find_key(kept, "text") == body, raw)
+
+        for options in [{}, {"path": "/scratch/custom-marker", "topic": "release", "category": "fact"}]:
+            note = f"Checkpoint fixture {uuid.uuid4().hex} records the approved release window."
+            ok, saved, raw = session.call("tachi_memory", action="checkpoint", text=note,
+                                          format="json", **options, **scope)
+            ctx.require("create checkpoint", ok and bool(find_key(saved, "id")), raw)
+            key = {"id": find_key(saved, "id")}
+            ok, before, raw = session.call("tachi_memory", action="get", **key)
+            rev = find_key(before, "revision")
+            ctx.require("read original checkpoint", ok and isinstance(rev, int)
+                        and note in (find_key(before, "text") or "")
+                        and find_key(before, "db") == scope.get("storage_scope", "project"), raw)
+            for action, args in [("update", {"text": "This replacement must never be written."}), ("forget", {})]:
+                ok, _, raw = session.call("tachi_memory", action=action, expected_revision=rev,
+                                           **key, **args, **scope)
+                ctx.check(f"checkpoint rejects {action}", not ok and "protected memory" in raw, raw)
+            ok, after, raw = session.call("tachi_memory", action="get", **key)
+            ctx.check("checkpoint still active and unchanged", ok and find_key(after, "revision") == rev
+                      and find_key(after, "text") == find_key(before, "text"), raw)
     ctx.done()
 
 
