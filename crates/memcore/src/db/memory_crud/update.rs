@@ -462,6 +462,35 @@ pub fn update_enrichment_fields(
     metadata_receipt: Option<&str>,
     keywords_receipt: Option<&str>,
 ) -> Result<bool, MemoryError> {
+    update_enrichment_checked(
+        conn,
+        id,
+        raw_summary,
+        new_vec,
+        new_keywords,
+        new_entities,
+        expected_revision,
+        None,
+        summary_receipt,
+        metadata_receipt,
+        keywords_receipt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_enrichment_checked(
+    conn: &mut Connection,
+    id: &str,
+    raw_summary: Option<&str>,
+    new_vec: Option<&[u8]>,
+    new_keywords: Option<&[String]>,
+    new_entities: Option<&[String]>,
+    expected_revision: i64,
+    expected_entry: Option<&crate::MemoryEntry>,
+    summary_receipt: Option<&str>,
+    metadata_receipt: Option<&str>,
+    keywords_receipt: Option<&str>,
+) -> Result<bool, MemoryError> {
     // Seam layer: scrub think-tags first, then normalize the scrubbed
     // summary (and the empty keyword/entity slices) to None before
     // classification. Order matters: the SQL below binds `clean_summary`,
@@ -531,8 +560,16 @@ pub fn update_enrichment_fields(
     // only turn this into a clean `false`, never split fields from receipts.
     let existing_metadata: Option<String> = tx
         .query_row(
-            "SELECT metadata FROM memories WHERE id = ?1 AND revision = ?2",
-            params![id, expected_revision],
+            "SELECT metadata FROM memories WHERE id = ?1 AND revision = ?2
+             AND (?3 = 0 OR (domain IS ?4 AND text = ?5 AND summary = ?6))",
+            params![
+                id,
+                expected_revision,
+                expected_entry.is_some(),
+                expected_entry.and_then(|e| e.domain.as_deref()),
+                expected_entry.map(|e| &e.text),
+                expected_entry.map(|e| &e.summary)
+            ],
             |row| row.get(0),
         )
         .optional()?;

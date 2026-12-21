@@ -316,6 +316,36 @@ impl MemoryStore {
         )
     }
 
+    /// A replacement row can reuse a revision. Verify the document and domain
+    /// under the enrichment writer lock before attaching a provider result.
+    pub fn update_embedding_if_current(
+        &mut self,
+        entry: &crate::MemoryEntry,
+        vector: &[f32],
+    ) -> Result<bool, MemoryError> {
+        if !self.vec_available {
+            return Ok(false);
+        }
+        let blob = db::serialize_f32(vector);
+        let authorization = self.reserved_reference_write.clone();
+        db::retry_memory_locked("update_enrichment_fields", &self.db_label, || {
+            let _authorization = db::authorize_reserved_reference_write(&authorization)?;
+            db::update_enrichment_checked(
+                &mut self.conn,
+                &entry.id,
+                None,
+                Some(&blob),
+                None,
+                None,
+                entry.revision,
+                Some(entry),
+                None,
+                None,
+                None,
+            )
+        })
+    }
+
     /// Update enrichment fields and their successful model invocation receipts
     /// under one revision-checked SQLite transaction.
     ///

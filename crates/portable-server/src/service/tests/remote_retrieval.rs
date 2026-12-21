@@ -87,7 +87,9 @@ async fn voyage_save_search_and_maintenance_share_native_vectors() {
         }
     }
     let dry = config("auto", true, &["--backfill-dry-run"]);
-    let report = run_backfill(&dry, dry.backfill.unwrap()).await.unwrap();
+    let report = run_backfill(&dry, dry.backfill.clone().unwrap())
+        .await
+        .unwrap();
     assert_eq!(
         (report.eligible, report.pending, report.attempted),
         (3, 2, 0)
@@ -105,14 +107,14 @@ async fn voyage_save_search_and_maintenance_share_native_vectors() {
         ],
     );
     assert_eq!(
-        run_backfill(&fill, fill.backfill.unwrap())
+        run_backfill(&fill, fill.backfill.clone().unwrap())
             .await
             .unwrap()
             .written,
         2
     );
     assert_eq!(
-        run_backfill(&dry, dry.backfill.unwrap())
+        run_backfill(&dry, dry.backfill.clone().unwrap())
             .await
             .unwrap()
             .pending,

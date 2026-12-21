@@ -188,6 +188,33 @@ pub fn search_vec_with_domain(
     wiki_corpus_store: bool,
     domain: Option<&str>,
 ) -> Result<HashMap<String, f64>, MemoryError> {
+    let name = domain.map(str::to_owned);
+    search_vec_with_domains(
+        conn,
+        query_vec,
+        top_k,
+        include_archived,
+        include_superseded,
+        path_prefix,
+        as_of,
+        surface,
+        wiki_corpus_store,
+        name.as_ref().map(std::slice::from_ref),
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_vec_with_domains(
+    conn: &Connection,
+    query_vec: &[f32],
+    top_k: usize,
+    include_archived: bool,
+    include_superseded: bool,
+    path_prefix: Option<&str>,
+    as_of: Option<&str>,
+    surface: Option<Surface>,
+    wiki_corpus_store: bool,
+    domain: Option<&[String]>,
+) -> Result<HashMap<String, f64>, MemoryError> {
     let as_of_utc = as_of
         .map(|instant| normalize_sqlite_as_of(conn, instant))
         .transpose()?;
@@ -276,7 +303,7 @@ fn run_search_vec_query(
     as_of_utc: Option<&str>,
     surface: Option<Surface>,
     wiki_gate: WikiCorpusGate,
-    domain: Option<&str>,
+    domain: Option<&[String]>,
 ) -> Result<Vec<(String, f64)>, MemoryError> {
     // `surface` gates an extra `AND (...)` predicate mirroring [`Surface`]'s
     // Rust classifier (`surface_sql_splice`). `None` produces an empty
@@ -301,7 +328,7 @@ fn run_search_vec_query(
                  AND (?4 = 1 OR m.superseded_by IS NULL)
                  AND (?5 IS NULL OR m.path LIKE ?5 ESCAPE '\')
                  AND (?6 IS NULL OR (COALESCE(NULLIF(m.valid_from, ''), m.timestamp) <= ?6 AND (m.valid_until IS NULL OR m.valid_until > ?6)))
-                 AND m.domain = ?7
+                 AND m.domain IN (SELECT value FROM json_each(?7))
                  AND vec_distance_l2(v.embedding, ?1) IS NOT NULL
                  AND m.id NOT LIKE 'anchor:%'{surface_clause}{wiki_clause}
                ORDER BY distance, m.id
@@ -315,7 +342,7 @@ fn run_search_vec_query(
                 include_superseded as i64,
                 path_like,
                 as_of_utc,
-                domain
+                crate::search::domain_json(domain)
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
         )?;
@@ -437,7 +464,7 @@ pub(crate) fn search_fts_with_normalized_as_of_and_domain(
     as_of_utc: Option<&str>,
     surface: Option<Surface>,
     wiki_corpus_store: bool,
-    domain: Option<&str>,
+    domain: Option<&[String]>,
 ) -> Result<HashMap<String, f64>, MemoryError> {
     let safe_query = use_simple_query.then(|| simple_query_input(query));
     let match_query = safe_query.as_deref().unwrap_or(query);
@@ -502,7 +529,7 @@ fn search_fts_match(
     as_of_utc: Option<&str>,
     surface: Option<Surface>,
     wiki_gate: WikiCorpusGate,
-    domain: Option<&str>,
+    domain: Option<&[String]>,
 ) -> Result<HashMap<String, f64>, MemoryError> {
     let path_like = path_prefix.map(|prefix| format!("{}%", escape_like_pattern(prefix)));
     let match_operand = if use_simple_query {
@@ -532,7 +559,7 @@ fn search_fts_match(
               AND (?4 = 1 OR m.superseded_by IS NULL)
               AND (?5 IS NULL OR m.path LIKE ?5 ESCAPE '\')
               AND (?6 IS NULL OR (COALESCE(NULLIF(m.valid_from, ''), m.timestamp) <= ?6 AND (m.valid_until IS NULL OR m.valid_until > ?6)))
-              AND (?7 IS NULL OR m.domain = ?7)
+              AND (?7 IS NULL OR m.domain IN (SELECT value FROM json_each(?7)))
               AND m.id NOT LIKE 'anchor:%'{surface_clause}{wiki_clause}
              ORDER BY bm25(memories_fts)
             LIMIT ?3"#,
@@ -546,7 +573,7 @@ fn search_fts_match(
             include_superseded as i64,
             path_like,
             as_of_utc,
-            domain
+            domain.map(crate::search::domain_json)
         ],
         |row| {
             let id: String = row.get(0)?;
@@ -642,7 +669,7 @@ pub(crate) fn search_symbolic_candidates_with_relevance_and_domain(
     surface: Option<Surface>,
     wiki_corpus_store: bool,
     symbolic_fts_available: bool,
-    domain: Option<&str>,
+    domain: Option<&[String]>,
 ) -> Result<Vec<String>, MemoryError> {
     let mut primary = search_symbolic_candidate_rows(
         conn,
@@ -789,7 +816,7 @@ fn search_symbolic_candidate_rows<T>(
     surface: Option<Surface>,
     wiki_corpus_store: bool,
     symbolic_fts_available: bool,
-    domain: Option<&str>,
+    domain: Option<&[String]>,
     shape: &SymbolicRowShape<T>,
 ) -> Result<Vec<T>, MemoryError> {
     let terms = match crate::noise::short_number_reference(relevance_query) {
@@ -947,7 +974,7 @@ fn symbolic_trigram_select_sql_with_gate(
     columns: &str,
     surface: Option<Surface>,
     wiki_gate: WikiCorpusGate,
-    domain: Option<&str>,
+    domain: Option<&[String]>,
 ) -> String {
     let sql = SYMBOLIC_TRIGRAM_SELECT_SQL_TEMPLATE
         .replace("{columns}", columns)
@@ -956,7 +983,7 @@ fn symbolic_trigram_select_sql_with_gate(
     if domain.is_some() {
         sql.replace(
             " AND m.id NOT LIKE 'anchor:%'",
-            " AND m.id NOT LIKE 'anchor:%' AND m.domain = ?8",
+            " AND m.id NOT LIKE 'anchor:%' AND m.domain IN (SELECT value FROM json_each(?8))",
         )
     } else {
         sql
@@ -984,7 +1011,7 @@ fn search_symbolic_via_trigram<T>(
     as_of_utc: Option<&str>,
     surface: Option<Surface>,
     wiki_gate: WikiCorpusGate,
-    domain: Option<&str>,
+    domain: Option<&[String]>,
     shape: &SymbolicRowShape<T>,
 ) -> Result<Vec<T>, MemoryError> {
     let match_query = symbolic_trigram_match_query(terms);
@@ -1001,7 +1028,7 @@ fn search_symbolic_via_trigram<T>(
         (limit.max(1) as i64).into(),
     ];
     if let Some(domain) = domain {
-        params.push(domain.to_owned().into());
+        params.push(crate::search::domain_json(domain).into());
     }
 
     // Fixed text per (projection, surface, gate): served from the statement
@@ -1043,7 +1070,7 @@ fn search_symbolic_via_table_scan<T>(
     as_of_utc: Option<&str>,
     surface: Option<Surface>,
     wiki_gate: WikiCorpusGate,
-    domain: Option<&str>,
+    domain: Option<&[String]>,
     shape: &SymbolicRowShape<T>,
 ) -> Result<Vec<T>, MemoryError> {
     // Unqualified (`qualified = false`): this path SELECTs from bare
@@ -1085,8 +1112,11 @@ fn search_symbolic_via_table_scan<T>(
     }
 
     if let Some(domain) = domain {
-        params.push(domain.to_owned().into());
-        sql.push_str(&format!(" AND domain = ?{}", params.len()));
+        params.push(crate::search::domain_json(domain).into());
+        sql.push_str(&format!(
+            " AND domain IN (SELECT value FROM json_each(?{}))",
+            params.len()
+        ));
     }
 
     // The pre-cap score is the final ranker's exact token scorer, not a SQL

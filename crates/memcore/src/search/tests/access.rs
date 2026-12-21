@@ -71,6 +71,7 @@ fn record_access_deduplicates_repeated_ids_before_incrementing() {
         Some("DuplicateAccessProbe"),
         &RecallConfig::default(),
         None,
+        None,
     )
     .unwrap();
 
@@ -120,6 +121,7 @@ fn record_access_scored_only_deduplicates_and_ignores_missing_ids() {
         &[],
         None,
         &RecallConfig::default(),
+        None,
         None,
     )
     .unwrap();

@@ -1,8 +1,7 @@
 //! Portable memory-kernel MCP server (tachi #924).
 //!
 //! A stripped server profile: the memory kernel (`portable-kernel` = memcore
-//! with `admin` off) served over MCP, with the save/search/get/status
-//! keep-set and nothing else. No dependency on `tachi-server`, so no operator
+//! with `admin` off) served over MCP, with memory, lifecycle and embedding tools. No dependency on `tachi-server`, so no operator
 //! or product surface can be compiled in.
 //!
 //! Boot: `portable-server [--global-db <path>] [--project-db <path>] [--decay-policy <name>]
@@ -146,6 +145,7 @@ fn build_server(config: Config) -> Result<PortableServer, String> {
         config.decay_policy_name,
         config.db_path,
     );
+    server.host = config.host;
     #[cfg(feature = "remote-retrieval")]
     {
         server.retrieval = config.retrieval;
@@ -167,7 +167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     #[cfg(feature = "remote-retrieval")]
-    if let Some(request) = config.backfill {
+    if let Some(request) = config.backfill.clone() {
         let report = run_backfill(&config, request).await?;
         println!("{}", serde_json::to_string(&report)?);
         if report.failed > 0 {
@@ -224,6 +224,7 @@ mod tests {
     #[tokio::test]
     async fn build_server_attaches_configured_project_store() {
         let config = Config {
+            host: Default::default(),
             db_path: IN_MEMORY.to_string(),
             project_db_paths: vec![IN_MEMORY.to_string()],
             decay_policy_name: "default".to_string(),
@@ -297,6 +298,7 @@ mod tests {
 
     fn config_for_persistent_db(db_path: &std::path::Path, allow: bool) -> Config {
         Config {
+            host: Default::default(),
             db_path: db_path.to_string_lossy().to_string(),
             project_db_paths: Vec::new(),
             decay_policy_name: "default".to_string(),

@@ -318,12 +318,12 @@ async fn backfill_dry_run_batch_validation_and_idempotence() {
             batch_size: 2,
             ..Default::default()
         };
-        let dry = service.backfill(&store, request).await.unwrap();
+        let dry = service.backfill(&store, request.clone()).await.unwrap();
         assert_eq!((dry.eligible, dry.pending, dry.attempted), (3, 3, 0));
         assert_eq!(service.status(&store, false).unwrap().pending, 3);
         assert!(mock.calls.lock().unwrap().is_empty());
         request.dry_run = false;
-        let report = service.backfill(&store, request).await.unwrap();
+        let report = service.backfill(&store, request.clone()).await.unwrap();
         assert_eq!(report.attempted, 3);
         if behavior == Behavior::Normal {
             assert_eq!(report.written, 3);
@@ -369,4 +369,54 @@ async fn same_revision_replacement_cannot_inherit_in_flight_embedding() {
     }
     assert_eq!(fill.await.unwrap().skipped_revision, 1);
     assert_eq!(store.lock().unwrap().vector_stats().unwrap(), (1, 0));
+}
+
+#[tokio::test]
+async fn scoped_providers_only_receive_authorized_documents() {
+    let (store, service, mock) = setup(Behavior::Normal);
+    for name in ["ani", "global", "rei", "untagged"] {
+        let mut row = note(name);
+        row.domain = (name != "untagged").then(|| name.into());
+        store.lock().unwrap().upsert(&row).unwrap();
+    }
+    let domains = DomainFilter::AnyOf(vec!["ani".into(), "global".into()]);
+    let report = service
+        .backfill(
+            &store,
+            BackfillRequest {
+                domains: domains.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!((report.eligible, report.written), (2, 2));
+    let hits = service
+        .search(
+            &store,
+            "orchard",
+            SearchOptions {
+                domains: Some(domains),
+                top_k: 1,
+                query_vec: Some(vec![1.; 1024]),
+                mmr_threshold: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    for mut docs in [
+        mock.calls.lock().unwrap()[0].1.clone(),
+        mock.ranks.lock().unwrap()[0].clone(),
+    ] {
+        docs.sort();
+        assert_eq!(docs, ["orchard ani", "orchard global"]);
+    }
+    for id in ["ani", "global", "rei", "untagged"] {
+        let row = store.lock().unwrap().get(id).unwrap().unwrap();
+        let displayed = if hits[0].entry.id == id { 1 } else { 0 };
+        assert_eq!((row.access_count, row.recall_count), (displayed, displayed));
+        assert_eq!(row.vector.is_some(), matches!(id, "ani" | "global"));
+    }
 }

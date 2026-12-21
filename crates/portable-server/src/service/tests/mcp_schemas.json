@@ -1,4 +1,65 @@
 {
+  "backfill": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "domain": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "domains": {
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "dry_run": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "scope": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "embedding": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "domain": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "domains": {
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "scope": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "type": "object"
+  },
   "get": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "properties": {
@@ -107,6 +168,16 @@
         "default": null,
         "type": [
           "string",
+          "null"
+        ]
+      },
+      "domains": {
+        "default": null,
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "array",
           "null"
         ]
       },
@@ -278,6 +349,38 @@
     },
     "required": [
       "action"
+    ],
+    "type": "object"
+  },
+  "lifecycle": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "domain": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "expected_revision": {
+        "format": "int64",
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "id": {
+        "type": "string"
+      },
+      "scope": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "id"
     ],
     "type": "object"
   },
@@ -475,6 +578,16 @@
         "default": null,
         "type": [
           "string",
+          "null"
+        ]
+      },
+      "domains": {
+        "default": null,
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "array",
           "null"
         ]
       },

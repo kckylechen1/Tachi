@@ -1,7 +1,8 @@
 //! Portable retrieval. Hosts own credentials, provider deadlines and execution of
 //! blocking store work. No store guard crosses a provider await.
 use memcore::{
-    MemoryEntry, MemoryError, MemoryStore, SearchOptions, SearchResult, VectorBackfillScope,
+    DomainFilter, MemoryEntry, MemoryError, MemoryStore, SearchOptions, SearchResult,
+    VectorBackfillScope,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -82,8 +83,9 @@ pub struct EmbeddingStatus {
     pub pending: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct BackfillRequest {
+    pub domains: DomainFilter,
     pub limit: usize,
     pub batch_size: usize,
     pub include_cache: bool,
@@ -94,6 +96,7 @@ impl Default for BackfillRequest {
     fn default() -> Self {
         Self {
             limit: 1000,
+            domains: DomainFilter::default(),
             batch_size: 32,
             include_cache: false,
             dry_run: false,
@@ -139,6 +142,7 @@ pub struct RetrievalService {
 
 /// Snapshot read back under the same lock as the upsert.
 pub struct SavedDocument {
+    domain: Option<String>,
     id: String,
     revision: i64,
     document: String,
@@ -151,12 +155,13 @@ impl SavedDocument {
         let Some(current) = store.get_with_options(&self.id, true)? else {
             return Ok(false);
         };
-        if current.revision != self.revision
+        if current.domain != self.domain
+            || current.revision != self.revision
             || prepare_document(&current.text, &current.summary, self.input) != self.document
         {
             return Ok(false);
         }
-        store.update_enrichment_fields(&self.id, None, Some(vector), None, None, self.revision)
+        store.update_embedding_if_current(&current, vector)
     }
 }
 
@@ -240,6 +245,14 @@ impl RetrievalService {
         store: &MemoryStore,
         id: &str,
     ) -> Result<SavedDocument, EmbeddingOutcome> {
+        self.saved_document_scoped(store, id, &DomainFilter::AllAuthorized)
+    }
+    pub fn saved_document_scoped(
+        &self,
+        store: &MemoryStore,
+        id: &str,
+        domains: &DomainFilter,
+    ) -> Result<SavedDocument, EmbeddingOutcome> {
         if !self.policy.embed_on_save || self.embedder().is_err() {
             return Err(EmbeddingOutcome::Skipped {
                 reason: "embedding inactive".into(),
@@ -254,7 +267,8 @@ impl RetrievalService {
                 reason: "deleted".into(),
             })?;
         let document = self.document(&entry);
-        if memcore::is_anchor_entry(&entry)
+        if !domains.allows(entry.domain.as_deref())
+            || memcore::is_anchor_entry(&entry)
             || memcore::is_recall_cache_entry(&entry)
             || document.is_empty()
         {
@@ -263,6 +277,7 @@ impl RetrievalService {
             });
         }
         Ok(SavedDocument {
+            domain: entry.domain,
             id: entry.id,
             revision: entry.revision,
             document,
@@ -402,7 +417,16 @@ impl RetrievalService {
         store: &Mutex<MemoryStore>,
         include_cache: bool,
     ) -> Result<EmbeddingStatus, RetrievalError> {
-        let counts = lock(store)?.vector_backfill_counts(VectorBackfillScope { include_cache })?;
+        self.status_scoped(store, include_cache, &DomainFilter::AllAuthorized)
+    }
+    pub fn status_scoped(
+        &self,
+        store: &Mutex<MemoryStore>,
+        include_cache: bool,
+        domains: &DomainFilter,
+    ) -> Result<EmbeddingStatus, RetrievalError> {
+        let counts = lock(store)?
+            .vector_backfill_counts_scoped(VectorBackfillScope { include_cache }, domains)?;
         Ok(EmbeddingStatus {
             mode: self.policy.mode,
             spec: self.providers.embedder.as_ref().map(|p| p.spec()),
@@ -419,7 +443,7 @@ impl RetrievalService {
         let scope = VectorBackfillScope {
             include_cache: request.include_cache,
         };
-        let counts = lock(store)?.vector_backfill_counts(scope)?;
+        let counts = lock(store)?.vector_backfill_counts_scoped(scope, &request.domains)?;
         let mut report = BackfillReport {
             eligible: counts.total,
             pending: counts.pending,
@@ -433,8 +457,11 @@ impl RetrievalService {
         if size == 0 {
             return Err(RetrievalError::InvalidBatch);
         }
-        let entries =
-            lock(store)?.vector_backfill_entries(scope, Some(request.limit.min(counts.pending)))?;
+        let entries = lock(store)?.vector_backfill_entries_scoped(
+            scope,
+            Some(request.limit.min(counts.pending)),
+            &request.domains,
+        )?;
         for batch in entries.chunks(size) {
             let mut rows = Vec::new();
             let mut texts = Vec::new();
@@ -457,6 +484,7 @@ impl RetrievalService {
             };
             for ((row, document), vector) in rows.into_iter().zip(texts).zip(vectors) {
                 let snapshot = SavedDocument {
+                    domain: row.domain.clone(),
                     id: row.id.clone(),
                     revision: row.revision,
                     document,

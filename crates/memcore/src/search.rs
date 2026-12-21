@@ -51,6 +51,71 @@ pub struct CandidateLegEvidence {
     pub exact_id: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DomainFilter {
+    #[default]
+    AllAuthorized,
+    One(String),
+    AnyOf(Vec<String>),
+}
+impl DomainFilter {
+    pub fn validate(&self) -> Result<(), MemoryError> {
+        if self
+            .names()
+            .is_some_and(|v| v.is_empty() || v.iter().any(|s| s.trim().is_empty()))
+        {
+            return Err(MemoryError::InvalidArg(
+                "domains must contain nonempty names".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub fn normalized(mut self) -> Result<Self, MemoryError> {
+        self.validate()?;
+        if let Self::AnyOf(names) = &mut self {
+            let mut seen = HashSet::new();
+            names.retain(|n| seen.insert(n.clone()));
+            if names.len() == 1 {
+                return Ok(Self::One(names.remove(0)));
+            }
+        }
+        Ok(self)
+    }
+    pub fn allows(&self, domain: Option<&str>) -> bool {
+        self.names()
+            .is_none_or(|names| names.iter().any(|n| Some(n.as_str()) == domain))
+    }
+    pub(crate) fn names(&self) -> Option<&[String]> {
+        match self {
+            Self::AllAuthorized => None,
+            Self::One(n) => Some(std::slice::from_ref(n)),
+            Self::AnyOf(ns) => Some(ns),
+        }
+    }
+}
+
+// A bound JSON array keeps statement text stable across different set sizes.
+pub(crate) fn domain_json(names: &[String]) -> String {
+    serde_json::to_string(names).expect("string array")
+}
+impl SearchOptions {
+    fn domain_names(&self) -> Option<&[String]> {
+        self.domains
+            .as_ref()
+            .and_then(DomainFilter::names)
+            .or_else(|| self.domain.as_ref().map(std::slice::from_ref))
+    }
+    fn allows_domain(&self, domain: Option<&str>) -> bool {
+        self.domains
+            .as_ref()
+            .is_none_or(|filter| filter.allows(domain))
+            && self
+                .domain
+                .as_ref()
+                .is_none_or(|name| Some(name.as_str()) == domain)
+    }
+}
+
 /// Options for a hybrid search query.
 pub struct SearchOptions {
     /// Number of candidates to pull from each channel before merging.
@@ -63,6 +128,8 @@ pub struct SearchOptions {
     pub path_prefix: Option<String>,
     /// Optionally restrict results to a specific domain (e.g. "domain-pack")
     pub domain: Option<String>,
+    /// Mutually exclusive with the legacy single-domain selector.
+    pub domains: Option<DomainFilter>,
     /// Optionally scope results to a retrieval surface (Memory vs. Docs; see
     /// [`crate::namespace::Surface`]). `None` (the default) applies no
     /// surface predicate at all -- today's fused ranking pool, unchanged.
@@ -161,6 +228,7 @@ impl Default for SearchOptions {
             weights: HybridWeights::default(),
             path_prefix: None,
             domain: None,
+            domains: None,
             surface: None,
             wiki_corpus_store: false,
             bypass_wiki_lifecycle_gate: false,
@@ -189,6 +257,7 @@ pub struct SearchAccessPlan {
     pub(crate) writable: bool,
     pub(crate) query: String,
     pub(crate) local_display_ids: Vec<String>,
+    pub(crate) domains: Option<Vec<String>>,
     pub(crate) scored_ids: Vec<String>,
     pub(crate) fts_hit_ids: Vec<String>,
     pub(crate) recall_config: RecallConfig,
@@ -202,6 +271,7 @@ impl SearchAccessPlan {
             writable,
             query: query.to_string(),
             local_display_ids: Vec::new(),
+            domains: None,
             scored_ids: Vec::new(),
             fts_hit_ids: Vec::new(),
             recall_config: recall_config(opts).clone(),
@@ -684,6 +754,14 @@ fn hybrid_search_inner(
     observed_ids: Option<&[String]>,
     defer_access: bool,
 ) -> Result<HybridSearchOutcome, MemoryError> {
+    if let Some(filter) = &opts.domains {
+        filter.validate()?;
+        if opts.domain.is_some() {
+            return Err(MemoryError::InvalidArg(
+                "domain and domains are mutually exclusive".into(),
+            ));
+        }
+    }
     let total_start = sample.then(Instant::now);
 
     let as_of_utc = opts
@@ -734,6 +812,7 @@ fn hybrid_search_inner(
                 opts.include_archived,
                 false,
                 candidates.tables.vector && embed_rows,
+                opts.domain_names(),
             )?,
             None,
         ),
@@ -832,6 +911,7 @@ fn hybrid_search_inner(
             Some(query),
             recall_config(opts),
             impression_payload.as_ref(),
+            opts.domain_names(),
         )?;
         for r in &mut results {
             if let Some(update) = access_updates.get(&r.entry.id) {
@@ -858,6 +938,7 @@ fn hybrid_search_inner(
         store_instance_id: 0,
         writable: opts.record_access,
         query: query.to_string(),
+        domains: opts.domain_names().map(<[String]>::to_vec),
         local_display_ids: results.iter().map(|r| r.entry.id.clone()).collect(),
         scored_ids,
         fts_hit_ids: candidates.fts_scores.keys().cloned().collect(),
@@ -967,6 +1048,7 @@ fn hybrid_search_with_attribution(
         opts.include_archived,
         false,
         candidates.tables.vector,
+        opts.domain_names(),
     )?;
     let attribution = ranking::attribution::rank_candidate_entries_with_attribution(
         conn,

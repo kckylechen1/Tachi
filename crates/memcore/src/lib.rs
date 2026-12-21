@@ -101,6 +101,7 @@ pub mod relation_ontology;
 pub mod scorer;
 pub mod search;
 pub mod store;
+pub use store::crud::{LifecycleAction, LifecycleResult};
 pub mod temporal_normalize;
 pub mod time_compat;
 pub mod types;
@@ -407,10 +408,10 @@ pub use scorer::{
 pub use search::{
     apply_blend_relevance, hybrid_search, hybrid_search_with_receipt,
     merge_rerank_order_with_hybrid_floor, AccessRecordingPhaseReceipt, CandidateLegEvidence,
-    CandidatePhaseReceipt, ChannelPhaseReceipt, FetchPhaseReceipt, FtsExpansionGroupReceipt,
-    GraphPhaseReceipt, LayerAvailability, RankPhaseReceipt, SearchOptions, SearchPhaseReceipt,
-    SearchReceiptDatabaseScope, SearchReceiptOperation, TypoFallbackPhaseReceipt,
-    HYBRID_HEAD_FRACTION,
+    CandidatePhaseReceipt, ChannelPhaseReceipt, DomainFilter, FetchPhaseReceipt,
+    FtsExpansionGroupReceipt, GraphPhaseReceipt, LayerAvailability, RankPhaseReceipt,
+    SearchOptions, SearchPhaseReceipt, SearchReceiptDatabaseScope, SearchReceiptOperation,
+    TypoFallbackPhaseReceipt, HYBRID_HEAD_FRACTION,
 };
 pub use store::maintenance::{
     SupersededValidityRepairOutcome, SupersededValidityRepairReport,

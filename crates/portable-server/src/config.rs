@@ -7,6 +7,9 @@
 //! | :- | :- | :- | :- |
 //! | `--global-db <path>` | `PORTABLE_MEMORY_DB` | in-memory | kernel DB file |
 //! | `--decay-policy <name>` | `PORTABLE_DECAY_POLICY` | `default` | #791 scorer hook |
+//! | `--allowed-domains <csv>` | `PORTABLE_ALLOWED_DOMAINS` | unrestricted | permit only named domains, excluding untagged rows |
+//! | `--agent-domain <name>` | `PORTABLE_AGENT_DOMAIN` | unset | bind the agent selector within the allowlist |
+//! | `--allow-delete` | `PORTABLE_ALLOW_DELETE=true` | off | enable permanent deletion |
 //! | `--daemon` | `PORTABLE_DAEMON=true` | off (stdio) | serve streamable HTTP on loopback instead of stdio (tachi #938) |
 //! | `--port <n>` | `PORTABLE_PORT` | `7919` | loopback port for `--daemon` mode; ignored in stdio mode |
 //! | `--allow-schema-migration` | `PORTABLE_ALLOW_SCHEMA_MIGRATION=true` | off (refuse) | #1119: authorize migrating an EXISTING older-schema persistent DB forward in place; translated into a typed `memcore::MigrationAuthority`, never a process env var read by the gate itself |
@@ -29,7 +32,7 @@ use portable_kernel::retrieval::{
     NATIVE_DIMENSIONS,
 };
 use portable_kernel::{
-    DecayPolicy, KernelPolicy, RecordKind, RecordKindId, RecordRegistry, RecordWriter,
+    DecayPolicy, DomainFilter, KernelPolicy, RecordKind, RecordKindId, RecordRegistry, RecordWriter,
 };
 use serde::Deserialize;
 
@@ -135,7 +138,49 @@ pub const IN_MEMORY: &str = ":memory:";
 /// meant to run side by side on one workstation without a port collision.
 pub const DEFAULT_PORT: u16 = 7919;
 
+#[derive(Clone, Default)]
+pub struct HostPolicy {
+    pub allowed: DomainFilter,
+    pub agent_domain: Option<String>,
+    pub allow_delete: bool,
+}
+impl HostPolicy {
+    fn resolve(&self, name: String) -> Result<String, String> {
+        let name = if name == "agent" {
+            self.agent_domain
+                .clone()
+                .ok_or("agent domain is not configured")?
+        } else {
+            name
+        };
+        if !self.allowed.allows(Some(&name)) {
+            return Err("Forbidden domain".into());
+        }
+        Ok(name)
+    }
+    pub(crate) fn filter(
+        &self,
+        domain: Option<String>,
+        domains: Option<Vec<String>>,
+    ) -> Result<DomainFilter, String> {
+        match (domain, domains) {
+            (Some(_), Some(_)) => return Err("domain and domains are mutually exclusive".into()),
+            (None, None) => return Ok(self.allowed.clone()),
+            (Some(name), None) => DomainFilter::One(self.resolve(name)?),
+            (None, Some(names)) => DomainFilter::AnyOf(
+                names
+                    .into_iter()
+                    .map(|name| self.resolve(name))
+                    .collect::<Result<_, _>>()?,
+            ),
+        }
+        .normalized()
+        .map_err(|e| e.to_string())
+    }
+}
+
 pub struct Config {
+    pub host: HostPolicy,
     #[cfg(feature = "remote-retrieval")]
     pub retrieval: RetrievalService,
     #[cfg(feature = "remote-retrieval")]
@@ -184,6 +229,9 @@ impl Config {
         let mut port: Option<u16> = None;
         let mut allow_schema_migration = false;
         let mut typed_records_path = None;
+        let mut allowed = env("PORTABLE_ALLOWED_DOMAINS");
+        let mut agent_domain = env("PORTABLE_AGENT_DOMAIN");
+        let mut allow_delete = env("PORTABLE_ALLOW_DELETE").is_some_and(|s| is_truthy(&s));
 
         #[cfg(feature = "remote-retrieval")]
         let mut backfill = false;
@@ -192,6 +240,24 @@ impl Config {
         let mut it = args.into_iter();
         while let Some(arg) = it.next() {
             match arg.as_str() {
+                "--allow-delete" => allow_delete = true,
+                "--allowed-domains" | "--agent-domain" => {
+                    let value = it
+                        .next()
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or_else(|| format!("{arg} requires a value"))?;
+                    if arg == "--allowed-domains" {
+                        allowed = Some(value)
+                    } else {
+                        agent_domain = Some(value)
+                    }
+                }
+                other if other.starts_with("--allowed-domains=") => {
+                    allowed = Some(other["--allowed-domains=".len()..].into())
+                }
+                other if other.starts_with("--agent-domain=") => {
+                    agent_domain = Some(other["--agent-domain=".len()..].into())
+                }
                 #[cfg(feature = "remote-retrieval")]
                 "--backfill-embeddings" | "--backfill-dry-run" => {
                     request.dry_run |= arg == "--backfill-dry-run";
@@ -271,7 +337,7 @@ impl Config {
                 }
                 other => {
                     return Err(format!(
-                        "unknown argument '{other}' (supported: --global-db, --project-db, --decay-policy, --daemon, --port, --allow-schema-migration, --typed-records-config)"
+                        "unknown argument '{other}' (supported: --allowed-domains, --agent-domain, --allow-delete, --global-db, --project-db, --decay-policy, --daemon, --port, --allow-schema-migration, --typed-records-config)"
                     ));
                 }
             }
@@ -328,7 +394,26 @@ impl Config {
         if backfill && (db_path == IN_MEMORY || typed_records.is_some()) {
             return Err("backfill requires a persistent ordinary --global-db".into());
         }
+        let allowed = match allowed {
+            None => DomainFilter::AllAuthorized,
+            Some(csv) => DomainFilter::AnyOf(csv.split(',').map(|s| s.trim().to_owned()).collect())
+                .normalized()
+                .map_err(|e| e.to_string())?,
+        };
+        let agent_domain = agent_domain.map(|s| s.trim().to_owned());
+        if agent_domain.as_deref() == Some("") {
+            return Err("empty agent domain".into());
+        }
+        #[cfg(feature = "remote-retrieval")]
+        {
+            request.domains = allowed.clone();
+        }
         Ok(Self {
+            host: HostPolicy {
+                allowed,
+                agent_domain,
+                allow_delete,
+            },
             #[cfg(feature = "remote-retrieval")]
             retrieval: retrieval(env)?,
             #[cfg(feature = "remote-retrieval")]

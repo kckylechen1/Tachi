@@ -858,3 +858,48 @@ fn short_reference_does_not_add_a_graph_only_neighbor() {
     );
     assert!(!receipt.graph_expansion.unwrap().enabled);
 }
+
+#[test]
+fn scoped_graph_rejects_cross_domain_edges_before_second_hop() {
+    let mut conn = setup();
+    for (id, name, text) in [
+        ("seed", Some("ani"), "amberorchard"),
+        ("neighbor", Some("ani"), "local evidence"),
+        ("global", Some("global"), "amberorchard detail"),
+        ("bridge", Some("rei"), "private evidence"),
+        ("hidden", Some("ani"), "beyond bridge"),
+        ("other", Some("global"), "different partition"),
+        ("null", None, "amberorchard"),
+        ("private", Some("rei"), "amberorchard"),
+    ] {
+        let mut row = memory_entry(id, text, &[]);
+        row.domain = name.map(str::to_owned);
+        insert_entry(&mut conn, row);
+    }
+    for (from, to) in [
+        ("seed", "neighbor"),
+        ("seed", "bridge"),
+        ("bridge", "hidden"),
+        ("seed", "other"),
+    ] {
+        add_graph_edge(&conn, from, to, "supports", 1.);
+    }
+    let rows = hybrid_search(
+        &conn,
+        "amberorchard",
+        &SearchOptions {
+            domains: Some(crate::DomainFilter::AnyOf(vec![
+                "ani".into(),
+                "global".into(),
+            ])),
+            graph_expand_hops: 2,
+            top_k: 10,
+            mmr_threshold: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ids = rows.iter().map(|r| r.entry.id.as_str()).collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(ids, ["global", "neighbor", "seed"]);
+}
