@@ -18,8 +18,10 @@ mod delete;
 mod near_duplicate;
 mod read;
 mod search;
+pub(crate) use search::search_vec_with_domains;
 mod snapshot_import;
 mod update;
+pub(crate) use update::update_enrichment_checked;
 
 pub use delete::{delete, is_projection_retired};
 pub(crate) use delete::{delete_memory_within_tx, refuse_retired_projection_write};
@@ -44,7 +46,9 @@ pub use read::{
     list_active_wiki_ingest_predecessors, list_by_path, list_by_path_active_unsuperseded,
     list_by_path_recent, list_user_facing_wiki_entries, list_wiki_duplicate_candidates,
 };
-pub(crate) use read::{fetch_by_ids_with_vector_table, fetch_embeddings_by_ids};
+pub(crate) use read::{
+    fetch_by_ids_with_vector_table, fetch_embeddings_by_ids, memories_vec_available,
+};
 pub(crate) use read::{
     get_active_resource_entry, list_by_path_recent_for_recall, list_visible_by_path,
 };

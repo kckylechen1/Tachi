@@ -1,8 +1,7 @@
 //! Portable memory-kernel MCP server (tachi #924).
 //!
 //! A stripped server profile: the memory kernel (`portable-kernel` = memcore
-//! with `admin` off) served over MCP, with the save/search/get/status
-//! keep-set and nothing else. No dependency on `tachi-server`, so no operator
+//! with `admin` off) served over MCP, with memory, lifecycle and embedding tools. No dependency on `tachi-server`, so no operator
 //! or product surface can be compiled in.
 //!
 //! Boot: `portable-server [--global-db <path>] [--project-db <path>] [--decay-policy <name>]
@@ -35,6 +34,61 @@ use portable_kernel::{
 };
 use service::PortableServer;
 
+fn migration_authority(config: &Config) -> MigrationAuthority {
+    // #1119: persistent-path opens carry an explicit migration authority
+    // instead of the fail-closed default — this daemon/stdio boot is the same
+    // shape of deploy entry point as `tachi-server serve`, which has its own
+    // `--allow-schema-migration` → typed `MigrationAuthority` translation.
+    // Without this, upgrading portable-server and pointing it at a legitimate
+    // older-schema persistent DB would refuse to boot with no opt-in route.
+    if config.allow_schema_migration {
+        MigrationAuthority::Allow {
+            approved_by: "portable-server --allow-schema-migration".to_string(),
+        }
+    } else {
+        MigrationAuthority::Deny
+    }
+}
+
+fn open_store(path: &str, migration: &MigrationAuthority) -> Result<MemoryStore, String> {
+    if path == IN_MEMORY {
+        // Always a fresh store — never gated, not affected by migration
+        // authority.
+        MemoryStore::open_in_memory().map_err(|e| format!("open in-memory store: {e}"))
+    } else {
+        let ctx = DbOpenContext {
+            migration: migration.clone(),
+            // #1585 D2: this binary IS the portable kernel — save/search/
+            // get/status and nothing else — so it requires only the
+            // portable profile. It therefore also refuses an *unstamped*
+            // pre-#1585 database rather than adopting one: adopting would
+            // mean a portable binary silently claiming authority over a
+            // full Tachi store. See `StoreProfileUnstamped`'s remediation
+            // text for the operator route.
+            required_profile: ProfileRequirement::AtLeast(StoreProfile::PortableKernel),
+            ..DbOpenContext::open_existing_deny()
+        };
+        MemoryStore::open_with_context(path, &ctx).map_err(|e| format!("open store at {path}: {e}"))
+    }
+}
+
+#[cfg(feature = "remote-retrieval")]
+async fn run_backfill(
+    config: &Config,
+    request: portable_kernel::retrieval::BackfillRequest,
+) -> Result<portable_kernel::retrieval::BackfillReport, String> {
+    let store = if request.dry_run || config.retrieval.providers.embedder.is_none() {
+        MemoryStore::open_read_only(&config.db_path).map_err(|e| e.to_string())?
+    } else {
+        open_store(&config.db_path, &migration_authority(config))?
+    };
+    config
+        .retrieval
+        .backfill(&std::sync::Mutex::new(store), request)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 fn build_server(config: Config) -> Result<PortableServer, String> {
     if config.daemon && config.typed_records.is_some() {
         return Err("typed-records writer configuration is private-stdio-only; HTTP typed writes are disabled".to_string());
@@ -43,43 +97,7 @@ fn build_server(config: Config) -> Result<PortableServer, String> {
     {
         return Err("typed records require a persistent --global-db path".to_string());
     }
-    // #1119: persistent-path opens carry an explicit migration authority
-    // instead of the fail-closed default — this daemon/stdio boot is the same
-    // shape of deploy entry point as `tachi-server serve`, which has its own
-    // `--allow-schema-migration` → typed `MigrationAuthority` translation.
-    // Without this, upgrading portable-server and pointing it at a legitimate
-    // older-schema persistent DB would refuse to boot with no opt-in route.
-    let migration = if config.allow_schema_migration {
-        MigrationAuthority::Allow {
-            approved_by: "portable-server --allow-schema-migration".to_string(),
-        }
-    } else {
-        MigrationAuthority::Deny
-    };
-
-    fn open_store(path: &str, migration: &MigrationAuthority) -> Result<MemoryStore, String> {
-        if path == IN_MEMORY {
-            // Always a fresh store — never gated, not affected by migration
-            // authority.
-            MemoryStore::open_in_memory().map_err(|e| format!("open in-memory store: {e}"))
-        } else {
-            let ctx = DbOpenContext {
-                migration: migration.clone(),
-                // #1585 D2: this binary IS the portable kernel — save/search/
-                // get/status and nothing else — so it requires only the
-                // portable profile. It therefore also refuses an *unstamped*
-                // pre-#1585 database rather than adopting one: adopting would
-                // mean a portable binary silently claiming authority over a
-                // full Tachi store. See `StoreProfileUnstamped`'s remediation
-                // text for the operator route.
-                required_profile: ProfileRequirement::AtLeast(StoreProfile::PortableKernel),
-                ..DbOpenContext::open_existing_deny()
-            };
-            MemoryStore::open_with_context(path, &ctx)
-                .map_err(|e| format!("open store at {path}: {e}"))
-        }
-    }
-
+    let migration = migration_authority(&config);
     let (store, typed_writer) = match &config.typed_records {
         Some(typed) => {
             // Compile all trusted schemas and grants before touching a DB.
@@ -127,6 +145,11 @@ fn build_server(config: Config) -> Result<PortableServer, String> {
         config.decay_policy_name,
         config.db_path,
     );
+    server.host = config.host;
+    #[cfg(feature = "remote-retrieval")]
+    {
+        server.retrieval = config.retrieval;
+    }
     if let Some(writer) = typed_writer {
         server = server.with_typed_writer(writer);
     }
@@ -143,6 +166,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         e
     })?;
 
+    #[cfg(feature = "remote-retrieval")]
+    if let Some(request) = config.backfill.clone() {
+        let report = run_backfill(&config, request).await?;
+        println!("{}", serde_json::to_string(&report)?);
+        if report.failed > 0 {
+            return Err("embedding backfill had failures".into());
+        }
+        return Ok(());
+    }
     let daemon = config.daemon;
     let port = config.port;
 
@@ -192,6 +224,7 @@ mod tests {
     #[tokio::test]
     async fn build_server_attaches_configured_project_store() {
         let config = Config {
+            host: Default::default(),
             db_path: IN_MEMORY.to_string(),
             project_db_paths: vec![IN_MEMORY.to_string()],
             decay_policy_name: "default".to_string(),
@@ -200,6 +233,10 @@ mod tests {
             port: 7919,
             allow_schema_migration: false,
             typed_records: None,
+            #[cfg(feature = "remote-retrieval")]
+            retrieval: Default::default(),
+            #[cfg(feature = "remote-retrieval")]
+            backfill: None,
         };
         let server = build_server(config).expect("build server");
         let status = server
@@ -261,6 +298,7 @@ mod tests {
 
     fn config_for_persistent_db(db_path: &std::path::Path, allow: bool) -> Config {
         Config {
+            host: Default::default(),
             db_path: db_path.to_string_lossy().to_string(),
             project_db_paths: Vec::new(),
             decay_policy_name: "default".to_string(),
@@ -269,6 +307,10 @@ mod tests {
             port: 7919,
             allow_schema_migration: allow,
             typed_records: None,
+            #[cfg(feature = "remote-retrieval")]
+            retrieval: Default::default(),
+            #[cfg(feature = "remote-retrieval")]
+            backfill: None,
         }
     }
 

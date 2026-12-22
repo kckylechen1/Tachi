@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use crate::{
-    db::{get_superseded_ids, graph_expand, graph_expand_as_of},
+    db::{get_superseded_ids, graph_expand_scoped},
     error::MemoryError,
     namespace::surface_of,
     types::{
@@ -112,28 +112,15 @@ pub(super) fn append_graph_expansion(
     }
 
     let seed_ids: Vec<String> = results.iter().map(|r| r.entry.id.clone()).collect();
-    let rel_filter = opts.graph_relation_filter.as_deref();
-
-    // Graph expansion is a best-effort enrichment; failures are non-fatal.
-    // Point-in-time searches anchor edge validity at the requested instant
-    // too; plain searches keep the now-anchored predicate (Hyperion #3010).
-    let expand_call = match as_of_utc {
-        Some(instant) => graph_expand_as_of(
-            conn,
-            &seed_ids,
-            opts.graph_expand_hops,
-            rel_filter,
-            opts.wiki_corpus_store,
-            instant,
-        ),
-        None => graph_expand(
-            conn,
-            &seed_ids,
-            opts.graph_expand_hops,
-            rel_filter,
-            opts.wiki_corpus_store,
-        ),
-    };
+    let expand_call = graph_expand_scoped(
+        conn,
+        &seed_ids,
+        opts.graph_expand_hops,
+        opts.graph_relation_filter.as_deref(),
+        opts.wiki_corpus_store,
+        as_of_utc,
+        opts.domain_names(),
+    );
     let Ok(expand_result) = expand_call else {
         let receipt = phase_start.map(|s| GraphPhaseReceipt {
             excluded_test_rows: 0,
@@ -189,11 +176,7 @@ pub(super) fn append_graph_expansion(
         // boundary or the scope silently re-widens after ranking (and again
         // downstream — the recall cache and rerank consume these rows).
         .filter(|entry| expanded_entry_within_path_prefix(entry, opts.path_prefix.as_deref()))
-        .filter(|entry| {
-            opts.domain
-                .as_deref()
-                .is_none_or(|domain| entry.domain.as_deref() == Some(domain))
-        })
+        .filter(|entry| opts.allows_domain(entry.domain.as_deref()))
         .collect();
     let expanded_ids: Vec<String> = expanded_entries
         .iter()

@@ -15,6 +15,21 @@ use crate::{
     MemoryStore,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LifecycleAction {
+    Archive,
+    Restore,
+    Delete,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LifecycleResult {
+    Applied,
+    AlreadyApplied,
+    NotFound,
+    RevisionConflict,
+    Forbidden,
+}
+
 impl MemoryStore {
     /// Fill `options.recall_config`/`decay_policy` from this store's
     /// host-injected [`crate::KernelPolicy`] when the caller left them
@@ -135,6 +150,7 @@ impl MemoryStore {
                 Some(&plan.query),
                 &plan.recall_config,
                 plan.impression.as_ref(),
+                plan.domains.as_deref(),
             )?;
             for result in &mut results {
                 if let Some(update) = updates.get(&result.entry.id) {
@@ -526,6 +542,121 @@ impl MemoryStore {
         )
     }
 
+    /// Check both sides of an overwrite under the same writer lock.
+    pub fn upsert_scoped(
+        &mut self,
+        entry: &MemoryEntry,
+        domains: &crate::DomainFilter,
+    ) -> Result<bool, MemoryError> {
+        use rusqlite::OptionalExtension;
+        domains.validate()?;
+        self.validate_write_path(entry)?;
+        let _authorization =
+            db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous = tx
+            .query_row("SELECT domain FROM memories WHERE id=?", [&entry.id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()?;
+        if !domains.allows(entry.domain.as_deref())
+            || previous
+                .as_ref()
+                .is_some_and(|old| !domains.allows(old.as_deref()))
+        {
+            return Err(MemoryError::InvalidArg("Forbidden domain".into()));
+        }
+        db::upsert_within_tx(&tx, entry, self.vec_available, None)?;
+        tx.commit()?;
+        Ok(previous.is_some())
+    }
+    pub fn delete_if_revision(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+        expected_domain: Option<&str>,
+    ) -> Result<LifecycleResult, MemoryError> {
+        self.apply_lifecycle(
+            id,
+            LifecycleAction::Delete,
+            expected_domain,
+            Some(expected_revision),
+        )
+    }
+    /// None leaves the domain unrestricted. A supplied name never matches SQL NULL.
+    pub fn apply_lifecycle(
+        &mut self,
+        id: &str,
+        action: LifecycleAction,
+        expected_domain: Option<&str>,
+        expected_revision: Option<i64>,
+    ) -> Result<LifecycleResult, MemoryError> {
+        let domains = expected_domain
+            .map(|name| crate::DomainFilter::One(name.into()))
+            .unwrap_or_default();
+        self.apply_lifecycle_scoped(id, action, &domains, expected_revision)
+    }
+
+    /// Authorize the current row under the same write lock as the mutation.
+    pub fn apply_lifecycle_scoped(
+        &mut self,
+        id: &str,
+        action: LifecycleAction,
+        domains: &crate::DomainFilter,
+        expected_revision: Option<i64>,
+    ) -> Result<LifecycleResult, MemoryError> {
+        domains.validate()?;
+        use rusqlite::OptionalExtension;
+        // Canonical deletion trims IDs. Never let that redirect a lifecycle request.
+        if id.is_empty() || id != id.trim() {
+            return Err(MemoryError::InvalidArg(
+                "expected a nonempty ID without surrounding whitespace".into(),
+            ));
+        }
+        let _authorization =
+            db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT domain,revision,archived FROM memories WHERE id=?",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((domain, rev, archived)) = row else {
+            return Ok(LifecycleResult::NotFound);
+        };
+        if !domains.allows(domain.as_deref()) {
+            return Ok(LifecycleResult::Forbidden);
+        }
+        if expected_revision.is_some_and(|v| v != rev) {
+            return Ok(LifecycleResult::RevisionConflict);
+        }
+        let changed = match action {
+            LifecycleAction::Archive if archived => return Ok(LifecycleResult::AlreadyApplied),
+            LifecycleAction::Restore if !archived => return Ok(LifecycleResult::AlreadyApplied),
+            LifecycleAction::Archive => db::archive_memory_revision_within_tx(&tx, id, rev)?,
+            LifecycleAction::Restore => db::restore_archived_revision_within_tx(&tx, id, rev)?,
+            LifecycleAction::Delete => {
+                db::delete_memory_within_tx(&tx, id, self.vec_available, self.profile)?
+            }
+        };
+        if !changed {
+            return Ok(LifecycleResult::RevisionConflict);
+        }
+        tx.commit()?;
+        Ok(LifecycleResult::Applied)
+    }
     /// Delete a memory entry by ID. Returns true if found and deleted.
     pub fn delete(&mut self, id: &str) -> Result<bool, MemoryError> {
         let _authorization =
@@ -569,9 +700,21 @@ impl MemoryStore {
 
     /// Count only the rows needed by lightweight status surfaces.
     pub fn memory_count(&self, include_archived: bool) -> Result<u64, MemoryError> {
+        self.memory_count_scoped(include_archived, &crate::DomainFilter::AllAuthorized)
+    }
+    pub fn memory_count_scoped(
+        &self,
+        include_archived: bool,
+        domains: &crate::DomainFilter,
+    ) -> Result<u64, MemoryError> {
+        domains.validate()?;
         let count = self.conn.query_row(
-            "SELECT COUNT(*) FROM memories WHERE (?1 = 1 OR archived = 0)",
-            [include_archived as i64],
+            "SELECT COUNT(*) FROM memories WHERE (?1 = 1 OR archived = 0)
+             AND (?2 IS NULL OR domain IN (SELECT value FROM json_each(?2)))",
+            rusqlite::params![
+                include_archived,
+                domains.names().map(crate::search::domain_json)
+            ],
             |row| row.get::<_, i64>(0),
         )?;
         u64::try_from(count)

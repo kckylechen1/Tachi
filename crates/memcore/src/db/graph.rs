@@ -7,7 +7,7 @@ use crate::relation_ontology::ComponentGovernanceRelation;
 use crate::types::{ExpectedMemoryState, GraphExpandResult, GraphTraversalInjection, MemoryEdge};
 
 use super::common::{normalize_sqlite_as_of, normalize_utc_iso_or_now, now_utc_iso};
-use super::memory_crud::{fetch_by_ids, fetch_by_ids_excluding_store_internal};
+use super::memory_crud::{fetch_by_ids, fetch_by_ids_with_vector_table, memories_vec_available};
 
 // #1558: MemCore cannot depend on tachi-llm (tachi-llm already depends on
 // MemCore -- see `crates/memcore/src/store/enrichment.rs`'s doc comment on
@@ -842,6 +842,7 @@ fn get_edges_batch(
     relation_filter: Option<&str>,
     limit: usize,
     as_of_utc: Option<&str>,
+    domains: Option<&[String]>,
 ) -> Result<Vec<MemoryEdge>, MemoryError> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -869,7 +870,7 @@ fn get_edges_batch(
         }
     };
 
-    let base_sql = format!(
+    let mut base_sql = format!(
         "SELECT source_id, target_id, relation, weight, metadata, created_at, valid_from, valid_to \
          FROM memory_edges \
          WHERE (source_id IN ({ph}) OR target_id IN ({ph})){validity}",
@@ -877,6 +878,15 @@ fn get_edges_batch(
         validity = validity_sql
     );
 
+    if domains.is_some() {
+        // Gate both endpoints before LIMIT and before a neighbor can enter the next frontier.
+        base_sql.push_str(
+            " AND EXISTS (
+            SELECT 1 FROM memories src JOIN memories dst ON dst.domain = src.domain
+            WHERE src.id = memory_edges.source_id AND dst.id = memory_edges.target_id
+              AND src.domain IN (SELECT value FROM json_each(?)))",
+        );
+    }
     let full_sql = if relation_filter.is_some() {
         format!(
             "{base_sql} AND relation = ? \
@@ -913,6 +923,9 @@ fn get_edges_batch(
     if let Some(as_of) = as_of_utc {
         param_values.push(Box::new(as_of.to_string()));
         param_values.push(Box::new(as_of.to_string()));
+    }
+    if let Some(names) = domains {
+        param_values.push(Box::new(crate::search::domain_json(names)));
     }
     if let Some(rel) = relation_filter {
         param_values.push(Box::new(rel.to_string()));
@@ -1030,6 +1043,7 @@ pub fn graph_expand(
 ) -> Result<GraphExpandResult, MemoryError> {
     graph_expand_limited_with_as_of(
         conn,
+        None,
         seed_ids,
         max_hops,
         relation_filter,
@@ -1065,6 +1079,7 @@ pub fn graph_expand_as_of(
     let canonical = normalize_sqlite_as_of(conn, as_of_utc)?;
     graph_expand_limited_with_as_of(
         conn,
+        None,
         seed_ids,
         max_hops,
         relation_filter,
@@ -1093,6 +1108,7 @@ pub fn graph_expand_limited(
 ) -> Result<GraphExpandResult, MemoryError> {
     graph_expand_limited_with_as_of(
         conn,
+        None,
         seed_ids,
         max_hops,
         relation_filter,
@@ -1103,6 +1119,27 @@ pub fn graph_expand_limited(
     )
 }
 
+pub(crate) fn graph_expand_scoped(
+    conn: &Connection,
+    seeds: &[String],
+    max_hops: u32,
+    relation_filter: Option<&str>,
+    wiki_corpus_store: bool,
+    as_of: Option<&str>,
+    domains: Option<&[String]>,
+) -> Result<GraphExpandResult, MemoryError> {
+    graph_expand_limited_with_as_of(
+        conn,
+        domains,
+        seeds,
+        max_hops,
+        relation_filter,
+        GRAPH_EXPANSION_EDGE_LIMIT,
+        wiki_corpus_store,
+        as_of,
+        true,
+    )
+}
 /// The shared BFS core; `as_of_utc` selects between the historical
 /// now-anchored edge predicate (None) and the instant-anchored one.
 /// `cap_nodes` stops accepting edges once the node ceiling is reached;
@@ -1110,6 +1147,7 @@ pub fn graph_expand_limited(
 #[allow(clippy::too_many_arguments)]
 fn graph_expand_limited_with_as_of(
     conn: &Connection,
+    domains: Option<&[String]>,
     seed_ids: &[String],
     max_hops: u32,
     relation_filter: Option<&str>,
@@ -1172,8 +1210,14 @@ fn graph_expand_limited_with_as_of(
         // budget, while never fetching more than the global edge ceiling.
         let batch_limit = remaining_edges.saturating_add(seen_edges.len());
         let frontier_ids: HashSet<&str> = frontier.iter().map(String::as_str).collect();
-        let edges_batch =
-            get_edges_batch(conn, &frontier, relation_filter, batch_limit, as_of_utc)?;
+        let edges_batch = get_edges_batch(
+            conn,
+            &frontier,
+            relation_filter,
+            batch_limit,
+            as_of_utc,
+            domains,
+        )?;
         for edge in edges_batch {
             if all_edges.len() >= edge_limit || node_ceiling_reached(&visited) {
                 break;
@@ -1240,8 +1284,14 @@ fn graph_expand_limited_with_as_of(
     let entries = if non_seed_ids.is_empty() {
         Vec::new()
     } else {
-        let map =
-            fetch_by_ids_excluding_store_internal(conn, &non_seed_ids, false, wiki_corpus_store)?;
+        let map = fetch_by_ids_with_vector_table(
+            conn,
+            &non_seed_ids,
+            false,
+            wiki_corpus_store,
+            memories_vec_available(conn),
+            domains,
+        )?;
         map.into_values().collect()
     };
 

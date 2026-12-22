@@ -49,6 +49,7 @@ pub(crate) async fn handle_find_similar_memory(
         graph_expand_hops: 0,
         graph_relation_filter: None,
         domain: None,
+        domains: None,
         surface: None,
         // Overwritten by `MemoryStore::search` from the store's own
         // identity (tachi#1569); stated here only because this literal
@@ -87,6 +88,7 @@ pub(crate) async fn handle_find_similar_memory(
             graph_expand_hops: 0,
             graph_relation_filter: None,
             domain: None,
+            domains: None,
             surface: None,
             // Overwritten by `MemoryStore::search` from the store's own
             // identity (tachi#1569); stated here only because this literal
@@ -129,6 +131,7 @@ pub(crate) async fn handle_find_similar_memory(
             graph_expand_hops: 0,
             graph_relation_filter: None,
             domain: None,
+            domains: None,
             surface: None,
             // Overwritten by `MemoryStore::search` from the store's own
             // identity (tachi#1569); stated here only because this literal

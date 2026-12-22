@@ -1,12 +1,12 @@
-//! The MCP service object: the minimal downstream keep-set of memory tools
-//! (`save` / `search` / `get` / `status`) over `portable-kernel`.
+//! Portable MCP memory, lifecycle and embedding tools over portable-kernel.
 //!
 //! Deliberately excluded (the #924 "denied surface"): briefing/checkpoint
 //! (entangled with dispatch/handoff), the removed `tachi_gh`, dispatch/ship, hub CLI,
 //! foundry job queue, vault secrets, PR lifecycle. Those live in `tachi-server`
 //! and cannot be reached from here — this crate does not depend on it.
 
-use std::collections::HashSet;
+use crate::config::HostPolicy;
+use portable_kernel::{DomainFilter, LifecycleAction};
 use std::sync::{Arc, Mutex};
 
 use rmcp::handler::server::wrapper::Parameters;
@@ -149,6 +149,8 @@ pub struct SearchParams {
     #[serde(default)]
     pub domain: Option<String>,
     #[serde(default)]
+    pub domains: Option<Vec<String>>,
+    #[serde(default)]
     pub include_archived: bool,
     /// Include explicitly marked synthetic/test-fixture memories in recall.
     #[serde(default)]
@@ -269,6 +271,8 @@ pub struct MemoryActionParams {
     #[serde(default)]
     pub domain: Option<String>,
     #[serde(default)]
+    pub domains: Option<Vec<String>>,
+    #[serde(default)]
     pub retention_policy: Option<String>,
     #[serde(default)]
     pub importance: Option<f64>,
@@ -320,7 +324,8 @@ where
 impl MemoryActionParams {
     fn save_params(self) -> Result<SaveParams, String> {
         if self.typed_record.is_some()
-            && (self.query.is_some()
+            && (self.domains.is_some()
+                || self.query.is_some()
                 || self.top_k.is_some()
                 || self.path_prefix.is_some()
                 || self.include_archived.is_some()
@@ -374,6 +379,7 @@ impl MemoryActionParams {
             path: self.path,
             path_prefix: self.path_prefix,
             domain: self.domain,
+            domains: self.domains,
             include_archived: self.include_archived.unwrap_or(false),
             include_test: self.include_test.unwrap_or(false),
             candidates_per_channel: self.candidates_per_channel,
@@ -520,6 +526,7 @@ fn per_store_search_options(options: &SearchOptions) -> SearchOptions {
         top_k: options.top_k,
         path_prefix: options.path_prefix.clone(),
         domain: options.domain.clone(),
+        domains: options.domains.clone(),
         query_vec: options.query_vec.clone(),
         include_archived: options.include_archived,
         include_test: options.include_test,
@@ -533,12 +540,36 @@ fn per_store_search_options(options: &SearchOptions) -> SearchOptions {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleParams {
+    id: String,
+    scope: Option<String>,
+    domain: Option<String>,
+    expected_revision: Option<i64>,
+}
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct EmbeddingParams {
+    scope: Option<String>,
+    domain: Option<String>,
+    domains: Option<Vec<String>>,
+}
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackfillParams {
+    #[serde(flatten)]
+    selection: EmbeddingParams,
+    dry_run: Option<bool>,
+}
 /// The rmcp service. Owns the kernel store behind a mutex (rusqlite `Connection`
 /// is `Send` but not `Sync`) plus the injected #791 decay policy. All store
 /// work runs synchronously on the blocking pool via [`run_store_work`] and
 /// never awaits while the lock is held.
 #[derive(Clone)]
 pub struct PortableServer {
+    pub(crate) host: HostPolicy,
+    #[cfg(feature = "remote-retrieval")]
+    pub(crate) retrieval: portable_kernel::retrieval::RetrievalService,
     stores: StoreSet,
     decay_policy: Option<Arc<dyn DecayPolicy>>,
     decay_policy_name: String,
@@ -561,12 +592,136 @@ impl PortableServer {
         db_path: String,
     ) -> Self {
         Self {
+            #[cfg(feature = "remote-retrieval")]
+            retrieval: Default::default(),
+            host: Default::default(),
             stores: StoreSet::new(store, db_path.clone(), attached_stores),
             decay_policy,
             decay_policy_name,
             db_path,
             typed_records_enabled: false,
             typed_writer: None,
+        }
+    }
+
+    fn single_store(&self, scope: Option<&str>) -> Result<&StoreHandle, String> {
+        match scope {
+            None if self.stores.attached.is_empty() => Ok(&self.stores.global),
+            None => Err("explicit scope required with multiple stores".into()),
+            Some(name) => {
+                let mut matches = self
+                    .stores
+                    .all()
+                    .filter(|s| s.name.eq_ignore_ascii_case(name));
+                match (matches.next(), matches.next()) {
+                    (Some(store), None) => Ok(store),
+                    _ => Err("scope must identify one attached store".into()),
+                }
+            }
+        }
+    }
+
+    async fn lifecycle(
+        &self,
+        p: LifecycleParams,
+        action: LifecycleAction,
+    ) -> Result<String, String> {
+        if action == LifecycleAction::Delete && !self.host.allow_delete {
+            return Err("Forbidden: deletion disabled".into());
+        }
+        let target = self.single_store(p.scope.as_deref())?;
+        let store = target.store.clone();
+        let domains = self.host.filter(p.domain, None)?;
+        let result = run_store_work(move || {
+            let mut db = store.lock().map_err(|_| "store lock poisoned")?;
+            db.apply_lifecycle_scoped(&p.id, action, &domains, p.expected_revision)
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+        Ok(json!({"scope":target.name,"result":result}).to_string())
+    }
+    #[tool(description = "Archive a memory in one store.")]
+    pub async fn memory_archive(
+        &self,
+        Parameters(p): Parameters<LifecycleParams>,
+    ) -> Result<String, String> {
+        self.lifecycle(p, LifecycleAction::Archive).await
+    }
+    #[tool(description = "Restore an archived memory in one store.")]
+    pub async fn memory_restore(
+        &self,
+        Parameters(p): Parameters<LifecycleParams>,
+    ) -> Result<String, String> {
+        self.lifecycle(p, LifecycleAction::Restore).await
+    }
+    #[tool(description = "Permanently delete a memory when enabled by the host.")]
+    pub async fn memory_delete(
+        &self,
+        Parameters(p): Parameters<LifecycleParams>,
+    ) -> Result<String, String> {
+        self.lifecycle(p, LifecycleAction::Delete).await
+    }
+
+    #[tool(description = "Read embedding coverage in one store.")]
+    pub async fn memory_embedding_status(
+        &self,
+        Parameters(p): Parameters<EmbeddingParams>,
+    ) -> Result<String, String> {
+        let store = self.single_store(p.scope.as_deref())?.store.clone();
+        let domains = self.host.filter(p.domain, p.domains)?;
+        #[cfg(feature = "remote-retrieval")]
+        let service = self.retrieval.clone();
+        run_store_work(move || {
+            #[cfg(feature = "remote-retrieval")]
+            {
+                let status = service.status_scoped(&store, false, &domains).map_err(|e| e.to_string())?;
+                serde_json::to_string(&status).map_err(|e| e.to_string())
+            }
+            #[cfg(not(feature = "remote-retrieval"))]
+            {
+                let counts = store.lock().map_err(|_| "store lock poisoned")?
+                    .vector_backfill_counts_scoped(Default::default(), &domains).map_err(|e| e.to_string())?;
+                Ok(json!({"mode":"offline","spec":null,"eligible":counts.total,"pending":counts.pending}).to_string())
+            }
+        }).await
+    }
+
+    #[tool(description = "Backfill missing embeddings in one store. Defaults to dry run.")]
+    pub async fn memory_backfill(
+        &self,
+        Parameters(p): Parameters<BackfillParams>,
+    ) -> Result<String, String> {
+        let dry = p.dry_run.unwrap_or(true);
+        #[cfg(not(feature = "remote-retrieval"))]
+        {
+            if !dry {
+                return Err("offline: embedding unavailable".into());
+            }
+            self.memory_embedding_status(Parameters(p.selection)).await
+        }
+        #[cfg(feature = "remote-retrieval")]
+        {
+            let store = self
+                .single_store(p.selection.scope.as_deref())?
+                .store
+                .clone();
+            let domains = self.host.filter(p.selection.domain, p.selection.domains)?;
+            let service = self.retrieval.clone();
+            let runtime = tokio::runtime::Handle::current();
+            run_store_work(move || {
+                let report = runtime
+                    .block_on(service.backfill(
+                        &store,
+                        portable_kernel::retrieval::BackfillRequest {
+                            domains,
+                            dry_run: dry,
+                            ..Default::default()
+                        },
+                    ))
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_string(&report).map_err(|e| e.to_string())
+            })
+            .await
         }
     }
 
@@ -588,6 +743,10 @@ impl PortableServer {
         description = "Save an ordinary note (text required; existing id updates) or an immutable typed_record (trusted private-stdio startup configuration required). Typed writes use only configured global storage, accept no ordinary fields/scope, and corrections supply predecessor. External links validate shape, not external truth."
     )]
     pub async fn save(&self, Parameters(params): Parameters<SaveParams>) -> Result<String, String> {
+        let allowed = self.host.allowed.clone();
+        if !allowed.allows(params.domain.as_deref()) {
+            return Err("Forbidden domain".into());
+        }
         if params.typed_record.is_some() {
             params.require_typed_only()?;
             let writer = self.typed_writer.clone().ok_or_else(|| {
@@ -662,15 +821,44 @@ impl PortableServer {
 
         let store = Arc::clone(&target.store);
         let entry_id = id.clone();
-        let (existed, entry) = run_store_work(move || {
+        #[cfg(feature = "remote-retrieval")]
+        let retrieval = self.retrieval.clone();
+        let saved = run_store_work(move || {
             let mut store = store
                 .lock()
                 .map_err(|_| "store lock poisoned".to_string())?;
-            let existed = store.get(&entry_id).map_err(|e| e.to_string())?.is_some();
-            store.upsert(&entry).map_err(|e| e.to_string())?;
-            Ok((existed, entry))
+            let existed = if allowed == DomainFilter::AllAuthorized {
+                let existed = store.get(&entry_id).map_err(|e| e.to_string())?.is_some();
+                store.upsert(&entry).map_err(|e| e.to_string())?;
+                existed
+            } else {
+                store
+                    .upsert_scoped(&entry, &allowed)
+                    .map_err(|e| e.to_string())?
+            };
+            Ok((
+                existed,
+                entry,
+                #[cfg(feature = "remote-retrieval")]
+                retrieval.saved_document_scoped(&store, &entry_id, &allowed),
+            ))
         })
         .await?;
+        #[cfg(feature = "remote-retrieval")]
+        if let Ok(snapshot) = saved.2 {
+            if let Ok(write) = self.retrieval.embed_saved(snapshot).await {
+                let store = target.store.clone();
+                // Enrichment failure must never turn a committed save into a failed save.
+                let _ = run_store_work(move || {
+                    let mut store = store
+                        .lock()
+                        .map_err(|_| "store lock poisoned".to_string())?;
+                    Ok(write.commit(&mut store))
+                })
+                .await;
+            }
+        }
+        let (existed, entry) = (saved.0, saved.1);
         Ok(json!({
             "id": id,
             "path": entry.path,
@@ -695,7 +883,7 @@ impl PortableServer {
         let mut options = SearchOptions {
             top_k,
             path_prefix,
-            domain: params.domain,
+            domains: Some(self.host.filter(params.domain, params.domains)?),
             query_vec: params.query_vec,
             include_archived: params.include_archived,
             include_test: params.include_test,
@@ -713,6 +901,14 @@ impl PortableServer {
         if let Some(weights) = params.weights {
             options.weights = weights.apply_to(options.weights);
         }
+        #[cfg(feature = "remote-retrieval")]
+        let rerank_query = {
+            self.retrieval
+                .prepare_query(&query, &mut options)
+                .await
+                .map_err(|e| e.to_string())?;
+            query.clone()
+        };
         // Same store order and lock sequence as before (one store locked at a
         // time). Prepare performs no access writes; only the merged winners
         // below are finalized as displays.
@@ -745,8 +941,11 @@ impl PortableServer {
                 .final_score
                 .total_cmp(&left.1.score.final_score)
         });
-        let mut seen = HashSet::new();
-        results.retain(|result| seen.insert(result.1.entry.id.clone()));
+
+        #[cfg(feature = "remote-retrieval")]
+        self.retrieval
+            .rerank(&rerank_query, &mut results, top_k)
+            .await;
         results.truncate(top_k);
 
         let stores = self.stores.clone();
@@ -771,9 +970,20 @@ impl PortableServer {
             Ok(results)
         })
         .await?;
+        #[derive(serde::Serialize)]
+        struct Hit<'a> {
+            #[serde(flatten)]
+            result: portable_kernel::SearchResult,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            store: Option<&'a str>,
+        }
+        let handles = self.stores.all().collect::<Vec<_>>();
         let results = results
             .into_iter()
-            .map(|(_, result)| result)
+            .map(|(index, result)| Hit {
+                result,
+                store: (handles.len() > 1).then_some(handles[index].name.as_str()),
+            })
             .collect::<Vec<_>>();
         serde_json::to_string(&results).map_err(|e| e.to_string())
     }
@@ -782,7 +992,11 @@ impl PortableServer {
         description = "Fetch an ordinary note by id, or use typed=true for an immutable record in the explicitly configured global typed store. Returns null when not found."
     )]
     pub async fn get(&self, Parameters(params): Parameters<GetParams>) -> Result<String, String> {
+        let allowed = self.host.allowed.clone();
         if params.typed {
+            if !allowed.allows(None) {
+                return Err("Forbidden domain".into());
+            }
             if !self.typed_records_enabled {
                 return Err(
                     "typed records are disabled; require trusted startup configuration".to_string(),
@@ -807,7 +1021,9 @@ impl PortableServer {
                     .lock()
                     .map_err(|_| "store lock poisoned".to_string())?;
                 if let Some(entry) = store.get(&params.id).map_err(|e| e.to_string())? {
-                    return Ok(Some(entry));
+                    if allowed.allows(entry.domain.as_deref()) {
+                        return Ok(Some(entry));
+                    }
                 }
             }
             Ok(None)
@@ -852,12 +1068,15 @@ impl PortableServer {
         &self,
         Parameters(_params): Parameters<StatusParams>,
     ) -> Result<String, String> {
-        let database_status = |handle: &StoreHandle| -> Result<serde_json::Value, String> {
+        let allowed = self.host.allowed.clone();
+        let database_status = move |handle: &StoreHandle| -> Result<serde_json::Value, String> {
             let store = handle
                 .store
                 .lock()
                 .map_err(|_| "store lock poisoned".to_string())?;
-            let entry_count = store.memory_count(true).map_err(|e| e.to_string())?;
+            let entry_count = store
+                .memory_count_scoped(true, &allowed)
+                .map_err(|e| e.to_string())?;
             Ok(json!({
                 "name": handle.name,
                 "path": handle.path,
@@ -1102,7 +1321,10 @@ impl ServerHandler for PortableServer {
 
 #[cfg(test)]
 mod tests {
+    mod mcp_golden;
     mod protocol_boundaries;
+    #[cfg(feature = "remote-retrieval")]
+    mod remote_retrieval;
     mod typed_records;
 
     use super::*;
@@ -1137,6 +1359,198 @@ mod tests {
     /// Boot the rmcp service object in-process, save an entry, then prove
     /// search + get round-trip it back. This is the #924 smoke: the stripped
     /// server serves the memory kernel with no operator surface present.
+
+    #[tokio::test]
+    async fn domain_policy_covers_aliases_overwrites_reads_and_maintenance() {
+        let mut server = boot(None, "default");
+        for name in ["ani", "global", "rei", "untagged"] {
+            let mut p = save_params(&format!("citrine {name}"), "/notes");
+            p.id = Some(name.into());
+            p.domain = (name != "untagged").then(|| name.into());
+            server.save(Parameters(p)).await.unwrap();
+        }
+        let search = |domains| SearchParams {
+            query: "citrine".into(),
+            domains: Some(domains),
+            ..Default::default()
+        };
+        assert!(server
+            .search(Parameters(search(vec!["agent".into()])))
+            .await
+            .is_err());
+        server.host =
+            crate::config::Config::parse(["--allowed-domains".into(), "ani,global".into()], |k| {
+                (k == "PORTABLE_AGENT_DOMAIN").then(|| "ani".into())
+            })
+            .unwrap()
+            .host;
+        for params in [
+            search(vec![]),
+            search(vec!["ani".into(), "rei".into()]),
+            SearchParams {
+                domain: Some("ani".into()),
+                ..search(vec!["ani".into()])
+            },
+        ] {
+            assert!(server.search(Parameters(params)).await.is_err());
+        }
+        let params = search(vec!["agent".into(), "ani".into(), "global".into()]);
+        assert_eq!(
+            server.host.filter(None, params.domains.clone()).unwrap(),
+            DomainFilter::AnyOf(vec!["ani".into(), "global".into()])
+        );
+        for p in [
+            params,
+            SearchParams {
+                query: "citrine".into(),
+                ..Default::default()
+            },
+        ] {
+            let hits = server.search(Parameters(p)).await.unwrap();
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&hits).unwrap();
+            let mut ids = rows
+                .iter()
+                .map(|r| r["entry"]["id"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            ids.sort();
+            assert_eq!(ids, ["ani", "global"]);
+        }
+        let mut overwrite = save_params("stolen", "/notes");
+        overwrite.id = Some("rei".into());
+        overwrite.domain = Some("ani".into());
+        assert!(server.save(Parameters(overwrite)).await.is_err());
+        assert_eq!(
+            server
+                .get(Parameters(GetParams {
+                    id: "rei".into(),
+                    typed: false
+                }))
+                .await
+                .unwrap(),
+            "null"
+        );
+        let blocked = server
+            .memory_archive(Parameters(
+                serde_json::from_value(json!({"id":"rei"})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert!(blocked.contains("Forbidden"));
+        let counts = server
+            .memory_backfill(Parameters(
+                serde_json::from_value(json!({"domains":["agent"]})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&counts).unwrap()["eligible"],
+            1
+        );
+        let status = server.status(Parameters(StatusParams {})).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&status).unwrap()["entry_count"],
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_ids_keep_store_identity_and_require_explicit_mutation_scope() {
+        let mut server = PortableServer::new(
+            MemoryStore::open_in_memory().unwrap(),
+            vec![(
+                "project".into(),
+                "project.db".into(),
+                MemoryStore::open_in_memory().unwrap(),
+            )],
+            None,
+            "default".into(),
+            "global.db".into(),
+        );
+        for scope in ["global", "project"] {
+            let mut p = save_params(&format!("quartz {scope}"), "/notes");
+            p.scope = Some(scope.into());
+            p.id = Some("shared".into());
+            server.save(Parameters(p)).await.unwrap();
+        }
+        let hits = server
+            .search(Parameters(SearchParams {
+                query: "quartz".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&hits).unwrap();
+        assert_eq!(rows.len(), 2);
+        for scope in ["global", "project"] {
+            assert!(rows
+                .iter()
+                .any(|r| r["store"] == scope && r["entry"]["id"] == "shared"));
+        }
+        let p = LifecycleParams {
+            id: "shared".into(),
+            domain: None,
+            scope: Some("project".into()),
+            expected_revision: None,
+        };
+        assert!(server
+            .memory_delete(Parameters(p.clone()))
+            .await
+            .unwrap_err()
+            .contains("Forbidden"));
+        server.host.allow_delete = true;
+        for action in [
+            LifecycleAction::Archive,
+            LifecycleAction::Restore,
+            LifecycleAction::Delete,
+        ] {
+            assert!(server
+                .lifecycle(
+                    LifecycleParams {
+                        scope: None,
+                        ..p.clone()
+                    },
+                    action
+                )
+                .await
+                .is_err());
+            assert!(server
+                .lifecycle(
+                    LifecycleParams {
+                        expected_revision: Some(-1),
+                        ..p.clone()
+                    },
+                    action
+                )
+                .await
+                .unwrap()
+                .contains("RevisionConflict"));
+            assert!(server
+                .lifecycle(p.clone(), action)
+                .await
+                .unwrap()
+                .contains("Applied"));
+            assert!(server
+                .stores
+                .global
+                .store
+                .lock()
+                .unwrap()
+                .get("shared")
+                .unwrap()
+                .is_some());
+        }
+        assert!(server
+            .stores
+            .project()
+            .unwrap()
+            .store
+            .lock()
+            .unwrap()
+            .get_with_options("shared", true)
+            .unwrap()
+            .is_none());
+    }
+
     #[tokio::test]
     async fn boot_save_search_round_trip() {
         let server = boot(None, "default");

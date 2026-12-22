@@ -12,7 +12,7 @@ use portable_kernel::{
 #[test]
 #[ignore = "explicit exact-entity read scaling report"]
 fn exact_entity_read_scaling_report() {
-    assert!(!ADMIN_SURFACE_ENABLED);
+    const { assert!(!ADMIN_SURFACE_ENABLED) }
     for count in [1_000, 4_000, 16_000, 32_265] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("exact-entity-report.db");
@@ -161,7 +161,7 @@ fn read_at(
 
 #[test]
 fn imported_legacy_boundaries_require_explicit_portable_repair_after_reopen() {
-    assert!(!ADMIN_SURFACE_ENABLED);
+    const { assert!(!ADMIN_SURFACE_ENABLED) }
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("imported.db");
     let context = portable_kernel::DbOpenContext::create_fresh()
@@ -245,7 +245,7 @@ fn imported_legacy_boundaries_require_explicit_portable_repair_after_reopen() {
 
 #[test]
 fn same_millisecond_supersession_is_empty_after_explicit_repair_and_reopen() {
-    assert!(!ADMIN_SURFACE_ENABLED);
+    const { assert!(!ADMIN_SURFACE_ENABLED) }
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("same-millisecond.db");
     let from = "2026-08-05T04:27:15.656Z";
@@ -321,8 +321,8 @@ fn same_millisecond_supersession_is_empty_after_explicit_repair_and_reopen() {
 
 #[test]
 fn exact_entity_portable_no_admin_temporal_and_store_isolation() {
-    assert!(!ADMIN_SURFACE_ENABLED);
-    assert!(IS_PORTABLE_BUILD);
+    const { assert!(!ADMIN_SURFACE_ENABLED) }
+    const { assert!(IS_PORTABLE_BUILD) }
     let directory = tempfile::tempdir().unwrap();
     let context = portable_kernel::db::DbOpenContext::create_fresh()
         .with_profile(portable_kernel::db::StoreProfile::PortableKernel);
@@ -423,7 +423,7 @@ fn exact_entity_portable_no_admin_temporal_and_store_isolation() {
 
 #[test]
 fn tolerant_history_reads_degrade_with_classified_receipt() {
-    assert!(!ADMIN_SURFACE_ENABLED);
+    const { assert!(!ADMIN_SURFACE_ENABLED) }
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("tolerant.db");
     let context = portable_kernel::DbOpenContext::create_fresh()

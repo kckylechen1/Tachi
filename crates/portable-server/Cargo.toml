@@ -38,7 +38,12 @@ publish = false
 name = "portable-server"
 path = "src/main.rs"
 
+[features]
+default = []
+remote-retrieval = ["portable-kernel/remote-retrieval", "dep:tachi-model-http"]
+
 [dependencies]
+tachi-model-http = { path = "../tachi-model-http", optional = true }
 portable-kernel = { path = "../portable-kernel" }
 rmcp = { version = "3.8.0", features = ["server", "transport-io", "macros", "schemars", "transport-streamable-http-server"] }
 tokio = { version = "1", features = ["io-std", "macros", "net", "rt", "rt-multi-thread", "signal", "sync"] }

@@ -23,7 +23,7 @@ fn fetch_by_ids_returns_entries() {
 #[test]
 fn fetch_by_ids_work_is_independent_of_store_size() {
     fn fetch(conn: &mut rusqlite::Connection, ids: &[String], has_vector_table: bool) -> usize {
-        crate::db::fetch_by_ids_with_vector_table(conn, ids, false, false, has_vector_table)
+        crate::db::fetch_by_ids_with_vector_table(conn, ids, false, false, has_vector_table, None)
             .unwrap()
             .len()
     }

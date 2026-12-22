@@ -1088,6 +1088,7 @@ fn measure_l3_tier_ratchet() {
             Some("l3 promotion gate probe"),
             &legacy,
             None,
+            None,
         )
         .expect("record_access_with_updates");
 

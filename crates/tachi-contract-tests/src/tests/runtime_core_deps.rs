@@ -78,11 +78,11 @@ fn runtime_core_dependencies_stay_within_allowlist() {
 fn crate_layer_tier(name: &str) -> Option<u8> {
     match name {
         // Tier 0: core (storage, leaf crypto/utilities, wire params, bootstrap)
-        "vault-kit" | "memcore" | "tachi-runtime-core" | "tachi-params" | "tachi-bootstrap" => {
-            Some(0)
-        }
+        "tachi-model-api" | "tachi-model-http" | "vault-kit" | "memcore" | "tachi-runtime-core"
+        | "tachi-params" | "tachi-bootstrap" => Some(0),
         // Tier 1: domain (portable kernel, runtime, hub, dispatch, foundry, llm, reaper/cleaner)
         "portable-kernel"
+        | "tachi-retrieval"
         | "memory-server-runtime"
         | "tachi-hub"
         | "tachi-dispatch"
