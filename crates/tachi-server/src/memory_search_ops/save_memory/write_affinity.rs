@@ -12,8 +12,10 @@
 //!
 //! This gate only ever touches the ambiguous default path — a genuinely new
 //! save (no `id` that resolves to an existing row at the target store), with
-//! no CALLER-explicit `project=`, resolved to this daemon's bound project
-//! store (not an explicit `scope=global`). A caller-explicit `project=`, or
+//! no CALLER-explicit `project=`, resolved to the session's or else this
+//! daemon's bound project store (not an explicit `scope=global`). The route is
+//! compared with whichever of the two the write goes to, since a session can be
+//! bound to another library than the daemon. A caller-explicit `project=`, or
 //! an `id=` that actually resolves to a row already living at the target, is
 //! a deliberate placement decision and is never second-guessed here.
 //! Fail-safe posture: an unregistered domain is *uncertain*, not a
@@ -118,7 +120,7 @@
 
 use super::entry::resolve_save_domain;
 use crate::memory_search_ops::routing_config::{RoutingConfig, RoutingConfigError};
-use crate::memory_search_ops::search_helpers::{bound_project_label, named_project_db_exists};
+use crate::memory_search_ops::search_helpers::bound_project_label;
 use crate::tool_params::SaveMemoryParams;
 use crate::{DbScope, MemoryServer};
 use thiserror::Error;
@@ -133,7 +135,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub(crate) enum WriteAffinityError {
     #[error(
-        "save refused: domain '{domain}' is registered to project store '{store}', which is not mounted on this daemon (bound store: {bound}). Refusing to silently write cross-domain into the bound store. Mount/register '{store}', or pass an explicit project= to override."
+        "save refused: domain '{domain}' is registered to project store '{store}', which is not mounted on this daemon: no single library opens under that name (bound store: {bound}). Refusing to silently write cross-domain into the bound store. Mount/register '{store}', or pass an explicit project= to override."
     )]
     UnmountedRoute {
         domain: String,
@@ -159,7 +161,7 @@ pub(crate) enum WriteAffinityError {
     /// caller must say which store they mean (drop `id=` for a fresh row, or
     /// pass an explicit `project=` to place this exact id deliberately).
     #[error(
-        "save refused: client-supplied id '{id}' was not found at the daemon-bound store, and domain '{domain}' routes new rows to a different store ('{store}'). Refusing to silently create this id there — a caller-chosen id is an update key, and rerouting it risks splitting the same id across two stores under concurrent writes. Pass an explicit project='{store}' to place this id deliberately, or omit id to let a fresh row route normally."
+        "save refused: client-supplied id '{id}' was not found at the store this save targets, and domain '{domain}' routes new rows to a different store ('{store}'). Refusing to silently create this id there — a caller-chosen id is an update key, and rerouting it risks splitting the same id across two stores under concurrent writes. Pass an explicit project='{store}' to place this id deliberately, or omit id to let a fresh row route normally."
     )]
     RerouteRefusedForClientId {
         id: String,
@@ -210,9 +212,64 @@ pub(crate) struct AffinityOutcome {
     pub note: Option<AffinityNote>,
 }
 
+/// Where a domain route's project leads, relative to the store a write
+/// targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteStore {
+    /// The targeted store itself.
+    Target,
+    /// Another store that is mounted.
+    Other,
+    /// Nothing the resolver opens: absent, ambiguous or unreadable.
+    Unmounted,
+}
+
+/// Compares database files, never names. The route's project is the library
+/// that name opens; when it opens none, the route is unmounted, whatever the
+/// targeted store happens to be called.
+///
+/// The targeted store is the one `named_project` opens: a session can be bound
+/// to another library than the daemon, and its writes go there. Without one it
+/// is the file the daemon has open, wherever its configured path leads by now.
+fn route_store(server: &MemoryServer, named_project: Option<&str>, project: &str) -> RouteStore {
+    let physical = |path: std::path::PathBuf| std::fs::canonicalize(path).ok();
+    let opens = |name: &str| {
+        server
+            .resolve_server_named_project_db_path(name)
+            .ok()
+            .and_then(physical)
+    };
+    let Some(routed) = opens(project) else {
+        return RouteStore::Unmounted;
+    };
+    let target = match named_project {
+        Some(name) => opens(name),
+        None => server
+            .with_store_for_scope(DbScope::Project, |store| {
+                Ok(store.connection().path().map(std::path::PathBuf::from))
+            })
+            .ok()
+            .flatten()
+            .or_else(|| server.project_db_path_buf())
+            .and_then(physical),
+    };
+    if target == Some(routed) {
+        RouteStore::Target
+    } else {
+        RouteStore::Other
+    }
+}
+
+/// What to call the store a write targets in a log line or a refusal.
+fn target_label(server: &MemoryServer, named_project: Option<&str>) -> Option<String> {
+    named_project
+        .map(str::to_string)
+        .or_else(|| bound_project_label(server))
+}
+
 /// Apply the write-affinity gate against the live process state (real
-/// the server-bound `RoutingConfigProvider`, the real daemon-bound project label, and
-/// a real filesystem `named_project_db_exists` check). See
+/// the server-bound `RoutingConfigProvider`, the real label of the targeted store, and
+/// the real [`route_store`] lookup). See
 /// [`apply_write_affinity_with`] for the injectable core used by tests.
 ///
 /// `id_resolves_at_target`: whether `params.id` (if the caller supplied one)
@@ -236,8 +293,8 @@ pub(in crate::memory_search_ops::save_memory) fn apply_write_affinity(
         named_project,
         id_resolves_at_target,
         &config,
-        bound_project_label(server),
-        |name| named_project_db_exists(server, name),
+        target_label(server, named_project),
+        |name| route_store(server, named_project, name),
     )
 }
 
@@ -252,10 +309,10 @@ fn apply_write_affinity_with<F>(
     id_resolves_at_target: bool,
     config: &RoutingConfig,
     current_label: Option<String>,
-    project_exists: F,
+    route_store: F,
 ) -> Result<AffinityOutcome, WriteAffinityError>
 where
-    F: Fn(&str) -> bool,
+    F: Fn(&str) -> RouteStore,
 {
     let passthrough = || AffinityOutcome {
         target_db,
@@ -285,7 +342,7 @@ where
         params.id.as_deref(),
         config,
         current_label,
-        project_exists,
+        route_store,
         "save_memory",
     )
 }
@@ -329,8 +386,8 @@ pub(crate) fn apply_write_affinity_for_domain(
         explicit_project,
         id_resolves_at_target,
         &config,
-        bound_project_label(server),
-        |name| named_project_db_exists(server, name),
+        target_label(server, named_project),
+        |name| route_store(server, named_project, name),
     )
 }
 
@@ -343,10 +400,10 @@ fn apply_write_affinity_for_domain_with<F>(
     id_resolves_at_target: bool,
     config: &RoutingConfig,
     current_label: Option<String>,
-    project_exists: F,
+    route_store: F,
 ) -> Result<AffinityOutcome, WriteAffinityError>
 where
-    F: Fn(&str) -> bool,
+    F: Fn(&str) -> RouteStore,
 {
     let passthrough = || AffinityOutcome {
         target_db,
@@ -376,7 +433,7 @@ where
         None,
         config,
         current_label,
-        project_exists,
+        route_store,
         "write_affinity",
     )
 }
@@ -396,11 +453,11 @@ fn route_decision<F>(
     client_id: Option<&str>,
     config: &RoutingConfig,
     current_label: Option<String>,
-    project_exists: F,
+    route_store: F,
     log_target: &'static str,
 ) -> Result<AffinityOutcome, WriteAffinityError>
 where
-    F: Fn(&str) -> bool,
+    F: Fn(&str) -> RouteStore,
 {
     let route = config.domain_routes.iter().find(|route| {
         route
@@ -427,10 +484,8 @@ where
         });
     };
 
-    if current_label
-        .as_deref()
-        .is_some_and(|c| c.eq_ignore_ascii_case(&route.project))
-    {
+    let routed = route_store(&route.project);
+    if routed == RouteStore::Target {
         // Already the registered store — no mismatch.
         return Ok(AffinityOutcome {
             target_db,
@@ -439,8 +494,8 @@ where
         });
     }
 
-    // #1041 F8 (round-2 review, CONCERN — not fixed here): `project_exists`
-    // (real impl: `named_project_db_exists`) is a `path.exists()` snapshot;
+    // #1041 F8 (round-2 review, CONCERN — not fixed here): `route_store`
+    // is a filesystem snapshot;
     // the store can vanish (or get recreated) between this check and the
     // eventual open in `persist.rs`/`server_methods/db.rs`, which resolves
     // the name again and uses open-or-create semantics — a genuinely
@@ -456,7 +511,7 @@ where
     // already-opened handle atomically from this check through to
     // persistence) is a cross-cutting change to the whole named-project
     // open path, not a local one; out of scope for this PR.
-    if project_exists(&route.project) {
+    if routed == RouteStore::Other {
         // #1041 B2: a caller-supplied `id` that didn't resolve at the
         // pre-gate target is not proof no row exists there — a concurrent
         // writer can insert that exact id at the pre-gate store between the
@@ -531,6 +586,14 @@ mod tests {
         }
     }
 
+    fn mounted(mounted: bool) -> RouteStore {
+        if mounted {
+            RouteStore::Other
+        } else {
+            RouteStore::Unmounted
+        }
+    }
+
     fn trading_routed_config() -> RoutingConfig {
         RoutingConfig {
             domain_routes: vec![crate::memory_search_ops::routing_config::DomainRoute {
@@ -598,6 +661,190 @@ mod tests {
         ));
     }
 
+    /// The gate compares databases: a store registered as `Foo` is not the
+    /// target of a route to `foo` when that name opens another library, and
+    /// an ambiguous route never falls back to a look-alike name.
+    #[test]
+    fn route_target_is_compared_by_database_not_by_name() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let bound = crate::tests::create_named_project_db(&home, "vault-a");
+        let other = crate::tests::create_named_project_db(&home, "vault-b");
+        let third = crate::tests::create_named_project_db(&home, "vault-c");
+        let global = home.join("global").join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(
+            home.join("routing.json"),
+            br#"{"domain_routes": [{"project": "foo", "domains": ["equity_trading"]}]}"#,
+        )
+        .unwrap();
+        let server =
+            MemoryServer::new_with_home_for_test(global, Some(bound.clone()), home.clone())
+                .unwrap();
+        let register = |entries: &[(&str, &std::path::Path)]| {
+            let dbs: Vec<_> = entries
+                .iter()
+                .map(|(name, db)| {
+                    serde_json::json!({
+                        "path": db, "role": "project", "owner": "test",
+                        "schema_kind": "tachi", "vec_enabled": false, "allow_write": true,
+                        "last_doctor_at": "", "last_classification": "",
+                        "scope_hint": format!("project:{name}"),
+                    })
+                })
+                .collect();
+            std::fs::write(
+                home.join("manifest.json"),
+                serde_json::json!({ "schema_version": 1, "generated_at": "", "dbs": dbs })
+                    .to_string(),
+            )
+            .unwrap();
+        };
+        let mut params = base_params();
+        params.domain = Some("equity_trading".to_string());
+        let route = || apply_write_affinity(&server, &params, DbScope::Project, None, false);
+
+        register(&[("Foo", &bound), ("foo", &other)]);
+        assert_eq!(route().unwrap().named_project.as_deref(), Some("foo"));
+
+        register(&[("Foo", &bound), ("foo", &other), ("foo", &third)]);
+        assert!(matches!(
+            route(),
+            Err(WriteAffinityError::UnmountedRoute { .. })
+        ));
+
+        // Two names of the bound store: already there, whatever it is called.
+        register(&[("Foo", &bound), ("foo", &bound)]);
+        let outcome = route().unwrap();
+        assert!(outcome.note.is_none());
+        assert_eq!(outcome.named_project, None);
+    }
+
+    /// A session may be bound to another library than the daemon. The route is
+    /// compared with the store this write goes to, not with the daemon's.
+    #[test]
+    fn route_is_compared_with_the_session_store_the_write_goes_to() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let daemon = crate::tests::create_named_project_db(&home, "daemon-lib");
+        crate::tests::create_named_project_db(&home, "session-lib");
+        let global = home.join("global").join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(
+            home.join("routing.json"),
+            br#"{"domain_routes": [
+                {"project": "daemon-lib", "domains": ["daemon_domain"]},
+                {"project": "session-lib", "domains": ["session_domain"]},
+                {"project": "nowhere", "domains": ["lost_domain"]}
+            ]}"#,
+        )
+        .unwrap();
+        let server =
+            MemoryServer::new_with_home_for_test(global, Some(daemon), home.clone()).unwrap();
+        // The transport injects the session's project; the caller chose none.
+        let save = |domain: &str, id: Option<&str>| {
+            let mut params = base_params();
+            params.domain = Some(domain.to_string());
+            params.project = Some("session-lib".to_string());
+            params.id = id.map(str::to_string);
+            apply_write_affinity(
+                &server,
+                &params,
+                DbScope::Project,
+                Some("session-lib"),
+                false,
+            )
+        };
+        let project = |domain: &str| {
+            apply_write_affinity_for_domain(
+                &server,
+                Some(domain),
+                DbScope::Project,
+                Some("session-lib"),
+                false,
+                false,
+            )
+        };
+
+        for outcome in [
+            save("daemon_domain", None).unwrap(),
+            project("daemon_domain").unwrap(),
+        ] {
+            assert_eq!(outcome.named_project.as_deref(), Some("daemon-lib"));
+            assert!(matches!(outcome.note, Some(AffinityNote::Rerouted { .. })));
+        }
+        assert!(matches!(
+            save("daemon_domain", Some("caller-id")),
+            Err(WriteAffinityError::RerouteRefusedForClientId { .. })
+        ));
+
+        // Already going there: nothing is rerouted, and an id is no conflict.
+        for outcome in [
+            save("session_domain", None).unwrap(),
+            save("session_domain", Some("caller-id")).unwrap(),
+            project("session_domain").unwrap(),
+        ] {
+            assert_eq!(outcome.named_project.as_deref(), Some("session-lib"));
+            assert_eq!(outcome.note, None);
+        }
+
+        let refusal = save("lost_domain", None).unwrap_err().to_string();
+        assert!(refusal.contains("bound store: session-lib"), "{refusal}");
+    }
+
+    /// The daemon keeps writing to the file it opened. Re-pointing the
+    /// directory it was configured through does not move those writes.
+    #[cfg(unix)]
+    #[test]
+    fn route_is_compared_with_the_file_the_daemon_opened() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let routed = crate::tests::create_named_project_db(&home, "route-lib");
+        let opened = crate::tests::create_named_project_db(&temp.path().join("disk"), "opened");
+        let link = home.join("projects").join("daemon-lib");
+        std::os::unix::fs::symlink(opened.parent().unwrap(), &link).unwrap();
+        let global = home.join("global").join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(
+            home.join("routing.json"),
+            br#"{"domain_routes": [{"project": "route-lib", "domains": ["equity_trading"]}]}"#,
+        )
+        .unwrap();
+        let server = MemoryServer::new_with_home_for_test(
+            global,
+            Some(link.join(memcore::MEMORY_DB_FILENAME)),
+            home.clone(),
+        )
+        .unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(routed.parent().unwrap(), &link).unwrap();
+        let mut params = base_params();
+        params.domain = Some("equity_trading".to_string());
+
+        let outcome =
+            apply_write_affinity(&server, &params, DbScope::Project, None, false).unwrap();
+
+        assert_eq!(outcome.named_project.as_deref(), Some("route-lib"));
+    }
+
+    /// The route has to open a library. That the bound store would be called
+    /// the same proves nothing: the name may belong to one that is offline.
+    #[test]
+    fn a_route_that_opens_no_library_is_unmounted_whatever_the_bound_store_is_called() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let root = temp.path().join("repo");
+        let bound = root.join(".tachi").join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(bound.parent().unwrap()).unwrap();
+        drop(memcore::MemoryStore::open(bound.to_str().unwrap()).unwrap());
+        let global = home.join("global").join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        let server = MemoryServer::new_with_home_for_test(global, Some(bound), home).unwrap();
+        let name = bound_project_label(&server).expect("repository-derived name");
+
+        assert_eq!(route_store(&server, None, &name), RouteStore::Unmounted);
+    }
+
     #[test]
     fn skips_when_explicit_project_given() {
         let mut params = base_params();
@@ -611,7 +858,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("quant".to_string()),
-            |_| true,
+            |_| RouteStore::Other,
         )
         .unwrap();
         assert!(outcome.note.is_none());
@@ -638,7 +885,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("quant".to_string()),
-            |project| project == "hapi",
+            |project| mounted(project == "hapi"),
         )
         .unwrap();
         assert_eq!(
@@ -662,7 +909,7 @@ mod tests {
             true, // id_resolves_at_target: this really is a patch
             &trading_routed_config(),
             Some("quant".to_string()),
-            |_| true,
+            |_| RouteStore::Other,
         )
         .unwrap();
         assert!(outcome.note.is_none());
@@ -688,7 +935,7 @@ mod tests {
             false, // id_resolves_at_target: false — this id doesn't exist yet
             &RoutingConfig::default(),
             Some("quant".to_string()),
-            |_| false,
+            |_| RouteStore::Unmounted,
         )
         .unwrap();
         assert!(
@@ -717,7 +964,7 @@ mod tests {
             false, // id_resolves_at_target: false — this id doesn't exist yet
             &trading_routed_config(),
             Some("quant".to_string()),
-            |project| project == "hapi", // the reroute target IS mounted
+            |project| mounted(project == "hapi"), // the reroute target IS mounted
         );
         let err = result.expect_err(
             "a caller-supplied id must refuse a domain reroute, never silently split across stores",
@@ -743,7 +990,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("quant".to_string()),
-            |_| true,
+            |_| RouteStore::Other,
         )
         .unwrap();
         assert!(outcome.note.is_none());
@@ -761,7 +1008,7 @@ mod tests {
             false,
             &RoutingConfig::default(),
             Some("quant".to_string()),
-            |_| false,
+            |_| RouteStore::Unmounted,
         )
         .unwrap();
         assert_eq!(outcome.target_db, DbScope::Project);
@@ -793,7 +1040,7 @@ mod tests {
             false,
             &RoutingConfig::default(),
             Some("quant".to_string()),
-            |_| false,
+            |_| RouteStore::Unmounted,
         )
         .unwrap();
         assert_eq!(
@@ -818,7 +1065,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("hapi".to_string()),
-            |_| true,
+            |_| RouteStore::Target,
         )
         .unwrap();
         assert!(outcome.note.is_none());
@@ -838,7 +1085,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("quant".to_string()),
-            |project| project == "hapi",
+            |project| mounted(project == "hapi"),
         )
         .unwrap();
         assert_eq!(outcome.target_db, DbScope::Project);
@@ -859,7 +1106,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("quant".to_string()),
-            |_| false,
+            |_| RouteStore::Unmounted,
         );
         let err = result.expect_err("must refuse, not silently save cross-domain");
         let message = err.to_string();
@@ -881,7 +1128,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("quant".to_string()),
-            |_| true,
+            |_| RouteStore::Other,
         )
         .unwrap();
         assert_eq!(outcome.target_db, DbScope::Project);
@@ -908,7 +1155,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("quant".to_string()),
-            |project| project == "hapi",
+            |project| mounted(project == "hapi"),
         )
         .unwrap();
         assert_eq!(outcome.target_db, DbScope::Project);
@@ -929,7 +1176,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("quant".to_string()),
-            |_| false,
+            |_| RouteStore::Unmounted,
         );
         let err = result.expect_err("must refuse, not silently write cross-domain");
         assert!(matches!(err, WriteAffinityError::UnmountedRoute { .. }));
@@ -952,7 +1199,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("quant".to_string()),
-            |project| project == "hapi",
+            |project| mounted(project == "hapi"),
         )
         .unwrap();
         assert_eq!(
@@ -976,7 +1223,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("quant".to_string()),
-            |project| project == "hapi",
+            |project| mounted(project == "hapi"),
         )
         .unwrap();
         assert!(outcome.note.is_none());
@@ -996,7 +1243,7 @@ mod tests {
             true, // id_resolves_at_target
             &trading_routed_config(),
             Some("quant".to_string()),
-            |_| true,
+            |_| RouteStore::Other,
         )
         .unwrap();
         assert!(outcome.note.is_none());
@@ -1015,7 +1262,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("quant".to_string()),
-            |_| true,
+            |_| RouteStore::Other,
         )
         .unwrap();
         assert_eq!(outcome.target_db, DbScope::Project);
@@ -1038,7 +1285,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("quant".to_string()),
-            |_| true,
+            |_| RouteStore::Other,
         )
         .unwrap();
         assert!(outcome.note.is_none());
@@ -1058,7 +1305,7 @@ mod tests {
             false,
             &trading_routed_config(),
             Some("quant".to_string()),
-            |_| true,
+            |_| RouteStore::Other,
         )
         .unwrap();
         assert!(outcome.note.is_none());
@@ -1099,7 +1346,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let both_mounted = |project: &str| project == "store-a" || project == "store-b";
+        let both_mounted = |project: &str| mounted(project == "store-a" || project == "store-b");
 
         // "Before a routing.json edit + daemon restart": the id doesn't
         // exist anywhere yet (`id_resolves_at_target: false`) — routes to A.
