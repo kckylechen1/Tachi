@@ -659,6 +659,16 @@ impl MemoryServer {
         self.agent_runtime_write().session_dispatch_depth = depth;
     }
 
+    /// See `AgentRuntime::in_process_caller`: set once by the transient CLI
+    /// server build.
+    pub(crate) fn set_in_process_caller(&self) {
+        self.agent_runtime_write().in_process_caller = true;
+    }
+
+    pub(crate) fn in_process_caller(&self) -> bool {
+        self.agent_runtime_read().in_process_caller
+    }
+
     /// #1251: the raw dispatch recursion-depth marker for this session, fed to
     /// `session_identity::resolve_dispatch_depth` at the gate and when stamping
     /// a child's depth in `dispatch_ops::mcp_config`.

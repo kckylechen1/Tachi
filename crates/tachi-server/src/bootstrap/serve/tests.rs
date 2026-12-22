@@ -2494,4 +2494,99 @@ async fn setup_reports_and_writes_the_operators_configuration_home() {
     assert!(error.to_string().contains("TACHI_HOME"), "{error}");
 }
 
+#[test]
+fn setup_report_flags_unscoped_antigravity_mcp_config() {
+    let fixture = HostProfileEnvFixture::new();
+    let cfg_dir = fixture.home.path().join(".gemini").join("config");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let mcp_path = cfg_dir.join("mcp_config.json");
+    std::fs::write(
+        &mcp_path,
+        r#"{"mcpServers":{"tachi":{"serverUrl":"http://127.0.0.1:6919/mcp","headers":{"x-tachi-client":"antigravity"}}}}"#,
+    )
+    .unwrap();
+    let global_db = fixture.home.path().join("global").join("tachi-memory.db");
+    let report = crate::bootstrap::setup::build_setup_report(
+        fixture.home.path(),
+        fixture.app_home.path(),
+        fixture.app_home.path(),
+        &global_db,
+        None,
+        None,
+        &std::collections::HashMap::new(),
+    )
+    .unwrap();
+    let agents = report
+        .items
+        .iter()
+        .find(|item| item.id == "agents")
+        .expect("agents setup item");
+    assert_eq!(agents.status, "needs_attention");
+    assert!(agents
+        .details
+        .iter()
+        .any(|d| d.contains("missing x-tachi-workspace-root and x-tachi-agent-identity")));
+    assert!(report
+        .next_steps
+        .iter()
+        .any(|s| s.contains("setup_agent_mcp.py")));
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_report_flags_unreadable_antigravity_mcp_config_instead_of_falling_back() {
+    for form in ["dangling-symlink", "fifo"] {
+        let fixture = HostProfileEnvFixture::new();
+        let gemini = fixture.home.path().join(".gemini");
+        std::fs::create_dir_all(gemini.join("config")).unwrap();
+        std::fs::create_dir_all(gemini.join("antigravity")).unwrap();
+        std::fs::write(
+            gemini.join("antigravity").join("mcp_config.json"),
+            r#"{"mcpServers":{"tachi":{"serverUrl":"http://127.0.0.1:6919/mcp","headers":{"x-tachi-client":"antigravity","x-tachi-workspace-root":"/work/repo"}}}}"#,
+        )
+        .unwrap();
+        // A bound fallback must not hide the config Antigravity fails to read.
+        // A FIFO has no writer: reading it would wait forever.
+        let primary = gemini.join("config").join("mcp_config.json");
+        if form == "fifo" {
+            let name = std::ffi::CString::new(primary.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        } else {
+            std::os::unix::fs::symlink(gemini.join("config").join("missing.json"), &primary)
+                .unwrap();
+        }
+        let global_db = fixture.home.path().join("global").join("tachi-memory.db");
+        let report = crate::bootstrap::setup::build_setup_report(
+            fixture.home.path(),
+            fixture.app_home.path(),
+            fixture.app_home.path(),
+            &global_db,
+            None,
+            None,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        let agents = report
+            .items
+            .iter()
+            .find(|item| item.id == "agents")
+            .expect("agents setup item");
+        assert_eq!(agents.status, "needs_attention", "{form}");
+        assert!(
+            agents
+                .details
+                .iter()
+                .any(|d| d.contains("antigravity-mcp-binding: unreadable")),
+            "{form}"
+        );
+        assert!(
+            report
+                .next_steps
+                .iter()
+                .any(|s| s.contains("Inspect unreadable Antigravity MCP config")),
+            "{form}"
+        );
+    }
+}
+
 mod legacy_copy;

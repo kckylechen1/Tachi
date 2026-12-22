@@ -82,6 +82,9 @@ pub(crate) fn build_in_process_server_with_migration_authority(
         schema_migration,
     )?;
     crate::provider_config::bootstrap_provider_runtime(&server);
+    // This process is the caller: no MCP session stands between it and the
+    // process-wide project DB, which is therefore its own write target.
+    server.set_in_process_caller();
     // #1251: in the CLI in-process dispatch path there is no daemon hop and no
     // HTTP header — this process IS the real caller, so its own
     // ENV_DISPATCH_DEPTH is the authoritative recursion depth (NOT the

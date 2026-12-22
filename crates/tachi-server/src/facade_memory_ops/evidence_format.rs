@@ -44,6 +44,7 @@ const SAVE_BASE_RECEIPT_KEYS: &[&str] = &[
     "id",
     "path",
     "status",
+    "store",
     "enrichment",
     "scope",
     "scope_warning",
@@ -136,6 +137,17 @@ pub(crate) fn save_receipt_value(value: &Value) -> Value {
             if let Some(field) = value.get(key) {
                 receipt.insert(key.to_string(), field.clone());
             }
+        }
+    }
+    // `store` is the default receipt's elastic part, so the receipt never
+    // grows past what it was without it: the database path yields first and
+    // the whole object when that is not enough. `format=full` carries both.
+    if serde_json::to_string(&receipt).is_ok_and(|text| text.len() >= 500) {
+        if let Some(store) = receipt.get_mut("store").and_then(Value::as_object_mut) {
+            store.remove("db_path");
+        }
+        if serde_json::to_string(&receipt).is_ok_and(|text| text.len() >= 500) {
+            receipt.remove("store");
         }
     }
     Value::Object(receipt)
@@ -341,6 +353,25 @@ pub(crate) fn format_save_result(raw: &str, requested_path: Option<&str>) -> Str
         .and_then(Value::as_str)
         .or(requested_path)
         .unwrap_or("/");
+    let store_summary = value
+        .get("store")
+        .and_then(Value::as_object)
+        .map(|store| {
+            let scope = store
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("project");
+            let label = store
+                .get("project")
+                .and_then(Value::as_str)
+                .map(|project| format!("{scope}:{project}"))
+                .unwrap_or_else(|| scope.to_string());
+            match store.get("db_path").and_then(Value::as_str) {
+                Some(db_path) => format!("; store: `{label}` @ `{db_path}`"),
+                None => format!("; store: `{label}`"),
+            }
+        })
+        .unwrap_or_default();
     let enrichment = value
         .get("enrichment")
         .map(|v| format!("; enrichment {v}"))
@@ -359,7 +390,7 @@ pub(crate) fn format_save_result(raw: &str, requested_path: Option<&str>) -> Str
         .map(|w| format!("\nScope warning: {w}"))
         .unwrap_or_default();
     let mut message = format!(
-        "Saved -> `{path}` (id: `{id}`, status: {status}{enrichment}){warning}{scope_warning}"
+        "Saved -> `{path}` (id: `{id}`, status: {status}{store_summary}{enrichment}){warning}{scope_warning}"
     );
     for (key, label) in [
         ("secret_redactions", "Secrets redacted"),
@@ -1157,4 +1188,77 @@ fn a_skipped_search_parses_as_no_evidence_rows() {
         sections_to_evidence(&[("Memory".to_string(), skipped)]).unwrap(),
         json!([])
     );
+}
+
+#[test]
+fn default_receipt_keeps_its_budget_by_yielding_the_store() {
+    let mut raw = json!({
+        "id": "01234567-89ab-cdef-0123-456789abcdef",
+        "path": "/scratch/budget",
+        "status": "saved",
+        "store": {"scope": "project", "project": "repo", "db_path": "/home/me/.tachi/projects/repo/tachi-memory.db"}
+    });
+    let receipt = save_receipt_value(&raw);
+    assert_eq!(receipt["store"]["db_path"], raw["store"]["db_path"]);
+
+    raw["store"]["db_path"] = json!(format!(
+        "/projects/repo/{}/tachi-memory.db",
+        "x".repeat(400)
+    ));
+    let receipt = save_receipt_value(&raw);
+    assert!(
+        receipt.to_string().len() < 500,
+        "{}",
+        receipt.to_string().len()
+    );
+    assert!(receipt["store"].get("db_path").is_none(), "{receipt}");
+    assert_eq!(receipt["store"]["project"], json!("repo"));
+    assert_eq!(
+        raw["store"]["db_path"].as_str().unwrap().len(),
+        431,
+        "the full response is left intact"
+    );
+
+    // A duplicate receipt with a long path cannot afford even the trimmed
+    // store: the whole object yields, and nothing else changes. What remains
+    // is exactly the receipt the same save produced before `store` existed.
+    let mut duplicate = json!({
+        "id": "01234567-89ab-cdef-0123-456789abcdef",
+        "path": format!("/scratch/{}", "p".repeat(212)),
+        "status": "duplicate",
+        "saved": false,
+        "hint": "Identical text already saved at this path. force=true does NOT bypass this — pass your own explicit id= to create a second, distinct row anyway.",
+        "store": {"scope": "project", "project": "repo", "db_path": "/home/me/.tachi/projects/repo/tachi-memory.db"}
+    });
+    let receipt = save_receipt_value(&duplicate);
+    assert!(
+        receipt.to_string().len() < 500,
+        "{}",
+        receipt.to_string().len()
+    );
+    assert!(receipt.get("store").is_none(), "{receipt}");
+    assert_eq!(receipt["hint"], duplicate["hint"]);
+    assert_eq!(receipt["path"], duplicate["path"]);
+    duplicate.as_object_mut().unwrap().remove("store");
+    assert_eq!(receipt, save_receipt_value(&duplicate));
+
+    // `store` is the only part that yields: a first save keeps every
+    // enrichment signal, with or without room for the store.
+    let enrichment = json!({
+        "queued": true,
+        "embedding_pending": true,
+        "summary_pending": true,
+        "metadata_pending": true
+    });
+    for (length, keeps_store) in [(10, true), (280, false)] {
+        let receipt = save_receipt_value(&json!({
+            "id": "01234567-89ab-cdef-0123-456789abcdef",
+            "path": format!("/scratch/{}", "p".repeat(length)),
+            "status": "saved",
+            "enrichment": enrichment,
+            "store": {"scope": "project", "project": "repo", "db_path": "/home/me/.tachi/projects/repo/tachi-memory.db"}
+        }));
+        assert_eq!(receipt["enrichment"], enrichment, "{receipt}");
+        assert_eq!(receipt.get("store").is_some(), keeps_store, "{receipt}");
+    }
 }

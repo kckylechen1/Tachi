@@ -38,6 +38,81 @@ fn canonical_or_original(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn inspect_antigravity_mcp_binding(home: &Path) -> Option<(bool, String, Option<String>)> {
+    use super::antigravity_mcp::{active_config_path, classify, read, McpBindingState};
+
+    let active_path = active_config_path(home)?;
+    let gap = |label: &str, next_step: String| {
+        Some((
+            true,
+            format!(
+                "antigravity-mcp-binding: {label} ({})",
+                active_path.display()
+            ),
+            Some(next_step),
+        ))
+    };
+
+    let raw = match read(&active_path) {
+        Ok(raw) => raw,
+        Err(_) => {
+            return gap(
+                "unreadable",
+                format!(
+                    "Inspect unreadable Antigravity MCP config at {}",
+                    active_path.display()
+                ),
+            );
+        }
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return gap(
+                "invalid JSON",
+                format!(
+                    "Repair malformed JSON in Antigravity MCP config at {}",
+                    active_path.display()
+                ),
+            );
+        }
+    };
+    match classify(&parsed).state {
+        // Nothing to bind: an absent or switched-off entry is not a gap.
+        McpBindingState::MissingEntry | McpBindingState::Disabled => None,
+        McpBindingState::WorkspaceBound => Some((
+            false,
+            format!(
+                "antigravity-mcp-binding: workspace-bound ({})",
+                active_path.display()
+            ),
+            None,
+        )),
+        McpBindingState::IdentityOnly => Some((
+            false,
+            format!(
+                "antigravity-mcp-binding: dynamic per-call admission only (missing x-tachi-workspace-root in {}; sessions start unbound until calls pass project=<repo path>)",
+                active_path.display()
+            ),
+            None,
+        )),
+        McpBindingState::UnexpandedPlaceholder => gap(
+            "unexpanded x-tachi-workspace-root placeholder",
+            format!(
+                "Replace the unexpanded X-Tachi-Workspace-Root placeholder in {} with a literal absolute workspace path (or configure `--agent-identity antigravity` via `scripts/setup_agent_mcp.py`)",
+                active_path.display()
+            ),
+        ),
+        McpBindingState::Unbound => gap(
+            "missing x-tachi-workspace-root and x-tachi-agent-identity",
+            format!(
+                "Bind Antigravity MCP in {}: run `python3 scripts/setup_agent_mcp.py --agent antigravity --config-scope user --url http://127.0.0.1:6919/mcp --workspace-root <repo> --apply` (single repo) or `--agent-identity antigravity --apply` (multi-repo per-call admission)",
+                active_path.display()
+            ),
+        ),
+    }
+}
+
 fn agent_config_paths(home: &Path) -> Vec<(&'static str, PathBuf)> {
     vec![
         ("amp", home.join(".config/amp/settings.json")),
@@ -219,7 +294,7 @@ pub(crate) fn build_setup_report(
         .iter()
         .filter(|(_, path)| path.exists())
         .count();
-    let agent_details = agent_configs
+    let mut agent_details = agent_configs
         .iter()
         .map(|(label, path)| {
             format!(
@@ -229,6 +304,14 @@ pub(crate) fn build_setup_report(
             )
         })
         .collect::<Vec<_>>();
+    let antigravity_binding = inspect_antigravity_mcp_binding(home);
+    let mut antigravity_needs_attention = false;
+    let mut antigravity_next_step = None;
+    if let Some((needs_attention, detail, next_step)) = antigravity_binding {
+        antigravity_needs_attention = needs_attention;
+        antigravity_next_step = next_step;
+        agent_details.push(detail);
+    }
 
     let pipeline_enabled = env_vars
         .get("ENABLE_PIPELINE")
@@ -306,7 +389,7 @@ pub(crate) fn build_setup_report(
         SetupItem {
             id: "agents".to_string(),
             label: "3/5 Agents".to_string(),
-            status: if detected_agents > 0 {
+            status: if detected_agents > 0 && !antigravity_needs_attention {
                 "ready".to_string()
             } else {
                 "needs_attention".to_string()
@@ -371,6 +454,9 @@ pub(crate) fn build_setup_report(
             "Configure at least one MCP client (Claude, Cursor, Gemini, Codex, OpenClaw, or Amp)"
                 .to_string(),
         );
+    }
+    if let Some(step) = antigravity_next_step {
+        next_steps.push(step);
     }
     if !pipeline_enabled {
         next_steps.push(format!(
