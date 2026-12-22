@@ -26,10 +26,11 @@ pub(in crate::memory_search_ops::save_memory) struct SaveStoreTarget {
 
 impl SaveStoreTarget {
     /// `opened` is the database file the save actually opened; every persist
-    /// reports it. For a named save it is the store the receipt describes:
-    /// the name is not resolved a second time, and it is offered only while
-    /// it still opens that database, so `read_target` and `confirm` never
-    /// send the caller to another library.
+    /// reports it. The project is the one name the catalog lists that store
+    /// under, however the save addressed it: a session bound through an older
+    /// alias has that alias injected here. An unlisted store keeps the name it
+    /// was addressed by, and only while that name still opens it, so
+    /// `read_target` and `confirm` never send the caller to another library.
     pub fn resolve(
         server: &MemoryServer,
         target_db: DbScope,
@@ -62,11 +63,15 @@ impl SaveStoreTarget {
         };
         let project = match (target_db, named_project) {
             (DbScope::Global, _) => None,
-            (DbScope::Project, Some(name)) => Some(name.to_string()).filter(opens),
-            (DbScope::Project, None) => written
+            (DbScope::Project, addressed) => written
                 .as_deref()
                 .and_then(|db| crate::memory_search_ops::project_name_of_store(db, &home))
-                .or_else(|| server.session_project().filter(opens)),
+                .or_else(|| {
+                    addressed
+                        .map(str::to_string)
+                        .or_else(|| server.session_project())
+                        .filter(opens)
+                }),
         };
         Self {
             scope: target_db.as_str(),
@@ -394,9 +399,40 @@ mod tests {
         }
     }
 
+    /// A session may stay bound through a store's older directory name, which
+    /// is then injected into its saves. The receipt still uses the name the
+    /// briefing catalog lists.
+    #[test]
+    fn receipt_and_catalog_agree_when_the_save_used_an_alias() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let global = temp.path().join("global").join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        drop(memcore::MemoryStore::open(global.to_str().unwrap()).unwrap());
+        let db = crate::tests::create_named_project_db(&home, "legacy");
+        let manifest_path = home.join("manifest.json");
+        let mut manifest = crate::manifest::Manifest::load_or_empty(&manifest_path);
+        manifest.dbs.push(entry(&db, "ledger"));
+        manifest.save(&manifest_path).unwrap();
+        let server = MemoryServer::new_with_home_for_test(global, None, home.clone()).unwrap();
+        assert!(crate::memory_search_ops::named_project_opens(
+            "legacy", &db, &home
+        ));
+
+        let target = SaveStoreTarget::resolve(&server, DbScope::Project, Some("legacy"), Some(&db));
+
+        assert_eq!(target.project.as_deref(), Some("ledger"));
+        assert_eq!(
+            crate::memory_search_ops::inspect_named_projects_in_home(&home).available_projects,
+            vec!["ledger"]
+        );
+    }
+
     /// A named save reports the store its persist opened. Re-pointing the
     /// name between the write and the receipt changes neither that path nor
-    /// the rule that a name opening another library is withheld.
+    /// the rule that a name opening another library is withheld: the receipt
+    /// falls back to the name that opens the written one.
     #[test]
     fn named_receipt_keeps_the_store_the_persist_opened() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -429,7 +465,11 @@ mod tests {
         manifest.save(&manifest_path).unwrap();
         let target =
             SaveStoreTarget::resolve(&server, DbScope::Project, Some("ledger"), Some(&written));
-        assert_eq!(target.project, None, "the name now opens another library");
+        assert_eq!(
+            target.project.as_deref(),
+            Some("first"),
+            "the used name now opens another library"
+        );
         assert_eq!(
             target.db_path.as_deref(),
             Some(canonical(&written).as_str()),

@@ -139,10 +139,19 @@ pub(crate) fn save_receipt_value(value: &Value) -> Value {
             }
         }
     }
+    // Every chunk went to the store the top level names, so a chunked receipt
+    // states it once. It lists its chunks and has no fixed size to keep.
+    let chunks = receipt.get_mut("chunks").and_then(Value::as_array_mut);
+    let chunked = chunks.is_some();
+    for chunk in chunks.into_iter().flatten() {
+        if let Some(chunk) = chunk.as_object_mut() {
+            chunk.remove("store");
+        }
+    }
     // `store` is the default receipt's elastic part, so the receipt never
     // grows past what it was without it: the database path yields first and
     // the whole object when that is not enough. `format=full` carries both.
-    if serde_json::to_string(&receipt).is_ok_and(|text| text.len() >= 500) {
+    if !chunked && serde_json::to_string(&receipt).is_ok_and(|text| text.len() >= 500) {
         if let Some(store) = receipt.get_mut("store").and_then(Value::as_object_mut) {
             store.remove("db_path");
         }
@@ -1188,6 +1197,27 @@ fn a_skipped_search_parses_as_no_evidence_rows() {
         sections_to_evidence(&[("Memory".to_string(), skipped)]).unwrap(),
         json!([])
     );
+}
+
+#[test]
+fn a_chunked_receipt_states_its_store_once() {
+    let store = json!({"scope": "project", "project": "repo", "db_path": "/home/me/.tachi/projects/repo/tachi-memory.db"});
+    let chunk = |index: usize| json!({"id": format!("chunk-{index}"), "path": format!("/scratch/{}/{index}", "p".repeat(120)), "status": "saved", "store": store});
+    let raw = json!({
+        "id": "chunk-0", "path": "/scratch/0", "status": "saved", "auto_chunked": true,
+        "store": store, "chunks": [chunk(0), chunk(1), chunk(2), chunk(3)],
+    });
+
+    let receipt = save_receipt_value(&raw);
+
+    assert_eq!(receipt["store"], store);
+    assert_eq!(receipt.to_string().matches("db_path").count(), 1);
+    for index in 0..4 {
+        let mut expected = chunk(index);
+        expected.as_object_mut().unwrap().remove("store");
+        assert_eq!(receipt["chunks"][index], expected);
+    }
+    assert_eq!(raw["chunks"][0]["store"], store, "format=full keeps it");
 }
 
 #[test]

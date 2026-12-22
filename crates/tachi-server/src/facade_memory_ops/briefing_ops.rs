@@ -1148,7 +1148,7 @@ mod tests {
     /// A daemon can hold a project DB open and still refuse an unbound
     /// session's implicit save: the briefing must not call that store bound.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[allow(clippy::await_holding_lock)] // reason=Serialize process-wide TACHI_HOME and cwd overrides across the awaited briefing; expires=2027-03-07; owner=kckylechen1
     async fn briefing_does_not_call_a_daemon_held_project_store_bound_for_an_unbound_session() {
         let _lock = crate::utils::global_test_lock()
             .lock()
@@ -1185,8 +1185,72 @@ mod tests {
         );
     }
 
+    /// Naming a project in the briefing call targets that call only. The same
+    /// client's next save without a project is refused, so the briefing must
+    /// keep saying so; a binding sent with the request metadata does count.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[allow(clippy::await_holding_lock)] // reason=Serialize process-wide TACHI_HOME and cwd overrides across the awaited briefing; expires=2027-03-07; owner=kckylechen1
+    async fn briefing_for_a_named_project_does_not_claim_the_session_is_bound() {
+        let _lock = crate::utils::global_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let server = crate::tests::make_server();
+        let home = server.tachi_home_dir();
+        let _home_env = crate::test_support::EnvRestore::set_path("TACHI_HOME", &home);
+        let outside = tempfile::tempdir().expect("outside dir");
+        let _cwd = crate::test_support::CwdRestore::set(outside.path());
+        crate::tests::create_named_project_db(&home, "widget");
+        server.set_work_claim_connection(
+            Some("antigravity".to_string()),
+            "conn-call-target".to_string(),
+            "self_asserted".to_string(),
+        );
+
+        let call = json!({
+            "action": "briefing", "project": "widget", "compact": true, "format": "json"
+        });
+        let mut arguments = call.as_object().cloned();
+        let targeted = server
+            .clone_for_admitted_call_target("tachi_memory", &mut arguments)
+            .unwrap()
+            .expect("the call is targeted at the named project");
+        assert_eq!(targeted.session_project().as_deref(), Some("widget"));
+
+        let mut save = json!({"action": "save", "text": "x"}).as_object().cloned();
+        assert!(server
+            .clone_for_admitted_call_target("tachi_memory", &mut save)
+            .unwrap()
+            .is_none());
+        crate::session_identity::reject_unbound_cross_project_write(
+            "tachi_memory",
+            &save,
+            server.session_project().as_deref(),
+            "http",
+        )
+        .expect_err("the next save without a project is refused");
+
+        let mut bound = server.clone();
+        bound.request_project = Some("widget".to_string());
+        for (caller, store_bound) in [(&targeted, false), (&bound, true)] {
+            let raw = crate::facade_memory_ops::handle_tachi_memory(
+                caller,
+                serde_json::from_value(call.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+            let body: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                body["binding"]["project_store_bound"],
+                json!(store_bound),
+                "{body}"
+            );
+            let status = (!store_bound).then_some("unbound");
+            assert_eq!(body["write_status"].as_str(), status, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // reason=Serialize process-wide TACHI_HOME and cwd overrides across the awaited briefing; expires=2027-03-07; owner=kckylechen1
     async fn briefing_surfaces_unbound_write_notice_and_same_prefix_project_ambiguities() {
         let _lock = crate::utils::global_test_lock()
             .lock()
