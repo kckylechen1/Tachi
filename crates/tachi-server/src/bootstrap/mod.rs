@@ -17,10 +17,9 @@ mod cli_tool;
 mod env_cmd;
 mod eval_cli;
 mod harness_cli;
-mod injection_surface_cli;
-mod instruction_drift_sentinel;
-mod instruction_manifest;
-mod instruction_sync;
+use tachi_bootstrap::{
+    injection_surface_cli, instruction_drift_sentinel, instruction_manifest, instruction_sync,
+};
 mod manifest_cli;
 mod migrate_cli;
 mod poke_cli;

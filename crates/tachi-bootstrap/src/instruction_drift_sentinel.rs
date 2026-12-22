@@ -4,8 +4,8 @@
 //! Never re-reads or writes sources, projections, approvals, or promotions.
 
 #[cfg(test)]
-use super::instruction_manifest::scan_instruction_manifest;
-use super::instruction_manifest::{
+use crate::instruction_manifest::scan_instruction_manifest;
+use crate::instruction_manifest::{
     InstructionManifestStatus, InstructionSourceStatus, InstructionTargetStatus,
 };
 use serde::Serialize;
@@ -44,19 +44,19 @@ const PRIVATE_MARKER_CARRIERS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(super) struct InstructionDriftFinding {
-    pub(super) source_id: String,
-    pub(super) source_revision: String,
-    pub(super) source_hash: Option<String>,
-    pub(super) target_path: Option<String>,
-    pub(super) target_hash: Option<String>,
-    pub(super) audience: String,
-    pub(super) tier: String,
-    pub(super) density_budget_name: String,
-    pub(super) density_budget_bytes: u64,
-    pub(super) check_kind: String,
-    pub(super) evidence_span: String,
-    pub(super) remediation_owner: String,
+pub struct InstructionDriftFinding {
+    pub source_id: String,
+    pub source_revision: String,
+    pub source_hash: Option<String>,
+    pub target_path: Option<String>,
+    pub target_hash: Option<String>,
+    pub audience: String,
+    pub tier: String,
+    pub density_budget_name: String,
+    pub density_budget_bytes: u64,
+    pub check_kind: String,
+    pub evidence_span: String,
+    pub remediation_owner: String,
 }
 
 /// A finding scoped to the manifest itself rather than to a fully-inspected
@@ -68,41 +68,41 @@ pub(super) struct InstructionDriftFinding {
 /// declared path, carrier) plus the read error -- it never fakes a source
 /// identity for input that was never successfully inspected.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(super) struct ManifestDriftFinding {
-    pub(super) surface_id: String,
+pub struct ManifestDriftFinding {
+    pub surface_id: String,
     /// `"source"` or `"target"`.
-    pub(super) role: String,
-    pub(super) declared_path: String,
-    pub(super) carrier: Option<String>,
-    pub(super) check_kind: String,
-    pub(super) evidence_span: String,
+    pub role: String,
+    pub declared_path: String,
+    pub carrier: Option<String>,
+    pub check_kind: String,
+    pub evidence_span: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
-pub(super) struct InstructionDriftSummary {
-    pub(super) findings: usize,
-    pub(super) incomplete: usize,
-    pub(super) parity_drift: usize,
-    pub(super) density_overrun: usize,
-    pub(super) audience_leak: usize,
-    pub(super) unreadable_inputs: usize,
+pub struct InstructionDriftSummary {
+    pub findings: usize,
+    pub incomplete: usize,
+    pub parity_drift: usize,
+    pub density_overrun: usize,
+    pub audience_leak: usize,
+    pub unreadable_inputs: usize,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(super) struct InstructionDriftReport {
-    pub(super) schema_version: String,
-    pub(super) manifest_path: String,
-    pub(super) manifest_hash: String,
-    pub(super) root: String,
-    pub(super) status: String,
-    pub(super) summary: InstructionDriftSummary,
-    pub(super) findings: Vec<InstructionDriftFinding>,
+pub struct InstructionDriftReport {
+    pub schema_version: String,
+    pub manifest_path: String,
+    pub manifest_hash: String,
+    pub root: String,
+    pub status: String,
+    pub summary: InstructionDriftSummary,
+    pub findings: Vec<InstructionDriftFinding>,
     /// "The manifest itself is broken" findings, kept visibly distinct from
     /// `findings`' "this surface is broken" ones (#1710).
-    pub(super) manifest_findings: Vec<ManifestDriftFinding>,
+    pub manifest_findings: Vec<ManifestDriftFinding>,
 }
 
-pub(super) fn build_instruction_drift_report(
+pub fn build_instruction_drift_report(
     status: &InstructionManifestStatus,
 ) -> Result<InstructionDriftReport, String> {
     let mut findings = Vec::new();
@@ -783,7 +783,7 @@ mod tests {
     }
 
     fn fixture(name: &str) -> (PathBuf, PathBuf) {
-        let root = crate::utils::test_fixture_path(format!(
+        let root = tachi_runtime_core::test_fixtures::test_fixture_path(format!(
             "instruction-drift-{name}-{}",
             std::process::id()
         ));

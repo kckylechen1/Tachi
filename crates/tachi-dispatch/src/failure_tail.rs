@@ -14,13 +14,10 @@ const FAILURE_TAIL_MAX_BYTES: usize = 2048;
 const FAILURE_PROGRESS_MAX_BYTES: usize = 1024 * 1024;
 const FAILURE_RESULT_MAX_BYTES: usize = 1024 * 1024;
 
-pub(crate) fn read_failure_tail(
-    runs_root: &Path,
-    run_dir: &Path,
-) -> Result<Option<String>, String> {
+pub fn read_failure_tail(runs_root: &Path, run_dir: &Path) -> Result<Option<String>, String> {
     let raw = match read_progress_output_tail(runs_root, run_dir)? {
         Some(raw) => Some(raw),
-        None => crate::dispatch_ops::read_text_file_within(
+        None => crate::path_gate::read_text_file_within(
             runs_root,
             &run_dir.join("result.md"),
             FAILURE_RESULT_MAX_BYTES,
@@ -37,7 +34,7 @@ pub(crate) fn read_failure_tail(
 }
 
 fn read_progress_output_tail(runs_root: &Path, run_dir: &Path) -> Result<Option<String>, String> {
-    let Some(content) = crate::dispatch_ops::read_text_file_within(
+    let Some(content) = crate::path_gate::read_text_file_within(
         runs_root,
         &run_dir.join("progress.jsonl"),
         FAILURE_PROGRESS_MAX_BYTES,

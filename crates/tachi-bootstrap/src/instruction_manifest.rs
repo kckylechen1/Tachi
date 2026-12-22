@@ -82,9 +82,9 @@ impl OwnershipMode {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct DensityBudget {
-    pub(super) name: String,
-    pub(super) bytes: u64,
+pub struct DensityBudget {
+    pub name: String,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -156,66 +156,66 @@ struct InstructionManifestDocument {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(super) struct InstructionManifestStatus {
-    pub(super) schema_version: String,
-    pub(super) manifest_path: String,
-    pub(super) root: String,
-    pub(super) manifest_hash: String,
-    pub(super) status: String,
-    pub(super) required_sources: Vec<String>,
-    pub(super) sources: Vec<InstructionSourceStatus>,
+pub struct InstructionManifestStatus {
+    pub schema_version: String,
+    pub manifest_path: String,
+    pub root: String,
+    pub manifest_hash: String,
+    pub status: String,
+    pub required_sources: Vec<String>,
+    pub sources: Vec<InstructionSourceStatus>,
     /// Declared sources/targets whose file could not be read, parsed, or
     /// validated (#1710): unlike a fully-inspected `InstructionSourceStatus`,
     /// these never had a successful `inspect_declared_file` result, so they
     /// carry only what the manifest JSON itself declared plus the read
     /// error. Scanning continues past these; only a manifest that cannot be
     /// parsed/opened at all still aborts `scan_instruction_manifest`.
-    pub(super) unreadable: Vec<UnreadableManifestEntry>,
+    pub unreadable: Vec<UnreadableManifestEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(super) struct UnreadableManifestEntry {
-    pub(super) surface_id: String,
+pub struct UnreadableManifestEntry {
+    pub surface_id: String,
     /// `"source"` or `"target"`.
-    pub(super) role: String,
-    pub(super) declared_path: String,
-    pub(super) carrier: Option<String>,
-    pub(super) error: String,
+    pub role: String,
+    pub declared_path: String,
+    pub carrier: Option<String>,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(super) struct InstructionSourceStatus {
-    pub(super) id: String,
-    pub(super) source: String,
-    pub(super) resolved_path: String,
-    pub(super) audience: String,
-    pub(super) tier: String,
-    pub(super) adapter_version: String,
-    pub(super) density_budget: DensityBudget,
-    pub(super) remediation_owner: String,
-    pub(super) exists: bool,
-    pub(super) status: String,
-    pub(super) hash: Option<String>,
-    pub(super) bytes: Option<u64>,
+pub struct InstructionSourceStatus {
+    pub id: String,
+    pub source: String,
+    pub resolved_path: String,
+    pub audience: String,
+    pub tier: String,
+    pub adapter_version: String,
+    pub density_budget: DensityBudget,
+    pub remediation_owner: String,
+    pub exists: bool,
+    pub status: String,
+    pub hash: Option<String>,
+    pub bytes: Option<u64>,
     #[serde(skip)]
-    pub(super) content: Option<String>,
-    pub(super) direct_consumers: Vec<String>,
-    pub(super) targets: Vec<InstructionTargetStatus>,
+    pub content: Option<String>,
+    pub direct_consumers: Vec<String>,
+    pub targets: Vec<InstructionTargetStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(super) struct InstructionTargetStatus {
-    pub(super) carrier: String,
-    pub(super) path: String,
-    pub(super) resolved_path: String,
-    pub(super) ownership_mode: String,
-    pub(super) projection: String,
-    pub(super) exists: bool,
-    pub(super) status: String,
-    pub(super) hash: Option<String>,
-    pub(super) bytes: Option<u64>,
+pub struct InstructionTargetStatus {
+    pub carrier: String,
+    pub path: String,
+    pub resolved_path: String,
+    pub ownership_mode: String,
+    pub projection: String,
+    pub exists: bool,
+    pub status: String,
+    pub hash: Option<String>,
+    pub bytes: Option<u64>,
     #[serde(skip)]
-    pub(super) content: Option<String>,
+    pub content: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -232,7 +232,7 @@ struct DeclaredFileStatus {
 ///
 /// This is deliberately a status-only seam: it never crawls from `root`, checks
 /// density policy, renders a target, or writes a receipt or source file.
-pub(super) fn scan_instruction_manifest(
+pub fn scan_instruction_manifest(
     manifest_path: &Path,
 ) -> Result<InstructionManifestStatus, String> {
     let canonical_manifest_path = manifest_path.canonicalize().map_err(|error| {
@@ -452,7 +452,7 @@ pub(super) fn scan_instruction_manifest(
         schema_version: INSTRUCTION_MANIFEST_SCHEMA.to_string(),
         manifest_path: canonical_manifest_path.display().to_string(),
         root: root.display().to_string(),
-        manifest_hash: crate::utils::stable_hash(&canonical_manifest),
+        manifest_hash: tachi_params::util::stable_hash(&canonical_manifest),
         status: if all_clean {
             CLEAN_STATUS.to_string()
         } else {
@@ -637,7 +637,7 @@ fn inspect_declared_file(
         resolved_path: canonical_path,
         exists: true,
         status: CLEAN_STATUS,
-        hash: Some(crate::utils::stable_hash(text)),
+        hash: Some(tachi_params::util::stable_hash(text)),
         bytes: Some(content.len() as u64),
         content: Some(text.to_string()),
     })
@@ -800,7 +800,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn fixture(name: &str) -> (PathBuf, PathBuf) {
-        let root = crate::utils::test_fixture_path(format!(
+        let root = tachi_runtime_core::test_fixtures::test_fixture_path(format!(
             "instruction-manifest-{name}-{}",
             std::process::id()
         ));
@@ -1395,7 +1395,7 @@ mod tests {
         )
         .args([
             "--exact",
-            "bootstrap::instruction_manifest::tests::scan_fifo_fixture_in_child",
+            "instruction_manifest::tests::scan_fifo_fixture_in_child",
             "--nocapture",
         ])
         .env(FIFO_CHILD_MANIFEST_ENV, &manifest_path)
@@ -1457,7 +1457,7 @@ mod tests {
         )
         .args([
             "--exact",
-            "bootstrap::instruction_manifest::tests::scan_fifo_manifest_fixture_in_child",
+            "instruction_manifest::tests::scan_fifo_manifest_fixture_in_child",
             "--nocapture",
         ])
         .env(FIFO_MANIFEST_CHILD_ENV, manifest_path)

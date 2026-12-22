@@ -20,10 +20,10 @@ const STAMP_PREFIX: &str = "<!-- tachi:instruction-sync v1 ";
 const STAMP_SUFFIX: &str = " -->";
 const MACHINE_LOCAL_START: &str = "<!-- tachi:machine-local:start -->";
 const MACHINE_LOCAL_END: &str = "<!-- tachi:machine-local:end -->";
-pub(super) const MAX_INPUT_FILE_BYTES: u64 = 256 * 1024;
+pub const MAX_INPUT_FILE_BYTES: u64 = 256 * 1024;
 const MAX_TARGET_BUDGET_BYTES: u64 = 65_536;
 
-pub(super) const SUPPORTED_SYNC_HOSTS: &[&str] = &[
+pub const SUPPORTED_SYNC_HOSTS: &[&str] = &[
     "constitution",
     "codex",
     "claude",
@@ -71,7 +71,7 @@ struct TargetDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SyncStampState {
+pub enum SyncStampState {
     Absent,
     ValidClean {
         id: String,
@@ -141,63 +141,63 @@ struct PlannedTarget {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(super) struct SyncTargetReport {
-    pub(super) id: String,
-    pub(super) host: String,
-    pub(super) source: String,
-    pub(super) target: String,
-    pub(super) path: String,
-    pub(super) condition: String,
-    pub(super) action: String,
-    pub(super) rendered_bytes: u64,
-    pub(super) max_bytes: u64,
-    pub(super) source_sha256: String,
-    pub(super) rendered_sha256: String,
+pub struct SyncTargetReport {
+    pub id: String,
+    pub host: String,
+    pub source: String,
+    pub target: String,
+    pub path: String,
+    pub condition: String,
+    pub action: String,
+    pub rendered_bytes: u64,
+    pub max_bytes: u64,
+    pub source_sha256: String,
+    pub rendered_sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) previous_symlink_target: Option<String>,
+    pub previous_symlink_target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) backup_path: Option<String>,
+    pub backup_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
-pub(super) struct SyncSummary {
-    pub(super) targets: usize,
-    pub(super) in_sync: usize,
-    pub(super) create: usize,
-    pub(super) update_managed: usize,
-    pub(super) conflicts: usize,
-    pub(super) written: usize,
-    pub(super) adopted: usize,
+pub struct SyncSummary {
+    pub targets: usize,
+    pub in_sync: usize,
+    pub create: usize,
+    pub update_managed: usize,
+    pub conflicts: usize,
+    pub written: usize,
+    pub adopted: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(super) struct HarnessSyncReport {
-    pub(super) schema_version: String,
-    pub(super) generated_at: String,
-    pub(super) revision: String,
-    pub(super) home: String,
-    pub(super) source_dir: String,
-    pub(super) bundle_sha256: String,
-    pub(super) machine_local_path: Option<String>,
-    pub(super) machine_local_sha256: Option<String>,
-    pub(super) status: String,
-    pub(super) summary: SyncSummary,
+pub struct HarnessSyncReport {
+    pub schema_version: String,
+    pub generated_at: String,
+    pub revision: String,
+    pub home: String,
+    pub source_dir: String,
+    pub bundle_sha256: String,
+    pub machine_local_path: Option<String>,
+    pub machine_local_sha256: Option<String>,
+    pub status: String,
+    pub summary: SyncSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) backup_dir: Option<String>,
+    pub backup_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) receipt_path: Option<String>,
-    pub(super) targets: Vec<SyncTargetReport>,
+    pub receipt_path: Option<String>,
+    pub targets: Vec<SyncTargetReport>,
 }
 
-pub(super) struct SyncOptions {
-    pub(super) source_dir: Option<PathBuf>,
-    pub(super) machine_local: Option<PathBuf>,
-    pub(super) hosts: Vec<String>,
-    pub(super) home: Option<PathBuf>,
-    pub(super) adopt: bool,
+pub struct SyncOptions {
+    pub source_dir: Option<PathBuf>,
+    pub machine_local: Option<PathBuf>,
+    pub hosts: Vec<String>,
+    pub home: Option<PathBuf>,
+    pub adopt: bool,
 }
 
-pub(super) fn inspect_sync_stamp(content: &str) -> SyncStampState {
+pub fn inspect_sync_stamp(content: &str) -> SyncStampState {
     let trimmed_end = content.trim_end_matches('\n');
     let last_line_start = trimmed_end.rfind('\n').map_or(0, |idx| idx + 1);
     let last_line = &trimmed_end[last_line_start..];
@@ -262,7 +262,7 @@ pub(super) fn inspect_sync_stamp(content: &str) -> SyncStampState {
     }
 }
 
-pub(super) fn run_plan(options: &SyncOptions) -> Result<HarnessSyncReport, String> {
+pub fn run_plan(options: &SyncOptions) -> Result<HarnessSyncReport, String> {
     let ctx = prepare_plan(options)?;
     let status = if ctx.summary.conflicts > 0 {
         "blocked_by_conflicts"
@@ -318,7 +318,7 @@ pub(super) fn run_plan(options: &SyncOptions) -> Result<HarnessSyncReport, Strin
     })
 }
 
-pub(super) fn run_sync(options: &SyncOptions) -> Result<HarnessSyncReport, String> {
+pub fn run_sync(options: &SyncOptions) -> Result<HarnessSyncReport, String> {
     let ctx = prepare_plan(options)?;
 
     if ctx.summary.conflicts > 0 && !options.adopt {
@@ -563,7 +563,7 @@ pub(super) fn run_sync(options: &SyncOptions) -> Result<HarnessSyncReport, Strin
     })
 }
 
-pub(super) fn print_sync_report(report: &HarnessSyncReport) {
+pub fn print_sync_report(report: &HarnessSyncReport) {
     let verb = if report.schema_version == PLAN_SCHEMA {
         "plan"
     } else {
@@ -690,7 +690,7 @@ fn prepare_plan(options: &SyncOptions) -> Result<PreparedPlan, String> {
         sha256: machine_local_sha256,
     } = load_machine_local(&home, options.machine_local.as_deref())?;
 
-    let selected_hosts = crate::utils::normalize_supported_values(
+    let selected_hosts = tachi_runtime_core::fs_util::normalize_supported_values(
         &options.hosts,
         SUPPORTED_SYNC_HOSTS,
         "harness sync host",
@@ -883,7 +883,7 @@ fn prepare_plan(options: &SyncOptions) -> Result<PreparedPlan, String> {
 fn resolve_and_validate_home(home_arg: Option<PathBuf>) -> Result<PathBuf, String> {
     let raw = match home_arg {
         Some(path) => path,
-        None => crate::utils::resolve_home_arg(None)?,
+        None => tachi_runtime_core::fs_util::resolve_home_arg(None)?,
     };
     reject_user_symlink_ancestors(&raw, "home")?;
     let meta =
@@ -1240,7 +1240,7 @@ fn read_relative_regular_file(root: &Path, rel: &str) -> Result<Vec<u8>, String>
     read_regular_file_bytes_nofollow(&current)
 }
 
-pub(super) fn read_regular_file_bytes_nofollow(path: &Path) -> Result<Vec<u8>, String> {
+pub fn read_regular_file_bytes_nofollow(path: &Path) -> Result<Vec<u8>, String> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1520,6 +1520,7 @@ fn open_existing_sub_dir_at(root: &fs::File, rel_dir: &Path) -> Result<Option<fs
 }
 
 #[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // reason=Unix stat widths; expires=2027-06-30; owner=kckylechen1
 fn fstat_at_nofollow(
     parent: &fs::File,
     c_leaf: &std::ffi::CString,
@@ -1735,6 +1736,7 @@ fn read_file_under_dir_fd(root: &fs::File, rel: &str) -> Result<Vec<u8>, String>
 }
 
 #[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // reason=Unix stat widths; expires=2027-06-30; owner=kckylechen1
 fn fstat_fingerprint_at(
     parent: &fs::File,
     c_leaf: &std::ffi::CString,
@@ -1759,13 +1761,14 @@ fn fstat_fingerprint_at(
     }
     // SAFETY: fstatat succeeded and initialized stat_buf.
     let st = unsafe { stat_buf.assume_init() };
-    Ok(Some(FileFingerprint {
+    let fp = FileFingerprint {
         dev: st.st_dev as u64,
         ino: st.st_ino as u64,
         mtime: st.st_mtime as i64,
         mtime_nsec: st.st_mtime_nsec as i64,
         size: st.st_size as u64,
-    }))
+    };
+    Ok(Some(fp))
 }
 
 #[cfg(test)]
@@ -1918,7 +1921,7 @@ fn write_rel_file_anchored(
     if exclusive {
         write_new_file_exclusive(&full, bytes)
     } else {
-        crate::utils::write_owner_only_file_atomic(&full, bytes)
+        tachi_runtime_core::fs_util::write_owner_only_file_atomic(&full, bytes)
     }
 }
 
@@ -1948,7 +1951,7 @@ fn write_new_file_exclusive(path: &Path, bytes: &[u8]) -> Result<(), String> {
     file.sync_all()
         .map_err(|e| format!("fsync '{}': {e}", path.display()))?;
     drop(file);
-    crate::utils::sync_parent_dir(path)
+    tachi_runtime_core::fs_util::sync_parent_dir(path)
 }
 
 #[cfg(test)]
@@ -1961,7 +1964,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = crate::utils::test_fixture_path(format!(
+        let path = tachi_runtime_core::test_fixtures::test_fixture_path(format!(
             "tachi-sync-{name}-{}-{nanos}",
             std::process::id()
         ));

@@ -13,18 +13,18 @@
 use std::path::{Path, PathBuf};
 
 /// Suite-scoped temp fixture root name under `$TMPDIR`.
-pub(crate) const TEST_FIXTURE_ROOT_NAME: &str = "tachi-tests";
+pub const TEST_FIXTURE_ROOT_NAME: &str = "tachi-tests";
 
 /// Max age before a sibling under the suite root is eligible for GC.
-pub(crate) const TEST_FIXTURE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+pub const TEST_FIXTURE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// `$TMPDIR/tachi-tests/` (suite root; not the per-run dir).
-pub(crate) fn suite_fixture_root() -> PathBuf {
+pub fn suite_fixture_root() -> PathBuf {
     std::env::temp_dir().join(TEST_FIXTURE_ROOT_NAME)
 }
 
 /// Parse `run-<pid>-<uuid>` → pid. Returns `None` for malformed / legacy names.
-pub(crate) fn parse_run_dir_pid(name: &str) -> Option<u32> {
+pub fn parse_run_dir_pid(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("run-")?;
     let (pid_str, uuid_part) = rest.split_once('-')?;
     if uuid_part.is_empty() {
@@ -35,7 +35,7 @@ pub(crate) fn parse_run_dir_pid(name: &str) -> Option<u32> {
 
 /// `kill(pid, 0)` existence probe. `EPERM` still counts as alive.
 #[cfg(unix)]
-pub(crate) fn process_alive(pid: u32) -> bool {
+pub fn process_alive(pid: u32) -> bool {
     if pid <= 1 {
         return false;
     }
@@ -65,7 +65,7 @@ fn is_mtime_stale(
 ///
 /// - Loose files / unparseable dirs: mtime > `max_age`
 /// - `run-<pid>-<uuid>` dirs: owning pid dead **and** mtime > `max_age`
-pub(crate) fn gc_stale_test_fixtures(
+pub fn gc_stale_test_fixtures(
     suite_root: &Path,
     max_age: std::time::Duration,
     now: std::time::SystemTime,
@@ -106,7 +106,7 @@ pub(crate) fn gc_stale_test_fixtures(
 }
 
 /// Per-process run dir: `$TMPDIR/tachi-tests/run-<pid>-<uuid>/`.
-pub(crate) fn test_fixture_root() -> PathBuf {
+pub fn test_fixture_root() -> PathBuf {
     static RUN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     RUN.get_or_init(|| {
         let suite = suite_fixture_root();
@@ -129,7 +129,7 @@ pub(crate) fn test_fixture_root() -> PathBuf {
 }
 
 /// Join `name` under [`test_fixture_root`] (triggers Once GC on first use).
-pub(crate) fn test_fixture_path(name: impl AsRef<Path>) -> PathBuf {
+pub fn test_fixture_path(name: impl AsRef<Path>) -> PathBuf {
     test_fixture_root().join(name)
 }
 

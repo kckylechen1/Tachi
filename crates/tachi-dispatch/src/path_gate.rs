@@ -33,7 +33,7 @@ use std::time::SystemTime;
 /// fail-closed -- treated identically to "run not found" rather than
 /// surfaced as an error, so a probe gets no signal about what does or
 /// doesn't exist on disk.
-pub(crate) fn is_valid_dispatch_id(dispatch_id: &str) -> bool {
+pub fn is_valid_dispatch_id(dispatch_id: &str) -> bool {
     !dispatch_id.is_empty()
         && dispatch_id
             .chars()
@@ -45,7 +45,7 @@ pub(crate) fn is_valid_dispatch_id(dispatch_id: &str) -> bool {
 /// still lives under `root_dir`. Catches anything the character allowlist
 /// alone might miss -- e.g. a symlinked run directory planted inside
 /// `root_dir` that points elsewhere.
-pub(crate) fn canonical_dir_is_within(candidate_dir: &Path, root_dir: &Path) -> bool {
+pub fn canonical_dir_is_within(candidate_dir: &Path, root_dir: &Path) -> bool {
     let (Ok(canonical_candidate), Ok(canonical_root)) =
         (candidate_dir.canonicalize(), root_dir.canonicalize())
     else {
@@ -55,12 +55,12 @@ pub(crate) fn canonical_dir_is_within(candidate_dir: &Path, root_dir: &Path) -> 
 }
 
 #[cfg(unix)]
-pub(crate) fn ensure_descriptor_reads_supported() -> Result<(), String> {
+pub fn ensure_descriptor_reads_supported() -> Result<(), String> {
     Ok(())
 }
 
 #[cfg(not(unix))]
-pub(crate) fn ensure_descriptor_reads_supported() -> Result<(), String> {
+pub fn ensure_descriptor_reads_supported() -> Result<(), String> {
     Err("descriptor-bound O_NOFOLLOW reads are unavailable on this platform".to_string())
 }
 
@@ -139,12 +139,12 @@ fn open_regular_file_within(
     Ok(Some(file))
 }
 
-pub(crate) struct DescriptorTextRead {
-    pub(crate) text: String,
-    pub(crate) modified: Option<SystemTime>,
+pub struct DescriptorTextRead {
+    pub text: String,
+    pub modified: Option<SystemTime>,
 }
 
-pub(crate) fn read_text_file_within_with_metadata(
+pub fn read_text_file_within_with_metadata(
     root_dir: &Path,
     candidate: &Path,
     max_bytes: usize,
@@ -162,7 +162,7 @@ pub(crate) fn read_text_file_within_with_metadata(
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("flow_"))
     {
-        match crate::utils::read_reserved_field::<serde::de::IgnoredAny>(
+        match tachi_runtime_core::fs_util::read_reserved_field::<serde::de::IgnoredAny>(
             &mut file,
             "ownership",
             max_bytes,
@@ -224,7 +224,7 @@ pub(crate) fn read_text_file_within_with_metadata(
     }))
 }
 
-pub(crate) fn read_text_file_within(
+pub fn read_text_file_within(
     root_dir: &Path,
     candidate: &Path,
     max_bytes: usize,
@@ -233,10 +233,7 @@ pub(crate) fn read_text_file_within(
         .map(|read| read.map(|read| read.text))
 }
 
-pub(crate) fn regular_file_len_within(
-    root_dir: &Path,
-    candidate: &Path,
-) -> Result<Option<u64>, String> {
+pub fn regular_file_len_within(root_dir: &Path, candidate: &Path) -> Result<Option<u64>, String> {
     let Some(file) = open_regular_file_within(root_dir, candidate)? else {
         return Ok(None);
     };
