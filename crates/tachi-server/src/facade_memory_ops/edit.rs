@@ -3,6 +3,7 @@ use crate::{memory_search_ops, MemoryServer};
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 
 pub(crate) fn enabled(ctx: &rmcp::service::RequestContext<rmcp::service::RoleServer>) -> bool {
     ctx.extensions
@@ -43,23 +44,81 @@ struct Edit {
     storage_scope: Option<String>,
 }
 
+fn invalid(message: impl Into<Cow<'static, str>>) -> rmcp::ErrorData {
+    rmcp::ErrorData::invalid_params(message, None)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EditTarget {
+    Global,
+    Project(String),
+}
+
+/// Where an edit lands, by the v1 save rule: `storage_scope` is `project` or
+/// `global` (case-insensitive). `global` addresses the global store and never
+/// combines with `project`; anything else addresses the session's own bound
+/// project, named or not. An edit never falls back to another library.
+fn edit_target(
+    edit: &Edit,
+    session_project: Option<String>,
+) -> Result<EditTarget, Cow<'static, str>> {
+    let global = match edit.storage_scope.as_deref() {
+        None => false,
+        Some(scope) if scope.eq_ignore_ascii_case("project") => false,
+        Some(scope) if scope.eq_ignore_ascii_case("global") => true,
+        Some(scope) => {
+            return Err(Cow::Owned(format!(
+                "Invalid storage_scope '{scope}': use project or global"
+            )))
+        }
+    };
+    if global {
+        return if edit.project.is_some() {
+            Err(Cow::Borrowed(
+                "storage_scope=global conflicts with an explicit project; omit project for a global edit",
+            ))
+        } else {
+            Ok(EditTarget::Global)
+        };
+    }
+    let Some(bound) = session_project else {
+        return Err(Cow::Borrowed(
+            "Session is not bound to a project; explicitly select storage_scope=global",
+        ));
+    };
+    if edit
+        .project
+        .as_deref()
+        .is_none_or(|project| project == bound)
+    {
+        Ok(EditTarget::Project(bound))
+    } else {
+        Err(Cow::Borrowed(
+            "project must be the session's bound project; edits never fall back to another library",
+        ))
+    }
+}
+
 pub(crate) fn call(
     server: &MemoryServer,
     mut args: rmcp::model::JsonObject,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let invalid = |msg| rmcp::ErrorData::invalid_params(msg, None);
     args.remove(crate::session_identity::PROJECT_EXPLICIT_MARKER);
-    let edit: Edit = serde_json::from_value(Value::Object(args))
-        .map_err(|_| invalid("Use id, expected_revision, optional project or storage_scope, and text for update only"))?;
+    let edit: Edit = serde_json::from_value(Value::Object(args)).map_err(|_| {
+        invalid(
+            "Use action update or forget with id and expected_revision, text for update only, \
+             and optional project or storage_scope; other keys, including the v1 scope, are rejected",
+        )
+    })?;
     if edit.id.trim().is_empty() || edit.id.trim() != edit.id || edit.expected_revision < 1 {
         return Err(invalid(
             "Expected an exact id and positive expected_revision",
         ));
     }
-    let (text, redactions) = match (&edit.action, edit.text) {
+    let (text, redactions) = match (&edit.action, edit.text.as_deref()) {
         (Action::Update, Some(body)) => {
             let (safe, n) =
-                memory_search_ops::scrub_secrets(&memory_search_ops::scrub_think_tags(&body));
+                memory_search_ops::scrub_secrets(&memory_search_ops::scrub_think_tags(body));
             if safe.trim().is_empty() {
                 return Err(invalid("update requires non-empty text"));
             }
@@ -80,23 +139,14 @@ pub(crate) fn call(
             .edit_active_memory(&edit.id, edit.expected_revision, text.as_deref())
             .map_err(|e| e.to_string())
     };
-    let global = match (edit.storage_scope.as_deref(), edit.project.as_deref()) {
-        (Some("global"), None) => true,
-        (None | Some("project"), Some(project))
-            if server.session_project().as_deref() == Some(project) =>
-        {
-            false
+    let target =
+        edit_target(&edit, server.session_project()).map_err(|message| invalid(message))?;
+    let global = matches!(target, EditTarget::Global);
+    let result = match target {
+        EditTarget::Global => server.with_global_store_identity_checked(write),
+        EditTarget::Project(project) => {
+            server.with_named_project_store_identity_checked(&project, write)
         }
-        _ => {
-            return Err(invalid(
-                "Use the bound project or explicitly select storage_scope=global",
-            ))
-        }
-    };
-    let result = if global {
-        server.with_global_store_identity_checked(write)
-    } else {
-        server.with_named_project_store_identity_checked(edit.project.as_deref().unwrap(), write)
     };
     let revision = result.map_err(|e| rmcp::ErrorData::invalid_params(e, None))?;
     memory_search_ops::invalidate_recall_cache_after_write(server, "memory edit");
@@ -104,4 +154,185 @@ pub(crate) fn call(
         "id":edit.id,"revision":revision,"archived":text.is_none(),"secret_redactions":redactions,
         "db":if global {"global"} else {"project"}
     }).to_string())]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(storage_scope: Option<&str>, project: Option<&str>) -> Edit {
+        Edit {
+            action: Action::Update,
+            id: "note".into(),
+            expected_revision: 1,
+            text: None,
+            project: project.map(str::to_string),
+            storage_scope: storage_scope.map(str::to_string),
+        }
+    }
+
+    fn refusal(edit: &Edit, session_project: Option<&str>) -> String {
+        edit_target(edit, session_project.map(str::to_string))
+            .expect_err("refused edit")
+            .into_owned()
+    }
+
+    async fn save_note(server: &MemoryServer, id: &str, scope: &str) {
+        let params = serde_json::from_value(json!({
+            "action":"save", "kind":"memory", "id":id, "scope":scope,
+            "path":"/scratch/edit-routing", "force":true,
+            "text":"Original body of the edit routing probe note."
+        }))
+        .expect("wire-shaped save");
+        crate::facade_memory_ops::handle_tachi_memory(server, params)
+            .await
+            .unwrap();
+    }
+
+    fn edit_call(server: &MemoryServer, arguments: Value) -> Result<Value, rmcp::ErrorData> {
+        call(server, arguments.as_object().expect("object").clone()).map(|result| {
+            let receipt = result.content[0]
+                .as_text()
+                .expect("text receipt")
+                .text
+                .clone();
+            serde_json::from_str(&receipt).expect("JSON receipt")
+        })
+    }
+
+    #[test]
+    fn edit_target_follows_the_v1_scope_rule() {
+        let bound = Some("repo".to_string());
+        for spelling in ["global", "GLOBAL", "Global"] {
+            assert_eq!(
+                edit_target(&update(Some(spelling), None), bound.clone()),
+                Ok(EditTarget::Global),
+                "{spelling} must address the global store"
+            );
+        }
+        // The session's own project is addressed with or without its name.
+        for edit in [
+            update(None, None),
+            update(Some("project"), None),
+            update(None, Some("repo")),
+            update(Some("PROJECT"), Some("repo")),
+        ] {
+            assert_eq!(
+                edit_target(&edit, bound.clone()),
+                Ok(EditTarget::Project("repo".into()))
+            );
+        }
+        // Global never combines with a project, and another project is never
+        // edited.
+        assert_eq!(
+            refusal(&update(Some("global"), Some("repo")), bound.as_deref()),
+            "storage_scope=global conflicts with an explicit project; omit project for a global edit"
+        );
+        assert_eq!(
+            refusal(&update(None, Some("other")), bound.as_deref()),
+            "project must be the session's bound project; edits never fall back to another library"
+        );
+        // An unbound session only has the global store, and a mistyped scope
+        // names the two valid values.
+        for edit in [update(None, None), update(Some("project"), None)] {
+            assert_eq!(
+                refusal(&edit, None),
+                "Session is not bound to a project; explicitly select storage_scope=global"
+            );
+        }
+        assert_eq!(
+            refusal(&update(Some("globe"), None), bound.as_deref()),
+            "Invalid storage_scope 'globe': use project or global"
+        );
+    }
+
+    #[tokio::test]
+    async fn edits_land_in_the_bound_project_or_the_explicit_global_store() {
+        let (server, _) = crate::tests::make_server_with_project_fixture("repo");
+        server.set_session_identity(None, Some("repo".to_string()), None);
+        save_note(&server, "project-note", "project").await;
+        save_note(&server, "global-note", "global").await;
+
+        let receipt = edit_call(
+            &server,
+            json!({"action":"update","id":"project-note","expected_revision":1,
+                   "text":"Corrected body of the edit routing probe note."}),
+        )
+        .unwrap();
+        assert_eq!(receipt["db"], "project");
+        assert_eq!(receipt["revision"], 2);
+        let text = server
+            .with_project_store_read(|store| {
+                store
+                    .get("project-note")
+                    .map(|entry| entry.map(|entry| entry.text))
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap()
+            .expect("project note stays active");
+        assert_eq!(text, "Corrected body of the edit routing probe note.");
+        assert!(server
+            .with_global_store_read(|store| store
+                .get("project-note")
+                .map_err(|error| error.to_string()))
+            .unwrap()
+            .is_none());
+
+        let receipt = edit_call(
+            &server,
+            json!({"action":"forget","id":"global-note","expected_revision":1,"storage_scope":"GLOBAL"}),
+        )
+        .unwrap();
+        assert_eq!(receipt["db"], "global");
+        assert_eq!(receipt["archived"], true);
+        let archived = server
+            .with_global_store_read(|store| {
+                store
+                    .connection()
+                    .query_row(
+                        "SELECT archived FROM memories WHERE id = 'global-note'",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert!(archived);
+
+        let error = edit_call(
+            &server,
+            json!({"action":"forget","id":"project-note","expected_revision":2,"project":"other"}),
+        )
+        .expect_err("another project is never edited");
+        assert!(error.to_string().contains("bound project"), "{error}");
+        let unbound = crate::tests::make_server();
+        let error = edit_call(
+            &unbound,
+            json!({"action":"forget","id":"global-note","expected_revision":3}),
+        )
+        .expect_err("an unbound session has no project to edit");
+        assert!(
+            error.to_string().contains("not bound to a project"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn edit_rejects_v1_keys_and_names_the_accepted_ones() {
+        let server = crate::tests::make_server();
+        let rejected = call(
+            &server,
+            json!({"action":"update","id":"note","expected_revision":1,"text":"body","scope":"global"})
+                .as_object()
+                .expect("object")
+                .clone(),
+        )
+        .expect_err("v1 scope is not an edit key");
+        assert!(
+            rejected
+                .to_string()
+                .contains("other keys, including the v1 scope, are rejected"),
+            "{rejected}"
+        );
+    }
 }
