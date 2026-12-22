@@ -220,13 +220,16 @@ enum RouteStore {
     Target,
     /// Another store that is mounted.
     Other,
-    /// Nothing the resolver opens: absent, ambiguous or unreadable.
+    /// Nothing that name opens: absent, ambiguous, unreadable, or a library
+    /// whose recorded role refuses the name.
     Unmounted,
 }
 
 /// Compares database files, never names. The route's project is the library
 /// that name opens; when it opens none, the route is unmounted, whatever the
-/// targeted store happens to be called.
+/// targeted store happens to be called. That is asked of the entry named writes
+/// go through, so a name the library's recorded role refuses opens nothing even
+/// when it leads to the targeted file.
 ///
 /// The targeted store is the one `named_project` opens: a session can be bound
 /// to another library than the daemon, and its writes go there. Without one it
@@ -239,7 +242,11 @@ fn route_store(server: &MemoryServer, named_project: Option<&str>, project: &str
             .ok()
             .and_then(physical)
     };
-    let Some(routed) = opens(project) else {
+    let routed = server
+        .resolve_named_project_store_binding(project)
+        .ok()
+        .and_then(|binding| physical(binding.db_path));
+    let Some(routed) = routed else {
         return RouteStore::Unmounted;
     };
     let target = match named_project {
@@ -486,10 +493,22 @@ where
 
     let routed = route_store(&route.project);
     if routed == RouteStore::Target {
-        // Already the registered store — no mismatch.
+        // Already the registered store — no mismatch. An unnamed target is
+        // whatever the daemon has open when the write happens, and that can be
+        // switched after this check. When only the file comparison tied the
+        // route to it, keep the route's name so the write stays with the
+        // library that was checked.
+        let daemon_is_the_route = current_label
+            .as_deref()
+            .is_some_and(|label| label.eq_ignore_ascii_case(&route.project));
+        let named_project = match named_project {
+            Some(name) => Some(name.to_string()),
+            None if daemon_is_the_route => None,
+            None => Some(route.project.clone()),
+        };
         return Ok(AffinityOutcome {
             target_db,
-            named_project: named_project.map(str::to_string),
+            named_project,
             note: None,
         });
     }
@@ -714,10 +733,11 @@ mod tests {
         ));
 
         // Two names of the bound store: already there, whatever it is called.
+        // The write keeps the name that was checked.
         register(&[("Foo", &bound), ("foo", &bound)]);
         let outcome = route().unwrap();
         assert!(outcome.note.is_none());
-        assert_eq!(outcome.named_project, None);
+        assert_eq!(outcome.named_project.as_deref(), Some("foo"));
     }
 
     /// A session may be bound to another library than the daemon. The route is
@@ -843,6 +863,86 @@ mod tests {
         let name = bound_project_label(&server).expect("repository-derived name");
 
         assert_eq!(route_store(&server, None, &name), RouteStore::Unmounted);
+    }
+
+    /// The daemon can switch its default library between this check and the
+    /// write. A route that reaches the open library through another name is
+    /// written by that name, so the row cannot follow the switch.
+    #[test]
+    fn a_route_to_the_open_library_by_another_name_keeps_that_name() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let first = crate::tests::create_named_project_db(&home, "first");
+        let second = crate::tests::create_named_project_db(&home, "second");
+        let global = home.join("global").join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(
+            home.join("manifest.json"),
+            serde_json::json!({ "schema_version": 1, "generated_at": "", "dbs": [{
+                "path": first, "role": "project", "owner": "test",
+                "schema_kind": "tachi", "vec_enabled": false, "allow_write": true,
+                "last_doctor_at": "", "last_classification": "",
+                "scope_hint": "project:ledger",
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("routing.json"),
+            br#"{"domain_routes": [
+                {"project": "ledger", "domains": ["by_alias"]},
+                {"project": "first", "domains": ["by_label"]}
+            ]}"#,
+        )
+        .unwrap();
+        let server =
+            MemoryServer::new_with_home_for_test(global, Some(first.clone()), home).unwrap();
+        assert_eq!(bound_project_label(&server).as_deref(), Some("first"));
+        let gate = |domain: &str| {
+            let mut params = base_params();
+            params.domain = Some(domain.to_string());
+            apply_write_affinity(&server, &params, DbScope::Project, None, false).unwrap()
+        };
+
+        let by_alias = gate("by_alias");
+        assert_eq!(by_alias.note, None);
+        assert_eq!(by_alias.named_project.as_deref(), Some("ledger"));
+        assert_eq!(gate("by_label").named_project, None);
+
+        server.activate_project_db(second).unwrap();
+        let written = server
+            .resolve_server_named_project_db_path(by_alias.named_project.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(
+            std::fs::canonicalize(written).unwrap(),
+            std::fs::canonicalize(first).unwrap()
+        );
+    }
+
+    /// A library refuses names its recorded role does not allow. A route by
+    /// such a name opens nothing, also when it leads to the very file the
+    /// daemon has open.
+    #[cfg(unix)]
+    #[test]
+    fn a_route_the_library_refuses_is_unmounted_even_for_the_open_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let owner = home.join("projects").join("alpha");
+        std::fs::create_dir_all(&owner).unwrap();
+        let db = owner.join(memcore::MEMORY_DB_FILENAME);
+        drop(memcore::MemoryStore::open_with_label(db.to_str().unwrap(), "alpha").unwrap());
+        std::os::unix::fs::symlink(&owner, home.join("projects").join("beta")).unwrap();
+        let global = home.join("global").join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        let server = MemoryServer::new_with_home_for_test(global, Some(db), home).unwrap();
+        assert!(server.resolve_server_named_project_db_path("beta").is_ok());
+
+        assert_eq!(route_store(&server, None, "alpha"), RouteStore::Target);
+        assert_eq!(route_store(&server, None, "beta"), RouteStore::Unmounted);
+        assert_eq!(
+            route_store(&server, Some("alpha"), "beta"),
+            RouteStore::Unmounted
+        );
     }
 
     #[test]
