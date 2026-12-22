@@ -1245,6 +1245,27 @@ impl super::super::LlmClient {
             ChatLane::Summary => &overlay.summary,
         };
         fields.apply_to(&mut cfg);
+        // The env-derived Foundry chains span multiple providers. Once Vault
+        // pins a URL, only keys belonging to that host are primary candidates.
+        // Apply this before both snapshot validation and request selection.
+        // Injected chains and separately configured fallback tiers stay intact.
+        if self.rebind_selected_provider && fields.base_url.is_some() {
+            let slot = match lane {
+                ChatLane::Reasoning => "REASONING_API_KEY",
+                ChatLane::Distill => "DISTILL_API_KEY",
+                ChatLane::Extract | ChatLane::Summary => return cfg,
+            };
+            let endpoint = provider_descriptor_for_base_url(&cfg.base_url);
+            cfg.api_key_envs.retain(|key| match endpoint {
+                Some(provider) => {
+                    (*key == slot || !crate::provider_names::is_lane_slot_secret_name(key))
+                        && provider.logical_key_names.contains(key)
+                }
+                // A custom endpoint can use its own slot, never another
+                // lane's slot or a provider-branded default.
+                None => *key == slot,
+            });
+        }
         cfg
     }
 

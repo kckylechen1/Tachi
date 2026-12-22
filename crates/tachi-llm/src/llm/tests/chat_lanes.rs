@@ -4678,3 +4678,73 @@ async fn a_provider_redirect_is_not_followed() {
 
     task.abort();
 }
+
+#[test]
+fn vault_foundry_key_selection_tracks_the_live_endpoint_and_restores_defaults() {
+    let _guard = crate::test_support::global_test_lock().lock();
+    let _env = [
+        EnvRestore::unset("DEEPSEEK_API_KEY"),
+        EnvRestore::unset("DISTILL_API_KEY"),
+        EnvRestore::unset("REASONING_API_KEY"),
+        EnvRestore::unset("ZAI_API_KEY"),
+        EnvRestore::unset("BIGMODEL_API_KEY"),
+        EnvRestore::unset("DISTILL_BASE_URL"),
+        EnvRestore::unset("REASONING_BASE_URL"),
+    ];
+    let client = LlmClient::new().unwrap();
+    let original = client.runtime_config();
+    for (name, secret) in [
+        ("DEEPSEEK_API_KEY", "deepseek-fixture"),
+        ("BIGMODEL_API_KEY", "bigmodel-fixture"),
+        ("SILICONFLOW_API_KEY", "siliconflow-fixture"),
+        ("EXTRACT_API_KEY", "extract-fixture"),
+        ("DISTILL_API_KEY", "dedicated-fixture"),
+    ] {
+        assert!(client.set_provider_secret(name, secret));
+    }
+    let overlay = |url: &str| LaneConfigOverlay {
+        reasoning: LaneFieldOverlay {
+            base_url: Some(url.to_owned()),
+            model: None,
+        },
+        distill: LaneFieldOverlay {
+            base_url: Some("https://custom.example/v1/chat/completions".to_owned()),
+            model: None,
+        },
+        ..Default::default()
+    };
+    client.apply_lane_config_overlay(overlay(
+        "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+    ));
+    assert_eq!(
+        client
+            .lane_secret_generation_for_tests(ChatLane::Reasoning)
+            .unwrap()
+            .2,
+        "bigmodel-fixture"
+    );
+    assert_eq!(
+        client
+            .lane_secret_generation_for_tests(ChatLane::Distill)
+            .unwrap()
+            .2,
+        "dedicated-fixture"
+    );
+    client.apply_lane_config_overlay(overlay("https://api.deepseek.com/chat/completions"));
+    assert_eq!(
+        client
+            .lane_secret_generation_for_tests(ChatLane::Reasoning)
+            .unwrap()
+            .2,
+        "deepseek-fixture"
+    );
+    client.apply_lane_config_overlay(LaneConfigOverlay::default());
+    assert_eq!(
+        client.runtime_config().reasoning.api_key_envs,
+        original.reasoning.api_key_envs
+    );
+    assert_eq!(
+        client.runtime_config().distill.api_key_envs,
+        original.distill.api_key_envs
+    );
+}
