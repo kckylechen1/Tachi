@@ -1009,7 +1009,7 @@ async fn lane_slot_read_ignores_legacy_rotation_members() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(clippy::await_holding_lock)] // reason=Serialize process-wide provider environment overrides across async fixture setup; expires=2027-03-07; owner=kckylechen1
 async fn vault_foundry_endpoints_do_not_borrow_extraction_keys_or_block_embeddings() {
     let _lock = crate::utils::global_test_lock()
         .lock()
