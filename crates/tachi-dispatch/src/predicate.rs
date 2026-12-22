@@ -6,22 +6,22 @@
 //! is a false success. This module checks the declared completion contract
 //! before writing COMPLETED. Completion is separate from independent review:
 //!
-//!   * Pass       — the declared predicate is satisfied → earned COMPLETED,
-//!                  `reviewed=false`: today's predicate kinds witness only
-//!                  worker-authored output/artifact text, which cannot mint
-//!                  a review (#1454).
-//!   * Fail       — self-report/exit0 claims success but the predicate is not
-//!                  satisfied → intercept as FALSE SUCCESS, route to FAILED.
+//!   * Pass — the declared predicate is satisfied → earned COMPLETED,
+//!     `reviewed=false`: today's predicate kinds witness only
+//!     worker-authored output/artifact text, which cannot mint
+//!     a review (#1454).
+//!   * Fail — self-report/exit0 claims success but the predicate is not
+//!     satisfied → intercept as FALSE SUCCESS, route to FAILED.
 //!   * Unverified — no predicate declared → COMPLETED but `reviewed=false`
-//!                  (the watchdog's conservative "no one objected" posture).
+//!     (the watchdog's conservative "no one objected" posture).
 //!
 //! Both entry points are pure so the full outcome×verdict matrix is unit
 //! testable without a server (see `#[cfg(test)]` below).
 
 use std::path::{Component, Path, PathBuf};
 
-use crate::tool_params::CompletionPredicate;
 use serde_json::Value;
+use tachi_params::CompletionPredicate;
 
 const COMPLETION_STATUS_MAX_BYTES: usize = 1024 * 1024;
 const COMPLETION_RESULT_MAX_BYTES: usize = 1024 * 1024;
@@ -34,7 +34,7 @@ type CompletionPredicateContext = (
 
 /// Verdict of evaluating a (possibly absent) completion predicate.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PredicateVerdict {
+pub enum PredicateVerdict {
     /// The declared predicate is satisfied.
     Pass,
     /// The declared predicate is NOT satisfied; the string is a human reason.
@@ -45,7 +45,7 @@ pub(crate) enum PredicateVerdict {
 
 impl PredicateVerdict {
     /// Short machine tag for status/eval metadata.
-    pub(crate) fn tag(&self) -> &'static str {
+    pub fn tag(&self) -> &'static str {
         match self {
             PredicateVerdict::Pass => "pass",
             PredicateVerdict::Fail(_) => "fail",
@@ -71,13 +71,13 @@ fn is_safe_relative_path(path: &str) -> bool {
 
 /// Evaluate a (possibly absent) completion predicate.
 ///
-/// * `pred`    — the declared predicate, or `None` (→ [`PredicateVerdict::Unverified`]).
+/// * `pred` — the declared predicate, or `None` (→ [`PredicateVerdict::Unverified`]).
 /// * `run_dir` — the dispatch run directory (unused for the artifact form; kept
-///               for symmetry / future forms that read run artifacts directly).
-/// * `cwd`     — the dispatch working directory an `ArtifactNonEmpty` path is
-///               resolved against; falls back to the process cwd when `None`.
-/// * `output`  — the run's `result.md` contents, matched by `OutputMatches`.
-pub(crate) fn evaluate_completion_predicate(
+///   for symmetry / future forms that read run artifacts directly).
+/// * `cwd` — the dispatch working directory an `ArtifactNonEmpty` path is
+///   resolved against; falls back to the process cwd when `None`.
+/// * `output` — the run's `result.md` contents, matched by `OutputMatches`.
+pub fn evaluate_completion_predicate(
     pred: Option<&CompletionPredicate>,
     _run_dir: &Path,
     cwd: Option<&Path>,
@@ -98,7 +98,7 @@ pub(crate) fn evaluate_completion_predicate(
                 None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             };
             let full = base.join(path);
-            match crate::dispatch_ops::regular_file_len_within(&base, &full) {
+            match crate::path_gate::regular_file_len_within(&base, &full) {
                 Ok(Some(len)) if len > 0 => PredicateVerdict::Pass,
                 Ok(Some(_)) => PredicateVerdict::Fail(format!(
                     "expected artifact '{path}' exists but is empty"
@@ -147,11 +147,11 @@ pub(crate) fn evaluate_completion_predicate(
 /// fail-closed to the existing "not found" branch (no separate warn: an
 /// out-of-allowlist id gets no signal about what does/doesn't exist on
 /// disk, same posture as the character-allowlist rejection elsewhere).
-pub(crate) fn resolve_completion_predicate_context(
+pub fn resolve_completion_predicate_context(
     home: &Path,
     dispatch_id: &str,
 ) -> Result<CompletionPredicateContext, String> {
-    if !crate::dispatch_ops::is_valid_dispatch_id(dispatch_id) {
+    if !crate::path_gate::is_valid_dispatch_id(dispatch_id) {
         return Ok((None, None, None));
     }
     let runs_dir = home.join("runs");
@@ -172,7 +172,7 @@ pub(crate) fn resolve_completion_predicate_context(
         );
         return Ok((None, None, None));
     }
-    if !crate::dispatch_ops::canonical_dir_is_within(&run_dir, &runs_dir) {
+    if !crate::path_gate::canonical_dir_is_within(&run_dir, &runs_dir) {
         return Err(format!(
             "refusing completion predicate context for dispatch_id={dispatch_id}: \
              run directory escapes {}",
@@ -187,7 +187,7 @@ pub(crate) fn resolve_completion_predicate_context(
         )
     })?;
     let status_path = run_dir.join("status.json");
-    let status_raw = match crate::dispatch_ops::read_text_file_within(
+    let status_raw = match crate::path_gate::read_text_file_within(
         &runs_dir,
         &status_path,
         COMPLETION_STATUS_MAX_BYTES,
@@ -219,14 +219,14 @@ pub(crate) fn resolve_completion_predicate_context(
 /// descriptor-bound read of `result.md`. A missing result uses
 /// `fallback_output`; containment, symlink-race, UTF-8, or status parse
 /// failures are returned to the caller and may not degrade to Unverified.
-pub(crate) fn evaluate_completion_predicate_for_dispatch(
+pub fn evaluate_completion_predicate_for_dispatch(
     home: &Path,
     dispatch_id: &str,
     fallback_output: &str,
 ) -> Result<(bool, PredicateVerdict), String> {
     let (run_dir, predicate, cwd) = resolve_completion_predicate_context(home, dispatch_id)?;
     let output = match run_dir.as_deref() {
-        Some(run_dir) => crate::dispatch_ops::read_text_file_within(
+        Some(run_dir) => crate::path_gate::read_text_file_within(
             &home.join("runs"),
             &run_dir.join("result.md"),
             COMPLETION_RESULT_MAX_BYTES,
@@ -248,7 +248,7 @@ pub(crate) fn evaluate_completion_predicate_for_dispatch(
 /// and aborted outcomes close the run; neither that intent nor a predicate
 /// over worker-authored output can supply independent review evidence.
 /// Returns `(kanban_state, reviewed, override_reason)` for wire compatibility.
-pub(crate) fn resolve_completion_state(
+pub fn resolve_completion_state(
     outcome: &str,
     verdict: &PredicateVerdict,
 ) -> (&'static str, bool, Option<String>) {
@@ -284,7 +284,7 @@ pub(crate) fn resolve_completion_state(
 /// `normalize_dispatch_outcome` vocabulary so every outcome-row column speaks
 /// one dialect. Non-terminal states fall through to `"unknown"` — the caller
 /// only records outcomes for terminal transitions.
-pub(crate) fn execution_outcome_for_kanban_state(state: &str) -> &'static str {
+pub fn execution_outcome_for_kanban_state(state: &str) -> &'static str {
     match state {
         "TASK_STATE_COMPLETED" => "completed",
         "TASK_STATE_FAILED" => "failed",
@@ -668,8 +668,8 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        crate::dispatch_ops::install_secure_read_hook(
-            crate::dispatch_ops::SecureReadHookStage::AfterOpen,
+        crate::path_gate::install_secure_read_hook(
+            crate::path_gate::SecureReadHookStage::AfterOpen,
             status_path.clone(),
             move |opened| {
                 std::fs::remove_file(opened).unwrap();
@@ -707,8 +707,8 @@ mod tests {
         .unwrap();
         std::fs::write(&result_path, "inside bytes").unwrap();
         std::fs::write(&outside_result, "outside bytes").unwrap();
-        crate::dispatch_ops::install_secure_read_hook(
-            crate::dispatch_ops::SecureReadHookStage::AfterValidation,
+        crate::path_gate::install_secure_read_hook(
+            crate::path_gate::SecureReadHookStage::AfterValidation,
             result_path.clone(),
             move |validated| {
                 std::fs::remove_file(validated).unwrap();
@@ -742,8 +742,8 @@ mod tests {
         .unwrap();
         std::fs::write(&result_path, "inside bytes").unwrap();
         std::fs::write(&outside_result, "outside bytes").unwrap();
-        crate::dispatch_ops::install_secure_read_hook(
-            crate::dispatch_ops::SecureReadHookStage::AfterOpen,
+        crate::path_gate::install_secure_read_hook(
+            crate::path_gate::SecureReadHookStage::AfterOpen,
             result_path.clone(),
             move |opened| {
                 std::fs::remove_file(opened).unwrap();

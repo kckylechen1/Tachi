@@ -8,6 +8,22 @@ publish = false
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+memcore = { path = "../memcore" }
+tachi-params = { path = "../tachi-params" }
+tachi-runtime-core = { path = "../tachi-runtime-core" }
+base64 = { workspace = true }
+jiff = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
 
 [lib]
 name = "tachi_bootstrap"

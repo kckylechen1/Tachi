@@ -10,7 +10,7 @@ mod report;
 #[cfg(test)]
 mod tests;
 
-pub(super) use command::run_injection_surface_command;
+pub use command::run_injection_surface_command;
 
 use serde::Serialize;
 
@@ -19,7 +19,7 @@ const SCHEMA_VERSION: &str = "tachi.injection_surface.doctor.v1";
 const PLANE_NAMES: &[&str] = &["mcp", "plugin", "credential", "environment", "density"];
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(crate) struct Finding {
+pub struct Finding {
     pub harness_id: String,
     pub plane: String,
     pub check_kind: String,
@@ -29,7 +29,7 @@ pub(crate) struct Finding {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(crate) struct PlaneAccount {
+pub struct PlaneAccount {
     pub harness_id: String,
     pub plane: String,
     /// `scanned` | `unscanned`
@@ -38,7 +38,7 @@ pub(crate) struct PlaneAccount {
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
-pub(crate) struct DoctorSummary {
+pub struct DoctorSummary {
     pub harnesses: usize,
     pub planes_scanned: usize,
     pub planes_unscanned: usize,
@@ -46,7 +46,7 @@ pub(crate) struct DoctorSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct InjectionSurfaceReport {
+pub struct InjectionSurfaceReport {
     pub schema_version: String,
     pub generated_at: String,
     pub registry_path: String,

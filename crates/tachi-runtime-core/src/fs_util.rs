@@ -1,0 +1,202 @@
+//! Shared leaf filesystem, home-resolution, and validation helpers.
+
+use std::path::{Path, PathBuf};
+
+/// Flush the parent directory entry after a rename on Unix platforms.
+pub fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            let dir = std::fs::File::open(parent)
+                .map_err(|e| format!("open parent dir {}: {e}", parent.display()))?;
+            dir.sync_all()
+                .map_err(|e| format!("fsync parent dir {}: {e}", parent.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Atomically replace a file by writing a synced `0o600` same-directory temp
+/// file first, running `after_rename` on the target path, and syncing the
+/// parent directory.
+pub fn write_owner_only_file_atomic_with_hook<F>(
+    path: &Path,
+    bytes: &[u8],
+    after_rename: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create parent dir: {e}"))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("tachi-file");
+    let tmp_path = path.with_file_name(format!(
+        "{file_name}.tmp.{}",
+        uuid::Uuid::new_v4().as_simple()
+    ));
+
+    let result = (|| {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| format!("open temp {}: {e}", tmp_path.display()))?
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("open temp {}: {e}", tmp_path.display()))?;
+
+        use std::io::Write;
+        file.write_all(bytes)
+            .map_err(|e| format!("write temp {}: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("fsync temp {}: {e}", tmp_path.display()))?;
+        drop(file);
+
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            format!(
+                "rename temp {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        after_rename(path)?;
+        sync_parent_dir(path)
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+/// Atomically replace a file by writing a synced same-directory temp file first.
+pub fn write_owner_only_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_owner_only_file_atomic_with_hook(path, bytes, |_| Ok(()))
+}
+
+/// Classification and subsequent payload reads share this exact descriptor.
+/// Only the selected field is materialized; all other values are streamed away.
+pub fn read_reserved_field<T: serde::de::DeserializeOwned>(
+    file: &mut std::fs::File,
+    field: &str,
+    limit: usize,
+) -> Result<Option<T>, String> {
+    use std::io::{Read, Seek};
+    if file
+        .metadata()
+        .map_err(|_| "work ownership is unavailable")?
+        .len()
+        > limit as u64
+    {
+        return Err("work ownership is unavailable".into());
+    }
+    file.rewind().map_err(|_| "work ownership is unavailable")?;
+    let mut reader = std::io::Read::by_ref(file).take(limit as u64 + 1);
+    let mut deserializer = serde_json::Deserializer::from_reader(&mut reader);
+    let value = serde::de::DeserializeSeed::deserialize(
+        ReservedField::<T> {
+            field,
+            marker: std::marker::PhantomData,
+        },
+        &mut deserializer,
+    )
+    .map_err(|_| "work ownership is unavailable")?;
+    deserializer
+        .end()
+        .map_err(|_| "work ownership is unavailable")?;
+    if reader.limit() == 0 {
+        return Err("work ownership is unavailable".into());
+    }
+    file.rewind().map_err(|_| "work ownership is unavailable")?;
+    Ok(value)
+}
+
+struct ReservedField<'a, T> {
+    field: &'a str,
+    marker: std::marker::PhantomData<T>,
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::de::DeserializeSeed<'de> for ReservedField<'_, T> {
+    type Value = Option<T>;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for ReservedField<'_, T> {
+    type Value = Option<T>;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a receipt object")
+    }
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut found = false;
+        let mut result = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == self.field {
+                if found {
+                    return Err(serde::de::Error::custom("duplicate reserved field"));
+                }
+                found = true;
+                // Explicit null is malformed, never an unsealed legacy marker.
+                result = Some(map.next_value::<T>()?);
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(result)
+    }
+}
+
+pub fn resolve_home_arg(home: Option<PathBuf>) -> Result<PathBuf, String> {
+    home.or_else(dirs::home_dir)
+        .ok_or_else(|| "Cannot determine home directory".to_string())
+}
+
+pub fn normalize_supported_values<'a>(
+    raw_values: &[String],
+    supported: &'a [&'a str],
+    value_label: &str,
+) -> Result<Vec<&'a str>, String> {
+    if raw_values.is_empty() {
+        return Ok(supported.to_vec());
+    }
+
+    let mut out = Vec::new();
+    for raw in raw_values {
+        let normalized = raw.trim().to_ascii_lowercase();
+        let Some(supported_value) = supported
+            .iter()
+            .copied()
+            .find(|candidate| *candidate == normalized)
+        else {
+            return Err(format!(
+                "unsupported {value_label} '{raw}'. Supported: {}",
+                supported.join(", ")
+            ));
+        };
+        if !out.contains(&supported_value) {
+            out.push(supported_value);
+        }
+    }
+    Ok(out)
+}

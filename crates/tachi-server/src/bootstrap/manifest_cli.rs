@@ -1,5 +1,5 @@
 #[cfg(feature = "full")]
-mod audit;
+use tachi_bootstrap::manifest_audit as audit;
 
 use super::print_pretty_json;
 use std::error::Error;

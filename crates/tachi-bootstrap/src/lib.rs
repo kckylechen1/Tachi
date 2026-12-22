@@ -2,6 +2,11 @@
 
 pub mod build_info;
 pub mod cli;
+pub mod injection_surface_cli;
+pub mod instruction_drift_sentinel;
+pub mod instruction_manifest;
+pub mod instruction_sync;
+pub mod manifest_audit;
 
 use clap::Parser;
 use std::error::Error;
