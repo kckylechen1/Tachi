@@ -330,26 +330,28 @@ fn immutable_refuses_a_source_with_pending_writes() {
             .unwrap_or_else(|error| panic!("{mode} journal must not refuse: {error}"));
     }
 
-    // An empty journal is not read, so an export account that cannot open it
-    // is not refused either. A sidecar that is no file at all is an error.
+    // An empty journal is not read, so an export account that cannot open
+    // it is not refused either. A sidecar that is no file at all is an error.
+    // Both fixtures live outside `dir`, whose entries are all read back below.
+    let extra = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let sealed = dir.path().join("sealed.db");
+        let sealed = extra.path().join("sealed.db");
         drop(fresh(&sealed));
-        let journal = dir.path().join("sealed.db-journal");
+        let journal = extra.path().join("sealed.db-journal");
         std::fs::write(&journal, []).unwrap();
         std::fs::set_permissions(&journal, fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(
-            fs::File::open(&journal).is_err(),
-            "fixture must be unreadable"
-        );
-        SnapshotReader::open_strict(&sealed, ReadOnlyPolicy::Immutable)
-            .unwrap_or_else(|error| panic!("an empty unreadable journal must not refuse: {error}"));
+        // An account with a read override cannot stage an unreadable file.
+        if fs::File::open(&journal).is_err() {
+            SnapshotReader::open_strict(&sealed, ReadOnlyPolicy::Immutable).unwrap_or_else(
+                |error| panic!("an empty unreadable journal must not refuse: {error}"),
+            );
+        }
     }
-    let odd = dir.path().join("odd.db");
+    let odd = extra.path().join("odd.db");
     drop(fresh(&odd));
-    fs::create_dir(dir.path().join("odd.db-journal")).unwrap();
+    fs::create_dir(extra.path().join("odd.db-journal")).unwrap();
     assert!(matches!(
         SnapshotReader::open_strict(&odd, ReadOnlyPolicy::Immutable),
         Err(SnapshotError::Io(_))
@@ -371,12 +373,12 @@ fn a_journal_read_error_is_not_a_cold_journal() {
     let mut first = [0u8; 1];
     for (byte, hot) in [(0xd9u8, true), (1, true), (0, false)] {
         assert_eq!(
-            super::reader::journal_is_hot(&mut [byte][..], &mut first).unwrap(),
+            super::reader::journal_is_hot(&[byte][..], &mut first).unwrap(),
             hot
         );
     }
     assert!(
-        !super::reader::journal_is_hot(&mut &[][..], &mut first).unwrap(),
+        !super::reader::journal_is_hot(&[][..], &mut first).unwrap(),
         "an empty journal has nothing to read"
     );
     struct Unreadable;
