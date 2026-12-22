@@ -524,6 +524,9 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
         all_names: Vec<String>,
         /// The names a caller can pass to open exactly this store.
         addressable: BTreeSet<String>,
+        /// Names derived from its repository that open it too, one for each
+        /// prefix its listed names do not have.
+        derived: BTreeSet<String>,
         manifest_names: BTreeSet<String>,
         repo_root: Option<std::path::PathBuf>,
         prefix: String,
@@ -532,11 +535,27 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
         registered: bool,
     }
 
+    let prefix_key = |name: &str| strip_plan_c_hash_suffix(name).0.to_ascii_lowercase();
+
     // A name counts for a store only when it opens that store through the
     // resolver; every statement below about what a name opens rests on that.
     let mut stores: Vec<ResolvedStore> = Vec::new();
     for (canonical_db, group) in project_stores(home) {
         let addressable = group.opening(&canonical_db, home);
+        let mut prefixes: BTreeSet<String> =
+            addressable.iter().map(|name| prefix_key(name)).collect();
+        let derived: BTreeSet<String> = group
+            .repo_root
+            .as_deref()
+            .map(crate::path_utils::plan_c_root_derived_names)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|name| {
+                !prefixes.contains(&prefix_key(name))
+                    && named_project_opens(name, &canonical_db, home)
+                    && prefixes.insert(prefix_key(name))
+            })
+            .collect();
         let registered = registered_store_name(&group.manifest_names)
             .is_some_and(|name| addressable.contains(name));
         let canonical_name = group.canonical(&addressable);
@@ -553,6 +572,7 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
             canonical_name,
             all_names,
             addressable,
+            derived,
             manifest_names: group.manifest_names,
             repo_root: group.repo_root,
             prefix,
@@ -569,17 +589,8 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
     available_projects.dedup();
 
     let mut ambiguities = Vec::new();
-    // The store sets kinds 1 and 2 reported. A conflict is already explained
-    // only when one single warning holds all of its stores: two warnings that
-    // cover them between them say nothing about the conflict across the two.
-    let mut reported: Vec<BTreeSet<&std::path::Path>> = Vec::new();
-    let explained = |reported: &[BTreeSet<&std::path::Path>], group: &[&ResolvedStore]| {
-        reported.iter().any(|set| {
-            group
-                .iter()
-                .all(|store| set.contains(store.canonical_db.as_path()))
-        })
-    };
+    // Each kind states a different fact, so one never stands in for another:
+    // the same stores can appear in several warnings.
     let mut name_owners: BTreeMap<&str, Vec<&ResolvedStore>> = BTreeMap::new();
     for store in &stores {
         for name in &store.all_names {
@@ -587,16 +598,29 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
         }
     }
 
-    // How a caller reaches a store: by a name that opens it, if it has one.
+    // How a caller reaches a store: by its listed name, if any name opens it.
+    // The other names that open it follow, so a warning that lists several
+    // names also says which store each of them opens.
     let reach = |store: &ResolvedStore| {
         if store.addressable.is_empty() {
             format!("no name opens {}", store.canonical_db.display())
         } else {
-            format!(
+            let others: Vec<&str> = store
+                .addressable
+                .iter()
+                .chain(&store.derived)
+                .filter(|name| **name != store.canonical_name)
+                .map(String::as_str)
+                .collect();
+            let mut reached = format!(
                 "{} ({})",
                 store.canonical_name,
                 store.canonical_db.display()
-            )
+            );
+            if !others.is_empty() {
+                reached.push_str(&format!(", also as {}", others.join(", ")));
+            }
+            reached
         }
     };
     let reach_advice = |group: &[&ResolvedStore]| {
@@ -631,7 +655,6 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
             projects.extend(store.all_names.iter().cloned());
             db_paths.push(store.canonical_db.display().to_string());
         }
-        reported.push(group.iter().map(|s| s.canonical_db.as_path()).collect());
         let projects_vec: Vec<String> = projects.into_iter().collect();
         let prefix = group[0].prefix.clone();
         let root_str = root.display().to_string();
@@ -663,39 +686,25 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
     // too. A name that opens nothing reaches no wrong store and does not count.
     let mut prefix_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for store in &stores {
-        let prefix_key = |name: &str| strip_plan_c_hash_suffix(name).0.to_ascii_lowercase();
-        let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for name in &store.addressable {
-            names
-                .entry(prefix_key(name))
+        let mut keys = BTreeSet::new();
+        for name in store.addressable.iter().chain(&store.derived) {
+            let key = prefix_key(name);
+            prefix_names
+                .entry(key.clone())
                 .or_default()
                 .insert(name.clone());
-        }
-        let derived = store
-            .repo_root
-            .as_deref()
-            .map(crate::path_utils::plan_c_root_derived_names)
-            .unwrap_or_default();
-        for name in derived {
-            // One name per prefix is enough to be confusable by.
-            let key = prefix_key(&name);
-            if !names.contains_key(&key) && named_project_opens(&name, &store.canonical_db, home) {
-                names.entry(key).or_default().insert(name);
+            if keys.insert(key.clone()) {
+                by_prefix.entry(key).or_default().push(store);
             }
-        }
-        for (key, names) in names {
-            prefix_names.entry(key.clone()).or_default().extend(names);
-            by_prefix.entry(key).or_default().push(store);
         }
     }
     for (key, group) in by_prefix {
-        if group.len() < 2 || explained(&reported, &group) {
+        if group.len() < 2 {
             continue;
         }
         let mut projects = BTreeSet::new();
         let mut db_paths = Vec::new();
         let mut shared_roots: BTreeSet<String> = BTreeSet::new();
-        reported.push(group.iter().map(|s| s.canonical_db.as_path()).collect());
         for store in &group {
             projects.extend(store.all_names.iter().cloned());
             db_paths.push(store.canonical_db.display().to_string());
@@ -733,9 +742,7 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
 
     // 3. Names carried by several stores. One warning per group of stores
     //    carries every name they share: who carries it comes from the manifest
-    //    and the directories, what it opens from the resolver. Kinds 1 and 2
-    //    list such a name without saying what it opens, so they never stand in
-    //    for this one.
+    //    and the directories, what it opens from the resolver.
     let mut shared: BTreeMap<Vec<std::path::PathBuf>, (Vec<&ResolvedStore>, Vec<&str>)> =
         BTreeMap::new();
     for (name, carriers) in &name_owners {
@@ -840,11 +847,10 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
     }
 
     // 4. Several names a caller can use for one and the same physical DB.
-    //    Not reported for a store that kinds 1 and 2 grouped (they list every
-    //    name) or for a registered store, whose registration settles its name
-    //    and makes its leftover alias directories expected.
+    //    Not reported for a registered store, whose registration settles its
+    //    name and makes its leftover alias directories expected.
     for store in &stores {
-        if store.addressable.len() < 2 || store.registered || explained(&reported, &[store]) {
+        if store.addressable.len() < 2 || store.registered {
             continue;
         }
         let names: Vec<String> = store.addressable.iter().cloned().collect();
@@ -1870,6 +1876,62 @@ mod tests {
         assert_eq!(catalog.ambiguities.len(), 1, "{:?}", catalog.ambiguities);
         assert_eq!(catalog.ambiguities[0].kind, "same_prefix_multiple_stores");
         assert_eq!(catalog.ambiguities[0].prefix, "Hyperion");
+    }
+
+    /// Every fact about a set of stores is reported, whatever other warning
+    /// covers the same stores, and each listed name is tied to its store.
+    #[test]
+    fn warnings_about_the_same_stores_do_not_hide_each_other() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let nested = "Hyperion-11111111-33333333";
+        let other = crate::tests::create_named_project_db(&home, "Hyperion-22222222");
+        let repo = temp.path().join("work").join("Hyperion-11111111");
+        std::fs::create_dir_all(repo.join(".tachi")).expect("repo .tachi dir");
+        let db = repo.join(".tachi").join(memcore::MEMORY_DB_FILENAME);
+        drop(memcore::MemoryStore::open(db.to_str().expect("utf8 db")).expect("open store"));
+        write_manifest(
+            &home,
+            vec![
+                manifest_entry("trading", &db),
+                manifest_entry("journal", &db),
+                manifest_entry(nested, &other),
+            ],
+        );
+
+        let catalog = inspect_named_projects_in_home(&home);
+
+        let found: Vec<(&str, &str)> = catalog
+            .ambiguities
+            .iter()
+            .map(|item| (item.kind, item.prefix.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("same_prefix_multiple_stores", "Hyperion"),
+                ("same_prefix_multiple_stores", "Hyperion-11111111"),
+                ("same_store_multiple_names", "journal"),
+            ],
+            "{:?}",
+            catalog.ambiguities
+        );
+        let db = std::fs::canonicalize(&db).expect("canonical store");
+        let other = std::fs::canonicalize(&other).expect("canonical other store");
+        for ambiguity in &catalog.ambiguities[..2] {
+            for (canonical, path, also) in [
+                ("journal", &db, "trading"),
+                (nested, &other, "Hyperion-22222222"),
+            ] {
+                let advice = format!("{canonical} ({}), also as ", path.display());
+                let names = ambiguity
+                    .warning
+                    .split_once(&advice)
+                    .and_then(|(_, rest)| rest.split(';').next())
+                    .unwrap_or_else(|| panic!("{}", ambiguity.warning));
+                assert!(names.split(", ").any(|name| name == also), "{names}");
+            }
+        }
     }
 
     /// A directory name whose registration is gone opens nothing, so it cannot
