@@ -324,6 +324,14 @@ impl super::super::LlmClient {
             self.lane_with_overlay_and_authority(lane, &state.lane_config_overlay);
         let selected =
             Self::selected_secret_readonly_from_state(&config.api_key_envs, &state, now, now_utc);
+        let selected = selected.filter(|member| {
+            self.permits_foundry_account(
+                lane,
+                &state.lane_config_overlay,
+                &config.api_key_envs,
+                &member.key_id,
+            )
+        });
         (config, authority, selected)
     }
 
@@ -720,6 +728,14 @@ impl super::super::LlmClient {
             self.lane_with_overlay_and_authority(lane, &state.lane_config_overlay);
         let keys = config.api_key_envs.clone();
         let selected = self.select_secret_from_state(&keys, state, now, now_utc);
+        let selected = selected.filter(|member| {
+            self.permits_foundry_account(
+                lane,
+                &state.lane_config_overlay,
+                &config.api_key_envs,
+                &member.key_id,
+            )
+        });
         (config, authority, selected)
     }
 

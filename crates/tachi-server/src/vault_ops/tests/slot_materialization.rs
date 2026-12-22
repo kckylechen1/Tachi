@@ -1062,4 +1062,13 @@ async fn vault_foundry_endpoints_do_not_borrow_extraction_keys_or_block_embeddin
             .as_deref(),
         Some("BIGMODEL_API_KEY")
     );
+    seed(&server, "DISTILL_API_KEY", "vault:SILICONFLOW_API_KEY");
+    let err = server
+        .refresh_llm_provider_secrets_from_vault()
+        .expect_err("foreign slot account");
+    assert!(err.contains("account does not match pinned"), "{err}");
+    assert!(!server
+        .llm
+        .has_usable_secret_readonly(&config.distill.api_key_envs));
+    assert!(server.llm.has_usable_secret_readonly(&["VOYAGE_API_KEY"]));
 }

@@ -4730,6 +4730,20 @@ fn vault_foundry_key_selection_tracks_the_live_endpoint_and_restores_defaults() 
             .2,
         "dedicated-fixture"
     );
+    client.set_provider_secret_pool(
+        "DISTILL_API_KEY",
+        vec![ProviderSecret {
+            key_id: "SILICONFLOW_API_KEY".into(),
+            value: "foreign-fixture".into(),
+        }],
+    );
+    assert!(client
+        .lane_secret_generation_for_tests(ChatLane::Distill)
+        .is_none());
+    assert!(client
+        .lane_and_selected_secret_readonly(ChatLane::Distill)
+        .2
+        .is_none());
     client.apply_lane_config_overlay(overlay("https://api.deepseek.com/chat/completions"));
     assert_eq!(
         client
