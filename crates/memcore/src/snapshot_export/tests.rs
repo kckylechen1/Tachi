@@ -239,3 +239,152 @@ fn generated_domain_cannot_relabel_unauthorized_rows() {
         matches!(reader.export_entries(&selection),Err(SnapshotError::InvalidSchema(message)) if message.contains("memories.domain"))
     );
 }
+
+#[test]
+fn immutable_refuses_a_source_with_pending_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let canonical = fs::canonicalize(dir.path()).unwrap();
+    let refused = |name: &str, sidecar: &str| {
+        matches!(
+            SnapshotReader::open_strict(&dir.path().join(name), ReadOnlyPolicy::Immutable),
+            Err(SnapshotError::PendingWrites(file)) if file == canonical.join(sidecar)
+        )
+    };
+
+    let path = dir.path().join("source.db");
+    let mut store = fresh(&path);
+    store
+        .conn
+        .execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    store
+        .import_snapshot_batch(&[entry("a", "/wanted", "ani", None)])
+        .unwrap();
+    assert!(dir.path().join("source.db-wal").metadata().unwrap().len() > 32);
+    let before = files(dir.path());
+    assert!(refused("source.db", "source.db-wal"));
+    // The committed frame is visible only to the policy that follows the WAL.
+    let reader = SnapshotReader::open_strict(&path, ReadOnlyPolicy::StrictReadOnly).unwrap();
+    assert_eq!(
+        reader
+            .export_entries(&ExportSelection::default())
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+
+    let rollback = dir.path().join("rollback.db");
+    drop(fresh(&rollback));
+    let writer = Connection::open(&rollback).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=DELETE; BEGIN; PRAGMA user_version=99;")
+        .unwrap();
+    assert!(
+        dir.path()
+            .join("rollback.db-journal")
+            .metadata()
+            .unwrap()
+            .len()
+            > 0
+    );
+    assert!(refused("rollback.db", "rollback.db-journal"));
+    writer.execute_batch("ROLLBACK").unwrap();
+    SnapshotReader::open_strict(&rollback, ReadOnlyPolicy::Immutable).unwrap();
+
+    let after = files(dir.path());
+    for name in ["source.db", "source.db-wal"] {
+        assert_eq!(
+            before[std::ffi::OsStr::new(name)],
+            after[std::ffi::OsStr::new(name)]
+        );
+    }
+}
+
+fn export_of(
+    dir: &Path,
+    entries: &[crate::PortableImportEntry],
+) -> (Vec<crate::PortableImportEntry>, ExportManifest) {
+    let source = dir.join("source.db");
+    let mut store = fresh(&source);
+    store.import_snapshot_batch(entries).unwrap();
+    drop(store);
+    let reader = SnapshotReader::open_strict(&source, ReadOnlyPolicy::Immutable).unwrap();
+    reader.export_entries(&ExportSelection::default()).unwrap()
+}
+
+#[test]
+fn import_refuses_unsorted_duplicate_or_unselected_vector_rows_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rows, exported) = export_of(
+        dir.path(),
+        &[
+            entry("a", "/one", "ani", None),
+            entry("b", "/two", "ani", None),
+        ],
+    );
+    // A manifest rebuilt from mutated rows still equals what the import
+    // recomputes, so each refusal below comes from the row checks alone.
+    let rebuilt = |rows: &[crate::PortableImportEntry]| {
+        ExportManifest::new(
+            rows,
+            exported.source_schema,
+            exported.vector_dimensions.is_some(),
+            &exported.selection,
+        )
+        .unwrap()
+    };
+    let mut unsorted = rows.clone();
+    unsorted.reverse();
+    let mut duplicated = rows.clone();
+    duplicated[1] = duplicated[0].clone();
+    let mut unselected_vector = rows.clone();
+    unselected_vector[0].entry.vector = Some(vec![0.25; 1024]);
+
+    let mut control = fresh(&dir.path().join("control.db"));
+    import_and_verify_snapshot(&mut control, &rows, &rebuilt(&rows)).unwrap();
+    let mut dest = fresh(&dir.path().join("dest.db"));
+    for (label, rows) in [
+        ("unsorted", &unsorted),
+        ("duplicate ids", &duplicated),
+        ("vector outside the selection", &unselected_vector),
+    ] {
+        assert!(
+            matches!(
+                import_and_verify_snapshot(&mut dest, rows, &rebuilt(rows)),
+                Err(SnapshotError::VerificationMismatch(
+                    "entries do not match manifest"
+                ))
+            ),
+            "{label}"
+        );
+        assert!(!dest
+            .conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM memories)", [], |row| row
+                .get::<_, bool>(0))
+            .unwrap());
+    }
+}
+
+#[test]
+fn import_reports_a_dangling_supersession_after_committing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rows, exported) = export_of(dir.path(), &[entry("a", "/one", "ani", None)]);
+    rows[0].superseded_by = Some("absent".into());
+    let manifest =
+        ExportManifest::new(&rows, exported.source_schema, false, &exported.selection).unwrap();
+    let mut dest = fresh(&dir.path().join("dest.db"));
+    assert!(matches!(
+        import_and_verify_snapshot(&mut dest, &rows, &manifest),
+        Err(SnapshotError::VerificationMismatch(
+            "vector or lifecycle receipt"
+        ))
+    ));
+    // The batch commits before readback: a refused destination holds the
+    // rows and has to be discarded.
+    let stored: i64 = dest
+        .conn
+        .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, 1);
+}

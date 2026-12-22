@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Debug)]
@@ -31,6 +31,7 @@ impl SnapshotReader {
         let conn = match policy {
             ReadOnlyPolicy::StrictReadOnly => Connection::open_with_flags(path, flags)?,
             ReadOnlyPolicy::Immutable => {
+                refuse_pending_writes(&path)?;
                 let mut uri = url::Url::from_file_path(path)
                     .map_err(|_| SnapshotError::InvalidSchema("invalid file URI".into()))?;
                 uri.set_query(Some("mode=ro&immutable=1"));
@@ -131,6 +132,24 @@ impl SnapshotReader {
         path: &Path,
     ) -> Result<ExportManifest, SnapshotError> {
         self.export(selection, &mut super::manifest::Directory(path))
+    }
+}
+
+/// `immutable=1` makes SQLite skip `-wal` frames and rollback journals, so a
+/// source with pending writes would export behind its committed state. A WAL
+/// holding only its 32-byte header carries no frames.
+fn refuse_pending_writes(path: &Path) -> Result<(), SnapshotError> {
+    let sidecar = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    match [(sidecar("-wal"), 32), (sidecar("-journal"), 0)]
+        .into_iter()
+        .find(|(file, empty)| fs::metadata(file).is_ok_and(|meta| meta.len() > *empty))
+    {
+        Some((file, _)) => Err(SnapshotError::PendingWrites(file)),
+        None => Ok(()),
     }
 }
 
