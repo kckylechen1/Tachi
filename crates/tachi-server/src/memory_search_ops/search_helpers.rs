@@ -663,29 +663,29 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
     // too. A name that opens nothing reaches no wrong store and does not count.
     let mut prefix_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for store in &stores {
-        let mut keys = BTreeSet::new();
-        let mut join = |name: &str| {
-            let key = strip_plan_c_hash_suffix(name).0.to_ascii_lowercase();
-            prefix_names
-                .entry(key.clone())
+        let prefix_key = |name: &str| strip_plan_c_hash_suffix(name).0.to_ascii_lowercase();
+        let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for name in &store.addressable {
+            names
+                .entry(prefix_key(name))
                 .or_default()
-                .insert(name.to_string());
-            if keys.insert(key.clone()) {
-                by_prefix.entry(key).or_default().push(store);
-            }
-        };
-        store.addressable.iter().for_each(|name| join(name));
+                .insert(name.clone());
+        }
         let derived = store
             .repo_root
             .as_deref()
             .map(crate::path_utils::plan_c_root_derived_names)
             .unwrap_or_default();
-        // One derived name is enough to be confusable by; stop at the first.
-        if let Some(name) = derived.iter().find(|name| {
-            !store.addressable.contains(*name)
-                && named_project_opens(name, &store.canonical_db, home)
-        }) {
-            join(name);
+        for name in derived {
+            // One name per prefix is enough to be confusable by.
+            let key = prefix_key(&name);
+            if !names.contains_key(&key) && named_project_opens(&name, &store.canonical_db, home) {
+                names.entry(key).or_default().insert(name);
+            }
+        }
+        for (key, names) in names {
+            prefix_names.entry(key.clone()).or_default().extend(names);
+            by_prefix.entry(key).or_default().push(store);
         }
     }
     for (key, group) in by_prefix {
@@ -731,14 +731,15 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
         });
     }
 
-    // 3. Names carried by several stores that no single warning above holds
-    //    together. One warning per group of stores carries every name they
-    //    share: who carries it comes from the manifest and the directories,
-    //    what it opens from the resolver. Kind 4 still describes each store.
+    // 3. Names carried by several stores. One warning per group of stores
+    //    carries every name they share: who carries it comes from the manifest
+    //    and the directories, what it opens from the resolver. Kinds 1 and 2
+    //    list such a name without saying what it opens, so they never stand in
+    //    for this one.
     let mut shared: BTreeMap<Vec<std::path::PathBuf>, (Vec<&ResolvedStore>, Vec<&str>)> =
         BTreeMap::new();
     for (name, carriers) in &name_owners {
-        if carriers.len() < 2 || explained(&reported, carriers) {
+        if carriers.len() < 2 {
             continue;
         }
         let key: Vec<std::path::PathBuf> = carriers
@@ -1802,6 +1803,73 @@ mod tests {
             .filter(|name| name.starts_with("Hyperion"))
             .collect();
         assert_eq!(look_alikes.len(), 2, "{:?}", ambiguity.projects);
+    }
+
+    /// A look-alike warning lists every name of its stores, but only the
+    /// shared-name warning says that one of them opens nothing.
+    #[test]
+    fn a_look_alike_warning_does_not_replace_the_shared_name_warning() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let mut entries = Vec::new();
+        for (parent, name) in [("one", "trading"), ("two", "reports")] {
+            let repo = temp.path().join(parent).join("Hyperion");
+            std::fs::create_dir_all(repo.join(".tachi")).expect("repo .tachi dir");
+            let db = repo.join(".tachi").join(memcore::MEMORY_DB_FILENAME);
+            drop(memcore::MemoryStore::open(db.to_str().expect("utf8 db")).expect("open store"));
+            entries.push(manifest_entry(name, &db));
+            entries.push(manifest_entry("ledger", &db));
+        }
+        write_manifest(&home, entries);
+        assert!(
+            crate::MemoryServer::resolve_named_project_db_path_in_home("ledger", &home).is_err()
+        );
+
+        let catalog = inspect_named_projects_in_home(&home);
+
+        let shared = catalog
+            .ambiguities
+            .iter()
+            .find(|item| item.kind == "same_name_multiple_stores")
+            .unwrap_or_else(|| panic!("{:?}", catalog.ambiguities));
+        assert_eq!(shared.projects, vec!["ledger"]);
+        assert!(
+            shared.warning.contains("project=ledger opens neither"),
+            "{}",
+            shared.warning
+        );
+        assert!(catalog
+            .ambiguities
+            .iter()
+            .any(|item| item.kind == "same_prefix_multiple_stores" && item.prefix == "Hyperion"));
+    }
+
+    /// A repository directory can itself end in a hash-like suffix. Its plain
+    /// derived name is then the one that looks like the other store's.
+    #[test]
+    fn every_derived_name_that_opens_a_store_counts_as_a_look_alike() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let other = crate::tests::create_named_project_db(&home, "Hyperion-22222222");
+        let repo = temp.path().join("work").join("Hyperion-11111111");
+        std::fs::create_dir_all(repo.join(".tachi")).expect("repo .tachi dir");
+        let db = repo.join(".tachi").join(memcore::MEMORY_DB_FILENAME);
+        drop(memcore::MemoryStore::open(db.to_str().expect("utf8 db")).expect("open store"));
+        write_manifest(
+            &home,
+            vec![
+                manifest_entry("trading", &db),
+                manifest_entry("reports", &other),
+            ],
+        );
+        assert!(named_project_opens("Hyperion-11111111", &db, &home));
+
+        let catalog = inspect_named_projects_in_home(&home);
+
+        assert_eq!(catalog.ambiguities.len(), 1, "{:?}", catalog.ambiguities);
+        assert_eq!(catalog.ambiguities[0].kind, "same_prefix_multiple_stores");
+        assert_eq!(catalog.ambiguities[0].prefix, "Hyperion");
     }
 
     /// A directory name whose registration is gone opens nothing, so it cannot
