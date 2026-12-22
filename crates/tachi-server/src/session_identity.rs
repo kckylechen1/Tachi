@@ -1751,7 +1751,7 @@ mod tests {
 
     #[test]
     fn unbound_public_memory_writes_require_explicit_global() {
-        for action in ["save", "checkpoint", "extract_facts"] {
+        for action in ["save", "checkpoint", "extract_facts", "update", "forget"] {
             let arguments = args(map_from(&[
                 ("action", json!(action)),
                 ("text", json!("memory")),
@@ -1765,6 +1765,19 @@ mod tests {
                 error.message
             );
             assert!(error.message.contains("X-Tachi-Workspace-Root"));
+        }
+        // Naming a project does not buy an unbound session an edit either.
+        for action in ["update", "forget"] {
+            let arguments = args(map_from(&[
+                ("action", json!(action)),
+                ("id", json!("note")),
+                ("project", json!("other")),
+            ]));
+            assert!(
+                reject_unbound_cross_project_write("tachi_memory", &arguments, None, "HTTP")
+                    .is_err(),
+                "{action} with an explicit project must be refused"
+            );
         }
         let global = args(map_from(&[
             ("action", json!("save")),
