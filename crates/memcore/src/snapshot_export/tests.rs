@@ -276,7 +276,15 @@ fn immutable_refuses_a_source_with_pending_writes() {
 
     let rollback = dir.path().join("rollback.db");
     drop(fresh(&rollback));
+    let committed = SnapshotReader::open_strict(&rollback, ReadOnlyPolicy::Immutable)
+        .unwrap()
+        .inspect()
+        .unwrap()
+        .schema_version;
     let writer = Connection::open(&rollback).unwrap();
+    // Inside a synchronous transaction the journal header is still zeroed:
+    // nothing has reached the database file, so by SQLite's own test the
+    // journal is not hot and the committed state stays readable.
     writer
         .execute_batch("PRAGMA journal_mode=DELETE; BEGIN; PRAGMA user_version=99;")
         .unwrap();
@@ -288,9 +296,39 @@ fn immutable_refuses_a_source_with_pending_writes() {
             .len()
             > 0
     );
+    assert_eq!(
+        SnapshotReader::open_strict(&rollback, ReadOnlyPolicy::Immutable)
+            .unwrap()
+            .inspect()
+            .unwrap()
+            .schema_version,
+        committed
+    );
+    // The header carries its magic once the database file may have been
+    // written: that journal is hot.
+    writer
+        .execute_batch("ROLLBACK; PRAGMA synchronous=OFF; BEGIN; PRAGMA user_version=99;")
+        .unwrap();
     assert!(refused("rollback.db", "rollback.db-journal"));
     writer.execute_batch("ROLLBACK").unwrap();
     SnapshotReader::open_strict(&rollback, ReadOnlyPolicy::Immutable).unwrap();
+
+    // A journal a clean close leaves behind holds no pending write: PERSIST
+    // keeps the file with a zeroed header, TRUNCATE keeps it empty.
+    for (mode, empty) in [("PERSIST", false), ("TRUNCATE", true)] {
+        let quiet = dir.path().join(format!("quiet-{mode}.db"));
+        let writer = Connection::open(&quiet).unwrap();
+        writer
+            .execute_batch(&format!(
+                "PRAGMA journal_mode={mode}; PRAGMA user_version=7;"
+            ))
+            .unwrap();
+        drop(writer);
+        let journal = dir.path().join(format!("quiet-{mode}.db-journal"));
+        assert_eq!(journal.metadata().unwrap().len() == 0, empty, "{mode}");
+        SnapshotReader::open_strict(&quiet, ReadOnlyPolicy::Immutable)
+            .unwrap_or_else(|error| panic!("{mode} journal must not refuse: {error}"));
+    }
 
     let after = files(dir.path());
     for name in ["source.db", "source.db-wal"] {

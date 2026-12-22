@@ -6,7 +6,8 @@ use crate::{db, MemoryEntry, PortableImportEntry};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
+    fs::{self, File},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -136,21 +137,43 @@ impl SnapshotReader {
 }
 
 /// `immutable=1` makes SQLite skip `-wal` frames and rollback journals, so a
-/// source with pending writes would export behind its committed state. A WAL
-/// holding only its 32-byte header carries no frames.
+/// source with pending writes would export behind its committed state.
+///
+/// A WAL counts once it holds a frame past its 32-byte header, checkpointed
+/// or not: an immutable open cannot tell the two apart. A rollback journal
+/// counts only while hot, by SQLite's own test: its first byte is non-zero.
+/// The header takes its magic just before the database file is first written
+/// and a clean `journal_mode=PERSIST` commit zeroes it again, so a zeroed
+/// header means the database file was not touched. A sidecar that cannot be
+/// inspected is an error, never "absent".
 fn refuse_pending_writes(path: &Path) -> Result<(), SnapshotError> {
     let sidecar = |suffix: &str| {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         PathBuf::from(name)
     };
-    match [(sidecar("-wal"), 32), (sidecar("-journal"), 0)]
-        .into_iter()
-        .find(|(file, empty)| fs::metadata(file).is_ok_and(|meta| meta.len() > *empty))
-    {
-        Some((file, _)) => Err(SnapshotError::PendingWrites(file)),
-        None => Ok(()),
+    let wal = sidecar("-wal");
+    match fs::metadata(&wal) {
+        Ok(meta) if meta.len() > 32 => return Err(SnapshotError::PendingWrites(wal)),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
+    let journal = sidecar("-journal");
+    let hot = match fs::metadata(&journal) {
+        Ok(meta) if meta.is_file() => {
+            let mut first = [0u8; 1];
+            let mut file = File::open(&journal)?;
+            file.read_exact(&mut first).is_ok() && first[0] != 0
+        }
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if hot {
+        return Err(SnapshotError::PendingWrites(journal));
+    }
+    Ok(())
 }
 
 // Normal store reads backfill empty validity and tolerate malformed JSON.

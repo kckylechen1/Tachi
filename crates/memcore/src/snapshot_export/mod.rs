@@ -15,9 +15,9 @@ pub use selection::{ExportSelection, ReferencePolicy};
 pub enum ReadOnlyPolicy {
     /// Follow committed WAL frames using SQLite's normal locking.
     StrictReadOnly,
-    /// Caller guarantees a quiescent, standalone database. A `-wal` holding
-    /// frames or a rollback journal beside it is refused, since an immutable
-    /// open would silently skip both.
+    /// Caller guarantees a quiescent, standalone database. Beside it, a `-wal`
+    /// with frames is refused, checkpointed or not, since an immutable open
+    /// cannot tell the two apart; a rollback journal is refused while hot.
     Immutable,
 }
 
@@ -26,7 +26,7 @@ pub enum SnapshotError {
     #[error("snapshot file does not exist: {0}")]
     MissingFile(std::path::PathBuf),
     #[error(
-        "snapshot has pending writes beside it: {0}; quiesce the source before an immutable open"
+        "snapshot has a write-ahead log with frames or a hot rollback journal beside it: {0}; checkpoint and truncate it before an immutable open"
     )]
     PendingWrites(std::path::PathBuf),
     #[error("unsupported snapshot schema version {0} (expected Portable 41/44 or Product 48)")]
