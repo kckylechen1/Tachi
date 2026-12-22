@@ -17,7 +17,8 @@ pub enum ReadOnlyPolicy {
     StrictReadOnly,
     /// Caller guarantees a quiescent, standalone database. Beside it, a `-wal`
     /// with frames is refused, checkpointed or not, since an immutable open
-    /// cannot tell the two apart; a rollback journal is refused while hot.
+    /// cannot tell the two apart; a rollback journal is refused while SQLite
+    /// would recover it.
     Immutable,
 }
 
@@ -26,7 +27,7 @@ pub enum SnapshotError {
     #[error("snapshot file does not exist: {0}")]
     MissingFile(std::path::PathBuf),
     #[error(
-        "snapshot has a write-ahead log with frames or a hot rollback journal beside it: {0}; checkpoint and truncate it before an immutable open"
+        "snapshot has a write-ahead log with frames or a rollback journal to recover beside it: {0}; checkpoint and truncate the log, or let a writable connection recover the journal, before an immutable open"
     )]
     PendingWrites(std::path::PathBuf),
     #[error("unsupported snapshot schema version {0} (expected Portable 41/44 or Product 48)")]

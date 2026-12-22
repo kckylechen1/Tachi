@@ -141,11 +141,11 @@ impl SnapshotReader {
 ///
 /// A WAL counts once it holds a frame past its 32-byte header, checkpointed
 /// or not: an immutable open cannot tell the two apart. A rollback journal
-/// counts only while hot, by SQLite's own test: its first byte is non-zero.
-/// The header takes its magic just before the database file is first written
-/// and a clean `journal_mode=PERSIST` commit zeroes it again, so a zeroed
-/// header means the database file was not touched. A sidecar that cannot be
-/// inspected is an error, never "absent".
+/// counts while its first byte is non-zero, SQLite's own test for a journal
+/// it would recover: the header takes its magic before the database file is
+/// written and a clean `journal_mode=PERSIST` commit zeroes it again. An
+/// empty journal is not read. A sidecar that is not a regular file, or whose
+/// metadata cannot be read, is an error, never "absent".
 fn refuse_pending_writes(path: &Path) -> Result<(), SnapshotError> {
     let sidecar = |suffix: &str| {
         let mut name = path.as_os_str().to_owned();
@@ -154,26 +154,50 @@ fn refuse_pending_writes(path: &Path) -> Result<(), SnapshotError> {
     };
     let wal = sidecar("-wal");
     match fs::metadata(&wal) {
+        Ok(meta) if !meta.is_file() => return Err(not_a_regular_file(&wal)),
         Ok(meta) if meta.len() > 32 => return Err(SnapshotError::PendingWrites(wal)),
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     let journal = sidecar("-journal");
-    let hot = match fs::metadata(&journal) {
-        Ok(meta) if meta.is_file() => {
+    match fs::metadata(&journal) {
+        Ok(meta) if !meta.is_file() => Err(not_a_regular_file(&journal)),
+        Ok(meta) if meta.len() == 0 => Ok(()),
+        Ok(_) => {
             let mut first = [0u8; 1];
-            let mut file = File::open(&journal)?;
-            file.read_exact(&mut first).is_ok() && first[0] != 0
+            journal_is_hot(File::open(&journal)?, &mut first)
+                .map_err(SnapshotError::from)
+                .and_then(|hot| {
+                    if hot {
+                        Err(SnapshotError::PendingWrites(journal))
+                    } else {
+                        Ok(())
+                    }
+                })
         }
-        Ok(_) => false,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.into()),
-    };
-    if hot {
-        return Err(SnapshotError::PendingWrites(journal));
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    Ok(())
+}
+
+fn not_a_regular_file(sidecar: &Path) -> SnapshotError {
+    std::io::Error::other(format!(
+        "snapshot sidecar {} is not a regular file",
+        sidecar.display()
+    ))
+    .into()
+}
+
+/// SQLite's test for a rollback journal it would recover: read one byte. A
+/// short read means there is nothing to read; any other read error is not an
+/// answer and fails the open.
+pub(super) fn journal_is_hot(mut reader: impl Read, first: &mut [u8; 1]) -> std::io::Result<bool> {
+    match reader.read_exact(first) {
+        Ok(()) => Ok(first[0] != 0),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 // Normal store reads backfill empty validity and tolerate malformed JSON.

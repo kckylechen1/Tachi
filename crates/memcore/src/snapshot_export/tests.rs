@@ -330,6 +330,31 @@ fn immutable_refuses_a_source_with_pending_writes() {
             .unwrap_or_else(|error| panic!("{mode} journal must not refuse: {error}"));
     }
 
+    // An empty journal is not read, so an export account that cannot open it
+    // is not refused either. A sidecar that is no file at all is an error.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sealed = dir.path().join("sealed.db");
+        drop(fresh(&sealed));
+        let journal = dir.path().join("sealed.db-journal");
+        std::fs::write(&journal, []).unwrap();
+        std::fs::set_permissions(&journal, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            fs::File::open(&journal).is_err(),
+            "fixture must be unreadable"
+        );
+        SnapshotReader::open_strict(&sealed, ReadOnlyPolicy::Immutable)
+            .unwrap_or_else(|error| panic!("an empty unreadable journal must not refuse: {error}"));
+    }
+    let odd = dir.path().join("odd.db");
+    drop(fresh(&odd));
+    fs::create_dir(dir.path().join("odd.db-journal")).unwrap();
+    assert!(matches!(
+        SnapshotReader::open_strict(&odd, ReadOnlyPolicy::Immutable),
+        Err(SnapshotError::Io(_))
+    ));
+
     let after = files(dir.path());
     for name in ["source.db", "source.db-wal"] {
         assert_eq!(
@@ -337,6 +362,32 @@ fn immutable_refuses_a_source_with_pending_writes() {
             after[std::ffi::OsStr::new(name)]
         );
     }
+}
+
+/// Only a short read means "nothing to read"; any other read error is not an
+/// answer and must not pass for a cold journal.
+#[test]
+fn a_journal_read_error_is_not_a_cold_journal() {
+    let mut first = [0u8; 1];
+    for (byte, hot) in [(0xd9u8, true), (1, true), (0, false)] {
+        assert_eq!(
+            super::reader::journal_is_hot(&mut [byte][..], &mut first).unwrap(),
+            hot
+        );
+    }
+    assert!(
+        !super::reader::journal_is_hot(&mut &[][..], &mut first).unwrap(),
+        "an empty journal has nothing to read"
+    );
+    struct Unreadable;
+    impl std::io::Read for Unreadable {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("EIO"))
+        }
+    }
+    let error = super::reader::journal_is_hot(Unreadable, &mut first)
+        .expect_err("a read error is not an answer");
+    assert_eq!(error.to_string(), "EIO");
 }
 
 fn export_of(
