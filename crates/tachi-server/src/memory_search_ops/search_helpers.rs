@@ -639,7 +639,7 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
         // what is ambiguous here; a store is reached by a name that opens it.
         let advice = reach_advice(&group);
         let warning = format!(
-            "ambiguous named projects for repository {root_str}: [{}] resolve to {} distinct databases ({}) — the workspace path names the repository, not a store; {advice}",
+            "ambiguous named projects for repository {root_str}: [{}] belong to {} distinct databases ({}) — the workspace path names the repository, not a store; {advice}",
             projects_vec.join(", "),
             db_paths.len(),
             db_paths.join(", ")
@@ -658,27 +658,34 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
     // 2. Multiple distinct physical DBs sharing the same base prefix (e.g. gen-2/3 vs gen-4 standalone/moved DBs).
     let mut by_prefix: BTreeMap<String, Vec<&ResolvedStore>> = BTreeMap::new();
     // Every name that opens a store counts, not only the one it is listed
-    // under: a store registered as `trading` is still confusable through the
-    // generated directory name that opens it too.
-    let mut display_prefixes: BTreeMap<String, String> = BTreeMap::new();
+    // under: a store registered as `trading` is still confusable through its
+    // directory name, or the name derived from its repository, that opens it
+    // too. A name that opens nothing reaches no wrong store and does not count.
+    let mut prefix_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for store in &stores {
-        let prefixes: BTreeSet<&str> = std::iter::once(store.prefix.as_str())
-            .chain(
-                store
-                    .addressable
-                    .iter()
-                    .map(|name| strip_plan_c_hash_suffix(name).0),
-            )
-            .collect();
         let mut keys = BTreeSet::new();
-        for prefix in prefixes {
-            let key = prefix.to_ascii_lowercase();
+        let mut join = |name: &str| {
+            let key = strip_plan_c_hash_suffix(name).0.to_ascii_lowercase();
+            prefix_names
+                .entry(key.clone())
+                .or_default()
+                .insert(name.to_string());
             if keys.insert(key.clone()) {
-                display_prefixes
-                    .entry(key.clone())
-                    .or_insert_with(|| prefix.to_string());
                 by_prefix.entry(key).or_default().push(store);
             }
+        };
+        store.addressable.iter().for_each(|name| join(name));
+        let derived = store
+            .repo_root
+            .as_deref()
+            .map(crate::path_utils::plan_c_root_derived_names)
+            .unwrap_or_default();
+        // One derived name is enough to be confusable by; stop at the first.
+        if let Some(name) = derived.iter().find(|name| {
+            !store.addressable.contains(*name)
+                && named_project_opens(name, &store.canonical_db, home)
+        }) {
+            join(name);
         }
     }
     for (key, group) in by_prefix {
@@ -696,14 +703,19 @@ pub(crate) fn inspect_named_projects_in_home(home: &std::path::Path) -> NamedPro
                 shared_roots.insert(root.display().to_string());
             }
         }
+        projects.extend(prefix_names[&key].iter().cloned());
         let projects_vec: Vec<String> = projects.into_iter().collect();
-        let display_prefix = display_prefixes[&key].clone();
+        let opening = &prefix_names[&key];
+        let display_prefix = opening
+            .first()
+            .map(|name| strip_plan_c_hash_suffix(name).0.to_string())
+            .unwrap_or(key);
         let repo_root = (shared_roots.len() == 1)
             .then(|| shared_roots.into_iter().next())
             .flatten();
         let advice = reach_advice(&group);
         let warning = format!(
-            "ambiguous named projects sharing prefix '{display_prefix}': [{}] resolve to {} distinct databases ({}) — {advice}",
+            "ambiguous named projects sharing prefix '{display_prefix}': [{}] belong to {} distinct databases ({}) — {advice}",
             projects_vec.join(", "),
             db_paths.len(),
             db_paths.join(", ")
@@ -912,6 +924,10 @@ pub(crate) fn named_project_from_db_path_in_home(
 /// a file the store's filename check refuses to open, such as a
 /// `tachi-memory.db` beside an independent `memory.db`; that check writes
 /// nothing. Only such a name may be offered for a store or reported for a save.
+///
+/// This is about which library a name selects, not about the library's state:
+/// one that still needs `tachi migrate` keeps its name and stays listed, and a
+/// read says what it needs.
 pub(crate) fn named_project_opens(
     name: &str,
     db: &std::path::Path,
@@ -1746,6 +1762,69 @@ mod tests {
             "{}",
             ambiguity.warning
         );
+    }
+
+    /// Two repositories with the same directory name stay confusable through
+    /// the names derived from them, however distinct their registrations.
+    #[test]
+    fn registered_names_do_not_hide_look_alike_repositories() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let mut entries = Vec::new();
+        for (parent, name) in [("one", "trading"), ("two", "reports"), ("two", "vault")] {
+            let repo = temp.path().join(parent).join(if name == "vault" {
+                "Unrelated"
+            } else {
+                "Hyperion"
+            });
+            std::fs::create_dir_all(repo.join(".tachi")).expect("repo .tachi dir");
+            let db = repo.join(".tachi").join(memcore::MEMORY_DB_FILENAME);
+            drop(memcore::MemoryStore::open(db.to_str().expect("utf8 db")).expect("open store"));
+            entries.push(manifest_entry(name, &db));
+        }
+        write_manifest(&home, entries);
+
+        let catalog = inspect_named_projects_in_home(&home);
+
+        assert_eq!(
+            catalog.available_projects,
+            vec!["reports", "trading", "vault"]
+        );
+        assert_eq!(catalog.ambiguities.len(), 1, "{:?}", catalog.ambiguities);
+        let ambiguity = &catalog.ambiguities[0];
+        assert_eq!(ambiguity.kind, "same_prefix_multiple_stores");
+        assert_eq!(ambiguity.prefix, "Hyperion");
+        assert_eq!(ambiguity.db_paths.len(), 2);
+        let look_alikes: Vec<_> = ambiguity
+            .projects
+            .iter()
+            .filter(|name| name.starts_with("Hyperion"))
+            .collect();
+        assert_eq!(look_alikes.len(), 2, "{:?}", ambiguity.projects);
+    }
+
+    /// A directory name whose registration is gone opens nothing, so it cannot
+    /// be mistaken for the look-alike name that does open a library.
+    #[test]
+    fn a_name_that_opens_nothing_is_no_look_alike() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        crate::tests::create_named_project_db(&home, "Hyperion-11111111");
+        let live = crate::tests::create_named_project_db(&home, "Hyperion-22222222");
+        let gone = temp.path().join("gone").join(memcore::MEMORY_DB_FILENAME);
+        write_manifest(
+            &home,
+            vec![
+                manifest_entry("Hyperion-11111111", &gone),
+                manifest_entry("reports", &live),
+            ],
+        );
+
+        let catalog = inspect_named_projects_in_home(&home);
+
+        assert_eq!(catalog.available_projects, vec!["reports"]);
+        assert!(catalog.ambiguities.is_empty(), "{:?}", catalog.ambiguities);
     }
 
     /// Stores without a repository cannot be told apart by a workspace path:
