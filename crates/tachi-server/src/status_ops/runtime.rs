@@ -879,6 +879,10 @@ async fn handle_tachi_status_detail(
             json!({
                 "is_stale": marker.is_stale,
                 "age": marker.age,
+                "outcome": marker.outcome,
+                "projects_scanned": marker.projects_scanned,
+                "batches_dispatched": marker.batches_dispatched,
+                "scan": marker.scan,
             })
         });
         // Compact surface: the agent default doesn't need the full ~20-entry

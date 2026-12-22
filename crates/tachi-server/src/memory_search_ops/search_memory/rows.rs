@@ -316,11 +316,12 @@ pub(crate) fn literal_reference(params: &SearchMemoryParams) -> bool {
     let query = params.query.trim();
     // A context symbol can supply the entire query or turn a bare reference
     // into a contextual search. Use the same text and scope as the store.
-    if !query.is_empty() && !query.starts_with('#') {
+    if !query.is_empty() && !query.starts_with('#') && !memcore::noise::short_cjk_reference(query) {
         return false;
     }
     let effective = query_with_context_symbols(query, &params.context_symbols);
-    memcore::noise::short_number_reference(&effective).is_some()
+    (memcore::noise::short_number_reference(&effective).is_some()
+        || memcore::noise::short_cjk_reference(&effective))
         && !params
             .effective_path_prefix()
             .as_deref()

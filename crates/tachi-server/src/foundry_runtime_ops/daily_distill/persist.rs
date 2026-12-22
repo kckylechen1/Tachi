@@ -381,6 +381,8 @@ fn persist_distill_memory_with_optional_receipt(
         server,
         json!({
             "source_memory_ids": source_memory_ids.clone(),
+            "source_content_sha256": group.entries.iter().map(|e| (&e.id, e.distill_content_digest())).collect::<std::collections::BTreeMap<_,_>>(),
+            "source_revisions": group.entries.iter().map(|e| (&e.id, e.revision)).collect::<std::collections::BTreeMap<_,_>>(),
             "source_set_contract": DAILY_DISTILL_SOURCE_SET_CONTRACT,
             "source_set_identity": memory_id,
             "source_path_prefix": group.path_prefix,

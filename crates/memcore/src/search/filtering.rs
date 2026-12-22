@@ -4,6 +4,65 @@ use std::str::FromStr;
 
 use crate::types::{MemoryEntry, SearchResult};
 
+/// Recheck provenance before ranking, including graph-injected summaries.
+/// A source archived by its own distillation is expected. A different
+/// successor, withdrawal or in-place correction invalidates the synthesis.
+/// Older outputs without content digests still get the lifecycle check.
+pub(super) fn stale_distills<'a>(
+    conn: &rusqlite::Connection,
+    entries: impl Iterator<Item = &'a MemoryEntry>,
+) -> Result<HashSet<String>, crate::error::MemoryError> {
+    let mut stale = HashSet::new();
+    let mut statement = None;
+    for entry in entries.filter(|e| e.is_foundry_distill()) {
+        let Some(ids) = entry
+            .metadata
+            .get("source_memory_ids")
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        let digests = entry.metadata.get("source_content_sha256");
+        let stmt =
+            match &mut statement {
+                Some(stmt) => stmt,
+                None => statement.insert(conn.prepare(
+                    "SELECT archived, superseded_by, path, topic, summary, text FROM memories WHERE id = ?1",
+                )?),
+            };
+        for source in ids {
+            let Some(id) = source.as_str() else {
+                stale.insert(entry.id.clone());
+                break;
+            };
+            let mut rows = stmt.query([id])?;
+            let valid = if let Some(row) = rows.next()? {
+                let successor: Option<String> = row.get(1)?;
+                let archived: bool = row.get(0)?;
+                let lifecycle_valid = match successor.as_deref() {
+                    Some(target) if !target.is_empty() => target == entry.id && archived,
+                    _ => !archived,
+                };
+                if let Some(map) = digests {
+                    let fields: [String; 4] = [row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?];
+                    let digest =
+                        MemoryEntry::distill_fields_digest(fields.each_ref().map(String::as_str));
+                    lifecycle_valid && map.get(id).and_then(|v| v.as_str()) == Some(digest.as_str())
+                } else {
+                    lifecycle_valid
+                }
+            } else {
+                false
+            };
+            if !valid {
+                stale.insert(entry.id.clone());
+                break;
+            }
+        }
+    }
+    Ok(stale)
+}
+
 /// `admin`-gated (kckylechen1/Sigil#1585 review): this crate's sole caller
 /// (`search::include_superseded_env_override_active`'s admin arm) is itself
 /// admin-only, so under `not(admin)` this would otherwise be dead code.

@@ -98,6 +98,10 @@ pub(crate) fn agent_readiness_json(
                 "groups_skipped": m.groups_skipped,
                 "fallback_used": m.fallback_used,
                 "errors": m.errors,
+                "outcome": m.outcome,
+                "projects_scanned": m.projects_scanned,
+                "batches_dispatched": m.batches_dispatched,
+                "scan": m.scan,
             }))
         }),
         "doctor_hint": doctor_hint(app_home),

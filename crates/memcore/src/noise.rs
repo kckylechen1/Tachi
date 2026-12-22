@@ -177,6 +177,29 @@ pub fn short_number_reference(query: &str) -> Option<&str> {
     .then_some(candidate)
 }
 
+/// Only for explicit local lookup. Keep automatic recall and capture on
+/// the normal noise policy, including its minimum length.
+pub fn short_cjk_reference(query: &str) -> bool {
+    let term = query.trim();
+    matches!(term.chars().take(4).count(), 2 | 3)
+        && term.chars().all(is_cjk)
+        && !matches!(
+            term,
+            "你好"
+                | "您好"
+                | "谢谢"
+                | "謝謝"
+                | "收到"
+                | "明白"
+                | "没错"
+                | "是的"
+                | "再见"
+                | "再見"
+        )
+        && !skip_patterns().iter().any(|pattern| pattern.is_match(term))
+        && should_skip_query(term)
+}
+
 /// Determine if a query should skip memory retrieval.
 /// Returns `true` if retrieval should be skipped (query is not worth searching).
 pub fn should_skip_query(query: &str) -> bool {
