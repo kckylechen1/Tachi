@@ -405,8 +405,28 @@ pub fn build_daily_distill_candidate_groups(
         .collect()
 }
 
+// A deliberately filed project decision or case is already reusable. Keep it
+// searchable verbatim and independently correctable, even when siblings accrue.
+// This protects the source; it does not establish author identity or authority.
+fn direct_project_record(entry: &MemoryEntry) -> bool {
+    if entry.scope != "project" {
+        return false;
+    }
+    let namespace = match entry.category.as_str() {
+        "decision" => "/decisions",
+        "experience" => "/experience",
+        _ => return false,
+    };
+    entry.path == namespace
+        || entry
+            .path
+            .strip_prefix(namespace)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 pub fn should_skip_daily_distill_candidate(entry: &MemoryEntry, wiki_project: bool) -> bool {
     entry.archived
+        || direct_project_record(entry)
         || entry.source.eq_ignore_ascii_case(FOUNDRY_DISTILL_SOURCE)
         || memcore::is_recall_cache_entry(entry)
         || is_quarantine_entry(entry)
@@ -420,6 +440,7 @@ pub fn should_skip_daily_distill_candidate(entry: &MemoryEntry, wiki_project: bo
 /// `list_by_path` and friends reads zero here and clears this guard.
 pub fn should_archive_daily_distill_source(entry: &MemoryEntry) -> bool {
     if entry.archived
+        || direct_project_record(entry)
         || entry.source.eq_ignore_ascii_case(FOUNDRY_DISTILL_SOURCE)
         || !entry.tier.eq_ignore_ascii_case("raw")
         || entry.access_count > 0
@@ -786,6 +807,21 @@ mod tests {
             recall_count: 0,
             query_diversity: 0,
             tier: "raw".to_string(),
+        }
+    }
+
+    #[test]
+    fn explicit_project_records_remain_independently_correctable() {
+        for (category, path) in [
+            ("decision", "/decisions/ani"),
+            ("experience", "/experience/build"),
+        ] {
+            let mut record = entry("case", path, "voice", "use the shared account", vec![]);
+            record.category = category.into();
+            assert!(should_skip_daily_distill_candidate(&record, false));
+            assert!(!should_archive_daily_distill_source(&record));
+            record.path = "/decisions-old/ani".into();
+            assert!(!should_skip_daily_distill_candidate(&record, false));
         }
     }
 

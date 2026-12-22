@@ -185,7 +185,14 @@ pub(super) fn append_graph_expansion(
     let expanded_superseded_ids = if include_superseded {
         HashSet::new()
     } else {
-        get_superseded_ids(conn, &expanded_ids)?
+        let mut hidden = get_superseded_ids(conn, &expanded_ids)?;
+        if as_of_utc.is_none() {
+            hidden.extend(super::filtering::stale_distills(
+                conn,
+                expanded_entries.iter(),
+            )?);
+        }
+        hidden
     };
 
     // Decorate each result with its parsed instant (epoch millis) once, then

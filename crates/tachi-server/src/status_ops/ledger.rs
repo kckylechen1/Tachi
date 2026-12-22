@@ -320,26 +320,9 @@ pub(crate) fn read_distill_marker(app_home: &Path) -> Option<DistillMarkerStatus
     // Two on-disk formats. New: a JSON object `{"ts": <rfc3339>, "groups_distilled": …}`.
     // Legacy: a bare RFC3339 timestamp. A bare timestamp is not valid JSON (the `-`
     // after the year breaks number parsing), so `from_str` cleanly rejects it.
-    let (last_run_at, groups_distilled, groups_skipped, fallback_used, errors, error_reason) =
-        match serde_json::from_str::<serde_json::Value>(trimmed) {
-            Ok(v) if v.get("ts").and_then(|t| t.as_str()).is_some() => {
-                let ts = v["ts"].as_str().unwrap_or_default().to_string();
-                let field = |k: &str| v.get(k).and_then(|x| x.as_u64()).map(|n| n as usize);
-                let err_reason = v
-                    .get("error")
-                    .and_then(|x| x.as_str())
-                    .map(|s| s.to_string());
-                (
-                    ts,
-                    field("groups_distilled"),
-                    field("groups_skipped"),
-                    field("fallback_used"),
-                    field("errors"),
-                    err_reason,
-                )
-            }
-            _ => (trimmed.to_string(), None, None, None, None, None),
-        };
+    let marker = serde_json::from_str::<serde_json::Value>(trimmed).unwrap_or_default();
+    let last_run_at = marker["ts"].as_str().unwrap_or(trimmed).to_owned();
+    let field = |k: &str| marker[k].as_u64().and_then(|n| usize::try_from(n).ok());
     let dt = crate::utils::parse_rfc3339(&last_run_at).ok()?;
     let age_seconds =
         memcore::time_compat::whole_seconds_between(jiff::Timestamp::now(), dt).max(0);
@@ -349,11 +332,15 @@ pub(crate) fn read_distill_marker(app_home: &Path) -> Option<DistillMarkerStatus
         age_seconds,
         age: status_health::format_elapsed(age_seconds),
         is_stale: age_seconds > DISTILL_STALE_THRESHOLD_SECS,
-        groups_distilled,
-        groups_skipped,
-        fallback_used,
-        errors,
-        error_reason,
+        outcome: serde_json::from_value(marker["outcome"].clone()).ok(),
+        projects_scanned: field("projects_scanned"),
+        batches_dispatched: field("batches_dispatched"),
+        scan: serde_json::from_value(marker["scan"].clone()).ok(),
+        groups_distilled: field("groups_distilled"),
+        groups_skipped: field("groups_skipped"),
+        fallback_used: field("fallback_used"),
+        errors: field("errors"),
+        error_reason: marker["error"].as_str().map(str::to_owned),
     })
 }
 

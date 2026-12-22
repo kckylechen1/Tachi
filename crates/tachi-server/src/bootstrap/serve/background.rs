@@ -552,7 +552,7 @@ fn spawn_daily_distill(
                 let marker = marker.to_path_buf();
                 async move {
                     match crate::foundry_runtime_ops::run_background_batch_distill(&server).await {
-                        Ok(report) => {
+                        Ok((report, scan)) => {
                             eprintln!(
                                 "[distill] daily batch: dispatched={} distilled={} skipped={} fallback={} errors={}",
                                 report.batches_dispatched,
@@ -575,14 +575,7 @@ fn spawn_daily_distill(
                             // degradation and so hard errors reach the health score.
                             // read_distill_marker stays backward-compatible with the
                             // legacy bare-timestamp format.
-                            let marker_body = serde_json::json!({
-                                "ts": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-                                "groups_distilled": report.groups_distilled,
-                                "groups_skipped": report.groups_skipped,
-                                "fallback_used": report.fallback_used,
-                                "errors": report.errors.len(),
-                            })
-                            .to_string();
+                            let marker_body = scan.marker(&report).to_string();
                             if let Err(err) = tokio::fs::write(&marker, marker_body).await {
                                 eprintln!(
                                     "[distill] failed to write marker {}: {err}",
@@ -608,6 +601,7 @@ fn spawn_daily_distill(
                             }
                             let marker_body = serde_json::json!({
                                 "ts": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
+                                "outcome": crate::status_ops::DistillOutcome::Error,
                                 "error": err.to_string(),
                                 "groups_distilled": 0,
                                 "groups_skipped": 0,

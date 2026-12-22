@@ -200,6 +200,53 @@ fn persisted_daily_metadata(server: &crate::MemoryServer) -> Vec<serde_json::Val
 }
 
 #[tokio::test]
+async fn scheduled_distill_explains_zero_output_in_status() {
+    let global = crate::tests::make_server();
+    let (report, scan) = run_background_batch_distill(&global).await.unwrap();
+    assert_eq!(scan.marker(&report)["outcome"], "no_targets");
+
+    let (server, _db) = crate::tests::make_server_with_project_fixture("small-distill");
+    server
+        .with_project_store(|store| {
+            let mut noise = candidate_entry(2);
+            noise.domain = Some("wiki".into());
+            let mut prior = candidate_entry(4);
+            prior.source = crate::foundry_runtime_ops::FOUNDRY_DISTILL_SOURCE.into();
+            prior.metadata = json!({"source_memory_ids": ["candidate-3"]});
+            for entry in [
+                candidate_entry(0),
+                candidate_entry(1),
+                noise,
+                candidate_entry(3),
+                prior,
+            ] {
+                store.insert_if_absent(&entry).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (report, scan) = run_background_batch_distill(&server).await.unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    let runs = server.tachi_home_dir().join("foundry-runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(
+        runs.join(".last_distill_run"),
+        scan.marker(&report).to_string(),
+    )
+    .unwrap();
+    let marker = crate::status_ops::read_distill_marker(&server.tachi_home_dir()).unwrap();
+    let status = json!(marker);
+    assert_eq!(status["outcome"], "no_eligible_groups");
+    assert_eq!(status["projects_scanned"], 1);
+    assert_eq!(status["batches_dispatched"], 0);
+    assert_eq!(status["scan"]["candidates_scanned"], 4);
+    assert_eq!(status["scan"]["already_processed"], 1);
+    assert_eq!(status["scan"]["filtered"], 1);
+    assert_eq!(status["scan"]["eligible_entries"], 2);
+    assert_eq!(status["scan"]["eligible_groups"], 0);
+}
+
+#[tokio::test]
 async fn scheduled_distill_skips_denied_store_before_consolidation() {
     let (server, _) = crate::tests::make_server_with_project_fixture("denied-distill");
     let home = server.tachi_home_dir();
@@ -219,7 +266,7 @@ async fn scheduled_distill_skips_denied_store_before_consolidation() {
             Ok(())
         })
         .unwrap();
-    let groups = collect_candidate_groups(&server, None).unwrap();
+    let groups = collect_candidate_groups(&server, None, &mut Default::default()).unwrap();
     assert!(groups.iter().any(|group| source_ids
         .iter()
         .all(|id| { group.entries.iter().any(|entry| &entry.id == id) })));
@@ -234,7 +281,8 @@ async fn scheduled_distill_skips_denied_store_before_consolidation() {
         .allow_write = false;
     policy.save(&path).unwrap();
 
-    let report = run_background_batch_distill(&server).await.unwrap();
+    let (report, scan) = run_background_batch_distill(&server).await.unwrap();
+    assert_eq!(scan.marker(&report)["outcome"], "error");
     assert_eq!(report.projects_scanned, 1, "{report:?}");
     assert_eq!(report.batches_dispatched, 0);
     assert_eq!(report.consolidated, 0);
@@ -786,7 +834,8 @@ async fn collect_candidate_groups_respects_candidate_scan_limit() {
             })
             .expect("seed candidate memories");
 
-        let groups = collect_candidate_groups(&server, None).expect("collect candidate groups");
+        let groups = collect_candidate_groups(&server, None, &mut Default::default())
+            .expect("collect candidate groups");
         assert_eq!(groups.len(), 1);
         let ids = groups[0]
             .entries
@@ -840,7 +889,8 @@ async fn collect_candidate_groups_filters_namespace_noise() {
         })
         .expect("seed candidate memories");
 
-    let groups = collect_candidate_groups(&server, None).expect("collect candidate groups");
+    let groups = collect_candidate_groups(&server, None, &mut Default::default())
+        .expect("collect candidate groups");
     assert_eq!(groups.len(), 1);
     let ids = groups[0]
         .entries
@@ -981,6 +1031,11 @@ fn persist_distill_memory_writes_graph_and_derived_item() {
                 "expected at least one distill edge per source, got {edge_count}"
             );
             assert_eq!(derived_count, 1);
+            for source in &group.entries {
+                assert_eq!(metadata["source_revisions"][&source.id], json!(source.revision));
+            }
+            assert!(store.search("bounded", None).map_err(|e|e.to_string())?
+                .iter().any(|hit| hit.entry.id == memory_id), "own archival must not hide the synthesis");
             assert_eq!(archived_sources, 3);
             assert_eq!(supersedes_edges, 3);
 

@@ -1344,3 +1344,51 @@ async fn colliding_seed_ids_across_two_project_stores_do_not_rescue_foreign_grap
         "surviving same-ID seed in named wiki store must not rescue workspace store's orphaned graph neighbor: {rows:?}"
     );
 }
+
+#[tokio::test]
+async fn short_cjk_reference_uses_local_facade_without_reviving_acknowledgements() {
+    let server = make_server();
+    server
+        .with_global_store(|store| {
+            for (id, text) in [
+                ("voice", "语音唤醒词已改为松鸦"),
+                ("noise", "语法和声音是两个独立主题"),
+            ] {
+                let mut row = entry(None, "/decisions/voice");
+                row.id = id.into();
+                row.text = text.into();
+                store.upsert(&row).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    for query in [
+        "语音",
+        "唤醒词",
+        "松鸦",
+        "好的",
+        "继续",
+        "你好",
+        "谢谢",
+        "做",
+    ] {
+        let args = serde_json::from_value(json!({
+            "action":"search", "query":query, "scope":"memory", "format":"full", "enable_rerank":true
+        })).unwrap();
+        let body = crate::facade_memory_ops::handle_tachi_memory(&server, args)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let section = &result["sections"][0];
+        if matches!(query, "语音" | "唤醒词" | "松鸦") {
+            assert_eq!(section["rows"][0]["id"], "voice", "{body}");
+            assert_eq!(section["rows"].as_array().unwrap().len(), 1, "{body}");
+            assert_eq!(
+                section["rows"][0]["rerank_diagnostics"]["policy"],
+                "disabled"
+            );
+        } else {
+            assert_eq!(section["skipped_reason"], "noise_query", "{body}");
+        }
+    }
+}

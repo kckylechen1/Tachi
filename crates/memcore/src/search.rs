@@ -803,7 +803,7 @@ fn hybrid_search_inner(
     // the MMR frontier and the returned rows (audit B4). When the typo gate
     // already fetched every candidate row, those rows are reused.
     let fetch_start = sample.then(Instant::now);
-    let (entries_map, normal_pool) = match candidates.prefetched.take() {
+    let (mut entries_map, normal_pool) = match candidates.prefetched.take() {
         Some(prefetched) => (prefetched.entries, Some(prefetched.normal_pool)),
         None => (
             crate::db::fetch_by_ids_with_vector_table(
@@ -817,6 +817,12 @@ fn hybrid_search_inner(
             None,
         ),
     };
+    if !include_superseded && as_of_utc.is_none() {
+        let stale = filtering::stale_distills(conn, entries_map.values())?;
+        if !stale.is_empty() {
+            entries_map.retain(|id, _| !stale.contains(id));
+        }
+    }
     let fetch_receipt = fetch_start.map(|s| FetchPhaseReceipt {
         elapsed: s.elapsed(),
         fetched_count: entries_map.len(),
