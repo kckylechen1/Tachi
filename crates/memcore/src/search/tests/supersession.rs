@@ -355,7 +355,8 @@ fn distill_provenance_checks_withdrawal_revision_and_own_archival() {
     );
     let mut derived = memory_entry("derived", "VoiceScope shared account", &["voicescope"]);
     derived.source = "foundry_distill".into();
-    derived.metadata = json!({"source_memory_ids":["base"],"source_revisions":{"base":1}});
+    let base = memory_entry("base", "VoiceScope shared credentials", &["voicescope"]);
+    derived.metadata = json!({"source_memory_ids":["base"],"source_revisions":{"base":1},"source_content_sha256":{"base":base.distill_content_digest()}});
     insert_entry(&mut conn, derived.clone());
     let stale = |conn: &Connection| {
         super::super::filtering::stale_distills(conn, std::iter::once(&derived))
@@ -368,10 +369,13 @@ fn distill_provenance_checks_withdrawal_revision_and_own_archival() {
         [],
     )
     .unwrap();
+    assert!(!stale(&conn), "maintenance-only revision");
+    conn.execute("UPDATE memories SET text='corrected' WHERE id='base'", [])
+        .unwrap();
     assert!(stale(&conn));
     conn.execute(
-        "UPDATE memories SET archived=1,revision=1 WHERE id='base'",
-        [],
+        "UPDATE memories SET text=?1,archived=1,revision=1 WHERE id='base'",
+        [&base.text],
     )
     .unwrap();
     assert!(stale(&conn));

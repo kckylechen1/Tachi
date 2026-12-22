@@ -6,6 +6,24 @@ use serde_json::{json, Value};
 
 use crate::{db, error::MemoryError, MemoryEntry, MemoryStore};
 
+impl MemoryEntry {
+    /// Track the source prose separately from the row revision, which also
+    /// changes during neighborhood maintenance and lifecycle transitions.
+    pub fn distill_content_digest(&self) -> String {
+        Self::distill_fields_digest([&self.path, &self.topic, &self.summary, &self.text])
+    }
+
+    pub(crate) fn distill_fields_digest(fields: [&str; 4]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for field in fields {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        format!("{:x}", hash.finalize())
+    }
+}
+
 impl MemoryStore {
     /// Collect the `source_memory_ids` already covered by recent distill
     /// outputs written with `distill_source`.
@@ -42,6 +60,8 @@ impl MemoryStore {
 
     /// Load active distill candidate entries oldest-first, excluding rows
     /// already produced by `exclude_source` or already superseded.
+    /// Exclude direct records before LIMIT so they cannot starve later groups.
+    /// Keep this predicate aligned with tachi_foundry's direct_project_record.
     pub fn distill_candidate_entries(
         &self,
         exclude_source: &str,
@@ -52,6 +72,10 @@ impl MemoryStore {
              WHERE archived = 0
                AND (superseded_by IS NULL OR superseded_by = '')
                AND source != ?1
+               AND NOT (scope = 'project' AND (
+                   (category = 'decision' AND (path = '/decisions' OR path GLOB '/decisions/*'))
+                   OR (category = 'experience' AND (path = '/experience' OR path GLOB '/experience/*'))
+               ))
              ORDER BY timestamp ASC
              LIMIT ?2",
         )?;
@@ -123,6 +147,31 @@ mod tests {
         assert_eq!(processed.len(), 2);
         assert!(processed.contains("a"));
         assert!(processed.contains("b"));
+    }
+
+    #[test]
+    fn direct_project_records_do_not_consume_the_scan_window() {
+        let mut store = MemoryStore::open_in_memory().unwrap();
+        for (category, path) in [
+            ("decision", "/decisions/voice"),
+            ("experience", "/experience"),
+        ] {
+            let mut row = test_entry(category, "mcp", "2026-07-01T00:00:00Z");
+            row.category = category.into();
+            row.path = path.into();
+            row.scope = "project".into();
+            store.upsert(&row).unwrap();
+        }
+        store
+            .upsert(&test_entry("later", "mcp", "2026-07-02T00:00:00Z"))
+            .unwrap();
+        assert_eq!(
+            store
+                .distill_candidate_entries("foundry_distill", 1)
+                .unwrap()[0]
+                .id,
+            "later"
+        );
     }
 
     #[test]
