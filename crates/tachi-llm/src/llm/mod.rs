@@ -185,6 +185,11 @@ impl LlmClient {
         self.runtime_config_from_overlay(&state.lane_config_overlay)
     }
 
+    /// Whether this client bypasses Claude CLI and pins all chat lanes to Luna.
+    pub fn pins_luna(&self) -> bool {
+        self.lane_authority[provider_health::ChatLane::Reasoning.index()].pins_luna()
+    }
+
     /// Configured secondary lanes, for diagnostics that must account for the
     /// running client's credentials rather than re-reading ambient selectors.
     pub fn runtime_fallback_config(&self) -> LaneFallbackConfig {

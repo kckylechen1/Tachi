@@ -127,7 +127,7 @@ impl super::super::LlmClient {
         temperature: f32,
         max_tokens: u32,
     ) -> Result<ReasoningOutcome, String> {
-        let pinned = self.lane_authority[ChatLane::Reasoning.index()].pins_luna();
+        let pinned = self.pins_luna();
         if pinned {
             tracing::debug!("using pinned reasoning provider");
         } else if let Some(skip) = self.claude_cli_skip() {

@@ -142,9 +142,10 @@ their own settings.
 The adaptive gate can skip exact matches and clear leaders. When it proceeds,
 the configured reranker (Voyage by default) receives the query and up to
 1,024 Unicode characters from each complete candidate body. Summaries,
-previews, topic, keywords and truncated bodies stay local. With fewer than
-two usable bodies the original ranking is retained. This may incur fees. Known credential patterns are masked before
-clipping. Ordinary private text can still leave the host. Missing keys,
+previews, topic, keywords and truncated or chunk-marked bodies stay local. Queries
+with known credential markers skip reranking. Candidates with such markers
+are excluded before clipping. With fewer than two usable bodies the original
+ranking is retained. Reranking may incur fees. Ordinary private text can still leave the host. Missing keys,
 timeouts and failed responses return hybrid results without caching them
 as successful reranks. Request metadata to inspect `rerank_diagnostics.policy`
 on search rows.

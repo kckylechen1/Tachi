@@ -860,7 +860,7 @@ async fn handle_tachi_status_detail(
             "provider_health": status_provider_health_json(server),
             "provider_pools": server.llm.provider_pool_statuses(),
             "provider_probe_cache": snapshot.provider_probe_cache,
-            "models": status_health::model_lanes_json_for_running_client(&server.llm.runtime_config()),
+            "models": status_health::model_lanes_json_for_running_client(&server.llm),
             "agent_readiness": readiness,
         });
         render_status_response(&value, format)
@@ -934,6 +934,13 @@ async fn handle_tachi_status_detail(
             "provider_probe_cache": snapshot.provider_probe_cache,
             "doctor_hint": status_health::doctor_hint(&server.tachi_home_dir()),
         });
+        if server.llm.pins_luna() {
+            let cfg = server.llm.runtime_config();
+            response["chat_models"] = json!({
+                "extract":cfg.extract.model, "summary":cfg.summary.model,
+                "distill":cfg.distill.model, "reasoning":cfg.reasoning.model,
+            });
+        }
         if total_outcome_events > 0 {
             response
                 .as_object_mut()

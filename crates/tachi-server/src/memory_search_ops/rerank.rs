@@ -262,7 +262,7 @@ mod gate_tests {
         let token = "a".repeat(40);
         let row = json!({"text": format!("{} Authorization: Bearer {token}", "中".repeat(995))});
         let doc = build_rerank_document(&row);
-        assert!(doc.starts_with('中'));
+        assert!(doc.is_empty());
         assert!(!doc.contains("aaaa"));
         assert_eq!(
             build_rerank_document(&json!({"text":"中".repeat(2000)}))
@@ -276,6 +276,9 @@ mod gate_tests {
     fn rerank_never_sends_unscreenable_body_fragments() {
         for row in [
             json!({"summary":"safe", "excerpt":"partial"}),
+            json!({"text":"-----BEGIN PRIVATE KEY-----\nexample"}),
+            json!({"text":"unmarked tail", "path":"/notes/test/c001"}),
+            json!({"text":"unmarked tail", "text_fragment":true}),
             json!({"summary":"safe", "excerpt":"partial", "text_omitted_budget":true}),
             json!({"summary":"safe", "text":"partial...", "text_truncated":true}),
         ] {
@@ -452,7 +455,7 @@ pub(crate) async fn rerank_rows_with_outcome(
     rows: Vec<Value>,
     top_k: usize,
 ) -> (Vec<Value>, RerankOutcome) {
-    if rows.len() <= 1 {
+    if rows.len() <= 1 || tachi_runtime_core::secret_scan::contains_secret_like(query) {
         return (
             rows.into_iter().take(top_k).collect(),
             RerankOutcome::NotNeeded,
@@ -473,8 +476,7 @@ pub(crate) async fn rerank_rows_with_outcome(
             RerankOutcome::NotNeeded,
         );
     }
-    let (safe_query, _) = super::text_scrub::scrub_secrets(query);
-    match server.llm.rerank(&safe_query, &docs, docs.len()).await {
+    match server.llm.rerank(query, &docs, docs.len()).await {
         Ok(order) => {
             if !order.iter().any(|&(index, _)| index < rows.len()) {
                 return (
@@ -546,6 +548,7 @@ fn build_rerank_document(row: &Value) -> String {
     if [
         "text_truncated",
         "text_omitted_budget",
+        "text_fragment",
         "text_budget_truncated",
     ]
     .iter()
@@ -556,8 +559,16 @@ fn build_rerank_document(row: &Value) -> String {
     let Some(body) = row.get("text").and_then(Value::as_str) else {
         return String::new();
     };
-    let (safe, _) = super::text_scrub::scrub_secrets(body);
-    safe.chars().take(1024).collect()
+    // Old cache rows may only retain the remember child path.
+    let legacy_child = row["path"]
+        .as_str()
+        .and_then(|path| path.rsplit('/').next())
+        .and_then(|leaf| leaf.strip_prefix('c'))
+        .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit()));
+    if legacy_child || tachi_runtime_core::secret_scan::contains_secret_like(body) {
+        return String::new();
+    }
+    body.chars().take(1024).collect()
 }
 
 #[cfg(test)]
@@ -612,6 +623,10 @@ mod execution_tests {
                     "degraded": "lexical_only: unavailable embedding"}}),
             json!({"id": "c", "text": "third candidate", "score": {"final": 0.4}}),
         ];
+        let (local, outcome) =
+            rerank_rows_with_outcome(&server, "-----BEGIN PRIVATE KEY-----", rows.clone(), 2).await;
+        assert_eq!(outcome, RerankOutcome::NotNeeded);
+        assert_eq!(local, rows[..2]);
         for body in [
             json!({"data": []}),
             json!({"data": [{"index": 3, "relevance_score": 0.9}]}),
