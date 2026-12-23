@@ -419,7 +419,11 @@ pub(super) fn slim_search_result(
     if !entry.topic.is_empty() {
         obj.insert("topic".into(), json!(entry.topic));
     }
-    if !entry.summary.is_empty() {
+    if entry.metadata.pointer("/provenance/summary_predates_body") == Some(&json!(true)) {
+        if let Some(current) = text_excerpt(&entry.text, SEARCH_EXCERPT_PREVIEW_CHARS) {
+            obj.insert("summary".into(), json!(current));
+        }
+    } else if !entry.summary.is_empty() {
         obj.insert("summary".into(), json!(entry.summary));
     }
     if let Some(excerpt) = text_excerpt(&entry.text, SEARCH_EXCERPT_PREVIEW_CHARS) {

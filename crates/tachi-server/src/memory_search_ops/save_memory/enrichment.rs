@@ -162,6 +162,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn short_write_patch_preserves_authored_summary_but_cites_the_new_body() {
+        let (server, _db) = crate::tests::make_server_with_project_fixture("short-write-patch");
+        let id = "policy-update";
+        let call = |request: serde_json::Value| {
+            crate::facade_memory_ops::handle_tachi_memory(
+                &server,
+                serde_json::from_value(request).unwrap(),
+            )
+        };
+        let first = call(
+            json!({"action":"save","id":id,"category":"Decision","scope":"project",
+            "format":"json","path":"/decisions/stocktake","text":"REDWOOD_STOCKTAKE_2026 audit occurs Saturday.",
+            "summary":"Redwood Saturday","force":true}),
+        )
+        .await
+        .unwrap();
+        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(first["enrichment"]["metadata_pending"], false);
+        server
+            .with_project_store(|store| {
+                store
+                    .record_enrichment_failure(id, "metadata", "auth_failed: 401")
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        call(
+            json!({"action":"save","id":id,"scope":"project","format":"json",
+            "text":"REDWOOD_STOCKTAKE_2026 audit now occurs Wednesday.","force":true}),
+        )
+        .await
+        .unwrap();
+        server
+            .with_project_store(|store| {
+                let row = store.get(id).unwrap().unwrap();
+                assert_eq!(row.summary, "Redwood Saturday");
+                assert_eq!(
+                    row.metadata
+                        .pointer("/enrichment/retired_failure/failed_stage"),
+                    Some(&json!("metadata"))
+                );
+                assert_ne!(
+                    row.metadata.pointer("/enrichment/status"),
+                    Some(&json!("failed"))
+                );
+                Ok(())
+            })
+            .unwrap();
+        let evidence =
+            call(json!({"action":"ask","query":"REDWOOD_STOCKTAKE_2026","include_test":true,"scope":"project","format":"json","enable_rerank":false}))
+                .await
+                .unwrap();
+        assert!(
+            evidence.contains("Wednesday") && !evidence.contains("Saturday"),
+            "{evidence}"
+        );
+    }
+
+    #[tokio::test]
     async fn filed_short_project_writes_keep_only_embedding_work_through_recovery() {
         let (server, _project_db) = crate::tests::make_server_with_project_fixture("short-writes");
         for request in [

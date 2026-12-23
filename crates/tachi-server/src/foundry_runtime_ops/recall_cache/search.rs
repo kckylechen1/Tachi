@@ -7,7 +7,6 @@ use crate::tool_params::SearchMemoryParams;
 pub(in crate::foundry_runtime_ops::recall_cache) async fn search_rows_for_recall_cache(
     server: &MemoryServer,
     item: &FoundryMaintenanceItem,
-    local_only: bool,
     mut params: SearchMemoryParams,
 ) -> Result<Vec<serde_json::Value>, String> {
     if item.background.is_some() || item.db_path.is_some() {
@@ -18,7 +17,7 @@ pub(in crate::foundry_runtime_ops::recall_cache) async fn search_rows_for_recall
         // #926: mirror the main search path — a failed query embedding falls
         // back to lexical-only and the rows carry the machine-readable marker.
         let mut embed_degraded: Option<String> = None;
-        if !local_only && params.query_vec.is_none() {
+        if params.query_vec.is_none() {
             let (scrubbed_query, _) = crate::memory_search_ops::scrub_secrets(&params.query);
             match server.llm.embed_voyage(&scrubbed_query, "query").await {
                 Ok(query_vec) => params.query_vec = Some(query_vec),
@@ -60,8 +59,5 @@ pub(in crate::foundry_runtime_ops::recall_cache) async fn search_rows_for_recall
             .await;
     }
 
-    if local_only {
-        return Ok(Vec::new());
-    }
     search_memory_rows(server, params, false).await
 }

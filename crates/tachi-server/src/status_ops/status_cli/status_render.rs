@@ -108,7 +108,7 @@ async fn render_one(
         if let Some(obj) = v.as_object_mut() {
             obj.insert(
                 "auto_distill_enabled".to_string(),
-                crate::foundry_runtime_ops::auto_distill_enabled().into(),
+                snapshot.daemon.automatic_distillation().into(),
             );
             obj.insert("disk".to_string(), serde_json::to_value(&disk)?);
             obj.insert(
@@ -498,7 +498,7 @@ async fn render_one(
         Some(p) => println!("  [OK] last report: {p}"),
         None => println!("  (no daily reports yet)"),
     }
-    let scheduled = crate::foundry_runtime_ops::auto_distill_enabled();
+    let scheduled = snapshot.daemon.automatic_distillation();
     if !scheduled {
         println!("  automatic distillation disabled");
     }

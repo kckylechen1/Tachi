@@ -32,7 +32,7 @@ pub(crate) fn agent_memory_rules_body() -> String {
 Check the instance and workspace binding first. Omit project in bound sessions. Never substitute global memory for missing project access. Writes require owner authorization and host permission.\n\
 - `action=\"briefing\"` resumes work after handoff or context loss.\n\
 - `action=\"ask\"` returns evidence only. Interpret sources yourself, flag gaps and verify live state.\n\
-- `action=\"save\"` records one confirmed decision, explicit correction or verified reusable result. Supply minimal text, a specific path, a short summary and verified references when available. Verify the prior ID with `get` before using `supersedes`.\n\
+- `action=\"save\"` records one confirmed decision, explicit correction or verified reusable result. For project decisions set project scope and storage_scope and use category `decision`. Supply minimal text, a specific path, a short summary and verified references when available. Verify the prior ID with `get` before using `supersedes`.\n\
 - `action=\"checkpoint\"` records progress, gaps and next steps at a milestone, pause or handoff.\n\
 Check receipts. The legacy OpenClaw `agent_end` auto-capture adapter is retired. Never save secrets or raw transcripts. Reserve `action=\"extract_facts\"` for explicit bulk imports (LLM processing and writes).\n\n\
 ### Project lifecycle (issue/PR/flow work)\n\

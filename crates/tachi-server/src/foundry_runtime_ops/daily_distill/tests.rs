@@ -267,10 +267,30 @@ async fn scheduled_distill_refuses_incomplete_topic_before_consolidation() {
     assert_eq!(report.groups_skipped, 1);
     assert_eq!(report.consolidated, 0);
     assert_eq!(report.batches_dispatched, 0);
-    assert!(report
-        .errors
-        .iter()
-        .any(|e| e.contains("distill_incomplete_evidence")));
+    assert!(report.errors.is_empty());
+    assert_eq!(scan.marker(&report)["outcome"], "skipped");
+    let root = server.llm_recorder.runs_dir().join("distill");
+    let project = std::fs::read_dir(root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let run = std::fs::read_dir(project)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(run.join("source_manifest.json")).unwrap()).unwrap();
+    let skipped = &manifest["groups"][0];
+    assert!(skipped["skip_reason"]
+        .as_str()
+        .unwrap()
+        .contains("distill_incomplete_evidence"));
+    assert_eq!(skipped["source_memory_ids"].as_array().unwrap().len(), 6);
+    assert!(skipped["written_memory_id"].is_null());
     assert!(persisted_daily_metadata(&server).is_empty());
     let groups = collect_candidate_groups(&server, None, &mut Default::default()).unwrap();
     assert_eq!(groups[0].entries.len(), 6);

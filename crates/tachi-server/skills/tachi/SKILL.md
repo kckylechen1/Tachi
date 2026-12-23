@@ -157,7 +157,8 @@ version. For a verified source, put the exact issue or PR reference
 correction, locate the prior decision with `ask`, verify its original text and
 current version with `get`, then put the verified ID in `supersedes`. If the
 target is ambiguous or has changed, recheck and report unresolved conflicts.
-Never supersede a decision with a suggestion.
+Never supersede a decision with a suggestion. For a project decision use
+`category="decision"`, `scope="project"` and `storage_scope="project"`.
 
 Write for a fresh agent without the conversation. In `text` give the
 verified result and its conditions. Keep paths, symbols and error codes

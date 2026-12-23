@@ -271,6 +271,7 @@ pub(super) async fn serve_http_daemon(
         "version": crate::build_info::PKG_VERSION,
         "git_sha": crate::build_info::GIT_SHA,
         "internal_proxy_token": internal_proxy_token,
+        "auto_distill_enabled": crate::foundry_runtime_ops::auto_distill_enabled(),
     });
     if let Some(parent) = pid_path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;

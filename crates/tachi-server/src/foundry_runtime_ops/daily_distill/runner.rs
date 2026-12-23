@@ -217,7 +217,8 @@ async fn distill_one_project(
             return true;
         };
         report.groups_skipped += 1;
-        report.errors.push(format!("{}: {reason}", group.group_id));
+        // Retained evidence is an intentional skip, not a provider failure.
+        tracing::info!(group = %group.group_id, %reason, "Skipping partial evidence");
         manifest.push(SourceManifestEntry {
             group_id: group.group_id.clone(),
             path_prefix: group.path_prefix.clone(),

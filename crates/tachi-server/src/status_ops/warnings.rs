@@ -376,7 +376,7 @@ pub(crate) fn build_status_warnings(
         ));
     }
     match snapshot.distill_marker.as_ref() {
-        Some(marker) if marker.is_stale && crate::foundry_runtime_ops::auto_distill_enabled() => {
+        Some(marker) if marker.is_stale && snapshot.daemon.automatic_distillation() => {
             if let Some(reason) = &marker.error_reason {
                 warnings.push(format!(
                     "daily distill failed {} ago: {reason}; run `tachi doctor --run-daily`",
@@ -399,7 +399,7 @@ pub(crate) fn build_status_warnings(
                 marker.age
             ));
         }
-        None if crate::foundry_runtime_ops::auto_distill_enabled() => {
+        None if snapshot.daemon.automatic_distillation() => {
             warnings.push(
                 "daily distill has never run (marker missing); run `tachi doctor --run-daily`"
                     .to_string(),

@@ -8,6 +8,22 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+impl DaemonStatus {
+    // A CLI override must not change a running daemon's health assessment.
+    pub(crate) fn automatic_distillation(&self) -> bool {
+        let Self::Running { pid, lock_path } = self else {
+            return crate::foundry_runtime_ops::auto_distill_enabled();
+        };
+        // Pre-switch daemons always scheduled eligible stores.
+        std::fs::read(lock_path.with_extension("pid"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .filter(|row| row["pid"].as_i64() == Some(i64::from(*pid)))
+            .and_then(|row| row["auto_distill_enabled"].as_bool())
+            .unwrap_or(true)
+    }
+}
+
 pub(crate) fn collect_daemon_status(app_home: &Path, global_db_path: &Path) -> DaemonStatus {
     let scoped_lock = crate::daemon_lock::scoped_daemon_lock_path(app_home, global_db_path);
     let scoped_pid = crate::daemon_lock::scoped_daemon_pid_path(app_home, global_db_path);

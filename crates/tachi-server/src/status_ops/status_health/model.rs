@@ -159,7 +159,7 @@ fn model_lanes_json_from(
         "embedding": embedding_lane_json(),
         "rerank": rerank_lane,
         "recall_rerank_cache": {
-            "query_generation_provider": "caller_or_local_terms",
+            "query_generation_provider": "caller_only",
             "query_generation_keys": [],
             "rerank_provider": rerank_provider,
             "auth_failure_hint": auth_failure_hint,

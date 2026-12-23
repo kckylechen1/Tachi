@@ -25,8 +25,8 @@
 //!     from candidates regardless, but skipping enrichment removes the
 //!     temptation entirely.
 //!
-//!   * Explicit queries can use semantic retrieval. For a pinned background
-//!     store with no queries, match source tags locally without model calls.
+//!   * Only explicit queries can seed this cache. Never persist inferred tags
+//!     as new query text that a later maintenance run could send upstream.
 
 mod config;
 mod process;

@@ -112,8 +112,21 @@ pub(in crate::memory_search_ops::save_memory) fn build_save_entry(
     {
         summary.clear();
     }
-    let filed_decision = category == "decision" && !path.trim().trim_matches('/').is_empty();
-    let dated_checkpoint = category == "experience"
+    // PATCH keeps unspecified fields for get. Do not cite an earlier body's
+    // summary as evidence for the replacement until the host supplies one.
+    if is_patch
+        && summary_omitted
+        && !summary.is_empty()
+        && existing.is_some_and(|old| {
+            old.text != safe_text
+                || old.metadata.pointer("/provenance/summary_predates_body") == Some(&json!(true))
+        })
+    {
+        metadata["provenance"]["summary_predates_body"] = json!(true);
+    }
+    let filed_decision = category.trim().eq_ignore_ascii_case("decision")
+        && !path.trim().trim_matches('/').is_empty();
+    let dated_checkpoint = category.trim().eq_ignore_ascii_case("experience")
         && crate::memory_search_ops::checkpoint_freshness::checkpoint_date(&path).is_some();
     if target_db == DbScope::Project
         && (filed_decision || dated_checkpoint)
@@ -125,6 +138,39 @@ pub(in crate::memory_search_ops::save_memory) fn build_save_entry(
             metadata["provenance"]["summary_from_body"] = json!(true);
         }
         metadata["provenance"]["enrichment_policy"] = json!("embedding_only");
+        if let Some(state) = metadata
+            .get_mut("enrichment")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if matches!(
+                state
+                    .get("failed_stage")
+                    .and_then(serde_json::Value::as_str),
+                Some("metadata" | "summary" | "keywords")
+            ) {
+                // Retain the failure history without keeping a retired retry alive.
+                let mut retired = serde_json::Map::new();
+                for key in [
+                    "failed_stage",
+                    "last_error",
+                    "last_failure_at",
+                    "retry",
+                    "status",
+                ] {
+                    if let Some(value) = state.remove(key) {
+                        retired.insert(key.to_owned(), value);
+                    }
+                }
+                state.insert("retired_failure".into(), retired.into());
+                if state
+                    .get("keywords_status")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("failed")
+                {
+                    state.insert("keywords_status".into(), json!("skipped"));
+                }
+            }
+        }
         if metadata
             .pointer("/enrichment/keywords_status")
             .and_then(serde_json::Value::as_str)

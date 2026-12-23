@@ -228,9 +228,18 @@ pub const TACHI_MEMORY_ACTION_NOTES: &[ActionParamNote] = &[
     ActionParamNote {
         action: "save",
         required: &["text"],
-        optional: &["title", "path", "summary", "references", "supersedes"],
+        optional: &[
+            "title",
+            "path",
+            "summary",
+            "references",
+            "supersedes",
+            "category",
+            "storage_scope",
+            "scope",
+        ],
         defaults: &[("importance", "0.5"), ("scope", "memory")],
-        example: r#"{"action":"save","text":"Redwood approved Wednesday stocktakes.","path":"/redwood/decisions/stocktake","summary":"Stocktake on Wednesdays","references":["example/redwood#42"]}"#,
+        example: r#"{"action":"save","storage_scope":"project","scope":"project","category":"decision","text":"Redwood approved Wednesday stocktakes.","path":"/redwood/decisions/stocktake","summary":"Stocktake on Wednesdays","references":["example/redwood#42"]}"#,
         note: None,
     },
     ActionParamNote {
