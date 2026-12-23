@@ -99,6 +99,10 @@ fn write_rows(
     Ok(format!("{:x}", hash.finalize()))
 }
 
+/// Writes the four export files, each created new so an existing export is
+/// never overwritten. `checksums.json` is written last: its absence marks an
+/// interrupted export. Verify the checksums it carries; the file's presence
+/// alone does not prove the other writes completed.
 pub(super) struct Directory<'a>(pub &'a Path);
 impl SnapshotSink for Directory<'_> {
     fn write(
