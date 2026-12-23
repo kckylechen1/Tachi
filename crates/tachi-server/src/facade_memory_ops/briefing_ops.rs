@@ -14,10 +14,12 @@ use crate::agent_markdown;
 use crate::memory_search_ops::{
     handle_search_memory, inspect_named_projects_in_home, recent_orientation_memory_rows,
     require_named_project_exists, resolve_effective_named_project, strip_plan_c_hash_suffix,
+    NamedProjectAmbiguity,
 };
 use crate::tool_params::*;
 use crate::MemoryServer;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
 
@@ -175,6 +177,37 @@ fn push_warning_capped(target: &mut Vec<Value>, line: &str, cap: usize) {
         }
     }
     target.push(json!(line));
+}
+
+/// Add the project-name warnings that fit under `cap`. When they do not all
+/// fit, every kind of ambiguity gets a line before any kind gets a second one,
+/// and the last line counts what was left out: many warnings of one kind must
+/// not silently push out the only warning of another.
+fn push_ambiguity_warnings(target: &mut Vec<Value>, items: &[NamedProjectAmbiguity], cap: usize) {
+    let mut seen_of_kind: HashMap<&str, usize> = HashMap::new();
+    let mut ranked: Vec<(usize, &str)> = items
+        .iter()
+        .filter(|item| !warning_already_present(target, &item.warning))
+        .map(|item| {
+            let seen = seen_of_kind.entry(item.kind).or_default();
+            *seen += 1;
+            (*seen, item.warning.as_str())
+        })
+        .collect();
+    let room = cap.saturating_sub(target.len());
+    let shown = if ranked.len() > room {
+        ranked.sort_by_key(|(nth_of_kind, _)| *nth_of_kind);
+        room.saturating_sub(1)
+    } else {
+        ranked.len()
+    };
+    target.extend(ranked[..shown].iter().map(|(_, warning)| json!(warning)));
+    let omitted = ranked.len() - shown;
+    if omitted > 0 {
+        target.push(json!(format!(
+            "{omitted} more project-name warning(s) not shown — call briefing with format=json and read project_ambiguities for all of them"
+        )));
+    }
 }
 
 fn default_briefing_query(named_project: Option<&str>) -> String {
@@ -730,9 +763,7 @@ async fn handle_memory_briefing_inner(
         crate::memory_search_ops::library_binding_receipt(server, params.project.as_deref());
     if !project_ambiguities.is_empty() {
         if let Some(binding_warnings) = binding.get_mut("warnings").and_then(Value::as_array_mut) {
-            for item in &project_ambiguities {
-                push_warning_capped(binding_warnings, &item.warning, 10);
-            }
+            push_ambiguity_warnings(binding_warnings, &project_ambiguities, 10);
         }
     }
     let missing = crate::memory_search_ops::project_recall_missing(
@@ -1353,5 +1384,83 @@ mod tests {
             .unwrap()
             .iter()
             .any(|w| w.as_str().is_some_and(|s| s.contains("Hyperion"))));
+    }
+
+    /// Ten look-alike pairs fill the warning list on their own. The one shared
+    /// name must still be reported, and the reader told that lines are missing.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // reason=Serialize process-wide TACHI_HOME and cwd overrides across the awaited briefing; expires=2027-03-07; owner=kckylechen1
+    async fn briefing_markdown_keeps_every_kind_of_project_name_warning() {
+        let _lock = crate::utils::global_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let server = crate::tests::make_server();
+        let home = server.tachi_home_dir();
+        let _home_env = crate::test_support::EnvRestore::set_path("TACHI_HOME", &home);
+        let outside = tempfile::tempdir().expect("outside dir");
+        let _cwd = crate::test_support::CwdRestore::set(outside.path());
+        let mut entries = Vec::new();
+        for suffix in ["11111111", "22222222"] {
+            let db = outside
+                .path()
+                .join(suffix)
+                .join(memcore::MEMORY_DB_FILENAME);
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            drop(memcore::MemoryStore::open(db.to_str().unwrap()).unwrap());
+            let names = (1..=10).map(|n| format!("p{n:02}-{suffix}"));
+            for name in names.chain(["ledger".to_string()]) {
+                entries.push(json!({
+                    "path": &db, "role": "project", "owner": "test", "schema_kind": "tachi",
+                    "vec_enabled": false, "allow_write": true, "last_doctor_at": "",
+                    "last_classification": "", "scope_hint": format!("project:{name}"),
+                }));
+            }
+        }
+        std::fs::write(
+            home.join("manifest.json"),
+            json!({ "schema_version": 1, "generated_at": "", "dbs": entries }).to_string(),
+        )
+        .unwrap();
+        let mut briefings = Vec::new();
+        for format in ["json", "markdown"] {
+            let params = json!({
+                "action": "briefing", "project": "p01-11111111", "compact": true, "format": format
+            });
+            briefings.push(
+                crate::facade_memory_ops::handle_tachi_memory(
+                    &server,
+                    serde_json::from_value(params).unwrap(),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+
+        let body: Value = serde_json::from_str(&briefings[0]).unwrap();
+        let all = body["project_ambiguities"].as_array().expect("ambiguities");
+        assert!(all.len() > 10, "{all:#?}");
+        let lines: Vec<&str> = briefings[1]
+            .lines()
+            .filter_map(|line| line.strip_prefix("[!] binding: "))
+            .collect();
+        assert!(lines.len() <= 10, "{lines:#?}");
+        let (shown, omitted): (Vec<&Value>, Vec<&Value>) = all
+            .iter()
+            .partition(|item| lines.contains(&item["warning"].as_str().unwrap()));
+        for kind in [
+            "same_prefix_multiple_stores",
+            "same_name_multiple_stores",
+            "same_store_multiple_names",
+        ] {
+            assert!(
+                shown.iter().any(|item| item["kind"] == json!(kind)),
+                "no {kind} warning in {lines:#?}"
+            );
+        }
+        let count = format!("{} more project-name warning(s) not shown", omitted.len());
+        assert!(
+            lines.iter().any(|line| line.starts_with(&count)),
+            "{count}: {lines:#?}"
+        );
     }
 }
