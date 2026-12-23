@@ -859,10 +859,12 @@ pub(crate) mod test_hooks {
         static FAIL_AFTER_ACCEPTED_RECEIPT: Cell<bool> = const { Cell::new(false) };
     }
 
+    #[cfg(feature = "admin")]
     pub(crate) fn arm_fail_after_envelope_insert() {
         FAIL_AFTER_ENVELOPE_INSERT.with(|flag| flag.set(true));
     }
 
+    #[cfg(feature = "admin")]
     pub(crate) fn arm_fail_after_accepted_receipt() {
         FAIL_AFTER_ACCEPTED_RECEIPT.with(|flag| flag.set(true));
     }
