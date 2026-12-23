@@ -1876,6 +1876,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tachi-model-http",
+ "tachi-params",
  "tokio",
  "uuid",
 ]

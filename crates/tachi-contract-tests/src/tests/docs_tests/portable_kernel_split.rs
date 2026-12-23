@@ -78,6 +78,62 @@ fn portable_kernel_crate_manifest_disables_admin() {
     );
 }
 
+#[test]
+fn tachi_params_admin_gate_deps_are_optional_and_portable_server_disables_admin() {
+    let params_manifest = include_str!("../../../../../crates/tachi-params/Cargo.toml");
+    assert!(
+        params_manifest.contains("default = [\"admin\"]"),
+        "tachi-params default features must enable admin for Tachi product"
+    );
+    let params_deps = manifest_section(params_manifest, "dependencies")
+        .expect("tachi-params manifest must declare a [dependencies] section");
+    let memcore_dep =
+        toml_entry_value(&params_deps, "memcore").expect("tachi-params must depend on memcore");
+    assert!(
+        memcore_dep.contains("default-features = false"),
+        "tachi-params must depend on memcore with default-features = false"
+    );
+    let params_features = manifest_section(params_manifest, "features")
+        .expect("tachi-params manifest must declare a [features] section");
+    let admin_gate = toml_array_value(&params_features, "admin")
+        .expect("tachi-params must declare an `admin` feature gate as an array");
+    for entry in admin_gate {
+        let name = entry.strip_prefix("dep:").unwrap_or(entry.as_str());
+        let Some(declaration) = toml_entry_value(&params_deps, name) else {
+            continue;
+        };
+        assert!(
+            declaration.contains("optional = true"),
+            "tachi-params admin gate enables `{name}`, so `{name}` must be declared optional = true"
+        );
+    }
+
+    let server_manifest = include_str!("../../../../../crates/portable-server/Cargo.toml");
+    let server_deps = manifest_section(server_manifest, "dependencies")
+        .expect("portable-server manifest must declare a [dependencies] section");
+    let tachi_params_dep = toml_entry_value(&server_deps, "tachi-params")
+        .expect("portable-server must depend on tachi-params");
+    assert!(
+        tachi_params_dep.contains("default-features = false"),
+        "portable-server must depend on tachi-params with default-features = false"
+    );
+}
+
+#[test]
+fn tachi_server_manifest_has_no_dormant_portable_feature() {
+    let manifest = include_str!("../../../../../crates/tachi-server/Cargo.toml");
+    let features = manifest_section(manifest, "features")
+        .expect("tachi-server manifest must declare a [features] section");
+    assert!(
+        toml_entry_value(&features, "portable").is_none(),
+        "tachi-server must not declare a dormant `portable` feature; use portable-kernel/portable-server"
+    );
+    assert!(
+        toml_entry_value(&features, "full").is_none(),
+        "tachi-server must not declare a dormant `full` feature"
+    );
+}
+
 /// The invariant behind the portable-kernel split is that a portable build
 /// (`default-features = false`) resolves **none** of the product-only
 /// dependencies — not that memcore's `admin` gate is textually empty. Empty

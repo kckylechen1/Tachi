@@ -1,4 +1,3 @@
-#[cfg(feature = "full")]
 use tachi_bootstrap::manifest_audit as audit;
 
 use super::print_pretty_json;
