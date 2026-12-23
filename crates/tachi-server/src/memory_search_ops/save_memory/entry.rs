@@ -138,46 +138,6 @@ pub(in crate::memory_search_ops::save_memory) fn build_save_entry(
             metadata["provenance"]["summary_from_body"] = json!(true);
         }
         metadata["provenance"]["enrichment_policy"] = json!("embedding_only");
-        if let Some(state) = metadata
-            .get_mut("enrichment")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            if matches!(
-                state
-                    .get("failed_stage")
-                    .and_then(serde_json::Value::as_str),
-                Some("metadata" | "summary" | "keywords")
-            ) {
-                // Retain the failure history without keeping a retired retry alive.
-                let mut retired = serde_json::Map::new();
-                for key in [
-                    "failed_stage",
-                    "last_error",
-                    "last_failure_at",
-                    "retry",
-                    "status",
-                ] {
-                    if let Some(value) = state.remove(key) {
-                        retired.insert(key.to_owned(), value);
-                    }
-                }
-                state.insert("retired_failure".into(), retired.into());
-                if state
-                    .get("keywords_status")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("failed")
-                {
-                    state.insert("keywords_status".into(), json!("skipped"));
-                }
-            }
-        }
-        if metadata
-            .pointer("/enrichment/keywords_status")
-            .and_then(serde_json::Value::as_str)
-            == Some("pending")
-        {
-            metadata["enrichment"]["keywords_status"] = json!("skipped");
-        }
     }
     // Restamp caller provenance, then preserve any trusted historical receipt
     // from the stored row. Public metadata cannot supply a model receipt.

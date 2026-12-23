@@ -885,6 +885,50 @@ fn normalized_append_key(target: ReservedReferenceTarget, value: &Value) -> Opti
     }
 }
 
+/// A worker can finish after the host reads the previous revision but
+/// before this transaction starts. Retire obsolete stages on the merged
+/// snapshot while preserving receipts and any still-actionable failures.
+fn retire_obsolete_enrichment(metadata: &mut Map<String, Value>) {
+    if metadata
+        .get("provenance")
+        .and_then(|v| v.get("enrichment_policy"))
+        .and_then(Value::as_str)
+        != Some("embedding_only")
+    {
+        return;
+    }
+    let Some(state) = metadata
+        .get_mut("enrichment")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    if matches!(
+        state.get("failed_stage").and_then(Value::as_str),
+        Some("metadata" | "summary" | "keywords")
+    ) {
+        let mut retired = Map::new();
+        for key in [
+            "failed_stage",
+            "last_error",
+            "last_failure_at",
+            "retry",
+            "status",
+        ] {
+            if let Some(value) = state.remove(key) {
+                retired.insert(key.to_owned(), value);
+            }
+        }
+        state.insert("retired_failure".into(), Value::Object(retired));
+    }
+    if matches!(
+        state.get("keywords_status").and_then(Value::as_str),
+        Some("failed" | "pending")
+    ) {
+        state.insert("keywords_status".into(), Value::String("skipped".into()));
+    }
+}
+
 fn merge_validated_reference_metadata(
     tx: &rusqlite::Transaction<'_>,
     entry_id: &str,
@@ -959,6 +1003,7 @@ fn merge_validated_reference_metadata(
             }
         }
     }
+    retire_obsolete_enrichment(&mut merged);
     Ok(Value::Object(merged))
 }
 
@@ -1155,6 +1200,47 @@ mod reserved_reference_tests {
                 "unexpected insert refusal for {alias}: {insert_error}"
             );
             assert!(store.get(&candidate.id).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn enrichment_failure_between_patch_read_and_commit_respects_new_policy() {
+        for stage in ["metadata", "embedding"] {
+            let (_dir, mut store) = open_store();
+            let mut old = entry("in-flight", json!({}));
+            old.text = "Long original content. ".repeat(40);
+            store.upsert(&old).unwrap();
+            let mut patch = store.get(&old.id).unwrap().unwrap();
+            patch.text = "Approved for shipment.".into();
+            let delta = json!({"provenance":{"enrichment_policy":"embedding_only"}});
+            patch.metadata = delta.clone();
+            // Interleave a valid old-revision completion after the patch was built.
+            assert!(store
+                .record_enrichment_failure_if_revision(
+                    &old.id,
+                    stage,
+                    "auth_failed: 401",
+                    patch.revision
+                )
+                .unwrap());
+            store
+                .upsert_with_validated_reference_mutations(
+                    &patch,
+                    None,
+                    delta.as_object().unwrap(),
+                    &[],
+                )
+                .unwrap();
+            let row = store.get(&old.id).unwrap().unwrap();
+            let state = &row.metadata["enrichment"];
+            if stage == "embedding" {
+                assert_eq!(state["failed_stage"], "embedding");
+                assert_eq!(state["status"], "failed");
+            } else {
+                assert_eq!(state["retired_failure"]["failed_stage"], "metadata");
+                assert!(state.get("failed_stage").is_none());
+                assert_ne!(state["status"], "failed");
+            }
         }
     }
 
