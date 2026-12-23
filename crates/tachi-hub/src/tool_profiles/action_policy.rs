@@ -122,7 +122,7 @@ pub fn facade_action_allowed(
         return action.is_some_and(|action| {
             matches!(
                 action.to_ascii_lowercase().as_str(),
-                "register" | "observe" | "adjudicate" | "get" | "candidate_projection"
+                "register" | "observe" | "adjudicate" | "record" | "get" | "candidate_projection"
             )
         });
     }
@@ -238,7 +238,7 @@ fn delegate_facade_action_allowed(tool_name: &str, action: &str) -> bool {
         "tachi_staff" => matches!(action, "status" | "preflight" | "result" | "roster"),
         "tachi_a2a" => matches!(
             action,
-            "respond" | "send" | "status" | "receive" | "post" | "reply" | "feed"
+            "respond" | "send" | "status" | "receive" | "peek" | "post" | "reply" | "feed"
         ),
         // Anything else — a tool not on the delegate allow-list at all, or a
         // gated facade we forgot to enumerate above — is denied by default.
@@ -304,7 +304,7 @@ pub fn facade_action_required_bundle(tool_name: &str, action: &str) -> Option<To
             _ => None,
         },
         "tachi_a2a" => match action.as_str() {
-            "status" | "feed" => Some(ToolBundle::Observe),
+            "status" | "peek" | "feed" => Some(ToolBundle::Observe),
             "respond" | "send" | "receive" | "post" | "reply" => Some(ToolBundle::Remember),
             _ => None,
         },
@@ -355,11 +355,13 @@ mod tests {
 
     #[test]
     fn a2a_profiles_split_status_from_mailbox_mutations_and_fail_closed() {
-        assert!(facade_action_allowed(
-            "tachi_a2a",
-            Some("status"),
-            Some(ToolProfile::observe())
-        ));
+        for action in ["status", "peek", "feed"] {
+            assert!(facade_action_allowed(
+                "tachi_a2a",
+                Some(action),
+                Some(ToolProfile::observe())
+            ));
+        }
         for action in ["respond", "send", "receive", "post", "reply"] {
             assert!(!facade_action_allowed(
                 "tachi_a2a",
@@ -368,7 +370,7 @@ mod tests {
             ));
         }
         for action in [
-            "respond", "send", "receive", "status", "feed", "post", "reply",
+            "respond", "send", "receive", "peek", "status", "feed", "post", "reply",
         ] {
             assert!(facade_action_allowed(
                 "tachi_a2a",
@@ -901,6 +903,7 @@ mod tests {
                 "register",
                 "observe",
                 "adjudicate",
+                "record",
                 "get",
                 "candidate_projection",
             ] {
