@@ -1287,3 +1287,76 @@ async fn write_side_keyword_enrichment_scrubs_existing_keywords_in_prompt() {
 
     mock.abort();
 }
+
+#[tokio::test]
+async fn late_enrichment_outcomes_cannot_stamp_replacement_checkpoint() {
+    let (server, _db) = crate::tests::make_server_with_project_fixture("late-checkpoint");
+    let call = |request: serde_json::Value| {
+        crate::facade_memory_ops::handle_tachi_memory(
+            &server,
+            serde_json::from_value(request).unwrap(),
+        )
+    };
+    let id = "shipment-revision";
+    call(
+        json!({"action":"checkpoint","scope":"project","id":id,"format":"json",
+        "text":"Shipment awaits approval. ".repeat(30),"summary":"Awaiting approval."}),
+    )
+    .await
+    .unwrap();
+    let read = || {
+        server
+            .with_project_store(|store| Ok(store.get(id).unwrap().unwrap()))
+            .unwrap()
+    };
+    let old = read();
+    let item = build_enrichment_item(
+        &old,
+        true,
+        false,
+        DbScope::Project,
+        None,
+        None,
+        None,
+        None,
+        old.revision,
+    );
+    assert!(item.needs_metadata);
+    call(
+        json!({"action":"checkpoint","scope":"project","id":id,"format":"json",
+        "text":"Approved. Dispatch tomorrow."}),
+    )
+    .await
+    .unwrap();
+    let current = read();
+    assert!(current.revision > old.revision && embedding_only(&current));
+    assert_eq!(current.summary, "Awaiting approval.");
+    record_stage_failure(&server, &item, "metadata", "auth_failed: 401").await;
+    write_keyword_enrichment_status(&server, &item, "failed");
+    write_keyword_enrichment_status(&server, &item, "pending");
+    assert_eq!(read().metadata, current.metadata);
+    let brief = call(json!({"action":"briefing","format":"json"}))
+        .await
+        .unwrap();
+    let brief: serde_json::Value = serde_json::from_str(&brief).unwrap();
+    let rows = brief["recent_checkpoints"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["id"] == id).unwrap();
+    let summary = row["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("Dispatch tomorrow.") && !summary.contains("Awaiting approval."),
+        "{summary}"
+    );
+    let live = build_enrichment_item(
+        &current,
+        true,
+        false,
+        DbScope::Project,
+        None,
+        None,
+        None,
+        None,
+        current.revision,
+    );
+    record_stage_failure(&server, &live, "embedding", "auth_failed: 401").await;
+    assert_eq!(read().metadata["enrichment"]["failed_stage"], "embedding");
+}

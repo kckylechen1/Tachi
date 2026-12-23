@@ -57,8 +57,8 @@ mod hub_db;
 pub(crate) mod legacy_schema_fixture;
 mod memory_crud;
 pub(crate) use graph::graph_expand_scoped;
-pub(crate) use memory_crud::update_enrichment_checked;
 pub(crate) use memory_crud::{delete_memory_within_tx, search_vec_with_domains};
+pub(crate) use memory_crud::{update_enrichment_checked, write_keyword_status};
 pub mod migrations;
 #[cfg(feature = "admin")]
 pub mod mirror_eval;

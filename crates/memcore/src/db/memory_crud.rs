@@ -21,7 +21,7 @@ mod search;
 pub(crate) use search::search_vec_with_domains;
 mod snapshot_import;
 mod update;
-pub(crate) use update::update_enrichment_checked;
+pub(crate) use update::{update_enrichment_checked, write_keyword_status};
 
 pub use delete::{delete, is_projection_retired};
 pub(crate) use delete::{delete_memory_within_tx, refuse_retired_projection_write};

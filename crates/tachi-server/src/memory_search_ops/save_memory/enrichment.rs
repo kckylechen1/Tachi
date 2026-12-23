@@ -47,7 +47,13 @@ pub(in crate::memory_search_ops::save_memory) fn enqueue_save_enrichment(
     // overwritten by a late pending stamp (#943). The pending write is also
     // conditional (only None/pending → pending) as belt-and-suspenders.
     if needs_keyword {
-        mark_keyword_enrichment_pending(server, &entry.id, target_db, named_project.as_deref());
+        mark_keyword_enrichment_pending(
+            server,
+            &entry.id,
+            target_db,
+            named_project.as_deref(),
+            enrichment_revision,
+        );
     }
     let enqueued = server.enqueue_enrichment(item);
     if !enqueued && needs_summary {
@@ -107,10 +113,11 @@ fn mark_keyword_enrichment_pending(
     id: &str,
     target_db: DbScope,
     named_project: Option<&str>,
+    revision: i64,
 ) {
     let action = |store: &mut memcore::MemoryStore| {
         store
-            .set_keyword_enrichment_pending_if_unset(id)
+            .set_keyword_enrichment_status_if_revision(id, "pending", revision)
             .map_err(|e| format!("set keywords_status=pending: {e}"))
     };
     let res = match named_project {

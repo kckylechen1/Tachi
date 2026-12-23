@@ -1070,55 +1070,40 @@ pub fn set_keyword_enrichment_status(
     id: &str,
     status: &str,
 ) -> Result<(), MemoryError> {
+    write_keyword_status(conn, id, status, None, false).map(|_| ())
+}
+
+/// Pending cannot replace a terminal result for the same revision.
+pub fn set_keyword_enrichment_pending_if_unset(
+    conn: &Connection,
+    id: &str,
+) -> Result<bool, MemoryError> {
+    write_keyword_status(conn, id, "pending", None, true)
+}
+
+pub(crate) fn write_keyword_status(
+    conn: &Connection,
+    id: &str,
+    status: &str,
+    expected_revision: Option<i64>,
+    only_if_unset: bool,
+) -> Result<bool, MemoryError> {
     let now = now_utc_iso();
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     super::refuse_retired_sticky_row_within_tx(&tx, id, "given keyword enrichment status")?;
-    tx.execute(
+    let rows = tx.execute(
         r#"UPDATE memories
            SET metadata = json_set(
                  CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
                  '$.enrichment.keywords_status', ?1
                ),
                updated_at = ?2
-           WHERE id = ?3"#,
-        params![status, &now, id],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// Stamp `keywords_status=pending` only when absent or already pending.
-///
-/// Returns `true` when a row was updated. Terminal statuses
-/// (`enriched` / `skipped` / `failed`) are never overwritten — this closes the
-/// race where a late pending write lands after a fast worker already finished
-/// (#943).
-pub fn set_keyword_enrichment_pending_if_unset(
-    conn: &Connection,
-    id: &str,
-) -> Result<bool, MemoryError> {
-    let now = now_utc_iso();
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    super::refuse_retired_sticky_row_within_tx(&tx, id, "marked pending for keyword enrichment")?;
-    let rows = tx.execute(
-        r#"UPDATE memories
-           SET metadata = json_set(
-                 CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-                 '$.enrichment.keywords_status', 'pending'
-               ),
-               updated_at = ?1
-           WHERE id = ?2
-             AND (
-               json_extract(
+           WHERE id = ?3 AND (?4 IS NULL OR revision = ?4)
+             AND (NOT ?5 OR COALESCE(json_extract(
                  CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
                  '$.enrichment.keywords_status'
-               ) IS NULL
-               OR json_extract(
-                 CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-                 '$.enrichment.keywords_status'
-               ) = 'pending'
-             )"#,
-        params![&now, id],
+             ), 'pending') = 'pending')"#,
+        params![status, &now, id, expected_revision, only_if_unset],
     )?;
     tx.commit()?;
     Ok(rows > 0)

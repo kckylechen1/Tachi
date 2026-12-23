@@ -444,6 +444,18 @@ impl MemoryStore {
         db::set_keyword_enrichment_status(&self.conn, id, status)
     }
 
+    /// The worker and queue must never stamp another revision's keyword state.
+    pub fn set_keyword_enrichment_status_if_revision(
+        &self,
+        id: &str,
+        status: &str,
+        revision: i64,
+    ) -> Result<bool, MemoryError> {
+        let _authorization =
+            db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
+        db::write_keyword_status(&self.conn, id, status, Some(revision), status == "pending")
+    }
+
     /// Stamp `keywords_status=pending` only when current status is absent or already
     /// pending — never overwrite a terminal status (`enriched`/`skipped`/`failed`).
     pub fn set_keyword_enrichment_pending_if_unset(&self, id: &str) -> Result<bool, MemoryError> {

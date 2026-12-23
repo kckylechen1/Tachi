@@ -1712,7 +1712,8 @@ fn write_keyword_enrichment_status(server: &MemoryServer, item: &EnrichmentItem,
             }
         }
         store
-            .set_keyword_enrichment_status(&item.id, status)
+            .set_keyword_enrichment_status_if_revision(&item.id, status, item.revision)
+            .map(|_| ())
             .map_err(|e| format!("set keyword enrichment status: {e}"))
     };
     let res = item.with_write_store(server, action);
@@ -1768,7 +1769,8 @@ fn record_enrichment_failure(
             }
         }
         store
-            .record_enrichment_failure(&item.id, stage, error)
+            .record_enrichment_failure_if_revision(&item.id, stage, error, item.revision)
+            .map(|_| ())
             .map_err(|e| format!("record enrichment failure: {e}"))
     };
     let res = item.with_write_store(server, action);

@@ -253,6 +253,21 @@ fn text_excerpt(text: &str, max_chars: usize) -> Option<String> {
     Some(compact)
 }
 
+/// PATCH preserves an omitted authored summary for get, but a handoff or
+/// search hit must describe the current body, not the prior revision.
+pub(crate) fn current_evidence_summary(entry: &memcore::MemoryEntry) -> std::borrow::Cow<'_, str> {
+    if entry
+        .metadata
+        .pointer("/provenance/summary_predates_body")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        crate::utils::compact_text_line(&entry.text, SEARCH_EXCERPT_PREVIEW_CHARS).into()
+    } else {
+        entry.summary.as_str().into()
+    }
+}
+
 /// Short single-line preview for listing UIs (token-cheap).
 const SEARCH_EXCERPT_PREVIEW_CHARS: usize = 480;
 
@@ -419,12 +434,9 @@ pub(super) fn slim_search_result(
     if !entry.topic.is_empty() {
         obj.insert("topic".into(), json!(entry.topic));
     }
-    if entry.metadata.pointer("/provenance/summary_predates_body") == Some(&json!(true)) {
-        if let Some(current) = text_excerpt(&entry.text, SEARCH_EXCERPT_PREVIEW_CHARS) {
-            obj.insert("summary".into(), json!(current));
-        }
-    } else if !entry.summary.is_empty() {
-        obj.insert("summary".into(), json!(entry.summary));
+    let summary = current_evidence_summary(entry);
+    if !summary.is_empty() {
+        obj.insert("summary".into(), json!(summary));
     }
     if let Some(excerpt) = text_excerpt(&entry.text, SEARCH_EXCERPT_PREVIEW_CHARS) {
         obj.insert("excerpt".into(), json!(excerpt));
