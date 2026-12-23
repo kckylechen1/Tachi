@@ -404,6 +404,19 @@ Tachi requires at minimum one API key:
 
 Phase 2 simplified the background lanes. Extraction, summary, and daily distillation go through configured OpenAI-compatible API lanes; a distinct configured provider fallback is tried before loud `LANE_OUTAGE` recording when a chain is exhausted. `FOUNDRY_DISTILL_BACKEND=claude_cli` remains a compatibility selector but still calls the API distill lane, not a Claude subprocess. Ordinary reasoning/chat is separate: it tries Claude CLI first, then the configured API fallback; provider-only callers intentionally omit CLI. For most deployments, only `VOYAGE_API_KEY` + `SILICONFLOW_API_KEY` are needed.
 
+### Optional Luna profile and adaptive reranking
+
+Set `TACHI_CHAT_PROFILE=openai-luna` and restart to use `gpt-6-luna` at
+OpenAI for Extract, Summary, Distill and Reasoning. Supply `OPENAI_API_KEY`.
+The profile takes precedence over per-lane settings and Vault overlays,
+disables Claude CLI and provider fallback for these calls, and leaves
+embedding and reranking separate. Unset the profile to restore prior routing.
+
+Set `TACHI_ADAPTIVE_RERANK=1` to allow eligible MCP searches to send
+the query and candidate excerpts to the configured reranker. Known credential
+patterns are filtered. Other sensitive content may remain. Pass
+`enable_rerank=false` to opt out on a search.
+
 ### Optional Per-Lane Overrides
 
 For advanced setups, you can still route different LLM tasks to different providers:

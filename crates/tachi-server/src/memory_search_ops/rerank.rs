@@ -49,6 +49,29 @@ impl SearchRerankPolicy {
     }
 }
 
+/// Apply the operator's opt-in only to interactive MCP memory reads.
+/// Preserve explicit false and malformed values for normal schema validation.
+pub(crate) fn default_interactive_rerank(
+    tool: &str,
+    args: &mut serde_json::Map<String, Value>,
+    enabled: bool,
+) {
+    if !enabled || args.contains_key("enable_rerank") {
+        return;
+    }
+    let interactive = match tool {
+        "tachi_search" => true,
+        "tachi_memory" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("search") || a.eq_ignore_ascii_case("ask")),
+        _ => false,
+    };
+    if interactive {
+        args.insert("enable_rerank".into(), Value::Bool(true));
+    }
+}
+
 pub(crate) fn expand_search_params_for_rerank(params: &mut SearchMemoryParams, final_top_k: usize) {
     if !params.enable_rerank {
         return;
@@ -207,6 +230,80 @@ pub(crate) fn rerank_gate_decision(
 mod gate_tests {
     use super::*;
 
+    #[test]
+    fn interactive_defaults_respect_operator_and_caller_opt_out() {
+        for (tool, action, expected) in [
+            ("tachi_search", "", true),
+            ("tachi_memory", "search", true),
+            ("tachi_memory", "ask", true),
+            ("tachi_memory", "briefing", false),
+            ("tachi_memory", "save", false),
+            ("tachi_task", "search", false),
+        ] {
+            let mut args = json!({"action":action, "query":"synthetic"});
+            let map = args.as_object_mut().unwrap();
+            default_interactive_rerank(tool, map, false);
+            assert!(!map.contains_key("enable_rerank"));
+            default_interactive_rerank(tool, map, true);
+            assert_eq!(
+                map.get("enable_rerank").and_then(Value::as_bool),
+                expected.then_some(true)
+            );
+            for supplied in [json!(false), json!(true), Value::Null] {
+                map.insert("enable_rerank".into(), supplied.clone());
+                default_interactive_rerank(tool, map, true);
+                assert_eq!(map["enable_rerank"], supplied);
+            }
+        }
+    }
+
+    #[test]
+    fn rerank_payload_scrubs_before_clipping_unicode_candidates() {
+        let token = "a".repeat(40);
+        let row = json!({"text": format!("{} Authorization: Bearer {token}", "中".repeat(995))});
+        let doc = build_rerank_document(&row);
+        assert!(doc.is_empty());
+        assert!(!doc.contains("aaaa"));
+        assert_eq!(
+            build_rerank_document(&json!({"text":"中".repeat(2000)}))
+                .chars()
+                .count(),
+            1024
+        );
+    }
+
+    #[test]
+    fn rerank_never_sends_unscreenable_body_fragments() {
+        for row in [
+            json!({"summary":"safe", "excerpt":"partial"}),
+            json!({"text":"-----BEGIN PRIVATE KEY-----\nexample"}),
+            json!({"text":"unmarked tail", "path":"/notes/test/c001"}),
+            json!({"text":"unmarked tail", "text_fragment":true}),
+            json!({"summary":"safe", "excerpt":"partial", "text_omitted_budget":true}),
+            json!({"summary":"safe", "text":"partial...", "text_truncated":true}),
+        ] {
+            assert!(build_rerank_document(&row).is_empty());
+        }
+    }
+
+    #[test]
+    fn capture_summary_cannot_reintroduce_a_partial_credential() {
+        let body = format!(
+            "{} Authorization: Bearer {}",
+            "中".repeat(72),
+            "a".repeat(40)
+        );
+        let summary = body.chars().take(100).collect::<String>();
+        assert!(summary.ends_with("aaaa"));
+        let mut row = json!({"text":body,"summary":summary,"keywords":[summary],"topic":summary,"excerpt":summary});
+        assert!(!build_rerank_document(&row).contains("aaaa"));
+        row["text"] = json!("complete clean body");
+        assert_eq!(build_rerank_document(&row), "complete clean body");
+        row.as_object_mut().unwrap().remove("text");
+        row["text_omitted_budget"] = json!(true);
+        assert!(build_rerank_document(&row).is_empty());
+    }
+
     fn row(final_score: f64) -> Value {
         json!({"id": final_score.to_string(), "score": {"final": final_score}})
     }
@@ -358,7 +455,7 @@ pub(crate) async fn rerank_rows_with_outcome(
     rows: Vec<Value>,
     top_k: usize,
 ) -> (Vec<Value>, RerankOutcome) {
-    if rows.len() <= 1 {
+    if rows.len() <= 1 || tachi_runtime_core::secret_scan::contains_secret_like(query) {
         return (
             rows.into_iter().take(top_k).collect(),
             RerankOutcome::NotNeeded,
@@ -366,6 +463,19 @@ pub(crate) async fn rerank_rows_with_outcome(
     }
 
     let docs = rows.iter().map(build_rerank_document).collect::<Vec<_>>();
+    // Both adapters drop empty documents and map scores back to the original indices.
+    if docs
+        .iter()
+        .filter(|doc| !doc.trim().is_empty())
+        .take(2)
+        .count()
+        < 2
+    {
+        return (
+            rows.into_iter().take(top_k).collect(),
+            RerankOutcome::NotNeeded,
+        );
+    }
     match server.llm.rerank(query, &docs, docs.len()).await {
         Ok(order) => {
             if !order.iter().any(|&(index, _)| index < rows.len()) {
@@ -432,58 +542,33 @@ pub(crate) async fn rerank_rows_with_outcome(
 }
 
 fn build_rerank_document(row: &Value) -> String {
-    let summary = value_str(row, "summary");
-    let text = value_str(row, "text");
-    let body = if text.trim().is_empty() {
-        value_str(row, "excerpt")
-    } else {
-        text
+    // Derived fields (including capture_session's 100-character summary)
+    // can contain fragments that no longer match a credential detector.
+    // Never reconstruct missing evidence from them, even for legacy rows.
+    if [
+        "text_truncated",
+        "text_omitted_budget",
+        "text_fragment",
+        "text_budget_truncated",
+    ]
+    .iter()
+    .any(|key| row[*key] == true)
+    {
+        return String::new();
+    }
+    let Some(body) = row.get("text").and_then(Value::as_str) else {
+        return String::new();
     };
-    let include_summary = !summary.trim().is_empty() && !body.contains(summary.trim());
-    let topic = value_str(row, "topic");
-    let keywords = value_string_array(row, "keywords");
-    let mut parts = Vec::with_capacity(4);
-    if include_summary {
-        parts.push(summary);
+    // Old cache rows may only retain the remember child path.
+    let legacy_child = row["path"]
+        .as_str()
+        .and_then(|path| path.rsplit('/').next())
+        .and_then(|leaf| leaf.strip_prefix('c'))
+        .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit()));
+    if legacy_child || tachi_runtime_core::secret_scan::contains_secret_like(body) {
+        return String::new();
     }
-    if !body.trim().is_empty() {
-        parts.push(body);
-    }
-    if !topic.trim().is_empty() {
-        parts.push(topic);
-    }
-    let kw = keywords.join(", ");
-    if !kw.trim().is_empty() {
-        parts.push(kw);
-    }
-    let doc = parts.join("\n");
-    // Voyage (and similar) reject empty documents with HTTP 400; fall back to a
-    // non-empty placeholder so one blank row cannot poison the whole batch (#876).
-    if doc.trim().is_empty() {
-        "(empty memory entry)".to_string()
-    } else {
-        doc
-    }
-}
-
-fn value_str(row: &Value, key: &str) -> String {
-    row.get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
-}
-
-fn value_string_array(row: &Value, key: &str) -> Vec<String> {
-    row.get(key)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
+    body.chars().take(1024).collect()
 }
 
 #[cfg(test)]
@@ -538,6 +623,10 @@ mod execution_tests {
                     "degraded": "lexical_only: unavailable embedding"}}),
             json!({"id": "c", "text": "third candidate", "score": {"final": 0.4}}),
         ];
+        let (local, outcome) =
+            rerank_rows_with_outcome(&server, "-----BEGIN PRIVATE KEY-----", rows.clone(), 2).await;
+        assert_eq!(outcome, RerankOutcome::NotNeeded);
+        assert_eq!(local, rows[..2]);
         for body in [
             json!({"data": []}),
             json!({"data": [{"index": 3, "relevance_score": 0.9}]}),

@@ -561,6 +561,17 @@ fn native_project_tool_schema_advertises_bound_alias_normalization() {
 }
 
 #[test]
+fn rerank_requests_bypass_the_outer_tool_cache_even_with_implicit_opt_in() {
+    let mut args = json!({"query":"tie"});
+    let map = args.as_object_mut().unwrap();
+    assert!(tool_request_can_be_cached("tachi_search", Some(map)));
+    crate::memory_search_ops::default_interactive_rerank("tachi_search", map, true);
+    assert!(!tool_request_can_be_cached("tachi_search", Some(map)));
+    map.insert("enable_rerank".into(), json!(false));
+    assert!(tool_request_can_be_cached("tachi_search", Some(map)));
+}
+
+#[test]
 fn tool_error_results_are_not_cacheable() {
     let error = rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text("boom")]);
     assert!(!tool_result_can_be_cached(&error));

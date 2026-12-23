@@ -485,6 +485,14 @@ impl ServerHandler for MemoryServer {
                 "HTTP direct-connect",
             )?;
 
+            if let Some(args) = params.arguments.as_mut() {
+                crate::memory_search_ops::default_interactive_rerank(
+                    name,
+                    args,
+                    crate::utils::parse_env_bool("TACHI_ADAPTIVE_RERANK").unwrap_or(false),
+                );
+            }
+
             // Serialize normalized arguments once, then drop the JSON before dispatch.
             let serialized_args = params.arguments.as_ref().map(serde_json::to_string);
             // ─── Rate Limiter: throttle and loop detection ───────────────
@@ -533,7 +541,7 @@ impl ServerHandler for MemoryServer {
             }
 
             // ─── Phantom Tools: check cache for read-only tools ──────────
-            let is_cacheable = CACHEABLE_TOOLS.contains(&name);
+            let is_cacheable = tool_request_can_be_cached(name, params.arguments.as_ref());
             let cache_key = if is_cacheable {
                 let args_str = match serialized_args.as_ref() {
                     Some(Ok(args)) => args.as_str(),

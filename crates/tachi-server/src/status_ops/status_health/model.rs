@@ -74,22 +74,28 @@ const REASONING_STRATEGY: &str = "claude-cli-first, openai-compatible fallback";
 /// stays the entry point for callers with no live `LlmClient` to read
 /// instead (`doctor_ops`'s MCP scan, `manifest_cli`'s standalone report).
 pub(crate) fn model_lanes_json() -> serde_json::Value {
-    model_lanes_json_from(None)
+    model_lanes_json_from(
+        None,
+        std::env::var("TACHI_CHAT_PROFILE").is_ok_and(|v| v.trim() == "openai-luna"),
+    )
 }
 
 /// Status projection sourced from the *running client's* config, not env —
 /// the daemon `status` surface's call, which already holds `&MemoryServer`
-/// and can pass `server.llm.runtime_config()` straight through. See the
+/// and can pass the client with its routing policy. See the
 /// module doc's "which config" section: this is what makes status agree with
 /// the `catalog_source='env'` rows `provider_config::import_env_catalog_deployments`
 /// writes from the same config.
 pub(crate) fn model_lanes_json_for_running_client(
-    config: &ProviderRuntimeConfig,
+    client: &tachi_llm::LlmClient,
 ) -> serde_json::Value {
-    model_lanes_json_from(Some(config))
+    model_lanes_json_from(Some(&client.runtime_config()), client.pins_luna())
 }
 
-fn model_lanes_json_from(config_override: Option<&ProviderRuntimeConfig>) -> serde_json::Value {
+fn model_lanes_json_from(
+    config_override: Option<&ProviderRuntimeConfig>,
+    pins_luna: bool,
+) -> serde_json::Value {
     let rerank_cfg = config_override
         .map(|config| Ok(config.rerank.clone()))
         .unwrap_or_else(RerankConfig::from_env);
@@ -140,7 +146,7 @@ fn model_lanes_json_from(config_override: Option<&ProviderRuntimeConfig>) -> ser
         }
     };
 
-    let chat_lanes = chat_lane_projection(config_override);
+    let chat_lanes = chat_lane_projection(config_override, pins_luna);
     let lane = |name: &str, strategy: &str| -> Value {
         match &chat_lanes {
             Ok(lanes) => lanes
@@ -176,6 +182,7 @@ fn model_lanes_json_from(config_override: Option<&ProviderRuntimeConfig>) -> ser
 /// call ([`model_lanes_json`]) — see the module doc's "which config" section.
 fn chat_lane_projection(
     config_override: Option<&ProviderRuntimeConfig>,
+    pins_luna: bool,
 ) -> Result<std::collections::BTreeMap<String, Value>, String> {
     let config = match config_override {
         Some(config) => config.clone(),
@@ -194,6 +201,7 @@ fn chat_lane_projection(
                 "extract" => EXTRACT_STRATEGY,
                 "summary" => SUMMARY_STRATEGY,
                 "distill" => DISTILL_STRATEGY,
+                "reasoning" if pins_luna => "openai-compatible API only",
                 "reasoning" => REASONING_STRATEGY,
                 other => other,
             };

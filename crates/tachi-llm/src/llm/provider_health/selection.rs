@@ -325,7 +325,7 @@ impl super::super::LlmClient {
         let selected =
             Self::selected_secret_readonly_from_state(&config.api_key_envs, &state, now, now_utc);
         let selected = selected.filter(|member| {
-            self.permits_foundry_account(
+            self.permits_lane_account(
                 lane,
                 &state.lane_config_overlay,
                 &config.api_key_envs,
@@ -729,7 +729,7 @@ impl super::super::LlmClient {
         let keys = config.api_key_envs.clone();
         let selected = self.select_secret_from_state(&keys, state, now, now_utc);
         let selected = selected.filter(|member| {
-            self.permits_foundry_account(
+            self.permits_lane_account(
                 lane,
                 &state.lane_config_overlay,
                 &config.api_key_envs,

@@ -21,6 +21,12 @@ pub(crate) struct LaneAuthority {
 }
 
 impl LaneAuthority {
+    const OPENAI_LUNA: u8 = 1 << 2;
+
+    pub(in crate::llm) fn pins_luna(self) -> bool {
+        self.fields & Self::OPENAI_LUNA != 0
+    }
+
     const BASE_URL_EXPLICIT: u8 = 1 << 0;
     const MODEL_EXPLICIT: u8 = 1 << 1;
 
@@ -235,6 +241,33 @@ impl ProviderRuntimeConfig {
     }
 
     pub(super) fn from_env_with_authority() -> Result<(Self, [LaneAuthority; 4]), String> {
+        // One operator-selected profile binds all four lanes atomically. Never
+        // combine a previous provider's endpoint, model or keys with this one.
+        match std::env::var("TACHI_CHAT_PROFILE") {
+            Err(std::env::VarError::NotPresent) => {}
+            Ok(value) if value.trim().is_empty() => {}
+            Ok(value) if value.trim() == "openai-luna" => {
+                let lane = ChatLaneConfig {
+                    base_url: "https://api.openai.com/v1/chat/completions".into(),
+                    model: "gpt-6-luna".into(),
+                    api_key_envs: vec!["OPENAI_API_KEY"],
+                };
+                let mut authority = LaneAuthority::all_explicit();
+                authority.fields |= LaneAuthority::OPENAI_LUNA;
+                return Ok((
+                    Self {
+                        extract: lane.clone(),
+                        summary: lane.clone(),
+                        reasoning: lane.clone(),
+                        distill: lane,
+                        rerank: super::super::RerankConfig::from_env()?,
+                    },
+                    [authority; 4],
+                ));
+            }
+            _ => return Err("invalid TACHI_CHAT_PROFILE (expected openai-luna or unset)".into()),
+        }
+
         // ── Front-line LLM layer (Extract + Summary) ──
         // Extract: EXTRACT_* → SILICONFLOW_*
         // An explicit EXTRACT_PROVIDER (see `load_lane_selected_provider`)
@@ -431,6 +464,9 @@ impl LaneFallbackConfig {
     /// `siliconflow`-selected lanes keep the automatic DeepSeek fallback);
     /// legacy unset-selector behavior is byte-identical.
     pub fn from_env() -> Self {
+        if std::env::var("TACHI_CHAT_PROFILE").is_ok_and(|v| v.trim() == "openai-luna") {
+            return Self::default();
+        }
         let (config, _) = Self::from_env_with_authority();
         config
     }
@@ -730,7 +766,11 @@ impl super::super::LlmClient {
         vault_db_migration: memcore::MigrationAuthority,
     ) -> Result<Self, String> {
         let (config, primary_authority) = ProviderRuntimeConfig::from_env_with_authority()?;
-        let (fallbacks, fallback_authority) = LaneFallbackConfig::from_env_with_authority();
+        let (fallbacks, fallback_authority) = if primary_authority[0].pins_luna() {
+            (LaneFallbackConfig::default(), [None; 4])
+        } else {
+            LaneFallbackConfig::from_env_with_authority()
+        };
         Self::new_with_config_fallbacks_and_migration_authority(
             config,
             fallbacks,
@@ -1238,6 +1278,9 @@ impl super::super::LlmClient {
             ChatLane::Reasoning => self.reasoning.clone(),
             ChatLane::Summary => self.summary.clone(),
         };
+        if self.lane_authority[lane.index()].pins_luna() {
+            return cfg;
+        }
         let fields = match lane {
             ChatLane::Extract => &overlay.extract,
             ChatLane::Distill => &overlay.distill,

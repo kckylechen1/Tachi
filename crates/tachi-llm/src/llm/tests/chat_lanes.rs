@@ -4762,3 +4762,75 @@ fn vault_foundry_key_selection_tracks_the_live_endpoint_and_restores_defaults() 
         original.distill.api_key_envs
     );
 }
+
+#[test]
+fn luna_profile_isolates_all_lanes_from_legacy_overlays_aliases_and_fallbacks() {
+    // Run this process-wide profile in a child so parallel tests never opt in.
+    const CHILD: &str = "TACHI_TEST_LUNA_PROFILE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::luna_profile_isolates_all_lanes_from_legacy_overlays_aliases_and_fallbacks"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+            ])
+            .env(CHILD, "1")
+            .env("TACHI_CHAT_PROFILE", "openai-luna")
+            .env_remove("OPENAI_API_KEY")
+            .env("DEEPSEEK_API_KEY", "fake-legacy")
+            .env("DISTILL_FALLBACK_API_KEY", "fake-fallback")
+            .env("TACHI_RERANK_PROVIDER", "voyage")
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success() && String::from_utf8_lossy(&status.stdout).contains("1 passed"),
+            "{status:?}"
+        );
+        return;
+    }
+    let client = LlmClient::new().unwrap();
+    let stale = LaneFieldOverlay {
+        base_url: Some("https://previous.invalid/chat".into()),
+        model: Some("old".into()),
+    };
+    client.apply_lane_config_overlay(LaneConfigOverlay {
+        extract: stale.clone(),
+        summary: stale.clone(),
+        distill: stale.clone(),
+        reasoning: stale,
+    });
+    let lanes = [
+        ChatLane::Extract,
+        ChatLane::Summary,
+        ChatLane::Reasoning,
+        ChatLane::Distill,
+    ];
+    for lane in lanes {
+        assert!(client.fallback_lane(lane).is_none());
+        assert!(client.lane_secret_generation_for_tests(lane).is_none());
+    }
+    client.set_provider_secret_pool(
+        "OPENAI_API_KEY",
+        vec![ProviderSecret {
+            key_id: "SILICONFLOW_API_KEY".into(),
+            value: "fake-foreign".into(),
+        }],
+    );
+    for lane in lanes {
+        assert!(client.lane_secret_generation_for_tests(lane).is_none());
+        assert!(client.lane_and_selected_secret_readonly(lane).2.is_none());
+    }
+    assert!(client.set_provider_secret("OPENAI_API_KEY", "synthetic"));
+    for lane in lanes {
+        let (url, model, value) = client.lane_secret_generation_for_tests(lane).unwrap();
+        assert_eq!(url, "https://api.openai.com/v1/chat/completions");
+        assert_eq!(model, "gpt-6-luna");
+        assert_eq!(value, "synthetic");
+    }
+    assert_eq!(client.rerank_config().provider_name(), "voyage");
+}

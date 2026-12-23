@@ -131,11 +131,24 @@ Re-examined and **promoted** (previously under-weighted on stale memory):
   plumbing. **Prerequisite: #568 scrub** (memory text goes to an external LLM).
 - Gate: same golden corpus; also measure index bloat and noise-keyword harm.
 
-### If rerank wins Phase A
+### Interactive reranking
 
-Adaptive rerank default-on for interactive surfaces is a config-only ship and
-may land ahead of Phase B — gated on #568 and a documented keyless/offline
-degradation path.
+Set `TACHI_ADAPTIVE_RERANK=1` in the daemon environment to opt in for MCP
+`tachi_search` and `tachi_memory` search and ask. The default is off.
+An explicit `enable_rerank: false` skips reranking for one request. Literal
+references stay local. Other tools, background jobs and evaluation retain
+their own settings.
+
+The adaptive gate can skip exact matches and clear leaders. When it proceeds,
+the configured reranker (Voyage by default) receives the query and up to
+1,024 Unicode characters from each complete candidate body. Summaries,
+previews, topic, keywords and truncated or chunk-marked bodies stay local. Queries
+with known credential markers skip reranking. Candidates with such markers
+are excluded before clipping. With fewer than two usable bodies the original
+ranking is retained. Reranking may incur fees. Ordinary private text can still leave the host. Missing keys,
+timeouts and failed responses return hybrid results without caching them
+as successful reranks. Request metadata to inspect `rerank_diagnostics.policy`
+on search rows.
 
 ## 5. Scheduling constraint
 
