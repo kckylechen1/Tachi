@@ -28,6 +28,7 @@ pub(in crate::bootstrap::poke_cli) async fn probe_memory_basic(
             valid_until: None,
             force: true,
             supersedes: Vec::new(),
+            references: Vec::new(),
         },
     )
     .await?;

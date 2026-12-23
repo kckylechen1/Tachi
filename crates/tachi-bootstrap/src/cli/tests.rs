@@ -1816,3 +1816,29 @@ fn harness_plan_and_sync_parse_bounded_flags() {
         "`tachi harness sync --fix` must be rejected by clap"
     );
 }
+
+#[test]
+fn remember_parses_tags_and_references_flags() {
+    let parsed = Cli::try_parse_from([
+        "tachi",
+        "remember",
+        "--tags",
+        "rust,cli",
+        "--references",
+        "owner/repo#42,https://example.com/spec",
+        "decision text",
+    ])
+    .expect("remember with tags and references should parse");
+    assert!(matches!(
+        parsed.command,
+        Some(Commands::Remember {
+            ref tags,
+            ref references,
+            ..
+        }) if tags == &vec!["rust".to_string(), "cli".to_string()]
+            && references == &vec![
+                "owner/repo#42".to_string(),
+                "https://example.com/spec".to_string(),
+            ]
+    ));
+}

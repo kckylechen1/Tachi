@@ -892,6 +892,7 @@ fn remember_cli(global_db: std::path::PathBuf, allow_schema_migration: bool) -> 
             summary: None,
             force: true,
             supersedes: vec![],
+            references: vec![],
         }),
     }
 }
@@ -2093,6 +2094,7 @@ async fn in_process_remember_on_fresh_repo_lazily_creates_plan_c_symlink() {
             summary: None,
             force: true,
             supersedes: Vec::new(),
+            references: Vec::new(),
         })
         .await
         .expect("in-process remember must succeed")
