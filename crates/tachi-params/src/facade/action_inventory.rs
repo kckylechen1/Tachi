@@ -210,6 +210,38 @@ pub const TACHI_TASK_ACTION_NOTES: &[ActionParamNote] = &[
 /// Curated `tachi_memory` notes.
 pub const TACHI_MEMORY_ACTION_NOTES: &[ActionParamNote] = &[
     ActionParamNote {
+        action: "briefing",
+        required: &[],
+        optional: &["project"],
+        defaults: &[("compact", "true")],
+        example: r#"{"action":"briefing"}"#,
+        note: None,
+    },
+    ActionParamNote {
+        action: "ask",
+        required: &["query"],
+        optional: &["as_of"],
+        defaults: &[],
+        example: r#"{"action":"ask","query":"Which stocktake day was approved?"}"#,
+        note: Some("Evidence only. Interpret the sources yourself."),
+    },
+    ActionParamNote {
+        action: "save",
+        required: &["text"],
+        optional: &["title", "path", "summary", "references", "supersedes"],
+        defaults: &[("importance", "0.5"), ("scope", "memory")],
+        example: r#"{"action":"save","text":"Redwood approved Wednesday stocktakes.","path":"/redwood/decisions/stocktake","summary":"Stocktake on Wednesdays","references":["example/redwood#42"]}"#,
+        note: None,
+    },
+    ActionParamNote {
+        action: "checkpoint",
+        required: &[],
+        optional: &["text", "summary"],
+        defaults: &[],
+        example: r#"{"action":"checkpoint","summary":"Schedule approved. Check delivery receipt next."}"#,
+        note: Some("Supply text or summary."),
+    },
+    ActionParamNote {
         action: "search",
         required: &["query"],
         optional: &["scope", "top_k"],
@@ -223,24 +255,6 @@ pub const TACHI_MEMORY_ACTION_NOTES: &[ActionParamNote] = &[
         optional: &[],
         defaults: &[],
         example: r#"{"action":"get","id":"mem-abc123"}"#,
-        note: None,
-    },
-    ActionParamNote {
-        action: "save",
-        required: &["text"],
-        // Curated to the common shape; the full field set and each default
-        // remain in the schema's own property descriptions.
-        optional: &["title", "path"],
-        defaults: &[("importance", "0.5"), ("scope", "memory")],
-        example: r#"{"action":"save","text":"...","title":"..."}"#,
-        note: None,
-    },
-    ActionParamNote {
-        action: "briefing",
-        required: &[],
-        optional: &["project"],
-        defaults: &[("compact", "true")],
-        example: r#"{"action":"briefing","project":"tachi"}"#,
         note: None,
     },
 ];

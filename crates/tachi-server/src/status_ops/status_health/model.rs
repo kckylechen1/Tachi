@@ -139,11 +139,9 @@ fn model_lanes_json_from(
 
     let auth_failure_hint = match rerank_cfg.as_ref().map(|c| c.provider) {
         Ok(tachi_llm::RerankProviderKind::Local) => {
-            "query generation uses the extract lane's configured keys; local rerank uses TACHI_RERANK_LOCAL_ENDPOINT (no Voyage key)"
+            "local rerank uses TACHI_RERANK_LOCAL_ENDPOINT (no Voyage key)"
         }
-        _ => {
-            "query generation uses the extract lane's configured keys; Voyage rerank uses VOYAGE_RERANK_API_KEY or VOYAGE_API_KEY"
-        }
+        _ => "Voyage rerank uses VOYAGE_RERANK_API_KEY or VOYAGE_API_KEY",
     };
 
     let chat_lanes = chat_lane_projection(config_override, pins_luna);
@@ -161,8 +159,8 @@ fn model_lanes_json_from(
         "embedding": embedding_lane_json(),
         "rerank": rerank_lane,
         "recall_rerank_cache": {
-            "query_generation_provider": "extract",
-            "query_generation_keys": lane("extract", EXTRACT_STRATEGY).get("keys").cloned().unwrap_or(Value::Null),
+            "query_generation_provider": "caller_or_local_terms",
+            "query_generation_keys": [],
             "rerank_provider": rerank_provider,
             "auth_failure_hint": auth_failure_hint,
         },

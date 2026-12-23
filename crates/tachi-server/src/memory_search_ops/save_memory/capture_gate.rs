@@ -246,7 +246,7 @@ pub fn evaluate(input: &GateInput<'_>, mode: GateMode) -> GateDecision {
         violations.push(GateViolation {
             code: GateViolationCode::LooksLikeMarkdownDump,
             message: format!(
-                "text appears to be a raw markdown dump; {consequence}; run `extract_facts` first and save the split facts, or save to /scratch/raw/... for archival"
+                "text appears to be a raw markdown dump; {consequence}; save only the confirmed facts, or use `extract_facts` for an approved bulk import (it writes the facts directly)"
             ),
         });
     }

@@ -402,6 +402,8 @@ Tachi requires at minimum one API key:
 | `VOYAGE_API_KEY` | **Yes** | [Voyage AI](https://dash.voyageai.com/) | Vector embeddings (Voyage-4) |
 | `SILICONFLOW_API_KEY` | Recommended | [SiliconFlow](https://siliconflow.cn/) | Fact extraction, summaries, foundry distillation (Qwen3.5-27B) |
 
+Set `TACHI_AUTO_DISTILL=0` in the daemon environment and restart to leave interpretation to the host agent. This skips scheduled distillation, including startup runs. Explicit `tachi doctor --run-daily` still processes eligible stores and can incur provider charges. Check `auto_distill_enabled` in daemon status. Unset preserves scheduling. Only 1, true, yes or on explicitly enable it. Vector recovery runs independently.
+
 Phase 2 simplified the background lanes. Extraction, summary, and daily distillation go through configured OpenAI-compatible API lanes; a distinct configured provider fallback is tried before loud `LANE_OUTAGE` recording when a chain is exhausted. `FOUNDRY_DISTILL_BACKEND=claude_cli` remains a compatibility selector but still calls the API distill lane, not a Claude subprocess. Ordinary reasoning/chat is separate: it tries Claude CLI first, then the configured API fallback; provider-only callers intentionally omit CLI. For most deployments, only `VOYAGE_API_KEY` + `SILICONFLOW_API_KEY` are needed.
 
 ### Optional Luna profile and adaptive reranking

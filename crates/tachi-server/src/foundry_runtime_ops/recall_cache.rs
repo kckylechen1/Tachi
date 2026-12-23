@@ -25,13 +25,8 @@
 //!     from candidates regardless, but skipping enrichment removes the
 //!     temptation entirely.
 //!
-//!   * Query selection (PR #2 / Q2): operator-supplied `metadata.queries`
-//!     wins. Otherwise we ask the reasoning lane LLM for one short query
-//!     summarizing the source memories' shared topic. Only if that fails
-//!     (no API key, network error, empty output) do we fall back to the
-//!     keyword-bag heuristic — the heuristic is now a safety net rather
-//!     than the primary path. This keeps recall-cache queries phrased
-//!     the way a real user would ask, which improves rerank hit rate.
+//!   * Explicit queries can use semantic retrieval. For a pinned background
+//!     store with no queries, match source tags locally without model calls.
 
 mod config;
 mod process;

@@ -8,6 +8,12 @@ use rusqlite::{params, TransactionBehavior};
 
 pub const ENRICHMENT_AUTH_RETRY_MAX_ATTEMPTS: i64 = 3;
 
+// The server stamps this on filed short writes. Older rows and imports
+// without a policy keep their original backfill and recovery behavior.
+const EMBEDDING_ONLY_SQL: &str = "COALESCE(json_extract(
+    CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+    '$.provenance.enrichment_policy'), '') = 'embedding_only'";
+
 /// SQL form of [`metadata_extraction_pending`] over a `memories` row. A list
 /// column counts as empty unless it is a valid, non-empty JSON array of
 /// strings, matching
@@ -87,6 +93,7 @@ pub struct EnrichmentRetryCandidate {
     pub entities: Vec<String>,
     pub revision: i64,
     pub needs_embedding: bool,
+    pub embedding_only: bool,
     pub needs_summary: bool,
     pub needs_metadata: bool,
     pub failed_stage: String,
@@ -481,9 +488,11 @@ impl MemoryStore {
                      COALESCE(json_extract(metadata, '$.enrichment.failed_stage'), ''),
                      COALESCE(CAST(json_extract(metadata, '$.enrichment.retry.attempts') AS INTEGER), 0),
                      COALESCE(CAST(json_extract(metadata, '$.enrichment.retry.max_attempts') AS INTEGER), ?1),
-                     COALESCE(json_extract(metadata, '$.auto_chunked') = 1, 0)
+                     COALESCE(json_extract(metadata, '$.auto_chunked') = 1, 0),
+                     {EMBEDDING_ONLY_SQL}
                    FROM memories
                    WHERE json_extract(metadata, '$.enrichment.status') = 'failed'
+                     AND (NOT ({EMBEDDING_ONLY_SQL}) OR id NOT IN (SELECT id FROM memories_vec))
                      AND (
                        COALESCE(json_extract(metadata, '$.enrichment.retry.kind'), '') = 'auth'
                        OR lower(COALESCE(json_extract(metadata, '$.enrichment.last_error'), '')) LIKE '%auth_failed%'
@@ -500,7 +509,9 @@ impl MemoryStore {
                    LIMIT ?3"#
             ))?;
             let rows = stmt.query_map(params![max_attempts, &now, limit], |row| {
+                let embedding_only: bool = row.get(13)?;
                 Ok(EnrichmentRetryCandidate {
+                    embedding_only,
                     id: row.get(0)?,
                     text: row.get(1)?,
                     auto_chunked: row.get::<_, i64>(12)? != 0,
@@ -509,8 +520,8 @@ impl MemoryStore {
                     entities: parse_json_string_list(row.get::<_, String>(4)?),
                     revision: row.get(5)?,
                     needs_embedding: row.get::<_, i64>(6)? != 0,
-                    needs_summary: row.get::<_, i64>(7)? != 0,
-                    needs_metadata: row.get::<_, i64>(8)? != 0,
+                    needs_summary: !embedding_only && row.get::<_, i64>(7)? != 0,
+                    needs_metadata: !embedding_only && row.get::<_, i64>(8)? != 0,
                     failed_stage: row.get::<_, String>(9)?,
                     attempts: row.get(10)?,
                     max_attempts: row.get(11)?,
@@ -623,7 +634,7 @@ impl MemoryStore {
     pub fn entries_missing_metadata(&self) -> Result<Vec<MetadataBackfillRow>, MemoryError> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id, text, keywords, entities, revision FROM memories
-             WHERE {METADATA_EXTRACTION_PENDING_SQL}
+             WHERE NOT ({EMBEDDING_ONLY_SQL}) AND {METADATA_EXTRACTION_PENDING_SQL}
              ORDER BY rowid"
         ))?;
         let rows = stmt

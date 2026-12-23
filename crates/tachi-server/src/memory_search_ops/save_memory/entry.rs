@@ -33,7 +33,8 @@ pub(in crate::memory_search_ops::save_memory) fn build_save_entry(
         params.topic,
         |value| value.trim().is_empty(),
     );
-    let summary = patch_string_field(
+    let summary_omitted = params.summary.trim().is_empty();
+    let mut summary = patch_string_field(
         is_patch,
         existing.map(|entry| entry.summary.as_str()),
         params.summary,
@@ -102,6 +103,36 @@ pub(in crate::memory_search_ops::save_memory) fn build_save_entry(
             "topic": topic,
         }),
     );
+    // Never inherit a body fallback as the summary for a different body.
+    if summary_omitted
+        && existing.is_some_and(|old| {
+            old.metadata.pointer("/provenance/summary_from_body") == Some(&json!(true))
+                && old.summary == old.text
+        })
+    {
+        summary.clear();
+    }
+    let filed_decision = category == "decision" && !path.trim().trim_matches('/').is_empty();
+    let dated_checkpoint = category == "experience"
+        && crate::memory_search_ops::checkpoint_freshness::checkpoint_date(&path).is_some();
+    if target_db == DbScope::Project
+        && (filed_decision || dated_checkpoint)
+        && safe_text.len() <= crate::enrichment::FULL_TEXT_EMBEDDING_BYTES
+        && metadata.get("auto_chunked") != Some(&json!(true))
+    {
+        if summary.trim().is_empty() {
+            summary.clone_from(&safe_text);
+            metadata["provenance"]["summary_from_body"] = json!(true);
+        }
+        metadata["provenance"]["enrichment_policy"] = json!("embedding_only");
+        if metadata
+            .pointer("/enrichment/keywords_status")
+            .and_then(serde_json::Value::as_str)
+            == Some("pending")
+        {
+            metadata["enrichment"]["keywords_status"] = json!("skipped");
+        }
+    }
     // Restamp caller provenance, then preserve any trusted historical receipt
     // from the stored row. Public metadata cannot supply a model receipt.
     if let Some(existing_invocation) = trusted_existing_model_invocation(existing) {

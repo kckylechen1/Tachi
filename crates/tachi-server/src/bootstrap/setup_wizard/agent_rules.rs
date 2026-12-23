@@ -28,28 +28,19 @@ pub(crate) fn has_legacy_tachi_block(content: &str) -> bool {
 pub(crate) fn agent_memory_rules_body() -> String {
     format!(
         "## Tachi Memory Rules\n\n\
-### Session start (non-trivial work)\n\
-- Call `tachi_memory` with `action=\"briefing\"`.\n\
-- Call `tachi_memory` with `action=\"alerts\"` when operational warnings may matter.\n\n\
+### Project memory with `tachi_memory`\n\
+Check the instance and workspace binding first. Omit project in bound sessions. Never substitute global memory for missing project access. Writes require owner authorization and host permission.\n\
+- `action=\"briefing\"` resumes work after handoff or context loss.\n\
+- `action=\"ask\"` returns evidence only. Interpret sources yourself, flag gaps and verify live state.\n\
+- `action=\"save\"` records one confirmed decision, explicit correction or verified reusable result. Supply minimal text, a specific path, a short summary and verified references when available. Verify the prior ID with `get` before using `supersedes`.\n\
+- `action=\"checkpoint\"` records progress, gaps and next steps at a milestone, pause or handoff.\n\
+Check receipts. The legacy OpenClaw `agent_end` auto-capture adapter is retired. Never save secrets or raw transcripts. Reserve `action=\"extract_facts\"` for explicit bulk imports (LLM processing and writes).\n\n\
 ### Project lifecycle (issue/PR/flow work)\n\
 - When a `flow_id`, `issue_ref`, or `pr_ref` exists, run `tachi_task` with `action=\"status\"` before handing off issue/PR work or reporting completion.\n\
 - Treat the nested `status.cycle` view as read-only lifecycle state; follow its `next_action`.\n\n\
 ### Delegation — native subagent first\n\
 - Use the host harness's native subagent for ordinary local delegation. Tachi remains memory, policy, claims, ledger, receipts, and eval.\n\
-- `tachi_task` no longer owns worker launch (`action=\"dispatch\"`/`wait`/`cancel` were removed): use the host harness's native subagent, or `tachi_staff(action=\"start\", task=..., staffing_reason=\"durable_cross_session\")` for an explicit durable/remote exception. `staffing_reason` is a REQUIRED typed value: explicit_user_request | durable_cross_session | cross_device_remote | native_subagent_unavailable. Tachi availability, parallelism, tracking, or vendor choice alone is not a reason.\n\n\
-### Save — call proactively after any meaningful milestone\n\
-- **Do NOT wait until session end.** Save after: decision made, root cause found, sub-task done, key command confirmed.\n\
-- **`tachi_memory` `action=\"save\"`**: your own concise conclusion. Pass `project` (git repo), `path` under `/scratch/…` or `/code-review/…`, `keywords` + `entities`.\n\
-- **`action=\"extract_facts\"`**: feed raw undigested text/logs/docs — LLM atomizes into N searchable entries.\n\
-- **`action=\"checkpoint\"`**: mid-task pause or handoff (progress + next steps). Not a substitute for save when facts are final.\n\
-- **Do not rely on chat history or host auto-capture.** The legacy OpenClaw `agent_end` auto-capture adapter is retired; use `tachi_memory` save/checkpoint explicitly.\n\
-- Skip save only for one-off trivia with nothing worth recalling next session.\n\n\
-### Handoff without finishing\n\
-- `action=\"checkpoint\"` with concise summary + next steps (not a substitute for `save` when facts are final).\n\n\
-### While working\n\
-- Stuck / repeated failures → `action=\"alerts\"` or `action=\"ask\"` before more patches.\n\
-- Never save secrets, tokens, or raw transcripts.\n\
-- Treat warnings returned by `tachi_memory(action=\"alerts\")` as active context.\n"
+- `tachi_task` no longer owns worker launch (`action=\"dispatch\"`/`wait`/`cancel` were removed): use the host harness's native subagent, or `tachi_staff(action=\"start\", task=..., staffing_reason=\"durable_cross_session\")` for an explicit durable/remote exception. `staffing_reason` is a REQUIRED typed value: explicit_user_request | durable_cross_session | cross_device_remote | native_subagent_unavailable. Tachi availability, parallelism, tracking, or vendor choice alone is not a reason.\n"
     )
 }
 
@@ -67,7 +58,7 @@ pub(crate) fn agent_memory_rules_block() -> String {
 fn cursor_memory_rules_mdc(block: &str) -> String {
     format!(
         "---\n\
-description: Tachi memory workflow — briefing at start, save at task end\n\
+description: Tachi project memory (briefing, ask, save, checkpoint)\n\
 globs:\n\
 alwaysApply: true\n\
 ---\n\n\
@@ -80,7 +71,7 @@ fn windsurf_rule_markdown(block: &str) -> String {
     format!(
         "---\n\
 trigger: always_on\n\
-description: Tachi memory workflow (briefing + mandatory save at task end)\n\
+description: Tachi project memory (briefing, ask, save, checkpoint)\n\
 ---\n\n\
 {block}"
     )

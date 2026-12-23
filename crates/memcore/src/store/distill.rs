@@ -72,6 +72,11 @@ impl MemoryStore {
              WHERE archived = 0
                AND (superseded_by IS NULL OR superseded_by = '')
                AND source != ?1
+               AND source COLLATE NOCASE NOT IN ('tachi_checkpoint', 'external:tachi_checkpoint')
+               AND NOT (instr(keywords, '\"checkpoint\"') > 0
+                   AND instr(keywords, '\"agent-session\"') > 0)
+               AND path != '/agent/checkpoints'
+               AND path NOT GLOB '/agent/checkpoints/*'
                AND NOT (scope = 'project' AND (
                    (category = 'decision' AND (path = '/decisions' OR path GLOB '/decisions/*'))
                    OR (category = 'experience' AND (path = '/experience' OR path GLOB '/experience/*'))
@@ -152,6 +157,19 @@ mod tests {
     #[test]
     fn direct_project_records_do_not_consume_the_scan_window() {
         let mut store = MemoryStore::open_in_memory().unwrap();
+        let mut checkpoint = test_entry("checkpoint", "mcp", "2026-07-01T00:00:00Z");
+        checkpoint.path = "/agent/checkpoints/2026-07-01".into();
+        store.upsert(&checkpoint).unwrap();
+        store
+            .upsert(&test_entry(
+                "custom",
+                "tachi_checkpoint",
+                "2026-07-01T00:00:00Z",
+            ))
+            .unwrap();
+        let mut tagged = test_entry("tagged", "mcp", "2026-07-01T00:00:00Z");
+        tagged.keywords = vec!["checkpoint".into(), "agent-session".into()];
+        store.upsert(&tagged).unwrap();
         for (category, path) in [
             ("decision", "/decisions/voice"),
             ("experience", "/experience"),

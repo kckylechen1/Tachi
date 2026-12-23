@@ -168,7 +168,7 @@ pub(in crate::memory_search_ops::save_memory) fn build_save_response(
         "summary_pending".into(),
         json!(needs_summary && entry.summary.is_empty()),
     );
-    // LLM keyword/entity extraction is owed unless the caller supplied BOTH
+    // Outside the embedding-only policy, extraction is owed unless the caller supplied BOTH
     // `keywords` and `entities` (supplying only one still triggers it; caller
     // values are kept and extraction only fills what is empty). `false`
     // therefore means the extract lane was skipped for this row (#2241).

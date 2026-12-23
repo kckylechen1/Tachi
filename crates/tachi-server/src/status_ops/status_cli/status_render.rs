@@ -106,6 +106,10 @@ async fn render_one(
     if json_out {
         let mut v = serde_json::to_value(&snapshot)?;
         if let Some(obj) = v.as_object_mut() {
+            obj.insert(
+                "auto_distill_enabled".to_string(),
+                crate::foundry_runtime_ops::auto_distill_enabled().into(),
+            );
             obj.insert("disk".to_string(), serde_json::to_value(&disk)?);
             obj.insert(
                 "host_profile".to_string(),
@@ -494,15 +498,24 @@ async fn render_one(
         Some(p) => println!("  [OK] last report: {p}"),
         None => println!("  (no daily reports yet)"),
     }
+    let scheduled = crate::foundry_runtime_ops::auto_distill_enabled();
+    if !scheduled {
+        println!("  automatic distillation disabled");
+    }
     match &snapshot.distill_marker {
         Some(marker) => {
-            let icon = if marker.is_stale { "[!]" } else { "[OK]" };
+            let icon = if (scheduled && marker.is_stale) || marker.error_reason.is_some() {
+                "[!]"
+            } else {
+                "[OK]"
+            };
             println!(
                 "  {icon} last distill: {} ({}) marker={}",
                 marker.last_run_at, marker.age, marker.path
             );
         }
-        None => println!("  [!] last distill marker missing"),
+        None if scheduled => println!("  [!] last distill marker missing"),
+        None => {}
     }
     println!();
 

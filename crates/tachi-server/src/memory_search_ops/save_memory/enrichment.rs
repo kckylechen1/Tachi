@@ -161,6 +161,89 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn filed_short_project_writes_keep_only_embedding_work_through_recovery() {
+        let (server, _project_db) = crate::tests::make_server_with_project_fixture("short-writes");
+        for request in [
+            json!({"action":"save", "category":"decision", "scope":"project", "format":"json",
+                "path":"/decisions/redwood/stocktake", "text":"红杉仓盘点改为周三，取代周六。",
+                "force":true}),
+            json!({"action":"checkpoint", "scope":"project", "format":"json",
+                "text":"Verified the receipt. The remaining task is the import check.",
+                "summary":"Import check pending."}),
+        ] {
+            let raw = crate::facade_memory_ops::handle_tachi_memory(
+                &server,
+                serde_json::from_value(request.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+            let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let pending = &receipt["enrichment"];
+            assert_eq!(pending["summary_pending"], false, "{raw}");
+            assert_eq!(pending["metadata_pending"], false, "{raw}");
+            assert_eq!(pending["embedding_pending"], true, "{raw}");
+            let id = receipt["id"].as_str().unwrap();
+            server
+                .with_project_store(|store| {
+                    let row = store.get(id).unwrap().unwrap();
+                    assert_eq!(
+                        row.summary,
+                        request["summary"].as_str().unwrap_or(&row.text)
+                    );
+                    assert!(row.text.contains(request["text"].as_str().unwrap()));
+                    assert!(row.metadata.pointer("/enrichment/invocations").is_none());
+                    assert!(!store
+                        .entries_missing_summaries()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r.0 == id));
+                    assert!(!store
+                        .entries_missing_metadata()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r.id == id));
+                    store
+                        .record_enrichment_failure(id, "embedding", "auth_failed: 401")
+                        .unwrap();
+                    let retries = store.claim_auth_failed_enrichment_retries(10).unwrap();
+                    let retry = retries.iter().find(|r| r.id == id).unwrap();
+                    assert!(retry.embedding_only && retry.needs_embedding);
+                    assert!(!retry.needs_summary && !retry.needs_metadata);
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn short_write_policy_disables_even_opted_in_keyword_expansion() {
+        let _lock = crate::utils::global_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flag = crate::test_support::EnvRestore::set(
+            crate::enrichment::WRITE_ENRICH_KEYWORDS_ENV,
+            "true",
+        );
+        let mut entry = test_entry("short-write", "A short filed decision.");
+        assert!(crate::enrichment::needs_keyword_enrichment(&entry));
+        entry.metadata = json!({"provenance":{"enrichment_policy":"embedding_only"}});
+        let item = crate::enrichment::build_enrichment_item(
+            &entry,
+            true,
+            true,
+            DbScope::Project,
+            None,
+            None,
+            None,
+            None,
+            1,
+        );
+        assert!(item.needs_embedding);
+        assert!(!item.needs_summary && !item.needs_metadata && !item.needs_keyword_enrichment);
+        assert!(!enrichment_work_pending(&entry, false, false));
+    }
+
     #[test]
     fn should_enqueue_enrichment_always_true() {
         let e = test_entry("enr-1", "test");

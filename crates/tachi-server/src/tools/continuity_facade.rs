@@ -4,7 +4,7 @@ use super::*;
 impl MemoryServer {
     #[tool(
         name = "tachi_memory",
-        description = "Unified memory facade. Actions: search (hybrid recall), get (fetch one memory by id), save (persist entry), extract_facts (LLM atomize logs), briefing (session start), checkpoint (handoff), alerts (warnings when stuck), ask (Q&A over evidence), consolidate (merge duplicates)."
+        description = "Project memory. Use briefing to resume, ask for evidence only (interpret sources yourself), save for a confirmed decision or correction with a short summary and references, checkpoint for milestone or handoff progress. Other actions: search for precise recall, get by ID, extract_facts for explicit bulk imports only (LLM processing and writes), alerts and consolidate for maintenance."
     )]
     pub(crate) async fn tachi_memory_with_resource_links(
         &self,

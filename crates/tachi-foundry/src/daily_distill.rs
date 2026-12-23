@@ -83,6 +83,27 @@ pub struct CandidateGroup {
 }
 
 impl CandidateGroup {
+    /// Keep both routes within the old fallback's raw-text window and the
+    /// batch scrubber's allowlist. Never certify a partial source by ID.
+    pub fn validate_evidence(&self) -> Result<(), String> {
+        const MAX_SOURCE_CHARS: usize = 600;
+        for entry in &self.entries {
+            let text = &entry.text;
+            if text.chars().nth(MAX_SOURCE_CHARS).is_some()
+                || text.trim().is_empty()
+                || scrub_agent_noise(text)
+                    .strip_prefix(text.as_str())
+                    .is_none_or(|suffix| !matches!(suffix, "" | "\n"))
+            {
+                return Err(format!(
+                    "distill_incomplete_evidence: {} cannot be sent in full",
+                    entry.id
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(path_prefix: String, coherence_key: String, entries: Vec<MemoryEntry>) -> Self {
         let mut source_ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
         source_ids.sort_unstable();
@@ -277,6 +298,7 @@ pub fn build_batch_user_payload(groups: &[CandidateGroup]) -> Result<String, Str
                 group.group_id
             ));
         }
+        group.validate_evidence()?;
         let entries: Vec<Value> = group
             .entries
             .iter()
@@ -287,7 +309,7 @@ pub fn build_batch_user_payload(groups: &[CandidateGroup]) -> Result<String, Str
                     "path": entry.path,
                     "importance": entry.importance,
                     "summary": entry.summary,
-                    "text": scrub_agent_noise(&entry.text).chars().take(800).collect::<String>(),
+                    "text": entry.text,
                     "keywords": entry.keywords,
                     "entities": entry.entities,
                 })
@@ -314,6 +336,7 @@ pub fn build_batch_user_payload(groups: &[CandidateGroup]) -> Result<String, Str
 }
 
 pub fn build_fallback_user_payload(group: &CandidateGroup) -> Result<String, String> {
+    group.validate_evidence()?;
     let mut buf = String::new();
     buf.push_str(&format!(
         "path_prefix: {}\ncoherence_key: {}\n\n",
@@ -330,7 +353,7 @@ pub fn build_fallback_user_payload(group: &CandidateGroup) -> Result<String, Str
             },
             entry.importance,
             entry.summary,
-            entry.text.chars().take(600).collect::<String>()
+            entry.text
         ));
         check_input_budget(DISTILL_DAILY_SYSTEM_PROMPT_SINGLE.len() + buf.len())?;
     }

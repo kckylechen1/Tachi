@@ -247,6 +247,36 @@ async fn scheduled_distill_explains_zero_output_in_status() {
 }
 
 #[tokio::test]
+async fn scheduled_distill_refuses_incomplete_topic_before_consolidation() {
+    let (server, _db) = crate::tests::make_server_with_project_fixture("partial-distill");
+    server
+        .with_project_store(|store| {
+            for idx in 0..6 {
+                let mut entry = candidate_entry(1);
+                entry.id = format!("dup-{idx}");
+                if idx == 5 {
+                    entry.text = format!("{}更正", "证".repeat(800));
+                }
+                store.insert_if_absent(&entry).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (report, scan) = run_background_batch_distill(&server).await.unwrap();
+    assert_eq!(scan.eligible_groups, 1);
+    assert_eq!(report.groups_skipped, 1);
+    assert_eq!(report.consolidated, 0);
+    assert_eq!(report.batches_dispatched, 0);
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.contains("distill_incomplete_evidence")));
+    assert!(persisted_daily_metadata(&server).is_empty());
+    let groups = collect_candidate_groups(&server, None, &mut Default::default()).unwrap();
+    assert_eq!(groups[0].entries.len(), 6);
+}
+
+#[tokio::test]
 async fn scheduled_distill_skips_denied_store_before_consolidation() {
     let (server, _) = crate::tests::make_server_with_project_fixture("denied-distill");
     let home = server.tachi_home_dir();
@@ -423,8 +453,8 @@ async fn daily_budgeted_batches_persist_only_submitted_sources_with_their_receip
                 _ => "bounded-input",
             }
             .to_string();
-            source.summary = "摘要".repeat(200);
-            source.text = format!("{}: {}", source.id, "详细证据".repeat(300));
+            source.summary = "摘要".repeat(400);
+            source.text = format!("{}: {}", source.id, "详细证据".repeat(140));
             source.vector = Some(vec![0.25; 1024]);
             source
         })
@@ -1937,6 +1967,45 @@ fn persist_distill_memory_refuses_source_drift_after_selection_without_writes() 
             Ok(())
         })
         .expect("verify stale selection rollback");
+}
+
+#[test]
+fn persist_distill_memory_refuses_replaced_protected_source() {
+    let (server, _db) = crate::tests::make_server_with_project_fixture("stale-distill");
+    let mut groups = vec![receipt_test_group("protected", 0)];
+    groups[0].entries[2].retention_policy = Some("pinned".into());
+    seed_receipt_test_groups(&server, &mut groups);
+    let group = &groups[0];
+    server
+        .with_project_store(|store| {
+            let successor = candidate_entry(40);
+            store
+                .insert_if_absent(&successor)
+                .map_err(|e| e.to_string())?;
+            assert!(store
+                .supersede_memory(&group.entries[2].id, &successor.id)
+                .map_err(|e| e.to_string())?);
+            Ok(())
+        })
+        .unwrap();
+    let payload = GroupPayload {
+        summary: "old".into(),
+        text: "old synthesis".into(),
+        keywords: vec![],
+        skip_reason: None,
+    };
+    let err = persist_distill_memory(&server, group, &payload, "stale", "raw_api", false, None)
+        .unwrap_err();
+    assert!(err.contains("source_drift"), "{err}");
+    assert!(persisted_daily_metadata(&server).is_empty());
+    server
+        .with_project_store_read(|store| {
+            for source in &group.entries[..2] {
+                assert!(store.get(&source.id).map_err(|e| e.to_string())?.is_some());
+            }
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
