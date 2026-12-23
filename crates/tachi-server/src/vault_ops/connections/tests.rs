@@ -557,3 +557,43 @@ fn local_service_rejects_caller_search_paths_and_loader_environment() {
         assert!(parse_connection(record.to_string().as_bytes()).is_err());
     }
 }
+
+#[test]
+fn list_reports_vault_lock_readiness_without_revealing_secrets() {
+    let server = crate::tests::make_server();
+    let initial: serde_json::Value = serde_json::from_str(
+        &handle_connections(
+            &*server,
+            query(serde_json::json!({"action": "list"})),
+            context(None),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        initial["vault_status"],
+        serde_json::json!({"unlocked": false, "manually_locked": false})
+    );
+
+    server
+        .with_global_store(|store| {
+            store
+                .vault_set_config(&memcore::vault::VaultConfig::default())
+                .map_err(|e| e.to_string())?;
+            store.vault_pause_access().map_err(|e| e.to_string())
+        })
+        .unwrap();
+    let locked: serde_json::Value = serde_json::from_str(
+        &handle_connections(
+            &*server,
+            query(serde_json::json!({"action": "list"})),
+            context(None),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        locked["vault_status"],
+        serde_json::json!({"unlocked": false, "manually_locked": true})
+    );
+}

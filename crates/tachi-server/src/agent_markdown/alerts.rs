@@ -22,14 +22,28 @@ pub(crate) fn format_alerts(warnings: &[String], wiki_counts: &Value) -> String 
         .get("duplicates")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    if orphans + stale + duplicates > 0 {
-        out.push(format!(
-            "\n### Wiki hygiene\n- Orphans: {orphans} | Stale: {stale} | Duplicates: {duplicates}"
-        ));
-        out.push(
-            "- Next: run `tachi tidy --dry-run` to inspect DB fragmentation, or use `wiki_lint`/admin profile for wiki graph cleanup before applying changes."
-                .to_string(),
-        );
+    let pending_review = wiki_counts
+        .get("pending_review")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if orphans + stale + duplicates + pending_review > 0 {
+        if pending_review > 0 {
+            out.push(format!(
+                "\n### Wiki hygiene\n- Orphans: {orphans} | Stale: {stale} | Duplicates: {duplicates} | Pending review: {pending_review}"
+            ));
+            out.push(
+                "- Next: run `tachi wiki review` to inspect pending drafts, `tachi tidy --dry-run` to inspect DB fragmentation, or use `wiki_lint`/admin profile for wiki graph cleanup before applying changes."
+                    .to_string(),
+            );
+        } else {
+            out.push(format!(
+                "\n### Wiki hygiene\n- Orphans: {orphans} | Stale: {stale} | Duplicates: {duplicates}"
+            ));
+            out.push(
+                "- Next: run `tachi tidy --dry-run` to inspect DB fragmentation, or use `wiki_lint`/admin profile for wiki graph cleanup before applying changes."
+                    .to_string(),
+            );
+        }
     }
 
     out.join("\n")
