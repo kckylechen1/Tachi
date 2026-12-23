@@ -136,7 +136,15 @@ fn respond_unauthorized(
     seen: Arc<(Mutex<Vec<String>>, Condvar)>,
     ordering_failed: Arc<AtomicBool>,
 ) {
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    // macOS hands the listener's O_NONBLOCK to the accepted stream, where the
+    // read timeout does not apply: a request that arrives a moment after the
+    // connection would be dropped unrecorded and look like a missing probe.
+    stream
+        .set_nonblocking(false)
+        .expect("blocking mock provider stream");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("mock provider read timeout");
     let mut request = Vec::new();
     let mut chunk = [0_u8; 4096];
     loop {
@@ -396,6 +404,49 @@ fn expected_local_role_requests() -> Vec<String> {
         .collect();
     expected.sort();
     expected
+}
+
+/// A client under load connects first and sends its request later. The mock has
+/// to wait for it, or the doctor test reports a probe that was in fact sent.
+#[test]
+fn mock_provider_records_a_request_that_arrives_after_the_connection() {
+    let provider = MockProvider::unauthorized();
+    let address = provider.endpoint.strip_prefix("http://").unwrap();
+    let mut client = TcpStream::connect(address).expect("connect to mock provider");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("client read timeout");
+    let started = Instant::now();
+    while provider.request_count() == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "mock provider accepts the connection"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+
+    let body = r#"{"model":"late-model"}"#;
+    client
+        .write_all(
+            format!(
+                "POST /v1/embeddings HTTP/1.1\r\nAuthorization: Bearer late-key\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("send the late request");
+    let mut response = String::new();
+    let answered = client.read_to_string(&mut response);
+
+    assert!(
+        response.starts_with("HTTP/1.1 401"),
+        "the late request was not answered: {answered:?} {response:?}"
+    );
+    assert_eq!(
+        provider.request_identities(),
+        ["/v1/embeddings late-key late-model"]
+    );
 }
 
 #[test]
