@@ -262,7 +262,7 @@ mod gate_tests {
         let token = "a".repeat(40);
         let row = json!({"text": format!("{} Authorization: Bearer {token}", "中".repeat(995))});
         let doc = build_rerank_document(&row);
-        assert!(doc.starts_with("中"));
+        assert!(doc.starts_with('中'));
         assert!(!doc.contains("aaaa"));
         assert_eq!(
             build_rerank_document(&json!({"text":"中".repeat(2000)}))

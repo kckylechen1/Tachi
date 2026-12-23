@@ -199,7 +199,7 @@ impl LlmClient {
     // A slot alias can outlive a URL change. Check the account against
     // the narrowed chain both before publication and at point of use
     // (including pools retained from a previous generation).
-    fn permits_foundry_account(
+    fn permits_lane_account(
         &self,
         lane: provider_health::ChatLane,
         overlay: &LaneConfigOverlay,
@@ -207,11 +207,12 @@ impl LlmClient {
         account: &str,
     ) -> bool {
         use provider_health::ChatLane;
-        let pinned = match lane {
-            ChatLane::Reasoning => overlay.reasoning.base_url.is_some(),
-            ChatLane::Distill => overlay.distill.base_url.is_some(),
-            _ => false,
-        };
+        let pinned = self.lane_authority[lane.index()].pins_luna()
+            || match lane {
+                ChatLane::Reasoning => overlay.reasoning.base_url.is_some(),
+                ChatLane::Distill => overlay.distill.base_url.is_some(),
+                _ => false,
+            };
         !self.rebind_selected_provider
             || !pinned
             || keys.contains(&account)
@@ -234,7 +235,7 @@ impl LlmClient {
                 provider_health::ChatLane::Reasoning => &overlay.reasoning,
                 provider_health::ChatLane::Distill => &overlay.distill,
             };
-            if fields.is_empty() {
+            if fields.is_empty() && !authority.pins_luna() {
                 return Ok(cfg);
             }
             // Selector provenance is authority, not a property of a currently
@@ -249,7 +250,7 @@ impl LlmClient {
                 .filter(|name| pools.contains_key(*name))
             {
                 if pools[logical_name].iter().any(|member| {
-                    !self.permits_foundry_account(lane, overlay, &cfg.api_key_envs, &member.key_id)
+                    !self.permits_lane_account(lane, overlay, &cfg.api_key_envs, &member.key_id)
                 }) {
                     return Err(format!("Vault account does not match pinned '{}' endpoint; refusing snapshot publication", lane.as_str()));
                 }

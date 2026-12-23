@@ -127,7 +127,10 @@ impl super::super::LlmClient {
         temperature: f32,
         max_tokens: u32,
     ) -> Result<ReasoningOutcome, String> {
-        if let Some(skip) = self.claude_cli_skip() {
+        let pinned = self.lane_authority[ChatLane::Reasoning.index()].pins_luna();
+        if pinned {
+            tracing::debug!("using pinned reasoning provider");
+        } else if let Some(skip) = self.claude_cli_skip() {
             tracing::debug!(
                 "skipping claude-cli reasoning after recent {} failure; retry in {}s",
                 skip.kind.as_str(),
@@ -170,10 +173,12 @@ impl super::super::LlmClient {
             .await?
             .into_generated(ModelInvocationLaneV1::Reasoning);
         let mut invocation = outcome.invocation;
-        invocation.mark_claude_cli_to_provider_http_fallback();
+        if !pinned {
+            invocation.mark_claude_cli_to_provider_http_fallback();
+        }
         Ok(ReasoningOutcome {
             text: outcome.value,
-            used_fallback: true,
+            used_fallback: !pinned,
             truncated: matches!(
                 invocation.completion_status(),
                 super::super::provider_health::CompletionStatusV1::Truncated

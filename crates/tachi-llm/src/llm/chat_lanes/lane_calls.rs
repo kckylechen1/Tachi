@@ -597,6 +597,16 @@ impl super::super::LlmClient {
                 latency_ms: tier_started.elapsed().as_millis(),
                 safe_detail,
             })?;
+            if attempt_authority.pins_luna()
+                && model_override.is_some_and(|name| name != bound.model)
+            {
+                return Err(ProviderTierFailure {
+                    class: ProviderInvocationFailureClass::LaneOutage,
+                    provider_attempts,
+                    latency_ms: tier_started.elapsed().as_millis(),
+                    safe_detail: "model override conflicts with pinned chat profile".into(),
+                });
+            }
             let model = model_override.unwrap_or(bound.model.as_str());
             // Which catalog deployment this tier's requests are attributable to
             // (#1681 D4, PR-C). Identity only — the store checks the endpoint and
