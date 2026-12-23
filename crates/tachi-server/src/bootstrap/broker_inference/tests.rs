@@ -4,8 +4,29 @@ use tokio::net::{TcpListener, UnixStream};
 
 struct TestCredentials(AtomicBool);
 impl Credentials for TestCredentials {
-    fn resolve(&self) -> Result<InferenceProfile, String> {
-        Ok(catalog::fixture_profile())
+    fn resolve(
+        &self,
+        alias: &str,
+        agent: &str,
+        purpose: &str,
+    ) -> Result<InferenceProfile, catalog::ResolveError> {
+        if alias == catalog::ALIAS && agent == "default" && purpose == "chat" {
+            Ok(catalog::fixture_profile())
+        } else if alias == "openai.coder" && agent == "coder" && purpose == "review" {
+            Ok(catalog::fixture_profile_for(
+                "openai.coder",
+                "coder",
+                "review",
+            ))
+        } else {
+            Err(catalog::ResolveError::Denied)
+        }
+    }
+    fn routes(&self) -> Vec<Value> {
+        vec![
+            json!({"alias": catalog::ALIAS, "agent": "default", "purpose": "chat"}),
+            json!({"alias": "openai.coder", "agent": "coder", "purpose": "review"}),
+        ]
     }
     fn lease(&self, _: &InferenceProfile, _: Uuid) -> Result<ZeroizingString, String> {
         self.0
@@ -154,6 +175,20 @@ async fn denied_and_revoked_routes_never_reach_the_fixture() {
     let mut wrong = f.request("admit", None, Some(&call));
     wrong["alias"] = json!("arbitrary");
     assert_eq!(f.get(wrong).await["error"], "route_denied");
+    let mut wrong_scope = f.request("admit", None, Some(&call));
+    wrong_scope["scope"]["agent"] = json!("coder");
+    wrong_scope["scope"]["purpose"] = json!("review");
+    assert_eq!(f.get(wrong_scope).await["error"], "route_denied");
+    let mut scoped_admit = f.request("admit", None, Some(&call));
+    scoped_admit["id"] = json!(format!("{}.{}.{}", f.broker.epoch, 0, Uuid::new_v4()));
+    scoped_admit["alias"] = json!("openai.coder");
+    scoped_admit["scope"]["agent"] = json!("coder");
+    scoped_admit["scope"]["purpose"] = json!("review");
+    let scoped_receipt = f.get(scoped_admit).await;
+    assert_eq!(scoped_receipt["state"], "admitted", "{scoped_receipt}");
+    assert_eq!(scoped_receipt["alias"], "openai.coder");
+    let hello = f.get(json!({"op": "hello"})).await;
+    assert_eq!(hello["routes"].as_array().unwrap().len(), 2);
     let mut injected = call.clone();
     injected["url"] = json!("http://different.invalid");
     assert_eq!(

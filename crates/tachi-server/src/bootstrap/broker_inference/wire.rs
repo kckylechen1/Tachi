@@ -69,8 +69,16 @@ pub(super) struct Scope {
 }
 
 impl Scope {
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+
+    pub fn purpose(&self) -> &str {
+        &self.purpose
+    }
+
     pub fn allowed(&self) -> bool {
-        self.agent == "default" && self.purpose == "chat"
+        identifier(&self.agent) && identifier(&self.purpose)
     }
 }
 
