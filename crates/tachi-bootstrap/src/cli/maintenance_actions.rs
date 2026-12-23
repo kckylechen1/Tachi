@@ -901,6 +901,45 @@ pub enum HarnessAction {
         #[arg(long)]
         json: bool,
     },
+    /// Read-only cross-workspace external harness activity view (opt-in per harness, metadata only).
+    Activity(HarnessActivityArgs),
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct HarnessActivityArgs {
+    /// Override target home directory (defaults to the current user's home directory).
+    #[arg(long, value_name = "PATH")]
+    pub home: Option<PathBuf>,
+    /// Override Tachi home directory containing `harness_activity.json`.
+    #[arg(long, value_name = "PATH")]
+    pub tachi_home: Option<PathBuf>,
+    /// Limit results to one or more harnesses (`codex`, `claude`, `dsh`, `zcode`).
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["enable", "disable", "enroll_client", "revoke_client"])]
+    pub harness: Vec<String>,
+    /// Maximum sessions to return (default 20, range 1..=100).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100), conflicts_with_all = ["enable", "disable", "enroll_client", "revoke_client"])]
+    pub limit: Option<u8>,
+    /// Recency window in seconds for `active_recently` vs `no_recent_activity` (default 300, range 30..=3600).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(30..=3600), conflicts_with_all = ["enable", "disable", "enroll_client", "revoke_client"])]
+    pub active_window_secs: Option<u64>,
+    /// Emit machine-readable JSON (default output format).
+    #[arg(long, conflicts_with = "human")]
+    pub json: bool,
+    /// Emit a compact human-readable table instead of JSON.
+    #[arg(long, conflicts_with_all = ["json", "enable", "disable", "enroll_client", "revoke_client"])]
+    pub human: bool,
+    /// Enable one or more harnesses in owner-local consent config (`codex`, `claude`, `dsh`, `zcode`).
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["enroll_client"])]
+    pub enable: Vec<String>,
+    /// Disable one or more harnesses in owner-local consent config (`codex`, `claude`, `dsh`, `zcode`).
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["enroll_client"])]
+    pub disable: Vec<String>,
+    /// Enroll a local client ID and print a one-time bearer token (SHA-256 digest stored locally).
+    #[arg(long, value_name = "CLIENT_ID", conflicts_with_all = ["enable", "disable", "revoke_client"])]
+    pub enroll_client: Option<String>,
+    /// Revoke an enrolled local client ID token.
+    #[arg(long, value_name = "CLIENT_ID", conflicts_with_all = ["enroll_client"])]
+    pub revoke_client: Option<String>,
 }
 
 /// Cross-harness injection-surface doctor (#1307): report-only inventory of

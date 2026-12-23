@@ -172,6 +172,7 @@ pub(super) async fn run_harness_command(
             }
             Ok(())
         }
+        HarnessAction::Activity(args) => crate::history::run_activity(&args),
     }
 }
 

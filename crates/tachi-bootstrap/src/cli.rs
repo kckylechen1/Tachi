@@ -101,11 +101,11 @@ pub use broker_actions::BrokerAction;
 pub use commands::{Commands, HistoryArgs, RecallCoverageArgs};
 pub use maintenance_actions::{
     BuildAction, CardAction, CardsAction, CleanAction, DaemonAction, DedupeAction, DeleteAction,
-    DistillAction, EvalAction, FoundryAction, GcAction, HarnessAction, HostAction, HubAction,
-    InjectionSurfaceAction, LifecycleConsistencyAction, ManifestAction, McpAction, McpTaskAction,
-    McpTaskArgs, PokeAction, QuarantineAction, RepairAction, RescueAction, WatcherAction,
-    WikiAction, WorktreeAction, WorktreeOpenArgs, DEFAULT_ORPHAN_REAP_MAX_AGE_DAYS,
-    DEFAULT_WORKTREE_SWEEP_MAX_AGE_DAYS,
+    DistillAction, EvalAction, FoundryAction, GcAction, HarnessAction, HarnessActivityArgs,
+    HostAction, HubAction, InjectionSurfaceAction, LifecycleConsistencyAction, ManifestAction,
+    McpAction, McpTaskAction, McpTaskArgs, PokeAction, QuarantineAction, RepairAction,
+    RescueAction, WatcherAction, WikiAction, WorktreeAction, WorktreeOpenArgs,
+    DEFAULT_ORPHAN_REAP_MAX_AGE_DAYS, DEFAULT_WORKTREE_SWEEP_MAX_AGE_DAYS,
 };
 pub use vault_actions::{
     ConnectionAction, EnvAction, VaultAction, VaultIntakeAction, VaultReconcileAction,

@@ -12,7 +12,7 @@ const LINE: u64 = 1024 * 1024;
 const SESSION: u64 = 256 * LINE;
 const TOTAL: u64 = 1024 * LINE;
 const MAX_STARTS: usize = 4096;
-const ZSTD: [&str; 3] = [
+pub(super) const ZSTD: [&str; 3] = [
     "/usr/bin/zstd",
     "/opt/homebrew/bin/zstd",
     "/usr/local/bin/zstd",
@@ -74,7 +74,7 @@ pub(super) fn scan(
 
 // Resolve duplicates before starting any decoder, including for citation
 // expansion. A stale compressed copy must never override a live plain file.
-fn walk(
+pub(super) fn walk(
     dir: &Path,
     widths: &[usize],
     budget: &mut usize,
@@ -207,7 +207,7 @@ fn read_session(
     )
 }
 
-struct Decoder(Child);
+pub(super) struct Decoder(pub(super) Child);
 
 impl Drop for Decoder {
     fn drop(&mut self) {
@@ -345,6 +345,223 @@ fn parse_session(
     Ok(Some(Conversation {
         id: id.to_owned(),
         steps,
+    }))
+}
+
+pub(super) fn scan_activity(
+    root: &Path,
+    observed_at: jiff::Timestamp,
+) -> Result<super::activity::ActivityScan, String> {
+    let _ = observed_at;
+    let sessions = root.join("sessions");
+    for dir in [root, &sessions] {
+        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(UNAVAILABLE.into());
+        }
+    }
+    let mut scan = super::activity::ActivityScan::default();
+    let mut coverage = Coverage::default();
+    let mut entries = 50_000;
+    let mut files = HashMap::new();
+    walk(
+        &sessions,
+        &[4, 2, 2],
+        &mut entries,
+        &mut coverage,
+        &mut files,
+    )
+    .map_err(|_| UNAVAILABLE.to_owned())?;
+    scan.unavailable_sessions += coverage.skipped;
+    scan.truncated |= coverage.truncated;
+
+    let titles = read_session_index_titles(&root.join("session_index.jsonl"));
+    let mut files: Vec<_> = files.into_iter().collect();
+    files.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    if files.len() > 512 {
+        files.truncate(512);
+        scan.truncated = true;
+    }
+
+    for (id, path) in files {
+        let mtime = path
+            .symlink_metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(super::activity::system_time_to_timestamp);
+        match read_session_meta_only(&path, &id) {
+            Ok(Some(meta)) => {
+                let (workspace, project) = super::activity::sanitize_workspace(&meta.cwd)
+                    .map(|(w, p)| (Some(w), p))
+                    .unwrap_or((None, None));
+                let title = titles
+                    .get(&id)
+                    .cloned()
+                    .or(meta.title)
+                    .and_then(|t| super::activity::sanitize_activity_title(&t));
+                let last_activity_at = [meta.started_at, mtime].into_iter().flatten().max();
+                scan.sessions += 1;
+                scan.items.push(super::activity::ActivityCandidate {
+                    harness: super::consent::ActivityHarness::Codex,
+                    session_id: id.clone(),
+                    title,
+                    project,
+                    workspace,
+                    started_at: meta.started_at,
+                    last_activity_at,
+                    unavailable_reason: None,
+                    open_ref: format!("codex://session/{id}"),
+                });
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                scan.unavailable_sessions += 1;
+                scan.items.push(super::activity::ActivityCandidate {
+                    harness: super::consent::ActivityHarness::Codex,
+                    session_id: id.clone(),
+                    title: None,
+                    project: None,
+                    workspace: None,
+                    started_at: None,
+                    last_activity_at: mtime,
+                    unavailable_reason: Some(reason),
+                    open_ref: format!("codex://session/{id}"),
+                });
+            }
+        }
+    }
+    Ok(scan)
+}
+
+fn read_session_index_titles(path: &Path) -> HashMap<String, String> {
+    const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+    let mut map = HashMap::new();
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(file) = options.open(path) else {
+        return map;
+    };
+    let Ok(meta) = file.metadata() else {
+        return map;
+    };
+    if !meta.is_file() {
+        return map;
+    }
+    let mut reader = BufReader::new(file.take(meta.len().min(MAX_INDEX_BYTES)));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let (Some(id), Some(name)) = (row["id"].as_str(), row["thread_name"].as_str()) else {
+            continue;
+        };
+        if super::valid_session_id("codex", id) && !name.trim().is_empty() {
+            map.insert(id.to_owned(), name.to_owned());
+        }
+    }
+    map
+}
+
+struct SessionMetaSummary {
+    cwd: String,
+    started_at: Option<jiff::Timestamp>,
+    title: Option<String>,
+}
+
+fn read_session_meta_only(
+    path: &Path,
+    filename_id: &str,
+) -> Result<Option<SessionMetaSummary>, &'static str> {
+    const META_LINE_MAX: u64 = 64 * 1024;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| "unparseable_session_meta")?;
+    let metadata = file.metadata().map_err(|_| "unparseable_session_meta")?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    if path.extension().is_some_and(|ext| ext == "jsonl") {
+        let mut reader = BufReader::new(file.take(META_LINE_MAX));
+        reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|_| "unparseable_session_meta")?;
+    } else {
+        let Some(binary) = ZSTD.iter().find(|binary| Path::new(binary).is_file()) else {
+            return Err("zstd_unavailable");
+        };
+        let mut child = Decoder(
+            Command::new(binary)
+                .env_clear()
+                .args(["-qdc", "-M64MB"])
+                .stdin(file)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| "zstd_unavailable")?,
+        );
+        let stdout = child.0.stdout.take().ok_or("unparseable_session_meta")?;
+        let mut reader = BufReader::new(stdout.take(META_LINE_MAX));
+        reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|_| "unparseable_session_meta")?;
+        drop(child);
+    }
+    if !buf.ends_with(b"\n") {
+        return Err("unparseable_session_meta");
+    }
+    let meta: Value = serde_json::from_slice(&buf).map_err(|_| "unparseable_session_meta")?;
+    let p = &meta["payload"];
+    let (Some(id), Some(cwd)) = (p["id"].as_str(), p["cwd"].as_str()) else {
+        return Err("unparseable_session_meta");
+    };
+    if meta["type"] != "session_meta" || id != filename_id || !Path::new(cwd).is_absolute() {
+        return Err("unparseable_session_meta");
+    }
+    if (!p["thread_source"].is_null() && p["thread_source"] != "user")
+        || (!p["source"].is_null()
+            && !matches!(
+                p["source"].as_str(),
+                Some("cli" | "vscode" | "appServer" | "app_server")
+            ))
+    {
+        return Ok(None);
+    }
+    let started_at = meta["timestamp"]
+        .as_str()
+        .or_else(|| p["timestamp"].as_str())
+        .and_then(|s| s.parse().ok())
+        .or_else(|| {
+            metadata
+                .created()
+                .ok()
+                .and_then(super::activity::system_time_to_timestamp)
+        });
+    let meta_title = p["title"]
+        .as_str()
+        .or_else(|| p["thread_name"].as_str())
+        .map(str::to_owned);
+    Ok(Some(SessionMetaSummary {
+        cwd: cwd.to_owned(),
+        started_at,
+        title: meta_title,
     }))
 }
 

@@ -1,9 +1,19 @@
 //! Host-local history. Never route source reads through a caller-supplied MCP
 //! project or copy discussion text into a Tachi database.
+mod activity;
 mod antigravity;
 mod claude;
 mod codex;
+mod consent;
+mod dsh;
 mod opencode;
+mod zcode;
+
+pub(crate) use activity::{
+    query_activity_with_config, run_activity, ActivityQuery, DEFAULT_ACTIVE_WINDOW_SECS,
+    DEFAULT_LIMIT, MAX_ACTIVE_WINDOW_SECS, MAX_LIMIT, MIN_ACTIVE_WINDOW_SECS,
+};
+pub(crate) use consent::{load_config as load_activity_config, parse_harness_list};
 
 use jiff::Timestamp;
 use regex::Regex;

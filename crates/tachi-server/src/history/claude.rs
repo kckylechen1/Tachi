@@ -203,6 +203,232 @@ fn parse_session(
     }))
 }
 
+pub(super) fn scan_activity(
+    root: &Path,
+    observed_at: jiff::Timestamp,
+) -> Result<super::activity::ActivityScan, String> {
+    let _ = observed_at;
+    if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(UNAVAILABLE.into());
+    }
+    let mut scan = super::activity::ActivityScan::default();
+    let mut entries = MAX_ENTRIES;
+    let mut files = HashMap::new();
+    let mut dirs = vec![root.to_owned()];
+    'discover: while let Some(dir) = dirs.pop() {
+        let children = match fs::read_dir(&dir) {
+            Ok(children) => children,
+            Err(_) if dir == root => return Err(UNAVAILABLE.into()),
+            Err(_) => {
+                scan.unavailable_sessions += 1;
+                continue;
+            }
+        };
+        for entry in children {
+            if entries == 0 {
+                scan.truncated = true;
+                break 'discover;
+            }
+            entries -= 1;
+            let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|t| (e, t))) else {
+                scan.unavailable_sessions += 1;
+                continue;
+            };
+            if dir == root {
+                if kind.is_dir() {
+                    dirs.push(entry.path());
+                }
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".jsonl")) else {
+                continue;
+            };
+            if !kind.is_file() || !valid_session_id("claude", id) {
+                continue;
+            }
+            let candidate = (
+                entry.metadata().and_then(|m| m.modified()).ok(),
+                entry.path(),
+            );
+            if files.get(id).is_none_or(|old| &candidate > old) {
+                files.insert(id.to_owned(), candidate);
+            }
+        }
+        if dir == root {
+            dirs.sort_unstable();
+        }
+    }
+    let mut files: Vec<_> = files.into_iter().collect();
+    files.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    if files.len() > 512 {
+        files.truncate(512);
+        scan.truncated = true;
+    }
+
+    for (id, (mtime, path)) in files {
+        let file_mtime = mtime.and_then(super::activity::system_time_to_timestamp);
+        match read_session_metadata_only(&path, &id) {
+            Ok(Some(meta)) => {
+                let (workspace, project) = meta
+                    .cwd
+                    .as_deref()
+                    .and_then(super::activity::sanitize_workspace)
+                    .map(|(w, p)| (Some(w), p))
+                    .unwrap_or((None, None));
+                let title = meta
+                    .custom_title
+                    .or(meta.summary)
+                    .and_then(|t| super::activity::sanitize_activity_title(&t));
+                let last_activity_at = [meta.started_at, meta.last_ts, file_mtime]
+                    .into_iter()
+                    .flatten()
+                    .max();
+                scan.sessions += 1;
+                scan.items.push(super::activity::ActivityCandidate {
+                    harness: super::consent::ActivityHarness::Claude,
+                    session_id: id.clone(),
+                    title,
+                    project,
+                    workspace,
+                    started_at: meta.started_at,
+                    last_activity_at,
+                    unavailable_reason: None,
+                    open_ref: format!("claude://session/{id}"),
+                });
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                scan.unavailable_sessions += 1;
+                scan.items.push(super::activity::ActivityCandidate {
+                    harness: super::consent::ActivityHarness::Claude,
+                    session_id: id.clone(),
+                    title: None,
+                    project: None,
+                    workspace: None,
+                    started_at: None,
+                    last_activity_at: file_mtime,
+                    unavailable_reason: Some(reason),
+                    open_ref: format!("claude://session/{id}"),
+                });
+            }
+        }
+    }
+    Ok(scan)
+}
+
+struct ClaudeActivityMeta {
+    cwd: Option<String>,
+    started_at: Option<jiff::Timestamp>,
+    last_ts: Option<jiff::Timestamp>,
+    custom_title: Option<String>,
+    summary: Option<String>,
+}
+
+fn read_session_metadata_only(
+    path: &Path,
+    id: &str,
+) -> Result<Option<ClaudeActivityMeta>, &'static str> {
+    const META_SESSION_BYTES: u64 = 2 * 1024 * 1024;
+    const META_LINE_BYTES: u64 = 256 * 1024;
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| "unparseable_session")?;
+    let metadata = file.metadata().map_err(|_| "unparseable_session")?;
+    if !metadata.is_file() {
+        return Err("unparseable_session");
+    }
+    let cap = metadata.len().min(META_SESSION_BYTES);
+    let mut reader = BufReader::new(file.take(cap));
+    let mut buf = Vec::new();
+    let mut valid_rows = 0usize;
+    let mut saw_non_sidechain = false;
+    let mut cwd: Option<String> = None;
+    let mut started_at: Option<jiff::Timestamp> = None;
+    let mut last_ts: Option<jiff::Timestamp> = None;
+    let mut custom_title: Option<String> = None;
+    let mut summary: Option<String> = None;
+
+    loop {
+        buf.clear();
+        let n = reader
+            .by_ref()
+            .take(META_LINE_BYTES)
+            .read_until(b'\n', &mut buf)
+            .map_err(|_| "unparseable_session")?;
+        if n == 0 {
+            break;
+        }
+        if !buf.ends_with(b"\n") {
+            if n as u64 == META_LINE_BYTES {
+                // Skip oversized body line cleanly without decoding message content.
+                if reader.skip_until(b'\n').is_err() {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(&buf) else {
+            continue;
+        };
+        valid_rows += 1;
+        if !row["sessionId"].is_null() && row["sessionId"].as_str() != Some(id) {
+            return Err("invalid_session_header");
+        }
+        if !row["cwd"].is_null() {
+            let Some(row_cwd) = row["cwd"].as_str().filter(|s| Path::new(s).is_absolute()) else {
+                return Err("invalid_session_header");
+            };
+            cwd = Some(row_cwd.to_owned());
+        }
+        if row["isSidechain"] == true {
+            continue;
+        }
+        saw_non_sidechain = true;
+        if let Some(ts) = row["timestamp"]
+            .as_str()
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        {
+            started_at = Some(started_at.map_or(ts, |old| old.min(ts)));
+            last_ts = Some(last_ts.map_or(ts, |old| old.max(ts)));
+        }
+        // Only read explicit metadata title rows; never inspect `row["message"]`.
+        match row["type"].as_str() {
+            Some("custom-title") => {
+                if let Some(t) = row["customTitle"].as_str() {
+                    custom_title = Some(t.to_owned());
+                }
+            }
+            Some("summary") => {
+                if let Some(t) = row["summary"].as_str() {
+                    summary = Some(t.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    if valid_rows == 0 {
+        return Err("unparseable_session");
+    }
+    if !saw_non_sidechain {
+        return Ok(None);
+    }
+    Ok(Some(ClaudeActivityMeta {
+        cwd,
+        started_at,
+        last_ts,
+        custom_title,
+        summary,
+    }))
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
