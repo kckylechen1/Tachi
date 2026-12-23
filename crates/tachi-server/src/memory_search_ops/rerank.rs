@@ -279,8 +279,26 @@ mod gate_tests {
             json!({"summary":"safe", "excerpt":"partial", "text_omitted_budget":true}),
             json!({"summary":"safe", "text":"partial...", "text_truncated":true}),
         ] {
-            assert_eq!(build_rerank_document(&row), "safe");
+            assert!(build_rerank_document(&row).is_empty());
         }
+    }
+
+    #[test]
+    fn capture_summary_cannot_reintroduce_a_partial_credential() {
+        let body = format!(
+            "{} Authorization: Bearer {}",
+            "中".repeat(72),
+            "a".repeat(40)
+        );
+        let summary = body.chars().take(100).collect::<String>();
+        assert!(summary.ends_with("aaaa"));
+        let mut row = json!({"text":body,"summary":summary,"keywords":[summary],"topic":summary,"excerpt":summary});
+        assert!(!build_rerank_document(&row).contains("aaaa"));
+        row["text"] = json!("complete clean body");
+        assert_eq!(build_rerank_document(&row), "complete clean body");
+        row.as_object_mut().unwrap().remove("text");
+        row["text_omitted_budget"] = json!(true);
+        assert!(build_rerank_document(&row).is_empty());
     }
 
     fn row(final_score: f64) -> Value {
@@ -442,6 +460,19 @@ pub(crate) async fn rerank_rows_with_outcome(
     }
 
     let docs = rows.iter().map(build_rerank_document).collect::<Vec<_>>();
+    // Both adapters drop empty documents and map scores back to the original indices.
+    if docs
+        .iter()
+        .filter(|doc| !doc.trim().is_empty())
+        .take(2)
+        .count()
+        < 2
+    {
+        return (
+            rows.into_iter().take(top_k).collect(),
+            RerankOutcome::NotNeeded,
+        );
+    }
     let (safe_query, _) = super::text_scrub::scrub_secrets(query);
     match server.llm.rerank(&safe_query, &docs, docs.len()).await {
         Ok(order) => {
@@ -509,61 +540,24 @@ pub(crate) async fn rerank_rows_with_outcome(
 }
 
 fn build_rerank_document(row: &Value) -> String {
-    let summary = value_str(row, "summary");
-    // Search previews and budget-clipped bodies may end mid-credential.
-    // Only a complete body can be scanned safely. Keep full metadata.
-    let body = if row["text_truncated"] == true || row["text_omitted_budget"] == true {
-        String::new()
-    } else {
-        value_str(row, "text")
+    // Derived fields (including capture_session's 100-character summary)
+    // can contain fragments that no longer match a credential detector.
+    // Never reconstruct missing evidence from them, even for legacy rows.
+    if [
+        "text_truncated",
+        "text_omitted_budget",
+        "text_budget_truncated",
+    ]
+    .iter()
+    .any(|key| row[*key] == true)
+    {
+        return String::new();
+    }
+    let Some(body) = row.get("text").and_then(Value::as_str) else {
+        return String::new();
     };
-    let include_summary = !summary.trim().is_empty() && !body.contains(summary.trim());
-    let topic = value_str(row, "topic");
-    let keywords = value_string_array(row, "keywords");
-    let mut parts = Vec::with_capacity(4);
-    if include_summary {
-        parts.push(summary);
-    }
-    if !body.trim().is_empty() {
-        parts.push(body);
-    }
-    if !topic.trim().is_empty() {
-        parts.push(topic);
-    }
-    let kw = keywords.join(", ");
-    if !kw.trim().is_empty() {
-        parts.push(kw);
-    }
-    // Redact before clipping so the cut cannot turn a secret into a partial match.
-    let (safe, _) = super::text_scrub::scrub_secrets(&parts.join("\n"));
-    let doc: String = safe.chars().take(1024).collect();
-    // Voyage (and similar) reject empty documents with HTTP 400; fall back to a
-    // non-empty placeholder so one blank row cannot poison the whole batch (#876).
-    if doc.trim().is_empty() {
-        "(empty memory entry)".to_string()
-    } else {
-        doc
-    }
-}
-
-fn value_str(row: &Value, key: &str) -> String {
-    row.get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
-}
-
-fn value_string_array(row: &Value, key: &str) -> Vec<String> {
-    row.get(key)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
+    let (safe, _) = super::text_scrub::scrub_secrets(body);
+    safe.chars().take(1024).collect()
 }
 
 #[cfg(test)]
