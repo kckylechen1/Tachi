@@ -140,6 +140,7 @@ pub fn merge_rerank_order_with_hybrid_floor(
     // Reversed ranks (1, n) and (n, 1) tie exactly. Let a unique model
     // winner decide that tie only for close hybrid scores and a clear
     // provider margin over the incumbent. Never change top-k membership.
+    // Normalized scores can lose one ulp when subtracting decimal thresholds.
     const CLOSE_HYBRID_GAP: f64 = 0.05;
     const MIN_PROVIDER_MARGIN: f64 = 0.05;
     let leader = selected[0];
@@ -150,10 +151,10 @@ pub fn merge_rerank_order_with_hybrid_floor(
             && blend_score(winner) == blend_score(leader)
             && hybrid_final(leader)
                 .zip(hybrid_final(winner))
-                .is_some_and(|(a, b)| (a - b).abs() <= CLOSE_HYBRID_GAP)
+                .is_some_and(|(a, b)| (a - b).abs() <= CLOSE_HYBRID_GAP + f64::EPSILON)
             && rerank_by_index
                 .get(&leader)
-                .is_some_and(|&(_, score)| best - score >= MIN_PROVIDER_MARGIN)
+                .is_some_and(|&(_, score)| best - score >= MIN_PROVIDER_MARGIN - f64::EPSILON)
         {
             if let Some(pos) = selected.iter().position(|&i| i == winner) {
                 selected[..=pos].rotate_right(1);
@@ -396,6 +397,19 @@ mod tests {
             merge_rerank_order_with_hybrid_floor(&rows, &order, 3)[0]["id"],
             "parcel"
         );
+    }
+
+    #[test]
+    fn fusion_thresholds_include_the_decimal_boundary_but_not_a_weaker_margin() {
+        for (hybrid, model, expected) in [(0.95, 0.95, "B"), (0.949, 0.95, "A"), (0.95, 0.949, "A")]
+        {
+            let rows = [
+                json!({"id":"A","score":{"final":1.0}}),
+                json!({"id":"B","score":{"final":hybrid}}),
+            ];
+            let ranked = merge_rerank_order_with_hybrid_floor(&rows, &[(1, model), (0, 0.9)], 2);
+            assert_eq!(ranked[0]["id"], expected);
+        }
     }
 
     #[test]
