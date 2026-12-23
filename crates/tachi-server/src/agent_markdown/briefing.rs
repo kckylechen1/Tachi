@@ -118,7 +118,11 @@ pub(crate) fn format_briefing(
             }
         }
         if let Some(wiki_h) = health_summary.get("wiki") {
-            out.push(format!(
+            let pending = wiki_h
+                .get("pending_review")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let mut line = format!(
                 "- Wiki hygiene: {} orphan(s), {} stale, {} duplicate(s)",
                 wiki_h.get("orphans").and_then(Value::as_u64).unwrap_or(0),
                 wiki_h
@@ -129,7 +133,11 @@ pub(crate) fn format_briefing(
                     .get("duplicates")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
-            ));
+            );
+            if pending > 0 {
+                line.push_str(&format!(", {pending} pending review"));
+            }
+            out.push(line);
         }
     }
 

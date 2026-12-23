@@ -34,6 +34,7 @@ pub(crate) async fn handle_memory_alerts(
                 "orphans": 0,
                 "stale_nodes": 0,
                 "duplicates": 0,
+                "pending_review": 0,
             })
         }
     };

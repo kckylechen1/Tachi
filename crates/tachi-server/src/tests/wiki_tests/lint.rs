@@ -967,3 +967,46 @@ async fn wiki_lint_still_sees_pending_review_drafts() {
          by this leaf): {orphan_ids:?}"
     );
 }
+
+#[tokio::test]
+async fn wiki_hygiene_counts_and_alerts_surface_pending_review_drafts() {
+    let server = make_server();
+    server
+        .with_global_store(|store| {
+            let mut draft = make_entry("wiki-pending-alert-draft");
+            draft.path = "/wiki/drafts/pending-alert".to_string();
+            draft.domain = Some("wiki".to_string());
+            draft.metadata = json!({"wiki": true, "lifecycle": "pending_review"});
+            store.upsert(&draft).map_err(|e| e.to_string())
+        })
+        .expect("seed pending wiki draft");
+
+    let counts = crate::wiki_ops::wiki_hygiene_counts(&server)
+        .await
+        .expect("wiki hygiene counts");
+    assert_eq!(counts["pending_review"], json!(1));
+
+    let json_params: crate::tool_params::TachiMemoryParams = serde_json::from_value(json!({
+        "action": "alerts",
+        "format": "json",
+    }))
+    .expect("json alerts params");
+    let json_alerts = server
+        .tachi_memory(Parameters(json_params))
+        .await
+        .expect("json alerts");
+    let parsed: Value = serde_json::from_str(&json_alerts).expect("alerts json");
+    assert_eq!(parsed["wiki_counts"]["pending_review"], json!(1));
+
+    let md_params: crate::tool_params::TachiMemoryParams = serde_json::from_value(json!({
+        "action": "alerts",
+        "format": "markdown",
+    }))
+    .expect("markdown alerts params");
+    let markdown_alerts = server
+        .tachi_memory(Parameters(md_params))
+        .await
+        .expect("markdown alerts");
+    assert!(markdown_alerts.contains("Pending review: 1"));
+    assert!(markdown_alerts.contains("tachi wiki review"));
+}
