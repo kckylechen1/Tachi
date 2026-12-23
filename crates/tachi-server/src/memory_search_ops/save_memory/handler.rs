@@ -801,6 +801,8 @@ async fn handle_save_memory_impl(
         existing_entry.as_ref(),
     )?;
 
+    let needs_summary = needs_summary && !crate::enrichment::embedding_only(&entry);
+
     // #1041 F3/C5: `build_save_entry` -> `inject_provenance` resolves
     // `provenance.db_path` from `target_db` alone, which only ever knows
     // this daemon's OWN bound project path — it has no visibility into ANY

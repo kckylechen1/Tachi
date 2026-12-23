@@ -341,7 +341,6 @@ enum ModelCallDisposition {
     PersistedModelInvocation,
     RecorderRunDirectory,
     RecorderRunDirectoryWithTypedReceipt,
-    RecallCacheEphemeral,
     ProviderProbeOnly,
     BackgroundEnrichment,
     ContradictionSupersedeFollowup,
@@ -357,7 +356,6 @@ impl ModelCallDisposition {
             Self::RecorderRunDirectoryWithTypedReceipt => {
                 "recorder_run_directory_with_typed_receipt"
             }
-            Self::RecallCacheEphemeral => "recall_cache_ephemeral",
             Self::ProviderProbeOnly => "provider_probe_only",
             Self::BackgroundEnrichment => "background_enrichment",
             Self::ContradictionSupersedeFollowup => "contradiction_supersede_followup",
@@ -376,7 +374,6 @@ enum ModelCallClassification {
     Owned1523,
     Owned1524,
     Owned1535,
-    Transient,
     OperationalProbe,
     Unknown,
 }
@@ -388,7 +385,6 @@ impl ModelCallClassification {
             Self::Owned1523 => "Owned1523",
             Self::Owned1524 => "Owned1524",
             Self::Owned1535 => "Owned1535",
-            Self::Transient => "Transient",
             Self::OperationalProbe => "OperationalProbe",
             Self::Unknown => "Unknown",
         }
@@ -634,16 +630,6 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             "capture session durable drafts",
             PersistedModelInvocation,
             Covered1522,
-        ),
-        record(
-            "recall_cache_query_extract",
-            "foundry_runtime_ops/recall_cache/queries.rs",
-            "generate_recall_cache_query_via_llm",
-            CallExtractLlm,
-            1,
-            "ephemeral recall_cache query",
-            RecallCacheEphemeral,
-            Transient,
         ),
         record_with_successor(
             "hub_security_scan_extract",

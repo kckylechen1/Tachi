@@ -2590,3 +2590,25 @@ fn setup_report_flags_unreadable_antigravity_mcp_config_instead_of_falling_back(
 }
 
 mod legacy_copy;
+
+#[test]
+fn daily_distill_manual_mode_keeps_named_stores_out_of_the_scheduler() {
+    // Isolate the flag from concurrent tests of the default scheduler.
+    if std::env::var_os("TACHI_TEST_MANUAL_DISTILL_CHILD").is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("TACHI_TEST_MANUAL_DISTILL_CHILD", "1")
+            .env("TACHI_AUTO_DISTILL", "0")
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    write_named_project_db(temp.path(), "Orchid");
+    let server = server_with_home(temp.path(), None);
+    assert!(matches!(
+        daily_distill_scheduler_gate(&server),
+        DailyDistillGate::Disabled { reason, .. } if reason.contains("TACHI_AUTO_DISTILL")
+    ));
+}

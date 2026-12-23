@@ -2,6 +2,18 @@ use crate::server_state::DbScope;
 use serde::Deserialize;
 use std::sync::atomic::AtomicU64;
 
+/// Preserve existing installations unless the owner selects manual runs.
+pub(crate) fn auto_distill_enabled() -> bool {
+    match std::env::var("TACHI_AUTO_DISTILL") {
+        Err(std::env::VarError::NotPresent) => true,
+        Ok(raw) => matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        _ => false,
+    }
+}
+
 mod capture;
 mod daily_distill;
 mod handlers;

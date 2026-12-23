@@ -137,6 +137,31 @@ pub fn merge_rerank_order_with_hybrid_floor(
             .then_with(|| a.cmp(&b))
     });
 
+    // Reversed ranks (1, n) and (n, 1) tie exactly. Let a unique model
+    // winner decide that tie only for close hybrid scores and a clear
+    // provider margin over the incumbent. Never change top-k membership.
+    // Normalized scores can lose one ulp when subtracting decimal thresholds.
+    const CLOSE_HYBRID_GAP: f64 = 0.05;
+    const MIN_PROVIDER_MARGIN: f64 = 0.05;
+    let leader = selected[0];
+    if let Some((&(winner, best), rest)) = order.split_first() {
+        if winner < rows.len()
+            && winner != leader
+            && rest.iter().all(|&(_, score)| score < best)
+            && blend_score(winner) == blend_score(leader)
+            && hybrid_final(leader)
+                .zip(hybrid_final(winner))
+                .is_some_and(|(a, b)| (a - b).abs() <= CLOSE_HYBRID_GAP + f64::EPSILON)
+            && rerank_by_index
+                .get(&leader)
+                .is_some_and(|&(_, score)| best - score >= MIN_PROVIDER_MARGIN - f64::EPSILON)
+        {
+            if let Some(pos) = selected.iter().position(|&i| i == winner) {
+                selected[..=pos].rotate_right(1);
+            }
+        }
+    }
+
     selected
         .into_iter()
         .map(|index| {
@@ -346,6 +371,45 @@ mod tests {
             merge_rerank_order_with_hybrid_floor(&rows, &[(2, 0.5), (1, 0.5), (0, 0.2)], 3);
         let ids: Vec<&str> = merged.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(ids, vec!["h-1", "h-0", "h-2"]);
+    }
+
+    #[test]
+    fn close_reversed_ranks_use_unique_model_winner_only_on_a_blend_tie() {
+        let order = [(2, 0.904), (1, 0.899), (0, 0.705)];
+        let mut rows = vec![
+            json!({"id":"parcel","score":{"final":1.0}}),
+            json!({"id":"day","score":{"final":0.998}}),
+            json!({"id":"night","score":{"final":0.996}}),
+        ];
+        let merged = merge_rerank_order_with_hybrid_floor(&rows, &order, 3);
+        assert_eq!(merged[0]["id"], "night");
+        assert_eq!(merged[1]["id"], "parcel");
+        assert_eq!(merged[0]["relevance"], merged[1]["relevance"]);
+        for tied in [
+            [(2, 0.904), (1, 0.904), (0, 0.705)],
+            [(2, 0.904), (1, 0.903), (0, 0.902)],
+        ] {
+            let result = merge_rerank_order_with_hybrid_floor(&rows, &tied, 3);
+            assert_ne!(result[0]["id"], "night");
+        }
+        rows[2]["score"]["final"] = json!(0.6);
+        assert_eq!(
+            merge_rerank_order_with_hybrid_floor(&rows, &order, 3)[0]["id"],
+            "parcel"
+        );
+    }
+
+    #[test]
+    fn fusion_thresholds_include_the_decimal_boundary_but_not_a_weaker_margin() {
+        for (hybrid, model, expected) in [(0.95, 0.95, "B"), (0.949, 0.95, "A"), (0.95, 0.949, "A")]
+        {
+            let rows = [
+                json!({"id":"A","score":{"final":1.0}}),
+                json!({"id":"B","score":{"final":hybrid}}),
+            ];
+            let ranked = merge_rerank_order_with_hybrid_floor(&rows, &[(1, model), (0, 0.9)], 2);
+            assert_eq!(ranked[0]["id"], expected);
+        }
     }
 
     #[test]

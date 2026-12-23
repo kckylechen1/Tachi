@@ -4,7 +4,7 @@ pub(super) fn embedding_input_for_item(
     item: &EnrichmentItem,
     generated_summary: Option<&str>,
 ) -> String {
-    if item.text.len() <= 500 {
+    if item.text.len() <= super::FULL_TEXT_EMBEDDING_BYTES {
         return item.text.clone();
     }
 

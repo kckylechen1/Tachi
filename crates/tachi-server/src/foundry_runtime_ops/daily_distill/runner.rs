@@ -208,6 +208,30 @@ async fn distill_one_project(
         return;
     }
 
+    // Consolidation can archive sources. Reject a whole topic before that
+    // mutation or any partitioning could separate a correction from its case.
+    let mut manifest: Vec<SourceManifestEntry> = Vec::new();
+    let backend = resolve_distill_backend();
+    candidates.retain(|group| {
+        let Err(reason) = group.validate_evidence() else {
+            return true;
+        };
+        report.groups_skipped += 1;
+        // Retained evidence is an intentional skip, not a provider failure.
+        tracing::info!(group = %group.group_id, %reason, "Skipping partial evidence");
+        manifest.push(SourceManifestEntry {
+            group_id: group.group_id.clone(),
+            path_prefix: group.path_prefix.clone(),
+            coherence_key: group.coherence_key.clone(),
+            source_memory_ids: group.entries.iter().map(|e| e.id.clone()).collect(),
+            written_memory_id: None,
+            backend: backend.as_str(),
+            fallback_used: false,
+            skip_reason: Some(reason),
+        });
+        false
+    });
+
     if run_consolidate {
         match consolidate_duplicate_candidates(server, project, &mut candidates) {
             Ok(count) => report.consolidated += count,
@@ -233,8 +257,6 @@ async fn distill_one_project(
         .join(&batch_run_id);
     let _ = std::fs::create_dir_all(&runs_root);
 
-    let mut manifest: Vec<SourceManifestEntry> = Vec::new();
-    let backend = resolve_distill_backend();
     let batch_size = resolve_batch_size();
 
     let batches = plan_daily_distill_batches(candidates, batch_size);
@@ -637,6 +659,8 @@ async fn fallback_distill_with_receipt(
     llm: &LlmClient,
     group: &CandidateGroup,
 ) -> Result<Generated<GroupPayload>, String> {
+    // A shorter fallback envelope cannot override a refused single-group input.
+    build_batch_user_payload(std::slice::from_ref(group))?;
     let user = build_fallback_user_payload(group)?;
     let response = llm
         .call_distill_llm_with_receipt(DISTILL_DAILY_SYSTEM_PROMPT_SINGLE, &user, None, 0.4, 2048)

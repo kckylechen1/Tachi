@@ -1,13 +1,13 @@
 use super::super::capture::persist_capture_entry;
 use super::super::helpers::{normalize_path_prefix_value, path_is_within_prefix, round3};
-use super::super::maintenance::with_foundry_store_read;
+
 use super::super::recall::{value_id, value_path, value_relevance, value_topic};
 use super::super::{
     FoundryMaintenanceItem, FOUNDRY_RECALL_RERANK_CACHE_SOURCE,
     FOUNDRY_RECALL_RERANK_CANDIDATE_MULTIPLIER, FOUNDRY_RECALL_RERANK_TOP_K,
 };
 use super::config::{durable_recall_cache_enabled, recall_cache_write_path};
-use super::queries::resolve_recall_cache_queries;
+use super::queries::supplied_queries;
 use super::search::search_rows_for_recall_cache;
 use super::text::build_recall_cache_text;
 use crate::memory_search_ops::rerank_rows_with_outcome;
@@ -31,23 +31,7 @@ pub(in crate::foundry_runtime_ops) async fn process_recall_rerank_cache_job(
         return Ok(0);
     }
 
-    let source_entries = item
-        .run_store_work(server, |server, item| {
-            with_foundry_store_read(server, item, |store| {
-                let mut entries = Vec::new();
-                for memory_id in &item.memory_ids {
-                    if let Some(entry) = store.get(memory_id).map_err(|e| {
-                        format!("Failed to load memory {memory_id} for recall cache: {e}")
-                    })? {
-                        entries.push(entry);
-                    }
-                }
-                Ok(entries)
-            })
-        })
-        .await?;
-
-    let queries = resolve_recall_cache_queries(server, item, &source_entries).await;
+    let queries = supplied_queries(&item.job.metadata);
     if queries.is_empty() {
         return Ok(0);
     }

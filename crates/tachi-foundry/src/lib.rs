@@ -424,9 +424,21 @@ fn direct_project_record(entry: &MemoryEntry) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn checkpoint_record(entry: &MemoryEntry) -> bool {
+    entry.path == "/agent/checkpoints"
+        || entry.path.starts_with("/agent/checkpoints/")
+        || entry.source.eq_ignore_ascii_case("tachi_checkpoint")
+        || entry
+            .source
+            .eq_ignore_ascii_case("external:tachi_checkpoint")
+        || (entry.keywords.iter().any(|key| key == "checkpoint")
+            && entry.keywords.iter().any(|key| key == "agent-session"))
+}
+
 pub fn should_skip_daily_distill_candidate(entry: &MemoryEntry, wiki_project: bool) -> bool {
     entry.archived
         || direct_project_record(entry)
+        || checkpoint_record(entry)
         || entry.source.eq_ignore_ascii_case(FOUNDRY_DISTILL_SOURCE)
         || memcore::is_recall_cache_entry(entry)
         || is_quarantine_entry(entry)
@@ -441,6 +453,7 @@ pub fn should_skip_daily_distill_candidate(entry: &MemoryEntry, wiki_project: bo
 pub fn should_archive_daily_distill_source(entry: &MemoryEntry) -> bool {
     if entry.archived
         || direct_project_record(entry)
+        || checkpoint_record(entry)
         || entry.source.eq_ignore_ascii_case(FOUNDRY_DISTILL_SOURCE)
         || !entry.tier.eq_ignore_ascii_case("raw")
         || entry.access_count > 0
@@ -994,6 +1007,52 @@ mod tests {
     }
 
     #[test]
+    fn daily_distill_leaves_checkpoint_handoffs_intact() {
+        let mut source = entry(
+            "handoff",
+            "/agent/checkpoints/2026-07-01",
+            "topic",
+            "next",
+            vec![],
+        );
+        assert!(should_skip_daily_distill_candidate(&source, false));
+        assert!(!should_archive_daily_distill_source(&source));
+        source.path = "/agent/checkpoints-old".into();
+        assert!(!should_skip_daily_distill_candidate(&source, false));
+        source.keywords = vec!["agent-session".into(), "checkpoint".into()];
+        assert!(should_skip_daily_distill_candidate(&source, false));
+        assert!(!should_archive_daily_distill_source(&source));
+    }
+
+    #[test]
+    fn daily_distill_refuses_partial_evidence_on_both_routes() {
+        for len in [599, 600, 601, 799, 800, 801] {
+            let text = format!("{}更正", "证".repeat(len - 2));
+            let source = entry("case", "/cases", "topic", &text, vec![]);
+            let group = CandidateGroup::new("/cases".into(), "topic".into(), vec![source]);
+            let batch = build_batch_user_payload(std::slice::from_ref(&group));
+            let fallback = build_fallback_user_payload(&group);
+            for result in [batch, fallback] {
+                if len <= 600 {
+                    assert!(result.unwrap().contains(&text));
+                } else {
+                    assert!(result.unwrap_err().contains("distill_incomplete_evidence"));
+                }
+            }
+        }
+        let source = entry(
+            "case",
+            "/cases",
+            "topic",
+            "old\n{\"prompt\":\"private correction\"}",
+            vec![],
+        );
+        let group = CandidateGroup::new("/cases".into(), "topic".into(), vec![source]);
+        assert!(build_batch_user_payload(std::slice::from_ref(&group)).is_err());
+        assert!(build_fallback_user_payload(&group).is_err());
+    }
+
+    #[test]
     fn daily_distill_budget_partitions_exact_source_snapshots_for_batch_and_fallback() {
         let entries: Vec<_> = (0..100)
             .map(|idx| {
@@ -1001,10 +1060,10 @@ mod tests {
                     &format!("source-{idx}"),
                     &format!("/project/tachi/{idx}"),
                     "预算边界",
-                    &format!("source-{idx}: {}", "证据\"\\\n".repeat(300)),
+                    &format!("source-{idx}: {}", "证据\"\\\n".repeat(115)),
                     vec!["entity".repeat(30)],
                 );
-                source.summary = "摘要".repeat(300);
+                source.summary = "摘要".repeat(500);
                 source.vector = Some(vec![0.25, 0.75]);
                 source
             })

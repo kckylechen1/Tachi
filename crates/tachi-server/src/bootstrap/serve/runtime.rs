@@ -83,6 +83,12 @@ fn distillable_named_projects(server: &crate::MemoryServer) -> Vec<String> {
 }
 
 pub(super) fn daily_distill_scheduler_gate(server: &crate::MemoryServer) -> DailyDistillGate {
+    if !crate::foundry_runtime_ops::auto_distill_enabled() {
+        return DailyDistillGate::Disabled {
+            reason: "automatic distillation disabled by TACHI_AUTO_DISTILL".into(),
+            remedy: "use tachi doctor --run-daily for an explicit run".into(),
+        };
+    }
     let bound_project = server.has_project_db();
     let named_projects = distillable_named_projects(server).len();
     if bound_project || named_projects > 0 {

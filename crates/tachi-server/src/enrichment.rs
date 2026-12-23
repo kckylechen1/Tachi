@@ -181,14 +181,27 @@ impl EnrichmentItem {
     }
 }
 
+pub(crate) const FULL_TEXT_EMBEDDING_BYTES: usize = 500;
+
+/// Stamped by save_memory after resolving the target and scrubbing the body.
+/// A policy skip is neither a model invocation nor an extraction attempt.
+pub(crate) fn embedding_only(entry: &MemoryEntry) -> bool {
+    entry
+        .metadata
+        .pointer("/provenance/enrichment_policy")
+        .and_then(serde_json::Value::as_str)
+        == Some("embedding_only")
+}
+
 /// Caller tags do not suppress extraction; see
 /// [`memcore::store::enrichment::metadata_extraction_pending`].
 pub(crate) fn needs_metadata_enrichment(entry: &MemoryEntry) -> bool {
-    memcore::store::enrichment::metadata_extraction_pending(
-        &entry.keywords,
-        &entry.entities,
-        &entry.metadata,
-    )
+    !embedding_only(entry)
+        && memcore::store::enrichment::metadata_extraction_pending(
+            &entry.keywords,
+            &entry.entities,
+            &entry.metadata,
+        )
 }
 
 /// Feature flag for write-side keyword enrichment. Default OFF.
@@ -213,7 +226,7 @@ fn keywords_status_from_entry(entry: &MemoryEntry) -> Option<&str> {
 ///
 /// Fail-closed: when the flag is off, always false (zero behavior change).
 pub(crate) fn needs_keyword_enrichment(entry: &MemoryEntry) -> bool {
-    if !write_keyword_enrichment_enabled() {
+    if embedding_only(entry) || !write_keyword_enrichment_enabled() {
         return false;
     }
     match keywords_status_from_entry(entry) {
@@ -318,7 +331,7 @@ pub(crate) fn build_enrichment_item(
         keywords: entry.keywords.clone(),
         entities: entry.entities.clone(),
         needs_embedding,
-        needs_summary,
+        needs_summary: needs_summary && !embedding_only(entry),
         needs_metadata: needs_metadata_enrichment(entry),
         needs_keyword_enrichment: needs_keyword_enrichment(entry),
         target_db,
@@ -970,6 +983,7 @@ impl MemoryServer {
         let keyword_flag = write_keyword_enrichment_enabled();
         for candidate in candidates {
             let needs_keyword_enrichment = keyword_flag
+                && !candidate.embedding_only
                 && (candidate.failed_stage == "keywords"
                     || candidate.needs_metadata
                     || candidate.keywords.is_empty());
@@ -1698,7 +1712,8 @@ fn write_keyword_enrichment_status(server: &MemoryServer, item: &EnrichmentItem,
             }
         }
         store
-            .set_keyword_enrichment_status(&item.id, status)
+            .set_keyword_enrichment_status_if_revision(&item.id, status, item.revision)
+            .map(|_| ())
             .map_err(|e| format!("set keyword enrichment status: {e}"))
     };
     let res = item.with_write_store(server, action);
@@ -1754,7 +1769,8 @@ fn record_enrichment_failure(
             }
         }
         store
-            .record_enrichment_failure(&item.id, stage, error)
+            .record_enrichment_failure_if_revision(&item.id, stage, error, item.revision)
+            .map(|_| ())
             .map_err(|e| format!("record enrichment failure: {e}"))
     };
     let res = item.with_write_store(server, action);
