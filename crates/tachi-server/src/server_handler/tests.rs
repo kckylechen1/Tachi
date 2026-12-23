@@ -38,7 +38,7 @@ fn projected_a2a_schema_matches_profile_action_gate() {
         .expect("observe a2a properties");
     assert_eq!(
         observe_properties["action"]["enum"],
-        json!(["status", "feed"]),
+        json!(["status", "peek", "feed"]),
         "projection must advertise exactly the call-time-allowed action"
     );
     for respond_only in [
@@ -81,7 +81,7 @@ fn projected_a2a_schema_matches_profile_action_gate() {
         .expect("remember a2a properties");
     assert_eq!(
         remember_properties["action"]["enum"],
-        json!(["respond", "send", "status", "receive", "post", "reply", "feed"])
+        json!(["respond", "send", "status", "receive", "peek", "post", "reply", "feed"])
     );
     for respond_field in [
         "recipient_agent_identity_id",

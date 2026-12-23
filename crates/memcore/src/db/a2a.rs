@@ -20,7 +20,7 @@ mod coordination;
 pub use coordination::record_a2a_project_admission;
 pub use coordination::{
     consume_a2a_for_project, insert_a2a_coordination, list_a2a_project_status,
-    require_project_actor,
+    peek_a2a_for_project, require_project_actor,
 };
 #[cfg(feature = "admin")]
 mod remote;
@@ -726,6 +726,57 @@ pub fn consume_a2a_for_recipient(
     now: &str,
 ) -> Result<Vec<A2aEnvelope>, MemoryError> {
     consume_scoped(conn, actor, None, limit, now)
+}
+
+fn peek_scoped(
+    conn: &Connection,
+    actor: &A2aTransitionActor,
+    project: Option<&str>,
+    limit: usize,
+    now: &str,
+) -> Result<Vec<A2aEnvelope>, MemoryError> {
+    refuse_blank("peek recipient agent identity id", &actor.agent_identity_id)?;
+    refuse_blank("peek recipient connection id", &actor.connection_id)?;
+    let limit = validate_limit(limit)?;
+    let now = normalize_utc_iso(now)?;
+    let tx = conn.unchecked_transaction()?;
+    let recipient =
+        resolve_current_local_admission(&tx, &actor.agent_identity_id, &actor.connection_id)?
+            .ok_or_else(|| {
+                MemoryError::InvalidArg(
+                    "a2a transition actor is not bound to the exact current local connection"
+                        .to_string(),
+                )
+            })?;
+    if let Some(project) = project {
+        coordination::require_project_actor(
+            &tx,
+            &actor.agent_identity_id,
+            &actor.connection_id,
+            project,
+        )?;
+    }
+    let mut stmt = tx.prepare(&format!(
+        "SELECT {ENVELOPE_COLUMNS} FROM a2a_envelopes
+         WHERE recipient_agent_identity_id=?1 AND current_state='received' AND expires_at>?2
+           AND kind IN ('turn_response/v1','coordination/v1')
+           AND (kind='turn_response/v1' OR canonical_project=?4)
+         ORDER BY created_at,envelope_id LIMIT ?3"
+    ))?;
+    let envelopes = stmt
+        .query_map(
+            params![
+                recipient.agent_identity_id,
+                now,
+                limit,
+                project.unwrap_or("")
+            ],
+            row_to_envelope,
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    tx.commit()?;
+    Ok(envelopes)
 }
 
 fn consume_scoped(

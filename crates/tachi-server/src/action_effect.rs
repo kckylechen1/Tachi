@@ -209,7 +209,7 @@ pub(crate) fn facade_action_effect(
             &["emit", "project", "promote"],
         ),
         "tachi_a2a" => (
-            &["status", "feed"],
+            &["status", "peek", "feed"],
             &[],
             &["respond", "send", "receive", "post", "reply"],
         ),

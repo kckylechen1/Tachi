@@ -9,6 +9,7 @@ pub enum TachiA2aAction {
     Send,
     Status,
     Receive,
+    Peek,
     Post,
     Reply,
     Feed,
