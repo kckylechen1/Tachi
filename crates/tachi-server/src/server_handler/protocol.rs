@@ -485,6 +485,14 @@ impl ServerHandler for MemoryServer {
                 "HTTP direct-connect",
             )?;
 
+            if let Some(args) = params.arguments.as_mut() {
+                crate::memory_search_ops::default_interactive_rerank(
+                    name,
+                    args,
+                    crate::utils::parse_env_bool("TACHI_ADAPTIVE_RERANK").unwrap_or(false),
+                );
+            }
+
             // Serialize normalized arguments once, then drop the JSON before dispatch.
             let serialized_args = params.arguments.as_ref().map(serde_json::to_string);
             // ─── Rate Limiter: throttle and loop detection ───────────────

@@ -49,6 +49,29 @@ impl SearchRerankPolicy {
     }
 }
 
+/// Apply the operator's opt-in only to interactive MCP memory reads.
+/// Preserve explicit false and malformed values for normal schema validation.
+pub(crate) fn default_interactive_rerank(
+    tool: &str,
+    args: &mut serde_json::Map<String, Value>,
+    enabled: bool,
+) {
+    if !enabled || args.contains_key("enable_rerank") {
+        return;
+    }
+    let interactive = match tool {
+        "tachi_search" => true,
+        "tachi_memory" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("search") || a.eq_ignore_ascii_case("ask")),
+        _ => false,
+    };
+    if interactive {
+        args.insert("enable_rerank".into(), Value::Bool(true));
+    }
+}
+
 pub(crate) fn expand_search_params_for_rerank(params: &mut SearchMemoryParams, final_top_k: usize) {
     if !params.enable_rerank {
         return;
@@ -206,6 +229,48 @@ pub(crate) fn rerank_gate_decision(
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    #[test]
+    fn interactive_defaults_respect_operator_and_caller_opt_out() {
+        for (tool, action, expected) in [
+            ("tachi_search", "", true),
+            ("tachi_memory", "search", true),
+            ("tachi_memory", "ask", true),
+            ("tachi_memory", "briefing", false),
+            ("tachi_memory", "save", false),
+            ("tachi_task", "search", false),
+        ] {
+            let mut args = json!({"action":action, "query":"synthetic"});
+            let map = args.as_object_mut().unwrap();
+            default_interactive_rerank(tool, map, false);
+            assert!(!map.contains_key("enable_rerank"));
+            default_interactive_rerank(tool, map, true);
+            assert_eq!(
+                map.get("enable_rerank").and_then(Value::as_bool),
+                expected.then_some(true)
+            );
+            for supplied in [json!(false), json!(true), Value::Null] {
+                map.insert("enable_rerank".into(), supplied.clone());
+                default_interactive_rerank(tool, map, true);
+                assert_eq!(map["enable_rerank"], supplied);
+            }
+        }
+    }
+
+    #[test]
+    fn rerank_payload_scrubs_before_clipping_unicode_candidates() {
+        let token = "a".repeat(40);
+        let row = json!({"text": format!("{} Authorization: Bearer {token}", "中".repeat(995))});
+        let doc = build_rerank_document(&row);
+        assert!(doc.starts_with("中"));
+        assert!(!doc.contains("aaaa"));
+        assert_eq!(
+            build_rerank_document(&json!({"text":"中".repeat(2000)}))
+                .chars()
+                .count(),
+            1024
+        );
+    }
 
     fn row(final_score: f64) -> Value {
         json!({"id": final_score.to_string(), "score": {"final": final_score}})
@@ -366,7 +431,8 @@ pub(crate) async fn rerank_rows_with_outcome(
     }
 
     let docs = rows.iter().map(build_rerank_document).collect::<Vec<_>>();
-    match server.llm.rerank(query, &docs, docs.len()).await {
+    let (safe_query, _) = super::text_scrub::scrub_secrets(query);
+    match server.llm.rerank(&safe_query, &docs, docs.len()).await {
         Ok(order) => {
             if !order.iter().any(|&(index, _)| index < rows.len()) {
                 return (
@@ -456,7 +522,9 @@ fn build_rerank_document(row: &Value) -> String {
     if !kw.trim().is_empty() {
         parts.push(kw);
     }
-    let doc = parts.join("\n");
+    // Redact before clipping so the cut cannot turn a secret into a partial match.
+    let (safe, _) = super::text_scrub::scrub_secrets(&parts.join("\n"));
+    let doc: String = safe.chars().take(1024).collect();
     // Voyage (and similar) reject empty documents with HTTP 400; fall back to a
     // non-empty placeholder so one blank row cannot poison the whole batch (#876).
     if doc.trim().is_empty() {

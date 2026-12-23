@@ -715,8 +715,8 @@ pub(super) fn recall_cache_key(
 ) -> Result<String, String> {
     validate_cache_request_floats(params)?;
     let request = RecallCacheRequest {
-        // Pre-v10 rendered rows lack the links needed by evidence readers.
-        version: 10,
+        // Earlier rerank entries marked provider fallback as success.
+        version: if params.enable_rerank { 11 } else { 10 },
         query: &params.query,
         query_vec: &params.query_vec,
         top_k_requested: params.top_k,
