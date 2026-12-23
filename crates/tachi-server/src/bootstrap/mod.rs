@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 use tachi_bootstrap::cli::Cli;
 
+mod antigravity_mcp;
 mod backfill;
 mod broker_cli;
 #[cfg(unix)]

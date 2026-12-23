@@ -7,6 +7,15 @@ pub(super) struct WikiProjectionWriteResult {
     pub upsert: IdlessUpsertResult,
     pub duplicates_superseded: usize,
     pub previous_revision: Option<i64>,
+    /// The database file the projection opened, for the receipt.
+    pub db_path: Option<String>,
+}
+
+/// The database file a store was opened on. Every persist returns it so the
+/// receipt names the store the write actually reached instead of resolving
+/// the project name a second time.
+fn opened_db_path(store: &MemoryStore) -> Option<String> {
+    store.connection().path().map(str::to_string)
 }
 
 pub(super) struct AtomicReferenceWrite {
@@ -40,18 +49,20 @@ fn attach_trusted_model_invocation_to_patch(
 /// descendant family, a genuinely duplicate row could sort past the cutoff
 /// and never reach the filter. `find_exact_path_text_id` pushes the exact
 /// match into SQL instead, so no window size can hide an existing duplicate.
+/// Also returns the database file the lookup opened.
 pub(in crate::memory_search_ops::save_memory) fn find_exact_path_text_duplicate(
     server: &MemoryServer,
     path: &str,
     text: &str,
     target_db: DbScope,
     named_project: Option<&str>,
-) -> Result<Option<String>, String> {
+) -> Result<(Option<String>, Option<String>), String> {
     let normalized_path = memcore::path_router::normalize_path(path);
     let lookup = |store: &mut MemoryStore| {
-        store
+        let existing = store
             .find_exact_path_text_id(&normalized_path, text)
-            .map_err(|e| format_save_error(server, target_db, named_project, &e))
+            .map_err(|e| format_save_error(server, target_db, named_project, &e))?;
+        Ok((existing, opened_db_path(store)))
     };
     if let Some(project_name) = named_project {
         server.with_named_project_store_read(project_name, lookup)
@@ -149,14 +160,17 @@ pub(in crate::memory_search_ops::save_memory) fn mark_save_target_used(
 /// > old AllowNearDuplicateMerge behavior on this branch; matching the id-less
 /// > path's merge behavior here was design-history inertia, not a requirement,
 /// > and the owner ruling names only the id-less path as the merge opt-in.
+///
+/// Returns the database file the write opened, for the receipt.
 pub(in crate::memory_search_ops::save_memory) fn upsert_save_entry(
     server: &MemoryServer,
     entry: &mut MemoryEntry,
     target_db: DbScope,
     named_project: Option<&str>,
     evidence_write: &AtomicReferenceWrite,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let mut persist = |store: &mut MemoryStore, project_name: Option<&str>| {
+        let opened = opened_db_path(store);
         let (_, metadata) = store
             .upsert_with_validated_reference_mutations_and_metadata_removals(
                 entry,
@@ -168,7 +182,7 @@ pub(in crate::memory_search_ops::save_memory) fn upsert_save_entry(
             )
             .map_err(|error| format_save_error(server, target_db, project_name, &error))?;
         entry.metadata = metadata;
-        Ok(())
+        Ok(opened)
     };
     if let Some(project_name) = named_project {
         server.with_named_project_store(project_name, |store| persist(store, Some(project_name)))
@@ -181,6 +195,8 @@ pub(in crate::memory_search_ops::save_memory) fn upsert_save_entry(
 /// opt-in in the codebase (kckylechen1/tachi#1634 owner ruling, Option A:
 /// everything else defaults non-semantic; id-less save_memory keeps merging
 /// via this explicit typed opt-in).
+///
+/// The last element is the database file the write opened, for the receipt.
 pub(in crate::memory_search_ops::save_memory) fn upsert_idless_save_entry(
     server: &MemoryServer,
     entry: &mut MemoryEntry,
@@ -192,10 +208,12 @@ pub(in crate::memory_search_ops::save_memory) fn upsert_idless_save_entry(
     (
         IdlessUpsertResult,
         Option<memcore::db::NearDuplicateOutcome>,
+        Option<String>,
     ),
     String,
 > {
     let mut persist = |store: &mut MemoryStore, project_name: Option<&str>| {
+        let opened = opened_db_path(store);
         // Chunks are complementary evidence even when most words overlap.
         // Exact path/text idempotency remains enabled.
         let is_chunk = entry
@@ -235,7 +253,7 @@ pub(in crate::memory_search_ops::save_memory) fn upsert_idless_save_entry(
                 .map_err(|error| format_save_error(server, target_db, project_name, &error))?
         };
         entry.metadata = metadata;
-        Ok((result, near_duplicate))
+        Ok((result, near_duplicate, opened))
     };
     if let Some(project_name) = named_project {
         server.with_named_project_store(project_name, |store| persist(store, Some(project_name)))
@@ -257,6 +275,7 @@ pub(in crate::memory_search_ops::save_memory) fn upsert_wiki_projection_entry(
     evidence_write: &AtomicReferenceWrite,
 ) -> Result<WikiProjectionWriteResult, String> {
     let mut persist = |store: &mut MemoryStore, project_name: Option<&str>| {
+        let db_path = opened_db_path(store);
         let (result, metadata, duplicates_superseded, previous_revision) = store
             .with_immutable_supersession_transaction(|projection| {
                 let active = projection.find_active_wiki_entry_by_path(&entry.path)?;
@@ -383,6 +402,7 @@ pub(in crate::memory_search_ops::save_memory) fn upsert_wiki_projection_entry(
             upsert: result,
             duplicates_superseded,
             previous_revision,
+            db_path,
         })
     };
     if let Some(project_name) = named_project {

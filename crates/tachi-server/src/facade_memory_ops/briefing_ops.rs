@@ -12,8 +12,8 @@ use super::evidence_format::{
 };
 use crate::agent_markdown;
 use crate::memory_search_ops::{
-    handle_search_memory, list_available_named_projects, recent_orientation_memory_rows,
-    require_named_project_exists, resolve_effective_named_project,
+    handle_search_memory, inspect_named_projects_in_home, recent_orientation_memory_rows,
+    require_named_project_exists, resolve_effective_named_project, strip_plan_c_hash_suffix,
 };
 use crate::tool_params::*;
 use crate::MemoryServer;
@@ -248,6 +248,34 @@ fn readiness_markdown(readiness: &Value) -> Option<String> {
     Some(out)
 }
 
+/// `project_store_bound` is the binding receipt's verdict on where this
+/// caller's implicit save lands. A session that is neither bound nor the
+/// process itself is refused at the entrance, whatever the daemon has open.
+fn unbound_write_notice(
+    readiness: &Value,
+    project_store_bound: bool,
+) -> Option<(&'static str, &'static str)> {
+    if project_store_bound {
+        return None;
+    }
+    let identity_admitted = readiness["identity"].is_string()
+        && matches!(
+            readiness["identity_admission"].as_str(),
+            Some("self_asserted" | "verified")
+        );
+    if identity_admitted {
+        Some((
+            "unbound",
+            "Project writes are not auto-bound for this session: implicit project saves will be refused. Pass project=<absolute workspace path> (or files=[...]) on save calls, or bind X-Tachi-Workspace-Root in MCP config.",
+        ))
+    } else {
+        Some((
+            "unavailable",
+            "Project writes are unavailable: session has neither a project binding nor an admitted X-Tachi-Agent-Identity. Set X-Tachi-Workspace-Root (or X-Tachi-Agent-Identity for multi-repo hosts) in MCP config.",
+        ))
+    }
+}
+
 fn briefing_empty_reason(
     memories: &Value,
     wiki: &Value,
@@ -366,10 +394,32 @@ async fn handle_memory_briefing_inner(
         .project
         .clone()
         .or_else(|| resolve_effective_named_project(server, None));
-    let available_projects = if named_project.is_none() {
-        list_available_named_projects(&server.tachi_home_dir())
-    } else {
-        Vec::new()
+    let project_catalog = inspect_named_projects_in_home(&server.tachi_home_dir());
+    let (available_projects, project_ambiguities) = match named_project.as_deref() {
+        None => (
+            project_catalog.available_projects,
+            project_catalog.ambiguities,
+        ),
+        Some(selected) => {
+            let selected_prefix = strip_plan_c_hash_suffix(selected).0;
+            let selected_db = server
+                .resolve_server_named_project_db_path(selected)
+                .ok()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .map(|p| p.display().to_string());
+            let filtered = project_catalog
+                .ambiguities
+                .into_iter()
+                .filter(|item| {
+                    item.projects.iter().any(|p| p == selected)
+                        || item.prefix.eq_ignore_ascii_case(selected_prefix)
+                        || selected_db
+                            .as_deref()
+                            .is_some_and(|db| item.db_paths.iter().any(|d| d == db))
+                })
+                .collect();
+            (Vec::new(), filtered)
+        }
     };
     let explicit_query = params
         .query
@@ -676,8 +726,15 @@ async fn handle_memory_briefing_inner(
         })
         .unwrap_or_default();
 
-    let binding =
+    let mut binding =
         crate::memory_search_ops::library_binding_receipt(server, params.project.as_deref());
+    if !project_ambiguities.is_empty() {
+        if let Some(binding_warnings) = binding.get_mut("warnings").and_then(Value::as_array_mut) {
+            for item in &project_ambiguities {
+                push_warning_capped(binding_warnings, &item.warning, 10);
+            }
+        }
+    }
     let missing = crate::memory_search_ops::project_recall_missing(
         server,
         named_project.as_deref(),
@@ -702,6 +759,10 @@ async fn handle_memory_briefing_inner(
     }
 
     let readiness = session_readiness(server);
+    let write_notice = unbound_write_notice(
+        &readiness,
+        binding["project_store_bound"].as_bool().unwrap_or(false),
+    );
     let empty_reason = briefing_empty_reason(
         &memories,
         &wiki,
@@ -716,6 +777,10 @@ async fn handle_memory_briefing_inner(
             if missing {
                 crate::memory_search_ops::mark_partial_recall(&mut response);
             }
+            if let Some((write_status, write_warning)) = write_notice {
+                response.insert("write_status".to_string(), json!(write_status));
+                response.insert("write_warning".to_string(), json!(write_warning));
+            }
             response.insert("readiness".to_string(), readiness);
             if let Some(reason) = empty_reason {
                 response.insert("empty_reason".to_string(), json!(reason));
@@ -723,6 +788,12 @@ async fn handle_memory_briefing_inner(
             response.insert("query".to_string(), json!(query));
             response.insert("project".to_string(), json!(named_project));
             response.insert("available_projects".to_string(), json!(available_projects));
+            if !project_ambiguities.is_empty() {
+                response.insert(
+                    "project_ambiguities".to_string(),
+                    json!(project_ambiguities),
+                );
+            }
             response.insert("binding".to_string(), binding);
             response.insert("health".to_string(), health_summary);
             insert_non_empty_compact_section(&mut response, "memories", memories);
@@ -777,10 +848,20 @@ async fn handle_memory_briefing_inner(
                 "verification": verification_cap,
             },
         });
-        if missing {
-            crate::memory_search_ops::mark_partial_recall(
-                response.as_object_mut().expect("briefing object"),
-            );
+        if let Some(obj) = response.as_object_mut() {
+            if missing {
+                crate::memory_search_ops::mark_partial_recall(obj);
+            }
+            if let Some((write_status, write_warning)) = write_notice {
+                obj.insert("write_status".to_string(), json!(write_status));
+                obj.insert("write_warning".to_string(), json!(write_warning));
+            }
+            if !project_ambiguities.is_empty() {
+                obj.insert(
+                    "project_ambiguities".to_string(),
+                    json!(project_ambiguities),
+                );
+            }
         }
         if let Some(knowledge) = knowledge {
             response["knowledge"] = knowledge.packet;
@@ -806,6 +887,12 @@ async fn handle_memory_briefing_inner(
     );
     // Insert binding receipt after the project-focus line so unscoped sessions are obvious.
     let mut binding_md = crate::memory_search_ops::format_binding_markdown(&binding);
+    if let Some((write_status, write_warning)) = write_notice {
+        binding_md.insert_str(
+            0,
+            &format!("write_status: {write_status} — {write_warning}\n"),
+        );
+    }
     if missing {
         binding_md.insert_str(
             0,
@@ -1056,5 +1143,215 @@ mod tests {
             !ids.contains(&"dec-superseded") && !ids.contains(&"dec-eval-noise"),
             "superseded and eval rows must stay excluded: {ids:?}"
         );
+    }
+
+    /// A daemon can hold a project DB open and still refuse an unbound
+    /// session's implicit save: the briefing must not call that store bound.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // reason=Serialize process-wide TACHI_HOME and cwd overrides across the awaited briefing; expires=2027-03-07; owner=kckylechen1
+    async fn briefing_does_not_call_a_daemon_held_project_store_bound_for_an_unbound_session() {
+        let _lock = crate::utils::global_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (server, _) = crate::tests::make_server_with_project_fixture("held-open");
+        let home = server.tachi_home_dir();
+        let _home_env = crate::test_support::EnvRestore::set_path("TACHI_HOME", &home);
+        let outside = tempfile::tempdir().expect("outside dir");
+        let _cwd = crate::test_support::CwdRestore::set(outside.path());
+        server.set_work_claim_connection(
+            Some("antigravity".to_string()),
+            "conn-static".to_string(),
+            "self_asserted".to_string(),
+        );
+
+        let params: TachiMemoryParams = serde_json::from_value(json!({
+            "action": "briefing",
+            "compact": true,
+            "format": "json"
+        }))
+        .unwrap();
+        let raw = crate::facade_memory_ops::handle_tachi_memory(&server, params)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_str(&raw).unwrap();
+
+        assert_eq!(body["binding"]["project_store_bound"], json!(false));
+        assert_eq!(body["write_status"], json!("unbound"));
+        assert!(
+            body["write_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("implicit project saves will be refused")),
+            "{body}"
+        );
+    }
+
+    /// Naming a project in the briefing call targets that call only. The same
+    /// client's next save without a project is refused, so the briefing must
+    /// keep saying so; a binding sent with the request metadata does count.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // reason=Serialize process-wide TACHI_HOME and cwd overrides across the awaited briefing; expires=2027-03-07; owner=kckylechen1
+    async fn briefing_for_a_named_project_does_not_claim_the_session_is_bound() {
+        let _lock = crate::utils::global_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let server = crate::tests::make_server();
+        let home = server.tachi_home_dir();
+        let _home_env = crate::test_support::EnvRestore::set_path("TACHI_HOME", &home);
+        let outside = tempfile::tempdir().expect("outside dir");
+        let _cwd = crate::test_support::CwdRestore::set(outside.path());
+        crate::tests::create_named_project_db(&home, "widget");
+        server.set_work_claim_connection(
+            Some("antigravity".to_string()),
+            "conn-call-target".to_string(),
+            "self_asserted".to_string(),
+        );
+
+        let call = json!({
+            "action": "briefing", "project": "widget", "compact": true, "format": "json"
+        });
+        let mut arguments = call.as_object().cloned();
+        let targeted = server
+            .clone_for_admitted_call_target("tachi_memory", &mut arguments)
+            .unwrap()
+            .expect("the call is targeted at the named project");
+        assert_eq!(targeted.session_project().as_deref(), Some("widget"));
+
+        let mut save = json!({"action": "save", "text": "x"}).as_object().cloned();
+        assert!(server
+            .clone_for_admitted_call_target("tachi_memory", &mut save)
+            .unwrap()
+            .is_none());
+        crate::session_identity::reject_unbound_cross_project_write(
+            "tachi_memory",
+            &save,
+            server.session_project().as_deref(),
+            "http",
+        )
+        .expect_err("the next save without a project is refused");
+
+        let mut bound = server.clone();
+        bound.request_project = Some("widget".to_string());
+        for (caller, store_bound) in [(&targeted, false), (&bound, true)] {
+            let raw = crate::facade_memory_ops::handle_tachi_memory(
+                caller,
+                serde_json::from_value(call.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+            let body: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                body["binding"]["project_store_bound"],
+                json!(store_bound),
+                "{body}"
+            );
+            let status = (!store_bound).then_some("unbound");
+            assert_eq!(body["write_status"].as_str(), status, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // reason=Serialize process-wide TACHI_HOME and cwd overrides across the awaited briefing; expires=2027-03-07; owner=kckylechen1
+    async fn briefing_surfaces_unbound_write_notice_and_same_prefix_project_ambiguities() {
+        let _lock = crate::utils::global_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let server = crate::tests::make_server();
+        let home = server.tachi_home_dir();
+        let _home_env = crate::test_support::EnvRestore::set_path("TACHI_HOME", &home);
+        // Detach cwd from any workspace DB so unbound posture is exercised cleanly.
+        let outside = tempfile::tempdir().expect("outside dir");
+        let _cwd = crate::test_support::CwdRestore::set(outside.path());
+
+        server.set_work_claim_connection(
+            Some("antigravity".to_string()),
+            "conn-2586".to_string(),
+            "self_asserted".to_string(),
+        );
+
+        let projects_dir = home.join("projects");
+        // 1) Same physical DB under two generational names (gen-2/3 + gen-4).
+        let shared_repo = outside.path().join("Quant_Analyzer_2026");
+        let shared_db_dir = shared_repo.join(".tachi");
+        std::fs::create_dir_all(&shared_db_dir).unwrap();
+        let shared_db = shared_db_dir.join(memcore::MEMORY_DB_FILENAME);
+        drop(memcore::MemoryStore::open(shared_db.to_str().unwrap()).unwrap());
+
+        let gen3_name = "Quant_Analyzer_2026-a5c4bf5d";
+        let gen4_name = "Quant_Analyzer_2026-64b4e4e2e5b3e54938151007";
+        for alias in [gen3_name, gen4_name] {
+            let dir = projects_dir.join(alias);
+            std::fs::create_dir_all(&dir).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&shared_db, dir.join(memcore::MEMORY_DB_FILENAME)).unwrap();
+            #[cfg(not(unix))]
+            std::fs::copy(&shared_db, dir.join(memcore::MEMORY_DB_FILENAME)).unwrap();
+        }
+
+        // 2) Two distinct physical DBs sharing prefix `Hyperion`.
+        for distinct in ["Hyperion-11111111", "Hyperion-222222222222222222222222"] {
+            let dir = projects_dir.join(distinct);
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join(memcore::MEMORY_DB_FILENAME);
+            drop(memcore::MemoryStore::open(db.to_str().unwrap()).unwrap());
+        }
+
+        let params: TachiMemoryParams = serde_json::from_value(json!({
+            "action": "briefing",
+            "compact": true,
+            "format": "json"
+        }))
+        .unwrap();
+        let raw = crate::facade_memory_ops::handle_tachi_memory(&server, params)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_str(&raw).unwrap();
+
+        assert_eq!(body["binding"]["project_store_bound"], json!(false));
+        assert_eq!(body["write_status"], json!("unbound"));
+        assert!(body["write_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("project=<absolute workspace path>")));
+
+        let available: Vec<&str> = body["available_projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        #[cfg(unix)]
+        {
+            assert!(
+                available.contains(&gen4_name) && !available.contains(&gen3_name),
+                "same-store aliases must collapse to canonical gen-4 name: {available:?}"
+            );
+        }
+        assert!(
+            available.contains(&"Hyperion-11111111")
+                && available.contains(&"Hyperion-222222222222222222222222"),
+            "distinct stores must remain selectable: {available:?}"
+        );
+
+        let ambiguities = body["project_ambiguities"].as_array().expect("ambiguities");
+        assert!(
+            ambiguities
+                .iter()
+                .any(|item| item["prefix"] == json!("Hyperion")
+                    && item["kind"] == json!("same_prefix_multiple_stores")),
+            "expected same_prefix_multiple_stores for Hyperion: {ambiguities:?}"
+        );
+        #[cfg(unix)]
+        assert!(
+            ambiguities
+                .iter()
+                .any(|item| item["prefix"] == json!("Quant_Analyzer_2026")
+                    && item["kind"] == json!("same_store_multiple_names")
+                    && item["canonical_project"] == json!(gen4_name)),
+            "expected same_store_multiple_names for Quant_Analyzer_2026: {ambiguities:?}"
+        );
+        assert!(body["health"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("Hyperion"))));
     }
 }

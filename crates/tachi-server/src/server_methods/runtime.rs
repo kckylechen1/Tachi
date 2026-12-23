@@ -189,6 +189,7 @@ impl MemoryServer {
     fn with_request_project(&self, project: String) -> Self {
         let mut request_server = self.clone();
         request_server.request_project = Some(project);
+        request_server.request_project_from_arguments = true;
         request_server
     }
 
@@ -509,6 +510,7 @@ impl MemoryServer {
     pub(crate) fn clone_for_mcp_session(&self) -> Self {
         let mut clone = self.clone();
         clone.request_project = None;
+        clone.request_project_from_arguments = false;
         let mut runtime = self.agent_runtime_read().clone();
         // #1255: each MCP session gets its own opaque rate-limit identity so
         // burst/RPM windows keyed by session_id do not bleed across clones
@@ -649,6 +651,15 @@ impl MemoryServer {
             .or_else(|| self.agent_runtime_read().session_project.clone())
     }
 
+    /// Whether this caller's next save lands in a project store when it names
+    /// neither a project nor files: the session or its request metadata binds
+    /// one, or the caller is the process that holds it. A target taken from
+    /// this call's arguments ends with the call.
+    pub(crate) fn implicit_project_save_is_bound(&self) -> bool {
+        (self.session_project().is_some() && !self.request_project_from_arguments)
+            || (self.has_project_db() && self.in_process_caller())
+    }
+
     /// #1251: stamp this session's raw dispatch recursion-depth marker. Kept a
     /// separate setter from `set_session_identity` (rather than a 4th param)
     /// so the many existing `set_session_identity` call sites are untouched;
@@ -657,6 +668,16 @@ impl MemoryServer {
     /// in-process server build (from the process's own env) — set it.
     pub(crate) fn set_session_dispatch_depth(&self, depth: Option<String>) {
         self.agent_runtime_write().session_dispatch_depth = depth;
+    }
+
+    /// See `AgentRuntime::in_process_caller`: set once by the transient CLI
+    /// server build.
+    pub(crate) fn set_in_process_caller(&self) {
+        self.agent_runtime_write().in_process_caller = true;
+    }
+
+    pub(crate) fn in_process_caller(&self) -> bool {
+        self.agent_runtime_read().in_process_caller
     }
 
     /// #1251: the raw dispatch recursion-depth marker for this session, fed to

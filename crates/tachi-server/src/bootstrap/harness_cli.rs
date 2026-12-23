@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tachi_bootstrap::cli::HarnessAction;
 
+use super::antigravity_mcp::{active_config_path, classify, McpBindingState};
 use super::instruction_drift_sentinel::{build_instruction_drift_report, InstructionDriftReport};
 use super::instruction_manifest::{scan_instruction_manifest, InstructionManifestStatus};
 use super::instruction_sync::{
@@ -344,6 +345,14 @@ fn antigravity_specs(home: &Path) -> Vec<HarnessTargetSpec> {
         });
     }
 
+    if let Some(mcp_config) = active_config_path(home) {
+        specs.push(HarnessTargetSpec {
+            host: "antigravity",
+            kind: "mcp_config",
+            path: mcp_config,
+        });
+    }
+
     if let Ok(entries) = std::fs::read_dir(&gemini_root) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
@@ -451,6 +460,9 @@ fn inspect_harness_target(spec: &HarnessTargetSpec) -> HarnessTargetStatus {
         Ok(content) => content,
         Err(_) => return unreadable("target_invalid_utf8"),
     };
+    if spec.kind == "mcp_config" {
+        return inspect_antigravity_mcp_target(spec, &content);
+    }
     let lower = content.to_ascii_lowercase();
     let sync_stamp = inspect_sync_stamp(&content);
     let managed = match &sync_stamp {
@@ -496,6 +508,85 @@ fn inspect_harness_target(spec: &HarnessTargetSpec) -> HarnessTargetStatus {
         lines: Some(content.lines().count()),
         issues,
         recommended_action,
+    }
+}
+
+fn inspect_antigravity_mcp_target(spec: &HarnessTargetSpec, content: &str) -> HarnessTargetStatus {
+    let hash = Some(crate::utils::stable_hash(content));
+    let bytes = Some(content.len() as u64);
+    let lines = Some(content.lines().count());
+    let mentions_tachi = content.to_ascii_lowercase().contains("tachi");
+
+    let parsed: serde_json::Value = match serde_json::from_str(content) {
+        Ok(value) => value,
+        Err(_) => {
+            return HarnessTargetStatus {
+                host: spec.host.to_string(),
+                kind: spec.kind.to_string(),
+                path: spec.path.display().to_string(),
+                exists: true,
+                status: "unreadable".to_string(),
+                managed: false,
+                mentions_tachi,
+                hash: None,
+                bytes,
+                lines: None,
+                issues: vec!["invalid_mcp_json".to_string()],
+                recommended_action: "repair_mcp_config_json".to_string(),
+            };
+        }
+    };
+
+    let binding = classify(&parsed);
+    // The entry was written for Tachi when it carries a client header or a
+    // binding, even if that binding is only an unexpanded placeholder. Once
+    // the parsed entry exists the config mentions Tachi, however the key is
+    // spelled (`ta\u0063hi` never appears as a substring).
+    let addressed = binding.client || binding.identity;
+    let (managed, issues, recommended_action): (bool, Vec<String>, &str) = match binding.state {
+        McpBindingState::MissingEntry => (
+            false,
+            vec!["missing_tachi_mcp_entry".to_string()],
+            "configure_tachi_mcp_server",
+        ),
+        McpBindingState::Disabled => (
+            false,
+            vec!["tachi_mcp_disabled".to_string()],
+            "enable_tachi_mcp_server",
+        ),
+        McpBindingState::UnexpandedPlaceholder => (
+            addressed,
+            vec!["unexpanded_workspace_root_placeholder".to_string()],
+            "set_literal_x_tachi_workspace_root",
+        ),
+        McpBindingState::Unbound => (
+            addressed,
+            vec!["missing_workspace_binding_and_agent_identity".to_string()],
+            "set_x_tachi_workspace_root_or_agent_identity",
+        ),
+        McpBindingState::IdentityOnly => (
+            true,
+            vec!["unbound_default_session_missing_workspace_root".to_string()],
+            "set_x_tachi_workspace_root_or_pass_project_per_call",
+        ),
+        McpBindingState::WorkspaceBound => (true, Vec::new(), "none"),
+    };
+    let mentions = binding.state != McpBindingState::MissingEntry || mentions_tachi;
+    let status = if managed { "managed" } else { "unmanaged" };
+
+    HarnessTargetStatus {
+        host: spec.host.to_string(),
+        kind: spec.kind.to_string(),
+        path: spec.path.display().to_string(),
+        exists: true,
+        status: status.to_string(),
+        managed,
+        mentions_tachi: mentions,
+        hash,
+        bytes,
+        lines,
+        issues,
+        recommended_action: recommended_action.to_string(),
     }
 }
 
@@ -978,5 +1069,89 @@ mod tests {
         assert_eq!(claude_md.recommended_action, "review_managed_block");
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn harness_status_detects_antigravity_mcp_workspace_binding_gaps() {
+        let home = temp_home("antigravity-mcp-gap");
+        let cfg_dir = home.join(".gemini").join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let mcp_path = cfg_dir.join("mcp_config.json");
+
+        std::fs::write(
+            &mcp_path,
+            r#"{"mcpServers":{"tachi":{"serverUrl":"http://127.0.0.1:6919/mcp","headers":{"x-tachi-client":"antigravity"}}}}"#,
+        )
+        .unwrap();
+        let unscoped = build_harness_report(&home, &["antigravity".to_string()]).unwrap();
+        let mcp_target = unscoped
+            .targets
+            .iter()
+            .find(|t| t.kind == "mcp_config")
+            .expect("mcp_config target");
+        assert_eq!(mcp_target.status, "managed");
+        assert_eq!(
+            mcp_target.issues,
+            vec!["missing_workspace_binding_and_agent_identity"]
+        );
+
+        std::fs::write(
+            &mcp_path,
+            r#"{"mcpServers":{"tachi":{"serverUrl":"http://127.0.0.1:6919/mcp","headers":{"x-tachi-client":"antigravity","x-tachi-agent-identity":"antigravity"}}}}"#,
+        )
+        .unwrap();
+        let dynamic_only = build_harness_report(&home, &["antigravity".to_string()]).unwrap();
+        let mcp_target = dynamic_only
+            .targets
+            .iter()
+            .find(|t| t.kind == "mcp_config")
+            .unwrap();
+        assert_eq!(
+            mcp_target.issues,
+            vec!["unbound_default_session_missing_workspace_root"]
+        );
+
+        std::fs::write(
+            &mcp_path,
+            r#"{"mcpServers":{"tachi":{"serverUrl":"http://127.0.0.1:6919/mcp","headers":{"x-tachi-client":"antigravity","x-tachi-workspace-root":"/work/repo"}}}}"#,
+        )
+        .unwrap();
+        let bound = build_harness_report(&home, &["antigravity".to_string()]).unwrap();
+        let mcp_target = bound
+            .targets
+            .iter()
+            .find(|t| t.kind == "mcp_config")
+            .unwrap();
+        assert!(mcp_target.issues.is_empty());
+        assert_eq!(mcp_target.recommended_action, "none");
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The structured result must not depend on how the JSON spells the key.
+    #[test]
+    fn harness_status_reports_an_escaped_tachi_entry_as_present() {
+        let home = temp_home("antigravity-escaped-key");
+        let cfg_dir = home.join(".gemini").join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("mcp_config.json"),
+            r#"{"mcpServers":{"ta\u0063hi":{}}}"#,
+        )
+        .unwrap();
+
+        let report = build_harness_report(&home, &["antigravity".to_string()]).unwrap();
+
+        let mcp_target = report
+            .targets
+            .iter()
+            .find(|t| t.kind == "mcp_config")
+            .expect("mcp_config target");
+        assert!(mcp_target.mentions_tachi, "the parsed entry exists");
+        assert_eq!(
+            mcp_target.issues,
+            vec!["missing_workspace_binding_and_agent_identity"]
+        );
+        let _ = std::fs::remove_dir_all(home);
     }
 }

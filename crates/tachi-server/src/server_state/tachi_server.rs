@@ -68,6 +68,9 @@ pub(crate) struct MemoryServer {
     pub(crate) agent_runtime: Arc<StdRwLock<AgentRuntime>>,
     /// Immutable project override on a single HTTP call's server clone.
     pub(crate) request_project: Option<String>,
+    /// `request_project` came from this call's own arguments, so the caller's
+    /// next call is not bound by it.
+    pub(crate) request_project_from_arguments: bool,
     // ─── Vault ACL Runtime ───────────────────────────────────────────────────
     /// Server-bound vault identity read once from `TACHI_AGENT_ID` at startup.
     pub(crate) bound_agent_id: Arc<StdRwLock<Option<String>>>,

@@ -395,6 +395,7 @@ pub(crate) async fn handle_remember(
         for key in [
             "path",
             "db",
+            "store",
             "read_target",
             "confirm",
             "enrichment",

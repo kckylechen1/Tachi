@@ -103,7 +103,12 @@ overrides it, and the desktop app does not advertise MCP `Roots` (#2509). To
 keep one global `~/.gemini/config/mcp_config.json` working across multiple
 repositories with per-call dynamic workspace admission (`project`, `cwd`,
 `files`), pass `--config-scope user --agent-identity antigravity` when
-generating the global entry.
+generating the global entry (sessions then start unbound until calls pass
+`project=<repo path>`; for single-repository auto-binding, pass
+`--config-scope user --workspace-root <repo>`). `tachi setup` and
+`tachi harness status --host antigravity` inspect the active Antigravity
+`mcp_config.json` and flag missing `x-tachi-workspace-root` /
+`x-tachi-agent-identity` headers.
 
 Run the installer in dry-run mode from the affected checkout with
 `--agent antigravity` or `--agent cursor`. It warns when an unscoped user entry
