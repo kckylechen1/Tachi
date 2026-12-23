@@ -272,6 +272,17 @@ mod gate_tests {
         );
     }
 
+    #[test]
+    fn rerank_never_sends_unscreenable_body_fragments() {
+        for row in [
+            json!({"summary":"safe", "excerpt":"partial"}),
+            json!({"summary":"safe", "excerpt":"partial", "text_omitted_budget":true}),
+            json!({"summary":"safe", "text":"partial...", "text_truncated":true}),
+        ] {
+            assert_eq!(build_rerank_document(&row), "safe");
+        }
+    }
+
     fn row(final_score: f64) -> Value {
         json!({"id": final_score.to_string(), "score": {"final": final_score}})
     }
@@ -499,11 +510,12 @@ pub(crate) async fn rerank_rows_with_outcome(
 
 fn build_rerank_document(row: &Value) -> String {
     let summary = value_str(row, "summary");
-    let text = value_str(row, "text");
-    let body = if text.trim().is_empty() {
-        value_str(row, "excerpt")
+    // Search previews and budget-clipped bodies may end mid-credential.
+    // Only a complete body can be scanned safely. Keep full metadata.
+    let body = if row["text_truncated"] == true || row["text_omitted_budget"] == true {
+        String::new()
     } else {
-        text
+        value_str(row, "text")
     };
     let include_summary = !summary.trim().is_empty() && !body.contains(summary.trim());
     let topic = value_str(row, "topic");

@@ -541,7 +541,7 @@ impl ServerHandler for MemoryServer {
             }
 
             // ─── Phantom Tools: check cache for read-only tools ──────────
-            let is_cacheable = CACHEABLE_TOOLS.contains(&name);
+            let is_cacheable = tool_request_can_be_cached(name, params.arguments.as_ref());
             let cache_key = if is_cacheable {
                 let args_str = match serialized_args.as_ref() {
                     Some(Ok(args)) => args.as_str(),
