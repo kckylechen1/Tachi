@@ -53,6 +53,7 @@ pub(crate) use search_helpers::require_named_project_exists;
 pub(crate) use search_helpers::resolve_effective_named_project;
 pub(crate) use search_helpers::resolve_workspace_named_project;
 pub(crate) use search_helpers::strip_plan_c_hash_suffix;
+pub(crate) use search_helpers::NamedProjectAmbiguity;
 
 /// Apply the same think-tag and secret scrub used by the ordinary save path to
 /// a server-generated durable artifact before its first write.
