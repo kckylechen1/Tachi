@@ -298,12 +298,19 @@ pub(super) fn get_projection_memory(
 /// parameter, because there is exactly one caller and its authority class is
 /// not a per-call decision. A second caller with a different authority
 /// class must not reuse this function unmodified.
-fn continuity_edge_provenance(event_id: &str) -> memcore::db::EdgeProvenance {
+fn continuity_edge_provenance(edge: &MemoryEdge, event_id: &str) -> memcore::db::EdgeProvenance {
     memcore::db::EdgeProvenance {
         capture_event_id: event_id.to_string(),
+        evidence_hash: Some(edge_write_hash(edge)),
         authority: Some(memcore::db::EdgeAuthority::CallerAsserted),
         ..Default::default()
     }
+}
+
+/// Identifies one edge write by everything it stores. Its metadata names the
+/// event, the projection row and the raw claim.
+fn edge_write_hash(edge: &MemoryEdge) -> String {
+    crate::utils::stable_hash(&serde_json::json!(edge).to_string())
 }
 
 pub(super) fn add_memory_edge(
@@ -317,7 +324,7 @@ pub(super) fn add_memory_edge(
             "supersedes is reserved for canonical immutable-supersession claims".to_string(),
         );
     }
-    let provenance = continuity_edge_provenance(event_id);
+    let provenance = continuity_edge_provenance(edge, event_id);
     target.with_store(server, StoreAccess::Write, |store| {
         store
             .add_edge_with_provenance(edge, &provenance)
@@ -325,13 +332,12 @@ pub(super) fn add_memory_edge(
     })
 }
 
-/// Whether this event's own write of this edge landed. The edge row alone
-/// cannot tell: another event may have written the same edge.
-pub(super) fn event_edge_recorded(
+/// Whether this exact edge write landed. Neither the edge row nor the event id
+/// can tell: events share edges, and event ids are unique only within a store.
+pub(super) fn edge_write_recorded(
     server: &MemoryServer,
     target: &ContinuityEventTarget,
     edge: &MemoryEdge,
-    event_id: &str,
 ) -> Result<bool, String> {
     target.with_store(server, StoreAccess::Read, |store| {
         store
@@ -339,8 +345,13 @@ pub(super) fn event_edge_recorded(
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM edge_observations
                  WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3
-                   AND capture_event_id = ?4)",
-                rusqlite::params![edge.source_id, edge.target_id, edge.relation, event_id],
+                   AND evidence_hash = ?4)",
+                rusqlite::params![
+                    edge.source_id,
+                    edge.target_id,
+                    edge.relation,
+                    edge_write_hash(edge)
+                ],
                 |row| row.get(0),
             )
             .map_err(|e| format!("read continuity edge observation: {e}"))

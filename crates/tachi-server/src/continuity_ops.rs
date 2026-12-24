@@ -507,21 +507,24 @@ mod tests {
         assert_eq!((recorded, refused), (2, 2));
         assert_eq!(sweep(), (settled.clone(), 2, 2));
 
-        // One event's edge write was lost after its row landed. The other
-        // event's identical edge must not hide that.
+        // One event's edge write was lost after its row landed. Neither the
+        // other event's identical edge nor a write by another store's event
+        // with the same id may hide that.
         crate::test_support::with_unrestricted_fixture_connection(&db, |conn| {
             conn.execute(
-                "DELETE FROM edge_observations WHERE capture_event_id = 'shared-2'",
+                "UPDATE edge_observations SET evidence_hash = 'another-store'
+                 WHERE capture_event_id = 'shared-2'",
                 [],
             )
         })
         .expect("lose one edge write");
-        assert_eq!(sweep(), (settled.clone(), 2, 2));
+        assert_eq!(sweep(), (settled.clone(), 3, 2));
+        assert_eq!(sweep(), (settled.clone(), 3, 2));
 
         // An endpoint that shows up later still gets its edge, exactly once.
         seed("mem-late");
-        assert_eq!(sweep(), (settled.clone(), 3, 1));
-        assert_eq!(sweep(), (settled, 3, 1));
+        assert_eq!(sweep(), (settled.clone(), 4, 1));
+        assert_eq!(sweep(), (settled, 4, 1));
     }
 
     #[test]
