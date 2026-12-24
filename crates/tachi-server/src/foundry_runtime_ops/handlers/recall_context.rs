@@ -55,7 +55,7 @@ pub(crate) async fn handle_recall_context(
                 domain: None,
                 file_context: None,
                 error_context: None,
-                enable_rerank: false,
+                enable_rerank: true,
                 conversation_scope: None,
                 auto_conversation_scope: true,
                 multi_evidence_pack: true,

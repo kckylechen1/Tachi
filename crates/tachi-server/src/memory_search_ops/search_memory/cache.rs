@@ -715,8 +715,9 @@ pub(super) fn recall_cache_key(
 ) -> Result<String, String> {
     validate_cache_request_floats(params)?;
     let request = RecallCacheRequest {
-        // Recompute old hybrid-first ties under the new fusion policy.
-        version: if params.enable_rerank { 12 } else { 10 },
+        // Recompute old hybrid-first ties under the new fusion policy, and
+        // orders whose long candidates never reached the reranker.
+        version: if params.enable_rerank { 13 } else { 10 },
         query: &params.query,
         query_vec: &params.query_vec,
         top_k_requested: params.top_k,
