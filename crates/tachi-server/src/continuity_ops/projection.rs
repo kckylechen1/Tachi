@@ -10,7 +10,7 @@ use memory_server_runtime::query_limit;
 
 use super::promotion::{promotion_gate, promotion_slug};
 use super::storage::{
-    add_memory_edge, get_projection_memory, is_projection_retired, read_events,
+    add_memory_edge, get_projection_memory, is_projection_retired, memory_edge_exists, read_events,
     resolve_projection_write_target, upsert_projection_memory, ProjectionWriteOutcome,
 };
 use super::{event_query_from_params, target_from_event_params, ContinuityEventTarget};
@@ -306,7 +306,13 @@ fn project_continuity_event_batch(
             }
             let existing = get_projection_memory(server, &routed_target, &memory_id)?;
             let (entry, already_projected) = build_projection_entry(existing, &event, projection);
-            if !dry_run {
+            // The periodic sweep replays every event in its window. An event that
+            // already landed carries nothing new, and events sharing one row would
+            // otherwise overwrite each other's provenance on every pass. An
+            // explicit `action=project` still rewrites, as the refresh path after
+            // projection logic changes.
+            let settled = auto_only && already_projected;
+            if !dry_run && !settled {
                 match upsert_projection_memory(server, &routed_target, &entry) {
                     Ok(ProjectionWriteOutcome::Written) => {}
                     Ok(ProjectionWriteOutcome::Retired) => {
@@ -325,7 +331,14 @@ fn project_continuity_event_batch(
                 }
             }
             let graph_edges = if projection == ProjectionKind::Timeline {
-                persist_timeline_graph_edges(server, &routed_target, &entry, &event, dry_run)
+                persist_timeline_graph_edges(
+                    server,
+                    &routed_target,
+                    &entry,
+                    &event,
+                    dry_run,
+                    settled,
+                )
             } else {
                 json!({
                     "saved_count": 0,
@@ -468,6 +481,7 @@ fn persist_timeline_graph_edges(
     entry: &MemoryEntry,
     event: &TachiEventRecord,
     dry_run: bool,
+    settled: bool,
 ) -> Value {
     let payload = nested_event_payload(event);
     let Some(edges) = payload.get("causal_edges").and_then(Value::as_array) else {
@@ -556,7 +570,10 @@ fn persist_timeline_graph_edges(
                 .and_then(Value::as_str)
                 .map(str::to_string),
         };
-        if !dry_run {
+        // A settled event still retries edges whose endpoint was missing before,
+        // but must not append another observation for an edge already stored.
+        let stored = settled && memory_edge_exists(server, target, &edge).unwrap_or(false);
+        if !dry_run && !stored {
             if let Err(error) = add_memory_edge(server, target, &edge) {
                 skipped.push(json!({
                     "edge": raw,

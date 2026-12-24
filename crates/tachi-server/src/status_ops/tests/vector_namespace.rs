@@ -172,6 +172,13 @@ fn vector_health_failure_count_and_summary_share_the_coverage_cohort() {
     );
     assert_eq!(coverage.missing, 3);
     assert_eq!(coverage.coverage, 0.25);
+    let shadow_ids: i64 = store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM memories_vec_rowids", [], |row| {
+            row.get(0)
+        })
+        .expect("a real store counts coverage through the vec0 id table");
+    assert!(shadow_ids >= 1);
     assert!(health.pending_enrichment.is_none());
     assert_eq!(health.enrichment_failed_recent, 3);
     assert_eq!(health.enrichment_failures.len(), 1);

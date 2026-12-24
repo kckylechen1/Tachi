@@ -391,6 +391,93 @@ mod tests {
     }
 
     #[test]
+    fn auto_projection_sweep_leaves_settled_rows_and_edges_alone() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let server = MemoryServer::new(dir.path().join("memory.db"), None).expect("test server");
+        let event = |id: &str, target: &str| TachiEventRecord {
+            id: id.to_string(),
+            source_repo: "tachi".to_string(),
+            adapter: "test".to_string(),
+            project: "sigil".to_string(),
+            domain: "agent_os".to_string(),
+            session_id: "s1".to_string(),
+            actor: "codex".to_string(),
+            event_type: "session.captured".to_string(),
+            authority: AuthorityLevel::CollectOnly,
+            effects: vec![EffectScope::None],
+            projection_hints: vec![ProjectionKind::Timeline],
+            // Both events share one projection row but disagree on its content.
+            payload: json!({
+                "summary": format!("summary from {id}"),
+                "text": format!("text from {id}"),
+                "projection_key": "shared-row",
+                "causal_edges": [{"source_id": "mem-src", "target_id": target}],
+            }),
+            provenance: json!({"source": "test"}),
+            created_at: now_rfc3339(),
+        };
+        let seed = |id: &str| {
+            server
+                .with_global_store(|store| {
+                    store
+                        .upsert(&min_memory_entry(id))
+                        .map_err(|e| e.to_string())
+                })
+                .expect("seed memory")
+        };
+        seed("mem-src");
+        seed("mem-tgt");
+        server
+            .with_global_store(|store| {
+                for event in [event("shared-1", "mem-tgt"), event("shared-2", "mem-late")] {
+                    store
+                        .insert_tachi_event(&event)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .expect("seed events");
+        let target = ContinuityEventTarget::new(DbScope::Global, None, None);
+        let sweep = || {
+            let report = project_auto_continuity_events_for_target(&server, target.clone(), 20)
+                .expect("sweep");
+            assert_eq!(report["status"], json!("completed"), "{report}");
+            assert_eq!(report["projected_count"], json!(2), "{report}");
+            let rows =
+                list_projection_memories(&server, &target, "/timeline", 10).expect("read rows");
+            assert_eq!(rows.len(), 1);
+            let observations: i64 = server
+                .with_global_store_read(|store| {
+                    store
+                        .connection()
+                        .query_row("SELECT COUNT(*) FROM edge_observations", [], |row| {
+                            row.get(0)
+                        })
+                        .map_err(|e| e.to_string())
+                })
+                .expect("count observations");
+            let row = &rows[0];
+            (
+                (row.revision, row.text.clone(), row.metadata.clone()),
+                observations,
+            )
+        };
+
+        let (settled, observations) = sweep();
+        assert_eq!(
+            settled.2["projected_event_ids"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(observations, 1);
+        assert_eq!(sweep(), (settled.clone(), 1));
+
+        // An endpoint that shows up later still gets its edge, exactly once.
+        seed("mem-late");
+        assert_eq!(sweep(), (settled.clone(), 2));
+        assert_eq!(sweep(), (settled, 2));
+    }
+
+    #[test]
     fn auto_projection_skips_execution_gate_events() {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = dir.path().join("memory.db");

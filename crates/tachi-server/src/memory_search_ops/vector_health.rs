@@ -24,9 +24,16 @@ pub(crate) fn vector_coverage(
     let membership = if memcore::db::table_exists(conn, "memories_vec")? {
         // EXISTS counts a memory once even if a damaged vector relation has
         // duplicate IDs, without a second metadata scan or a DISTINCT set.
-        "COALESCE(SUM(EXISTS(SELECT 1 FROM memories_vec v WHERE v.id = m.id)), 0)"
+        // vec0 keeps its ids in an indexed shadow table; probing the virtual
+        // table instead costs a cursor per memory on every search.
+        let ids = if memcore::db::table_exists(conn, "memories_vec_rowids")? {
+            "memories_vec_rowids"
+        } else {
+            "memories_vec"
+        };
+        format!("COALESCE(SUM(EXISTS(SELECT 1 FROM {ids} v WHERE v.id = m.id)), 0)")
     } else {
-        "0"
+        "0".to_string()
     };
     let (total, with_vec) = conn.query_row(
         &format!("SELECT COUNT(*), {membership} FROM memories m WHERE {where_clause}"),

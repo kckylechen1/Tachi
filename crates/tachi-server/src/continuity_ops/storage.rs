@@ -323,6 +323,25 @@ pub(super) fn add_memory_edge(
     })
 }
 
+/// Whether this exact edge is stored, including one whose validity has ended.
+pub(super) fn memory_edge_exists(
+    server: &MemoryServer,
+    target: &ContinuityEventTarget,
+    edge: &MemoryEdge,
+) -> Result<bool, String> {
+    target.with_store(server, StoreAccess::Read, |store| {
+        store
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_edges
+                 WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3)",
+                rusqlite::params![edge.source_id, edge.target_id, edge.relation],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("read continuity graph edge: {e}"))
+    })
+}
+
 pub(super) fn list_projection_memories(
     server: &MemoryServer,
     target: &ContinuityEventTarget,
