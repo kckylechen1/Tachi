@@ -298,8 +298,9 @@ pub(super) fn get_projection_memory(
 /// parameter, because there is exactly one caller and its authority class is
 /// not a per-call decision. A second caller with a different authority
 /// class must not reuse this function unmodified.
-fn continuity_edge_provenance() -> memcore::db::EdgeProvenance {
+fn continuity_edge_provenance(event_id: &str) -> memcore::db::EdgeProvenance {
     memcore::db::EdgeProvenance {
+        capture_event_id: event_id.to_string(),
         authority: Some(memcore::db::EdgeAuthority::CallerAsserted),
         ..Default::default()
     }
@@ -309,13 +310,14 @@ pub(super) fn add_memory_edge(
     server: &MemoryServer,
     target: &ContinuityEventTarget,
     edge: &MemoryEdge,
+    event_id: &str,
 ) -> Result<(), String> {
     if edge.relation == "supersedes" {
         return Err(
             "supersedes is reserved for canonical immutable-supersession claims".to_string(),
         );
     }
-    let provenance = continuity_edge_provenance();
+    let provenance = continuity_edge_provenance(event_id);
     target.with_store(server, StoreAccess::Write, |store| {
         store
             .add_edge_with_provenance(edge, &provenance)
@@ -323,22 +325,25 @@ pub(super) fn add_memory_edge(
     })
 }
 
-/// Whether this exact edge is stored, including one whose validity has ended.
-pub(super) fn memory_edge_exists(
+/// Whether this event's own write of this edge landed. The edge row alone
+/// cannot tell: another event may have written the same edge.
+pub(super) fn event_edge_recorded(
     server: &MemoryServer,
     target: &ContinuityEventTarget,
     edge: &MemoryEdge,
+    event_id: &str,
 ) -> Result<bool, String> {
     target.with_store(server, StoreAccess::Read, |store| {
         store
             .connection()
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM memory_edges
-                 WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3)",
-                rusqlite::params![edge.source_id, edge.target_id, edge.relation],
+                "SELECT EXISTS(SELECT 1 FROM edge_observations
+                 WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3
+                   AND capture_event_id = ?4)",
+                rusqlite::params![edge.source_id, edge.target_id, edge.relation, event_id],
                 |row| row.get(0),
             )
-            .map_err(|e| format!("read continuity graph edge: {e}"))
+            .map_err(|e| format!("read continuity edge observation: {e}"))
     })
 }
 

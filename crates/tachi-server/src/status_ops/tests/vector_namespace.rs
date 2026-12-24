@@ -97,6 +97,22 @@ fn vector_health_excludes_recall_cache_rows_from_coverage() {
         health.pending_enrichment.is_none(),
         "missing vectors do not prove queue admission"
     );
+
+    // Coverage reads vec0's id table; health reads the virtual table itself.
+    let agree = |store: &MemoryStore, with_vec: usize| {
+        let health = vector_health(store.connection()).expect("vector health");
+        let coverage = vector_coverage(store.connection()).expect("coverage");
+        assert_eq!(health.with_vec, with_vec);
+        assert_eq!(
+            (coverage.total, coverage.missing),
+            (health.total, health.missing)
+        );
+    };
+    agree(&store, 1);
+    store
+        .delete("normal-with-vector")
+        .expect("delete vector row");
+    agree(&store, 0);
 }
 
 #[test]
@@ -172,13 +188,6 @@ fn vector_health_failure_count_and_summary_share_the_coverage_cohort() {
     );
     assert_eq!(coverage.missing, 3);
     assert_eq!(coverage.coverage, 0.25);
-    let shadow_ids: i64 = store
-        .connection()
-        .query_row("SELECT COUNT(*) FROM memories_vec_rowids", [], |row| {
-            row.get(0)
-        })
-        .expect("a real store counts coverage through the vec0 id table");
-    assert!(shadow_ids >= 1);
     assert!(health.pending_enrichment.is_none());
     assert_eq!(health.enrichment_failed_recent, 3);
     assert_eq!(health.enrichment_failures.len(), 1);
