@@ -350,11 +350,13 @@ jobs:
       github.event.pull_request.user.login == github.repository_owner &&
       github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner))
-    runs-on: macos-15
+    # The owner's Mac serves this job in a disposable VM while the repository
+    # variable names its label. Delete the variable to use the hosted image.
+    runs-on: ${{ vars.MACOS_RUST_RUNNER || 'macos-15' }}
     timeout-minutes: 50
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      CARGO_BUILD_JOBS: "2"
+      CARGO_BUILD_JOBS: ${{ vars.MACOS_RUST_RUNNER && '12' || '2' }}
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       # With debug = 0 cargo defaults to `-C strip=debuginfo`, which makes rustc
@@ -363,8 +365,8 @@ jobs:
       # printing ~60 false "SIGABRT" warnings. Nothing here ships; skip the strip.
       CARGO_PROFILE_DEV_STRIP: "none"
       CARGO_PROFILE_TEST_STRIP: "none"
-      NEXTEST_TEST_THREADS: "4"
-      RUST_TEST_THREADS: "4"
+      NEXTEST_TEST_THREADS: ${{ vars.MACOS_RUST_RUNNER && '8' || '4' }}
+      RUST_TEST_THREADS: ${{ vars.MACOS_RUST_RUNNER && '8' || '4' }}
 
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -418,7 +420,7 @@ jobs:
         id: nextest_contracts
         if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' }}
         run: |
-          python3 -m unittest scripts.test_candidate_identity scripts.test_nextest_census scripts.test_nextest_known_reds scripts.test_nextest_slow_diff scripts.test_clippy_allow_metadata
+          python3 -m unittest scripts.test_candidate_identity scripts.test_nextest_census scripts.test_nextest_known_reds scripts.test_nextest_slow_diff scripts.test_clippy_allow_metadata scripts.test_macos_ci_runner
           python3 scripts/check_clippy_allow_metadata.py
 
       - name: Test release and migration script contracts

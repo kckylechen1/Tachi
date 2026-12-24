@@ -217,21 +217,26 @@ class WorkflowTests(unittest.TestCase):
             "ruby", "-rjson", "-ryaml", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))",
             str(ROOT / ".github/workflows/ci.yml")], text=True))
 
-    def test_required_jobs_run_on_hosted_runners(self):
+    def test_only_the_macos_gate_can_leave_hosted_runners(self):
+        # Owner decision 2026-12-24: one job, one repository variable, hosted
+        # fallback. PR admission stays owner-only (see the shared `if`).
         jobs = self.parsed_workflow()["jobs"]
         self.assertEqual({job: data["runs-on"] for job, data in jobs.items()},
-                         {"build-seat-setup": "ubuntu-24.04", "rust": "macos-15",
+                         {"build-seat-setup": "ubuntu-24.04", "rust": "${{ vars.MACOS_RUST_RUNNER || 'macos-15' }}",
                           "gitleaks": "ubuntu-24.04",
                           "physical-db-identity-windows": "windows-latest",
                           "rust-linux": "ubuntu-24.04",
                           "acceptance": "ubuntu-24.04"})
         self.assertNotIn("self-hosted", self.workflow)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository",
+                      jobs["rust"]["if"])
+        self.assertIn("github.actor == github.repository_owner", jobs["rust"]["if"])
 
     def test_hosted_rust_job_bounds_parallelism_and_preserves_assertions(self):
         env = self.parsed_workflow()["jobs"]["rust"]["env"]
-        self.assertEqual(env["CARGO_BUILD_JOBS"], "2")
-        self.assertEqual(env["NEXTEST_TEST_THREADS"], "4")
-        self.assertEqual(env["RUST_TEST_THREADS"], "4")
+        for name, hosted in (("CARGO_BUILD_JOBS", "2"), ("NEXTEST_TEST_THREADS", "4"),
+                             ("RUST_TEST_THREADS", "4")):
+            self.assertRegex(env[name], rf"^\$\{{\{{ vars\.MACOS_RUST_RUNNER && '\d+' \|\| '{hosted}' \}}\}}$")
         self.assertEqual(env["CARGO_PROFILE_DEV_DEBUG"], "0")
         self.assertEqual(env["CARGO_PROFILE_TEST_DEBUG"], "0")
         self.assertNotIn("RUSTFLAGS", env)
@@ -263,7 +268,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("rust-linux", PLAN["required_jobs"])
         jobs = self.parsed_workflow()["jobs"]
         self.assertEqual(jobs["rust-linux"]["runs-on"], "ubuntu-24.04")
-        self.assertEqual(jobs["rust"]["runs-on"], "macos-15")
+        self.assertTrue(jobs["rust"]["runs-on"].endswith("|| 'macos-15' }}"))
         self.assertEqual(jobs["rust-linux"]["if"], jobs["rust"]["if"])
         self.assertEqual(jobs["rust-linux"]["needs"], jobs["rust"]["needs"])
         self.assertGreaterEqual(jobs["rust-linux"]["timeout-minutes"], jobs["rust"]["timeout-minutes"])

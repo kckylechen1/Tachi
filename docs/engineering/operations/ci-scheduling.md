@@ -6,8 +6,9 @@ defined in [`dispatch-lifecycle.md`](../architecture/dispatch-lifecycle.md).
 ## Execution seats
 
 Required PR and main workflows use standard GitHub-hosted VMs. Full CI's
-Rust workspace runs on `macos-15` (Darwin arm64); its setup, secret scan
-and acceptance jobs run on `ubuntu-24.04`. The Windows observation matrix
+Rust workspace runs on `macos-15` (Darwin arm64), or on the owner's Mac while
+`MACOS_RUST_RUNNER` is set (see [Local macOS seat](#local-macos-seat)); its
+setup, secret scan and acceptance jobs run on `ubuntu-24.04`. The Windows observation matrix
 continues on `windows-latest`. Owner/event admission, scope profiles and
 same-run job requirements remain unchanged.
 
@@ -21,8 +22,8 @@ and the former `Linux acceptance` check and its self-hosted seat
 (`tachi-conformance`) are retired. Full CI includes an observational
 Linux Rust job.
 
-Each Rust job owns its workspace target, with two build jobs and four test
-threads. Dev/test debug symbols are disabled to fit standard runner storage;
+Each Rust job owns its workspace target. Hosted jobs use two build jobs and
+four test threads. Dev/test debug symbols are disabled to fit standard runner storage;
 debug assertions, test inventory and feature checks remain enabled.  The VM
 owns cleanup.
 
@@ -316,12 +317,50 @@ tachi_ci_handoff notify ci --receipt "$delivery_id" --head "$new_head" --run "$r
   merged PR into main with a merge SHA yields `merged_observed`. Record the
   review evidence in the PR as usual.
 
-## No self-hosted seats
+## Local macOS seat
+
+Owner decision, 2026-12-24: hosted macOS runners were often not acquired, which
+left finished PRs without their required check. The macOS Rust job may run on
+the owner's Mac instead, only inside a disposable VM. No other job may.
+
+- **Switch.** The repository variable `MACOS_RUST_RUNNER` holds the runner label
+  `tachi-macos-vm`. Delete the variable to return to `macos-15`. If the Mac is
+  off while it is set, the job waits; switch back and rerun.
+- **One job per VM.** `scripts/macos_ci_runner.py serve` clones the stopped base
+  VM, registers the clone as a single-job runner, and deletes it afterwards.
+  launchd repeats it. `gh` and its credentials stay on the host.
+- **Boundary.** No host directory is shared. Softnet blocks the host and private
+  networks. The guest reaches one host port, a relay that opens only GitHub,
+  crates.io, static.rust-lang.org and the Actions storage hosts. `prepare`
+  refuses a base VM that fails this check.
+- **Who can use it.** The job keeps its owner-only, same-repository condition.
+  Keep Actions approval at "all external contributors": an outside PR can edit
+  its own workflow, so approval is what stops it from naming this label.
+- **Platform.** The VM runs the base image's macOS release, not `macos-15`.
+  Release binaries are still built on hosted runners.
+
+Set up a Mac once. Tart, the Softnet helper, the runner archive and the
+PowerShell archive live in `~/Library/Application Support/TachiCI`. macOS runs
+at most two macOS VMs at a time, so other VM runners on the same Mac count.
+
+```bash
+tart clone ghcr.io/cirruslabs/macos-tahoe-base:latest tachi-ci-base
+tart set tachi-ci-base --cpu 16 --memory 32768 --disk-size 120
+# unpack the GitHub runner into /Users/admin/actions-runner and install rustup
+"$HOME/Library/Application Support/TachiCI/bin/macos_ci_runner.py" prepare
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.tachi.macos-ci-runner.plist
+```
+
+Install a reviewed copy of the script into that directory. Never point launchd
+at a checkout. Run `prepare` again after the pinned Rust version changes.
+
+## Earlier self-hosted seats
 
 The self-hosted seats existed while the repository was private, to save
 hosted minutes. Once the repository went public, standard hosted runners cost
 nothing. The `tachi-conformance` seat was retired on 2026-10-22. On
 2026-11-08 the last registered runner was deregistered and its service
 disabled, and the shared-host Cargo gate snapshot, runner hygiene scripts,
-and runbook were deleted. Do not route PR code to a self-hosted runner on
-this public repository.
+and runbook were deleted. Apart from the
+macOS seat above, do not route PR code to a self-hosted runner on this public
+repository.
