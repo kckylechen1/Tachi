@@ -234,9 +234,9 @@ class WorkflowTests(unittest.TestCase):
 
     def test_hosted_rust_job_bounds_parallelism_and_preserves_assertions(self):
         env = self.parsed_workflow()["jobs"]["rust"]["env"]
-        for name, hosted in (("CARGO_BUILD_JOBS", "2"), ("NEXTEST_TEST_THREADS", "4"),
-                             ("RUST_TEST_THREADS", "4")):
-            self.assertRegex(env[name], rf"^\$\{{\{{ vars\.MACOS_RUST_RUNNER && '\d+' \|\| '{hosted}' \}}\}}$")
+        for name, local, hosted in (("CARGO_BUILD_JOBS", 12, 2), ("NEXTEST_TEST_THREADS", 8, 4),
+                                    ("RUST_TEST_THREADS", 8, 4)):
+            self.assertEqual(env[name], f"${{{{ vars.MACOS_RUST_RUNNER && '{local}' || '{hosted}' }}}}")
         self.assertEqual(env["CARGO_PROFILE_DEV_DEBUG"], "0")
         self.assertEqual(env["CARGO_PROFILE_TEST_DEBUG"], "0")
         self.assertNotIn("RUSTFLAGS", env)

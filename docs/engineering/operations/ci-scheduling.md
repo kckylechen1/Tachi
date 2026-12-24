@@ -329,6 +329,8 @@ the owner's Mac instead, only inside a disposable VM. No other job may.
 - **One job per VM.** `scripts/macos_ci_runner.py serve` clones the stopped base
   VM, registers the clone as a single-job runner, and deletes it afterwards.
   launchd repeats it. `gh` and its credentials stay on the host.
+  The host asks GitHub about the runner every minute and replaces a VM that has
+  been offline for 10 minutes or busy for 70.
 - **Boundary.** No host directory is shared. Softnet blocks the host and private
   networks. The guest reaches one host port, a relay that opens only GitHub,
   crates.io, static.rust-lang.org and the Actions storage hosts. `prepare`

@@ -15,6 +15,7 @@ import fcntl
 import hashlib
 import http.server
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -33,6 +34,11 @@ TART = str(ROOT / "tools/tart.app/Contents/MacOS/tart")
 REPO = "kckylechen1/Tachi"
 LABEL = "tachi-macos-vm"
 BASE = "tachi-ci-base"
+# The workflow stops a job at 50 minutes; past this the VM is stuck.
+BUSY_LIMIT = 70 * 60
+OFFLINE_LIMIT = 10 * 60
+# Below launchd's default limit of 256 open files, at two per tunnel.
+RELAY_CONNECTIONS = 100
 JOB_NAME = re.compile(r"tachi-ci-job-[0-9a-f]{32}")
 RUST = "1.99.1"
 POWERSHELL = "powershell-7.7.1-osx-arm64.tar.gz"
@@ -50,14 +56,25 @@ NETWORK = ["--net-softnet-block=out @host,in 0.0.0.0/0",
            f"--net-softnet-allow=out proto tcp @host port {RELAY_PORT}"]
 
 
-def tart(*args: str, **kwargs) -> subprocess.CompletedProcess:
-    return subprocess.run([TART, *args], check=True, **kwargs)
+def tart(*args: str, timeout: float = 300, **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.run([TART, *args], check=True, timeout=timeout, **kwargs)
+
+
+def answers(*command: str) -> bool:
+    try:
+        return subprocess.run(command, capture_output=True, timeout=30).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def guest_command(vm: str, script: str, *args: str) -> list[str]:
+    """A script to run as the guest's `admin` user."""
+    return ["exec", "-i", vm, "/usr/bin/sudo", "-n", "-H", "-u", "admin",
+            "/bin/bash", "-euo", "pipefail", "-c", script, "guest", *args]
 
 
 def guest(vm: str, script: str, *args: str, **kwargs) -> subprocess.CompletedProcess:
-    """Run a script as the guest's `admin` user."""
-    shell = ["/bin/bash", "-euo", "pipefail", "-c", script, "guest", *args]
-    return tart("exec", "-i", vm, "/usr/bin/sudo", "-n", "-H", "-u", "admin", *shell, **kwargs)
+    return tart(*guest_command(vm, script, *args), **kwargs)
 
 
 def local_vms() -> list[str]:
@@ -67,20 +84,21 @@ def local_vms() -> list[str]:
 def remove_job_vms() -> None:
     """Delete only the clones this script names; the caller holds the lock."""
     for vm in filter(JOB_NAME.fullmatch, local_vms()):
-        subprocess.run([TART, "stop", vm, "--timeout", "20"], capture_output=True)
+        answers(TART, "stop", vm, "--timeout", "20")
         tart("delete", vm)
 
 
 def boot(vm: str) -> subprocess.Popen:
     process = subprocess.Popen(
         [TART, "run", "--no-graphics", "--no-audio", "--no-clipboard", *NETWORK, vm])
-    for _ in range(120):
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline:
         if process.poll() is not None:
             raise SystemExit(f"{vm} stopped while booting")
-        if subprocess.run([TART, "exec", vm, "/usr/bin/true"], capture_output=True).returncode == 0:
+        if answers(TART, "exec", vm, "/usr/bin/true"):
             return process
         time.sleep(2)
-    process.terminate()
+    process.kill()
     raise SystemExit(f"{vm} did not boot")
 
 
@@ -111,29 +129,43 @@ def splice(client: socket.socket, upstream: socket.socket) -> None:
     back.join()
 
 
-class Relay(socketserver.StreamRequestHandler):
+class Relay(socketserver.BaseRequestHandler):
     """Host side: tunnel TLS to an allowed host; refuse everything else."""
 
-    timeout = 30
+    def request_line(self) -> str:
+        """Read one bounded header block, or nothing."""
+        head, deadline = b"", time.monotonic() + 15
+        while b"\r\n\r\n" not in head:
+            left = deadline - time.monotonic()
+            if left <= 0 or len(head) > 8192:
+                return ""
+            self.request.settimeout(left)
+            try:
+                data = self.request.recv(4096)
+            except OSError:
+                return ""
+            if not data:
+                return ""
+            head += data
+        return head.split(b"\r\n", 1)[0].decode("latin-1")
 
     def handle(self) -> None:
-        request = self.rfile.readline(1024).decode("latin-1")
-        while self.rfile.readline(8192) not in (b"\r\n", b"\n", b""):
-            pass
-        target = re.fullmatch(r"CONNECT ([a-z0-9.-]+):443 HTTP/1\.[01]\r?\n", request)
+        request = self.request_line()
+        if not request:
+            return
+        target = re.fullmatch(r"CONNECT ([a-z0-9.-]+):443 HTTP/1\.[01]", request)
         if not target or not RELAY_HOSTS.fullmatch(target.group(1)):
-            if request:
-                print(f"relay refused {request.strip()!r}", flush=True)
-            self.wfile.write(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            print(f"relay refused {request[:200]!r}", flush=True)
+            self.request.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
             return
         try:
             upstream = socket.create_connection((target.group(1), 443), timeout=30)
         except OSError:
-            self.wfile.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            self.request.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
             return
         with upstream:
-            self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            splice(self.connection, upstream)
+            self.request.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            splice(self.request, upstream)
 
 
 class Forward(socketserver.BaseRequestHandler):
@@ -149,6 +181,23 @@ class Forward(socketserver.BaseRequestHandler):
 class RelayServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
+        self.slots = threading.BoundedSemaphore(RELAY_CONNECTIONS)
+
+    def process_request(self, request, client_address) -> None:
+        # Refuse extra connections before they cost the host a thread.
+        if self.slots.acquire(blocking=False):
+            super().process_request(request, client_address)
+        else:
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
 
 def forward(gateway: str) -> None:
@@ -198,10 +247,10 @@ def check_isolation(vm: str) -> None:
                     raise SystemExit("host probe is not answering")
             guest(vm, '/usr/bin/curl -fsS --proxy "$1" --max-time 20 -o /dev/null '
                       'https://api.github.com/meta', PROXY)
-            if subprocess.run([TART, "exec", vm, "/usr/bin/curl", "-fsS", "--proxy", PROXY, "--max-time",
-                               "20", "https://example.com/"], capture_output=True).returncode == 0:
+            if answers(TART, "exec", vm, "/usr/bin/curl", "-fsS", "--proxy", PROXY, "--max-time",
+                       "20", "https://example.com/"):
                 raise SystemExit("relay opened a host outside its list")
-            reached = subprocess.run([TART, "exec", vm, *curl, url], capture_output=True)
+            reached = subprocess.run([TART, "exec", vm, *curl, url], capture_output=True, timeout=30)
         finally:
             server.shutdown()
     if reached.returncode not in (7, 28):
@@ -242,7 +291,7 @@ def prepare() -> None:
             pwsh -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
             df -h / | tail -1
             sync
-        """, RUST, time.strftime("tachi-%Y%m%d.%H%M%S", time.gmtime()), PROXY)
+        """, RUST, time.strftime("tachi-%Y%m%d.%H%M%S", time.gmtime()), PROXY, timeout=900)
         tart("stop", BASE, "--timeout", "120")
         process.wait()
     finally:
@@ -251,29 +300,78 @@ def prepare() -> None:
     ready.touch()
 
 
+def runner_state(runner_id: int) -> tuple[bool, bool] | None:
+    """GitHub's view of (online, busy); None when GitHub cannot be asked."""
+    try:
+        done = subprocess.run(
+            [GH, "api", f"repos/{REPO}/actions/runners/{runner_id}", "--jq", '"\\(.status) \\(.busy)"'],
+            capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return None
+    if done.returncode:
+        return (False, False) if "HTTP 404" in done.stderr else None
+    status, busy = done.stdout.split()
+    return status == "online", busy == "true"
+
+
+def stuck_since(state: tuple[bool, bool] | None, since: dict[str, float], now: float) -> str | None:
+    """Track how long the runner has been offline or busy; name a limit once passed.
+
+    The guest cannot be trusted to report its own hang, so this uses only
+    GitHub's view. An unanswered question changes nothing.
+    """
+    if state is not None:
+        online, busy = state
+        for name, active in (("offline", not online), ("busy", busy)):
+            if active:
+                since.setdefault(name, now)
+            else:
+                since.pop(name, None)
+    for name, limit in (("offline", OFFLINE_LIMIT), ("busy", BUSY_LIMIT)):
+        if now - since.get(name, now) > limit:
+            return name
+    return None
+
+
 def serve() -> None:
     if not (ROOT / "base-ready").exists():
         raise SystemExit("base VM is not prepared")
     remove_job_vms()
     vm = f"tachi-ci-job-{uuid.uuid4().hex}"
+    children: list[subprocess.Popen] = []
     try:
         tart("clone", BASE, vm)
-        boot(vm)
+        children.append(boot(vm))
         start_relay(vm)
-        config = subprocess.run(
+        registered = json.loads(subprocess.run(
             [GH, "api", "--method", "POST", f"repos/{REPO}/actions/runners/generate-jitconfig",
              "-f", f"name={vm}", "-F", "runner_group_id=1", "-f", f"labels[]={LABEL}",
-             "-f", "work_folder=_work", "--jq", ".encoded_jit_config"],
-            check=True, stdout=subprocess.PIPE).stdout
-        guest(vm, """
+             "-f", "work_folder=_work", "--jq", "{id: .runner.id, config: .encoded_jit_config}"],
+            check=True, stdout=subprocess.PIPE, timeout=60).stdout)
+        runner = subprocess.Popen([TART, *guest_command(vm, """
             IFS= read -r config
             test -n "$config"
             cd "$HOME/actions-runner"
             export https_proxy="$1" HTTPS_PROXY="$1" no_proxy=localhost,127.0.0.1,::1
             export NO_PROXY="$no_proxy" PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
             exec ./run.sh --jitconfig "$config"
-        """, PROXY, input=config)
+        """, PROXY)], stdin=subprocess.PIPE, text=True)
+        children.append(runner)
+        runner.stdin.write(registered["config"] + "\n")
+        runner.stdin.close()
+        since: dict[str, float] = {}
+        while True:
+            try:
+                runner.wait(timeout=60)
+                return
+            except subprocess.TimeoutExpired:
+                stuck = stuck_since(runner_state(registered["id"]), since, time.monotonic())
+            if stuck:
+                raise SystemExit(f"{vm} was {stuck} too long; replacing it")
     finally:
+        answers(TART, "stop", vm, "--timeout", "20")
+        for child in children:
+            child.kill()
         remove_job_vms()
 
 
