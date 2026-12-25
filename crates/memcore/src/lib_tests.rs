@@ -171,6 +171,55 @@ fn run_optimize_refreshes_planner_statistics() {
 }
 
 #[test]
+fn compact_fts_merges_rewritten_indexes_without_changing_matches() {
+    let mut store = MemoryStore::open_in_memory().expect("open store");
+    let mut entry = test_entry("compact-rewritten");
+    for round in 0..60 {
+        entry.text = format!("compaction needle round{round}");
+        store.upsert(&entry).expect("rewrite memory");
+        store
+            .upsert(&test_entry(&format!("compact-{round}")))
+            .expect("seed memory");
+    }
+    // Pin the fragmented state: which writes trigger a merge is FTS5's choice.
+    let segments = |store: &MemoryStore, table: &str| -> i64 {
+        store
+            .connection()
+            .query_row(
+                &format!("SELECT COUNT(DISTINCT segid) FROM {table}_idx"),
+                [],
+                |row| row.get(0),
+            )
+            .expect("count segments")
+    };
+    let matches = |store: &MemoryStore, table: &str| -> Vec<String> {
+        store
+            .connection()
+            .prepare(&format!(
+                "SELECT id FROM {table} WHERE {table} MATCH 'needle' ORDER BY id"
+            ))
+            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
+            .expect("match")
+    };
+    let tables = ["memories_fts", "memories_symbolic_fts"];
+    let fragmented = tables
+        .iter()
+        .filter(|table| segments(&store, table) > 4)
+        .count();
+    assert!(fragmented > 0, "fixture must fragment at least one index");
+    let before = tables.map(|table| matches(&store, table));
+    assert!(before[0].contains(&"compact-rewritten".to_string()));
+
+    assert_eq!(store.compact_fts().expect("compact"), fragmented);
+
+    for table in tables {
+        assert!(segments(&store, table) <= 4, "{table} stays fragmented");
+    }
+    assert_eq!(tables.map(|table| matches(&store, table)), before);
+    assert_eq!(store.compact_fts().expect("idle compact"), 0);
+}
+
+#[test]
 fn save_derived_with_id_upserts_existing_row() {
     let store = MemoryStore::open_in_memory().expect("open in-memory store");
     let metadata = serde_json::json!({"version": 1});

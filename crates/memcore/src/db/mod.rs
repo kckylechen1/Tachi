@@ -37,7 +37,6 @@ pub mod foundry_config;
 #[cfg(feature = "admin")]
 pub mod foundry_jobs;
 mod fts_projection;
-#[cfg(test)]
 pub(crate) use fts_projection::acquire_fts_sync_lock;
 #[cfg(test)]
 pub(crate) use fts_projection::probe_fault;

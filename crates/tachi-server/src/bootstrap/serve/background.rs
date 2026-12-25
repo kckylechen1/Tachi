@@ -291,6 +291,15 @@ fn gc_project_store(store: &mut MemoryStore, label: &str) -> Result<serde_json::
     Ok(gc)
 }
 
+/// Runs on the GC cadence, not the WAL one: a merge rewrites the whole index.
+fn compact_search_indexes(store: &MemoryStore, label: &str) {
+    match store.compact_fts() {
+        Ok(merged) if merged > 0 => eprintln!("[gc] {label}: merged {merged} full-text index(es)"),
+        Err(error) => eprintln!("[gc] {label} full-text merge skipped: {error}"),
+        _ => (),
+    }
+}
+
 fn run_background_gc(gc_server: &MemoryServer, maintain_named_projects: bool) {
     run_background_gc_observed(gc_server, maintain_named_projects, |_| {});
 }
@@ -307,7 +316,9 @@ fn run_background_gc_observed(
         |store, label, global| {
             if !global {
                 observe(store);
-                let result = gc_project_store(store, label)?;
+                let result = gc_project_store(store, label);
+                compact_search_indexes(store, label);
+                let result = result?;
                 eprintln!("[gc] {label}: {result}");
                 return Ok(());
             }
@@ -358,6 +369,7 @@ fn run_background_gc_observed(
                 Err(e) => eprintln!("[gc] archive_stale_memories error: {}", e),
             }
             eprintln!("[gc] Global DB: {gc}");
+            compact_search_indexes(store, label);
             Ok(())
         },
     );
