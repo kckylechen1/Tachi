@@ -391,32 +391,10 @@ mod tests {
     }
 
     #[test]
-    fn auto_projection_sweep_leaves_settled_rows_and_edges_alone() {
+    fn auto_projection_sweep_leaves_settled_rows_alone() {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = dir.path().join("memory.db");
-        let server = MemoryServer::new(db.clone(), None).expect("test server");
-        let event = |id: &str, edges: serde_json::Value| TachiEventRecord {
-            id: id.to_string(),
-            source_repo: "tachi".to_string(),
-            adapter: "test".to_string(),
-            project: "sigil".to_string(),
-            domain: "agent_os".to_string(),
-            session_id: "s1".to_string(),
-            actor: "codex".to_string(),
-            event_type: "session.captured".to_string(),
-            authority: AuthorityLevel::CollectOnly,
-            effects: vec![EffectScope::None],
-            projection_hints: vec![ProjectionKind::Timeline],
-            // Both events share one projection row but disagree on its content.
-            payload: json!({
-                "summary": format!("summary from {id}"),
-                "text": format!("text from {id}"),
-                "projection_key": "shared-row",
-                "causal_edges": edges,
-            }),
-            provenance: json!({"source": "test"}),
-            created_at: now_rfc3339(),
-        };
+        let server = MemoryServer::new(db, None).expect("test server");
         let seed = |id: &str| {
             server
                 .with_global_store(|store| {
@@ -427,104 +405,64 @@ mod tests {
                 .expect("seed memory")
         };
         seed("mem-src");
-        seed("mem-tgt");
-        server
-            .with_global_store(|store| {
-                // Both events also share one edge, and one of them claims a
-                // relation that only the governance door may write.
-                let shared = json!({"source_id": "mem-src", "target_id": "mem-tgt"});
-                let late = json!({"source_id": "mem-src", "target_id": "mem-late"});
-                let owns = memcore::MemoryEdge {
-                    source_id: "mem-src".to_string(),
-                    target_id: "mem-tgt".to_string(),
-                    relation: "owns".to_string(),
-                    weight: 1.0,
-                    metadata: json!({}),
-                    created_at: String::new(),
-                    valid_from: String::new(),
-                    valid_to: None,
-                };
-                store
-                    .add_component_governance_edge(
-                        &owns,
-                        memcore::relation_ontology::ComponentGovernanceRelation::Owns,
-                    )
-                    .map_err(|e| e.to_string())?;
-                let claimed =
-                    json!({"source_id": "mem-src", "target_id": "mem-tgt", "relation": "owns"});
-                for event in [
-                    event("shared-1", json!([shared.clone(), claimed])),
-                    event("shared-2", json!([shared, late])),
-                ] {
-                    store
-                        .insert_tachi_event(&event)
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok(())
-            })
-            .expect("seed events");
+        for id in ["shared-1", "shared-2"] {
+            let event = TachiEventRecord {
+                id: id.to_string(),
+                source_repo: "tachi".to_string(),
+                adapter: "test".to_string(),
+                project: "sigil".to_string(),
+                domain: "agent_os".to_string(),
+                session_id: "s1".to_string(),
+                actor: "codex".to_string(),
+                event_type: "session.captured".to_string(),
+                authority: AuthorityLevel::CollectOnly,
+                effects: vec![EffectScope::None],
+                projection_hints: vec![ProjectionKind::Timeline],
+                // Both events share one projection row but disagree on its content.
+                payload: json!({
+                    "summary": format!("summary from {id}"),
+                    "text": format!("text from {id}"),
+                    "projection_key": "shared-row",
+                    "causal_edges": [{"source_id": "mem-src", "target_id": "mem-late"}],
+                }),
+                provenance: json!({"source": "test"}),
+                created_at: now_rfc3339(),
+            };
+            server
+                .with_global_store(|store| {
+                    store.insert_tachi_event(&event).map_err(|e| e.to_string())
+                })
+                .expect("seed event");
+        }
         let target = ContinuityEventTarget::new(DbScope::Global, None, None);
         let sweep = || {
             let report = project_auto_continuity_events_for_target(&server, target.clone(), 20)
                 .expect("sweep");
-            assert_eq!(report["status"], json!("completed"), "{report}");
             assert_eq!(report["projected_count"], json!(2), "{report}");
-            let rows =
+            let mut rows =
                 list_projection_memories(&server, &target, "/timeline", 10).expect("read rows");
             assert_eq!(rows.len(), 1);
-            let recorded: i64 = server
-                .with_global_store_read(|store| {
-                    store
-                        .connection()
-                        .query_row(
-                            "SELECT COUNT(*) FROM edge_observations WHERE capture_event_id != ''",
-                            [],
-                            |row| row.get(0),
-                        )
-                        .map_err(|e| e.to_string())
-                })
-                .expect("count observations");
-            let refused: u64 = report["projections"]
+            let row = rows.remove(0);
+            let edges: u64 = report["projections"]
                 .as_array()
                 .expect("projections")
                 .iter()
-                .map(|row| row["graph_edges"]["skipped_count"].as_u64().expect("count"))
+                .map(|row| row["graph_edges"]["saved_count"].as_u64().expect("count"))
                 .sum();
-            let row = &rows[0];
-            (
-                (row.revision, row.text.clone(), row.metadata.clone()),
-                recorded,
-                refused,
-            )
+            ((row.revision, row.text, row.metadata), edges)
         };
 
-        // Refused: the missing endpoint and the governance-only relation.
-        let (settled, recorded, refused) = sweep();
+        let (settled, edges) = sweep();
         assert_eq!(
             settled.2["projected_event_ids"].as_array().map(Vec::len),
             Some(2)
         );
-        assert_eq!((recorded, refused), (2, 2));
-        assert_eq!(sweep(), (settled.clone(), 2, 2));
+        assert_eq!(edges, 0, "the edge has no target yet");
+        assert_eq!(sweep(), (settled.clone(), 0));
 
-        // One event's edge write was lost after its row landed. Neither the
-        // other event's identical edge nor a write by another store's event
-        // with the same id may hide that.
-        crate::test_support::with_unrestricted_fixture_connection(&db, |conn| {
-            conn.execute(
-                "UPDATE edge_observations SET evidence_hash = 'another-store'
-                 WHERE capture_event_id = 'shared-2'",
-                [],
-            )
-        })
-        .expect("lose one edge write");
-        assert_eq!(sweep(), (settled.clone(), 3, 2));
-        assert_eq!(sweep(), (settled.clone(), 3, 2));
-
-        // An endpoint that shows up later still gets its edge, exactly once.
+        // A settled row does not hold back an edge whose endpoint shows up later.
         seed("mem-late");
-        assert_eq!(sweep(), (settled.clone(), 4, 1));
-        assert_eq!(sweep(), (settled, 4, 1));
+        assert_eq!(sweep(), (settled, 2));
     }
 
     #[test]

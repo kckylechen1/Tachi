@@ -10,8 +10,8 @@ use memory_server_runtime::query_limit;
 
 use super::promotion::{promotion_gate, promotion_slug};
 use super::storage::{
-    add_memory_edge, edge_write_recorded, get_projection_memory, is_projection_retired,
-    read_events, resolve_projection_write_target, upsert_projection_memory, ProjectionWriteOutcome,
+    add_memory_edge, get_projection_memory, is_projection_retired, read_events,
+    resolve_projection_write_target, upsert_projection_memory, ProjectionWriteOutcome,
 };
 use super::{event_query_from_params, target_from_event_params, ContinuityEventTarget};
 
@@ -331,14 +331,7 @@ fn project_continuity_event_batch(
                 }
             }
             let graph_edges = if projection == ProjectionKind::Timeline {
-                persist_timeline_graph_edges(
-                    server,
-                    &routed_target,
-                    &entry,
-                    &event,
-                    dry_run,
-                    settled,
-                )
+                persist_timeline_graph_edges(server, &routed_target, &entry, &event, dry_run)
             } else {
                 json!({
                     "saved_count": 0,
@@ -481,7 +474,6 @@ fn persist_timeline_graph_edges(
     entry: &MemoryEntry,
     event: &TachiEventRecord,
     dry_run: bool,
-    settled: bool,
 ) -> Value {
     let payload = nested_event_payload(event);
     let Some(edges) = payload.get("causal_edges").and_then(Value::as_array) else {
@@ -570,18 +562,8 @@ fn persist_timeline_graph_edges(
                 .and_then(Value::as_str)
                 .map(str::to_string),
         };
-        // A settled event still retries an edge that was rejected, failed or
-        // lacked an endpoint, but must not append a second observation.
         if !dry_run {
-            let written = match settled {
-                true => edge_write_recorded(server, target, &edge),
-                false => Ok(false),
-            }
-            .and_then(|recorded| match recorded {
-                true => Ok(()),
-                false => add_memory_edge(server, target, &edge, &event.id),
-            });
-            if let Err(error) = written {
+            if let Err(error) = add_memory_edge(server, target, &edge) {
                 skipped.push(json!({
                     "edge": raw,
                     "source_id": source_id,
