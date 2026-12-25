@@ -1,7 +1,7 @@
 use crate::foundry_runtime_ops::FoundryMaintenanceItem;
 use crate::memory_search_ops::search_memory_rows;
 use crate::server_state::MemoryServer;
-use crate::shared_defs::{apply_aggregate_evidence_budget, slim_search_result};
+use crate::shared_defs::slim_search_result;
 use crate::tool_params::SearchMemoryParams;
 
 pub(in crate::foundry_runtime_ops::recall_cache) async fn search_rows_for_recall_cache(
@@ -39,7 +39,9 @@ pub(in crate::foundry_runtime_ops::recall_cache) async fn search_rows_for_recall
                     crate::memory_search_ops::checkpoint_freshness::annotate_search_results(
                         store, &params, &mut rows,
                     )?;
-                    let mut slim_rows: Vec<serde_json::Value> = rows
+                    // Complete bodies: the caller reranks, which applies the
+                    // evidence budget to the final order.
+                    Ok(rows
                         .into_iter()
                         .map(|row| {
                             let mut slim =
@@ -51,9 +53,7 @@ pub(in crate::foundry_runtime_ops::recall_cache) async fn search_rows_for_recall
                             }
                             slim
                         })
-                        .collect();
-                    apply_aggregate_evidence_budget(&mut slim_rows);
-                    Ok(slim_rows)
+                        .collect())
                 })
             })
             .await;
