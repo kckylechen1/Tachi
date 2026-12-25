@@ -197,6 +197,10 @@ pub(crate) async fn handle_remember(
     server: &MemoryServer,
     mut params: RememberParams,
 ) -> Result<String, String> {
+    if !params.references.is_empty() {
+        super::handler::validate_save_references(&params.references)?;
+    }
+
     // Default path = /notes/{YYYY-MM-DD} so quick captures land in a
     // predictable, browsable bucket without forcing the caller to choose one.
     let inferred_path = params.path.clone().unwrap_or_else(|| {
@@ -248,7 +252,16 @@ pub(crate) async fn handle_remember(
             .next()
             .unwrap_or_else(|| params.text.trim().to_string());
         let save_params = build_save_params(&params, inferred_path, text, None);
-        let raw = handle_save_memory(server, save_params).await?;
+        let raw = if params.references.is_empty() {
+            handle_save_memory(server, save_params).await?
+        } else {
+            super::handler::handle_save_memory_with_references(
+                server,
+                save_params,
+                params.references.clone(),
+            )
+            .await?
+        };
         // Preserve pre-split redaction evidence even on the single-child path
         // when the child response omitted it (idempotent re-scrub may report 0).
         if pre_secret_redactions == 0 {
@@ -298,12 +311,20 @@ pub(crate) async fn handle_remember(
             "parent_path": inferred_path, "chunk_index": index, "chunk_total": chunk_total,
         });
         let save_params = build_save_params(&params, path.clone(), chunk, Some(meta));
-        let result = handle_save_memory(server, save_params)
+        let save_future = if params.references.is_empty() {
+            handle_save_memory(server, save_params).await
+        } else {
+            super::handler::handle_save_memory_with_references(
+                server,
+                save_params,
+                params.references.clone(),
+            )
             .await
-            .and_then(|raw| {
-                serde_json::from_str::<Value>(&raw)
-                    .map_err(|e| format!("invalid child save receipt: {e}"))
-            });
+        };
+        let result = save_future.and_then(|raw| {
+            serde_json::from_str::<Value>(&raw)
+                .map_err(|e| format!("invalid child save receipt: {e}"))
+        });
         let mut child = match result {
             Ok(Value::Object(object)) => Value::Object(object),
             other => json!({
@@ -499,6 +520,7 @@ mod tests {
             valid_until: None,
             force,
             supersedes: Vec::new(),
+            references: Vec::new(),
         }
     }
 
@@ -1294,5 +1316,58 @@ mod tests {
                 "think tag leaked in {id}: {text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn handle_remember_persists_valid_references_and_rejects_invalid() {
+        let (server, _fixture) = crate::tests::make_server_with_project_fixture("remember-refs");
+        let mut params = remember_params(
+            "Verified specification conclusion for the remember reference path".to_string(),
+            true,
+            "/notes/ref-test",
+        );
+        params.references = vec!["https://example.com/spec".to_string()];
+        let raw = handle_remember(&server, params)
+            .await
+            .expect("remember with valid reference must succeed");
+        let saved: Value = serde_json::from_str(&raw).expect("remember JSON");
+        let id = saved["id"].as_str().expect("saved id");
+        let got = crate::memory_ops::handle_get_memory(
+            &server,
+            crate::tool_params::GetMemoryParams {
+                id: id.to_string(),
+                include_archived: false,
+                project: None,
+                as_of: None,
+            },
+        )
+        .await
+        .expect("get saved memory");
+        let got_json: Value = serde_json::from_str(&got).expect("get JSON");
+        let refs = got_json["metadata"]["evidence_refs_v1"]
+            .as_array()
+            .expect("evidence_refs_v1 array");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["ref"], json!("https://example.com/spec"));
+
+        let mut invalid = remember_params(
+            "Invalid reference must fail before any row is written".to_string(),
+            true,
+            "/notes/ref-invalid",
+        );
+        invalid.references = vec!["tachi-history://v1/bad".to_string()];
+        let err = handle_remember(&server, invalid)
+            .await
+            .expect_err("invalid reference must fail");
+        assert!(!err.is_empty());
+        let count = server
+            .with_project_store_read(|store| {
+                store
+                    .list_by_path("/notes/ref-invalid", 10, true)
+                    .map(|rows| rows.len())
+                    .map_err(|e| e.to_string())
+            })
+            .expect("read store");
+        assert_eq!(count, 0, "invalid reference must not persist any row");
     }
 }

@@ -292,7 +292,7 @@ pub struct TachiSaveParams {
     pub category: Option<String>,
 
     /// Tags for recall and FTS (modules, crates, topics)
-    #[serde(default, alias = "indexed_tags")]
+    #[serde(default, alias = "indexed_tags", alias = "tags")]
     #[schemars(description = "Tags for recall/FTS, e.g. rust, mcp, refactor.")]
     pub keywords: Vec<String>,
 
@@ -500,7 +500,7 @@ pub struct TachiMemoryParams {
     #[serde(default)]
     #[schemars(description = "[action=save] Topic label for the entry.")]
     pub topic: Option<String>,
-    #[serde(default, alias = "indexed_tags")]
+    #[serde(default, alias = "indexed_tags", alias = "tags")]
     #[schemars(description = "[action=save] Tags for recall/FTS, e.g. rust, mcp, refactor.")]
     pub keywords: Vec<String>,
     #[serde(default)]
