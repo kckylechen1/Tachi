@@ -83,7 +83,7 @@ pub(in crate::foundry_runtime_ops) async fn process_recall_rerank_cache_job(
                 domain: None,
                 file_context: None,
                 error_context: None,
-                enable_rerank: false,
+                enable_rerank: true,
                 conversation_scope: None,
                 auto_conversation_scope: true,
                 multi_evidence_pack: true,
