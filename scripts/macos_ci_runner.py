@@ -34,9 +34,10 @@ TART = str(ROOT / "tools/tart.app/Contents/MacOS/tart")
 REPO = "kckylechen1/Tachi"
 LABEL = "tachi-macos-vm"
 BASE = "tachi-ci-base"
+# A VM is replaced after this long, unless GitHub says it is running a job.
+IDLE_LIMIT = 30 * 60
 # The workflow stops a job at 50 minutes; past this the VM is stuck.
 BUSY_LIMIT = 70 * 60
-OFFLINE_LIMIT = 10 * 60
 # Below launchd's default limit of 256 open files, at two per tunnel.
 RELAY_CONNECTIONS = 100
 JOB_NAME = re.compile(r"tachi-ci-job-[0-9a-f]{32}")
@@ -56,7 +57,16 @@ NETWORK = ["--net-softnet-block=out @host,in 0.0.0.0/0",
            f"--net-softnet-allow=out proto tcp @host port {RELAY_PORT}"]
 
 
-def tart(*args: str, timeout: float = 300, **kwargs) -> subprocess.CompletedProcess:
+# Every long-running child, so that `clean_up` can end it.
+children: list[subprocess.Popen] = []
+
+
+def spawn(*command: str, **kwargs) -> subprocess.Popen:
+    children.append(subprocess.Popen(command, **kwargs))
+    return children[-1]
+
+
+def tart(*args: str, timeout: float = 120, **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run([TART, *args], check=True, timeout=timeout, **kwargs)
 
 
@@ -88,9 +98,22 @@ def remove_job_vms() -> None:
         tart("delete", vm)
 
 
+def clean_up(vm: str) -> None:
+    """End everything this run started. Each step is bounded, and a second
+    signal cannot interrupt it. If the process dies anyway, launchd ends its
+    process group and the next `serve` deletes the clone."""
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, signal.SIG_IGN)
+    answers(TART, "stop", vm, "--timeout", "20")
+    for child in children:
+        child.kill()
+    for child in children:
+        child.wait(timeout=10)
+    remove_job_vms()
+
+
 def boot(vm: str) -> subprocess.Popen:
-    process = subprocess.Popen(
-        [TART, "run", "--no-graphics", "--no-audio", "--no-clipboard", *NETWORK, vm])
+    process = spawn(TART, "run", "--no-graphics", "--no-audio", "--no-clipboard", *NETWORK, vm)
     deadline = time.monotonic() + 240
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -98,7 +121,6 @@ def boot(vm: str) -> subprocess.Popen:
         if answers(TART, "exec", vm, "/usr/bin/true"):
             return process
         time.sleep(2)
-    process.kill()
     raise SystemExit(f"{vm} did not boot")
 
 
@@ -137,11 +159,11 @@ class Relay(socketserver.BaseRequestHandler):
         head, deadline = b"", time.monotonic() + 15
         while b"\r\n\r\n" not in head:
             left = deadline - time.monotonic()
-            if left <= 0 or len(head) > 8192:
+            if left <= 0 or len(head) >= 8192:
                 return ""
             self.request.settimeout(left)
             try:
-                data = self.request.recv(4096)
+                data = self.request.recv(8192 - len(head))
             except OSError:
                 return ""
             if not data:
@@ -188,10 +210,13 @@ class RelayServer(socketserver.ThreadingTCPServer):
 
     def process_request(self, request, client_address) -> None:
         # Refuse extra connections before they cost the host a thread.
-        if self.slots.acquire(blocking=False):
+        if not self.slots.acquire(blocking=False):
+            return self.shutdown_request(request)
+        try:
             super().process_request(request, client_address)
-        else:
-            self.shutdown_request(request)
+        except BaseException:  # No thread started, so none will give the slot back.
+            self.slots.release()
+            raise
 
     def process_request_thread(self, request, client_address) -> None:
         try:
@@ -216,8 +241,8 @@ def start_relay(vm: str) -> None:
     server = RelayServer((gateway, RELAY_PORT), Relay)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with open(__file__, "rb") as source:
-        subprocess.Popen([TART, "exec", "-i", vm, "/usr/bin/sudo", "-n", "/usr/bin/python3", "-",
-                          "forward", gateway], stdin=source)
+        spawn(TART, "exec", "-i", vm, "/usr/bin/sudo", "-n", "/usr/bin/python3", "-",
+              "forward", gateway, stdin=source)
     guest(vm, 'for _ in {1..30}; do nc -z 127.0.0.1 "$1" 2>/dev/null && exit; sleep 1; done; exit 1',
           str(RELAY_PORT))
 
@@ -264,8 +289,8 @@ def prepare() -> None:
     archive = (ROOT / "artifacts" / POWERSHELL).read_bytes()
     if hashlib.sha256(archive).hexdigest() != POWERSHELL_SHA256:
         raise SystemExit("PowerShell archive does not match its pinned digest")
-    process = boot(BASE)
     try:
+        process = boot(BASE)
         start_relay(BASE)
         check_isolation(BASE)
         guest(BASE, """
@@ -292,45 +317,40 @@ def prepare() -> None:
             df -h / | tail -1
             sync
         """, RUST, time.strftime("tachi-%Y%m%d.%H%M%S", time.gmtime()), PROXY, timeout=900)
-        tart("stop", BASE, "--timeout", "120")
-        process.wait()
+        tart("stop", BASE, "--timeout", "90")
+        process.wait(timeout=60)
     finally:
-        if process.poll() is None:
-            subprocess.run([TART, "stop", BASE, "--timeout", "20"], capture_output=True)
+        clean_up(BASE)
     ready.touch()
 
 
-def runner_state(runner_id: int) -> tuple[bool, bool] | None:
-    """GitHub's view of (online, busy); None when GitHub cannot be asked."""
+def retire(runner_id: int) -> float:
+    """Remove an idle runner from GitHub, or return how many more seconds to wait.
+
+    GitHub refuses to remove a runner that has a job, so a removal cannot cut
+    one off. Without an answer, wait: a replacement could not register either.
+    """
     try:
         done = subprocess.run(
-            [GH, "api", f"repos/{REPO}/actions/runners/{runner_id}", "--jq", '"\\(.status) \\(.busy)"'],
+            [GH, "api", "--method", "DELETE", f"repos/{REPO}/actions/runners/{runner_id}"],
             capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
-        return None
-    if done.returncode:
-        return (False, False) if "HTTP 404" in done.stderr else None
-    status, busy = done.stdout.split()
-    return status == "online", busy == "true"
+        return 60
+    if done.returncode == 0 or "(HTTP 404)" in done.stderr:
+        return 0
+    return BUSY_LIMIT if "(HTTP 422)" in done.stderr else 60
 
 
-def stuck_since(state: tuple[bool, bool] | None, since: dict[str, float], now: float) -> str | None:
-    """Track how long the runner has been offline or busy; name a limit once passed.
-
-    The guest cannot be trusted to report its own hang, so this uses only
-    GitHub's view. An unanswered question changes nothing.
-    """
-    if state is not None:
-        online, busy = state
-        for name, active in (("offline", not online), ("busy", busy)):
-            if active:
-                since.setdefault(name, now)
-            else:
-                since.pop(name, None)
-    for name, limit in (("offline", OFFLINE_LIMIT), ("busy", BUSY_LIMIT)):
-        if now - since.get(name, now) > limit:
-            return name
-    return None
+def supervise(runner: subprocess.Popen, runner_id: int) -> None:
+    """Return when the runner is finished, idle past its limit, or stuck."""
+    wait = IDLE_LIMIT
+    while wait:
+        try:
+            runner.wait(timeout=wait)
+            return
+        except subprocess.TimeoutExpired:
+            wait = 0 if wait == BUSY_LIMIT else retire(runner_id)
+    print("replacing an idle or stuck VM", flush=True)
 
 
 def serve() -> None:
@@ -338,41 +358,28 @@ def serve() -> None:
         raise SystemExit("base VM is not prepared")
     remove_job_vms()
     vm = f"tachi-ci-job-{uuid.uuid4().hex}"
-    children: list[subprocess.Popen] = []
     try:
         tart("clone", BASE, vm)
-        children.append(boot(vm))
+        boot(vm)
         start_relay(vm)
         registered = json.loads(subprocess.run(
             [GH, "api", "--method", "POST", f"repos/{REPO}/actions/runners/generate-jitconfig",
              "-f", f"name={vm}", "-F", "runner_group_id=1", "-f", f"labels[]={LABEL}",
              "-f", "work_folder=_work", "--jq", "{id: .runner.id, config: .encoded_jit_config}"],
             check=True, stdout=subprocess.PIPE, timeout=60).stdout)
-        runner = subprocess.Popen([TART, *guest_command(vm, """
+        runner = spawn(TART, *guest_command(vm, """
             IFS= read -r config
             test -n "$config"
             cd "$HOME/actions-runner"
             export https_proxy="$1" HTTPS_PROXY="$1" no_proxy=localhost,127.0.0.1,::1
             export NO_PROXY="$no_proxy" PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
             exec ./run.sh --jitconfig "$config"
-        """, PROXY)], stdin=subprocess.PIPE, text=True)
-        children.append(runner)
+        """, PROXY), stdin=subprocess.PIPE, text=True)
         runner.stdin.write(registered["config"] + "\n")
         runner.stdin.close()
-        since: dict[str, float] = {}
-        while True:
-            try:
-                runner.wait(timeout=60)
-                return
-            except subprocess.TimeoutExpired:
-                stuck = stuck_since(runner_state(registered["id"]), since, time.monotonic())
-            if stuck:
-                raise SystemExit(f"{vm} was {stuck} too long; replacing it")
+        supervise(runner, registered["id"])
     finally:
-        answers(TART, "stop", vm, "--timeout", "20")
-        for child in children:
-            child.kill()
-        remove_job_vms()
+        clean_up(vm)
 
 
 def main() -> None:

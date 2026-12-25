@@ -329,8 +329,8 @@ the owner's Mac instead, only inside a disposable VM. No other job may.
 - **One job per VM.** `scripts/macos_ci_runner.py serve` clones the stopped base
   VM, registers the clone as a single-job runner, and deletes it afterwards.
   launchd repeats it. `gh` and its credentials stay on the host.
-  The host asks GitHub about the runner every minute and replaces a VM that has
-  been offline for 10 minutes or busy for 70.
+  After 30 minutes the host asks GitHub to remove the runner and replaces the
+  VM. GitHub refuses while a job is running; that VM gets 70 more minutes.
 - **Boundary.** No host directory is shared. Softnet blocks the host and private
   networks. The guest reaches one host port, a relay that opens only GitHub,
   crates.io, static.rust-lang.org and the Actions storage hosts. `prepare`
@@ -354,7 +354,8 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.tachi.macos-ci-r
 ```
 
 Install a reviewed copy of the script into that directory. Never point launchd
-at a checkout. Run `prepare` again after the pinned Rust version changes.
+at a checkout. The agent needs `KeepAlive` and an `ExitTimeOut` of 400 seconds, so
+that a stopped service can delete its VM. Run `prepare` again after the pinned Rust version changes.
 
 ## Earlier self-hosted seats
 

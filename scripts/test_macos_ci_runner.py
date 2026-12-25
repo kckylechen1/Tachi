@@ -1,26 +1,38 @@
 import socket
+import subprocess
 import threading
 import time
 import unittest
+from unittest import mock
 
 from scripts import macos_ci_runner as runner
 
 
-class WatchdogTests(unittest.TestCase):
-    def verdicts(self, *states):
-        since = {}
-        return [runner.stuck_since(state, since, at * 60) for at, state in states]
+class SuperviseTests(unittest.TestCase):
+    def waits(self, *answers):
+        """How long each wait was, given GitHub's answers to removing the runner."""
+        process = mock.Mock()
+        process.wait.side_effect = subprocess.TimeoutExpired("run.sh", 0)
+        replies = [subprocess.CompletedProcess([], int(bool(answer)), stderr=answer)
+                   if isinstance(answer, str) else answer for answer in answers]
+        with mock.patch.object(runner.subprocess, "run", side_effect=replies) as asked:
+            runner.supervise(process, 7)
+        self.assertEqual(asked.call_count, len(answers))
+        return [call.kwargs["timeout"] for call in process.wait.call_args_list]
 
-    def test_replaces_a_runner_that_stays_offline_or_busy(self):
-        idle, busy, gone = (True, False), (True, True), (False, True)
-        self.assertEqual(self.verdicts((0, idle), (600, idle)), [None, None])
-        self.assertEqual(self.verdicts((0, busy), (50, busy), (71, busy)), [None, None, "busy"])
-        self.assertEqual(self.verdicts((0, gone), (9, gone), (11, gone)), [None, None, "offline"])
+    def test_an_idle_or_vanished_runner_is_replaced(self):
+        self.assertEqual(self.waits(""), [runner.IDLE_LIMIT])
+        self.assertEqual(self.waits("gh: Not Found (HTTP 404)"), [runner.IDLE_LIMIT])
 
-    def test_recovery_and_unanswered_checks_do_not_count_as_failures(self):
-        idle, gone = (True, False), (False, False)
-        self.assertEqual(self.verdicts((0, gone), (9, idle), (11, gone), (20, gone)), [None] * 4)
-        self.assertEqual(self.verdicts((0, idle), (30, None), (600, None)), [None] * 3)
+    def test_a_running_job_gets_its_full_time_and_no_more(self):
+        self.assertEqual(self.waits("gh: still running a job (HTTP 422)"),
+                         [runner.IDLE_LIMIT, runner.BUSY_LIMIT])
+
+    def test_nothing_is_replaced_while_github_is_unreachable(self):
+        offline = "error connecting to api.github.com"
+        self.assertEqual(self.waits(offline, subprocess.TimeoutExpired("gh", 30),
+                                    "gh: still running a job (HTTP 422)"),
+                         [runner.IDLE_LIMIT, 60, 60, runner.BUSY_LIMIT])
 
 
 class RelayTests(unittest.TestCase):
@@ -72,6 +84,13 @@ class RelayTests(unittest.TestCase):
                 for client in held:
                     client.close()
                 server.shutdown()
+
+    def test_a_failed_thread_start_gives_its_slot_back(self):
+        with runner.RelayServer(("127.0.0.1", 0), runner.Relay) as server:
+            with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+                for _ in range(runner.RELAY_CONNECTIONS + 1):
+                    with self.assertRaises(RuntimeError):
+                        server.process_request(mock.Mock(), ("127.0.0.1", 1))
 
     def test_only_this_scripts_clones_are_removable(self):
         self.assertTrue(runner.JOB_NAME.fullmatch("tachi-ci-job-" + "0" * 32))
