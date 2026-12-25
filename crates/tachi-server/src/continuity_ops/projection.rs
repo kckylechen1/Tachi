@@ -306,13 +306,7 @@ fn project_continuity_event_batch(
             }
             let existing = get_projection_memory(server, &routed_target, &memory_id)?;
             let (entry, already_projected) = build_projection_entry(existing, &event, projection);
-            // The periodic sweep replays every event in its window. An event that
-            // already landed carries nothing new, and events sharing one row would
-            // otherwise overwrite each other's provenance on every pass. An
-            // explicit `action=project` still rewrites, as the refresh path after
-            // projection logic changes.
-            let settled = auto_only && already_projected;
-            if !dry_run && !settled {
+            if !dry_run {
                 match upsert_projection_memory(server, &routed_target, &entry) {
                     Ok(ProjectionWriteOutcome::Written) => {}
                     Ok(ProjectionWriteOutcome::Retired) => {
