@@ -34,7 +34,7 @@ TART = str(ROOT / "tools/tart.app/Contents/MacOS/tart")
 REPO = "kckylechen1/Tachi"
 LABEL = "tachi-macos-vm"
 BASE = "tachi-ci-base"
-# A VM is replaced after this long, unless GitHub says it is running a job.
+# A VM without a job is replaced after this long.
 IDLE_LIMIT = 30 * 60
 # The workflow stops a job at 50 minutes; past this the VM is stuck.
 BUSY_LIMIT = 70 * 60
@@ -261,7 +261,8 @@ def check_isolation(vm: str) -> None:
         def log_message(self, *args):
             pass
 
-    with http.server.HTTPServer(("0.0.0.0", 0), Probe) as server:
+    # Threaded, so that a client that stalls cannot hold up shutdown().
+    with http.server.ThreadingHTTPServer(("0.0.0.0", 0), Probe) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             curl = ["/usr/bin/curl", "--noproxy", "*", "-fsS", "--max-time", "4"]
@@ -324,32 +325,51 @@ def prepare() -> None:
     ready.touch()
 
 
-def retire(runner_id: int) -> float:
-    """Remove an idle runner from GitHub, or return how many more seconds to wait.
-
-    GitHub refuses to remove a runner that has a job, so a removal cannot cut
-    one off. Without an answer, wait: a replacement could not register either.
-    """
+def retire(runner_id: int) -> str:
+    """Ask GitHub to remove the runner, which it refuses while a job is running."""
     try:
         done = subprocess.run(
             [GH, "api", "--method", "DELETE", f"repos/{REPO}/actions/runners/{runner_id}"],
             capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
-        return 60
+        return "no answer"
     if done.returncode == 0 or "(HTTP 404)" in done.stderr:
-        return 0
-    return BUSY_LIMIT if "(HTTP 422)" in done.stderr else 60
+        return "removed"
+    return "busy" if "(HTTP 422)" in done.stderr else "no answer"
 
 
-def supervise(runner: subprocess.Popen, runner_id: int) -> None:
-    """Return when the runner is finished, idle past its limit, or stuck."""
-    wait = IDLE_LIMIT
-    while wait:
+def note_jobs(output, jobs: list[float]) -> None:
+    """Copy the runner's output to the log and note when its job starts."""
+    for line in output:
+        print(line, end="", flush=True)
+        if "Running job:" in line:
+            jobs.append(time.monotonic())
+
+
+def supervise(runner: subprocess.Popen, runner_id: int, jobs: list[float]) -> None:
+    """Return when the runner is finished, or its VM should be replaced.
+
+    A job gets BUSY_LIMIT from its start. Without one, the runner is replaced
+    once GitHub has removed it, so no job can arrive in between. If GitHub never
+    answers, it is replaced after BUSY_LIMIT all the same.
+    """
+    idle_end = time.monotonic() + IDLE_LIMIT
+    while True:
         try:
-            runner.wait(timeout=wait)
+            runner.wait(timeout=60)
             return
         except subprocess.TimeoutExpired:
-            wait = 0 if wait == BUSY_LIMIT else retire(runner_id)
+            now = time.monotonic()
+        if not jobs and now >= idle_end:
+            answer = retire(runner_id)
+            if answer == "removed":
+                break
+            if answer == "busy":
+                jobs.append(now)
+            elif not jobs and now >= idle_end + BUSY_LIMIT:
+                break
+        if jobs and now >= jobs[0] + BUSY_LIMIT:
+            break
     print("replacing an idle or stuck VM", flush=True)
 
 
@@ -358,6 +378,7 @@ def serve() -> None:
         raise SystemExit("base VM is not prepared")
     remove_job_vms()
     vm = f"tachi-ci-job-{uuid.uuid4().hex}"
+    registered = None
     try:
         tart("clone", BASE, vm)
         boot(vm)
@@ -374,12 +395,16 @@ def serve() -> None:
             export https_proxy="$1" HTTPS_PROXY="$1" no_proxy=localhost,127.0.0.1,::1
             export NO_PROXY="$no_proxy" PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
             exec ./run.sh --jitconfig "$config"
-        """, PROXY), stdin=subprocess.PIPE, text=True)
+        """, PROXY), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, errors="replace")
+        jobs: list[float] = []
+        threading.Thread(target=note_jobs, args=(runner.stdout, jobs), daemon=True).start()
         runner.stdin.write(registered["config"] + "\n")
         runner.stdin.close()
-        supervise(runner, registered["id"])
+        supervise(runner, registered["id"], jobs)
     finally:
         clean_up(vm)
+        if registered:
+            retire(registered["id"])
 
 
 def main() -> None:

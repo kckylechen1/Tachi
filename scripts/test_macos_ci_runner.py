@@ -9,30 +9,43 @@ from scripts import macos_ci_runner as runner
 
 
 class SuperviseTests(unittest.TestCase):
-    def waits(self, *answers):
-        """How long each wait was, given GitHub's answers to removing the runner."""
-        process = mock.Mock()
-        process.wait.side_effect = subprocess.TimeoutExpired("run.sh", 0)
-        replies = [subprocess.CompletedProcess([], int(bool(answer)), stderr=answer)
-                   if isinstance(answer, str) else answer for answer in answers]
-        with mock.patch.object(runner.subprocess, "run", side_effect=replies) as asked:
-            runner.supervise(process, 7)
-        self.assertEqual(asked.call_count, len(answers))
-        return [call.kwargs["timeout"] for call in process.wait.call_args_list]
+    def replaced_at(self, answer, job_at=None):
+        """The minute a VM that never exits is replaced. `answer` maps a minute
+        to GitHub's reply; `job_at` is when the runner reports a job."""
+        clock, jobs, process = [0.0], [], mock.Mock()
+
+        def wait(timeout):
+            clock[0] += timeout
+            if job_at is not None and not jobs and clock[0] >= job_at * 60:
+                runner.note_jobs(["Listening for Jobs\n", "Running job: Rust workspace\n"], jobs)
+            raise subprocess.TimeoutExpired("run.sh", timeout)
+
+        def ask(*_, **__):
+            reply = answer(clock[0] / 60)
+            if reply is None:
+                raise subprocess.TimeoutExpired("gh", 30)
+            return subprocess.CompletedProcess([], int(bool(reply)), stderr=reply)
+
+        process.wait.side_effect = wait
+        with mock.patch.object(runner.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(runner.subprocess, "run", side_effect=ask):
+            runner.supervise(process, 7, jobs)
+        return clock[0] / 60
 
     def test_an_idle_or_vanished_runner_is_replaced(self):
-        self.assertEqual(self.waits(""), [runner.IDLE_LIMIT])
-        self.assertEqual(self.waits("gh: Not Found (HTTP 404)"), [runner.IDLE_LIMIT])
+        self.assertEqual(self.replaced_at(lambda _: ""), 30)
+        self.assertEqual(self.replaced_at(lambda _: "gh: Not Found (HTTP 404)"), 30)
 
-    def test_a_running_job_gets_its_full_time_and_no_more(self):
-        self.assertEqual(self.waits("gh: still running a job (HTTP 422)"),
-                         [runner.IDLE_LIMIT, runner.BUSY_LIMIT])
+    def test_a_job_gets_its_full_time_and_no_more(self):
+        busy = "gh: still running a job (HTTP 422)"
+        self.assertEqual(self.replaced_at(lambda _: busy, job_at=5), 75)
+        self.assertEqual(self.replaced_at(lambda _: busy), 100)
 
-    def test_nothing_is_replaced_while_github_is_unreachable(self):
-        offline = "error connecting to api.github.com"
-        self.assertEqual(self.waits(offline, subprocess.TimeoutExpired("gh", 30),
-                                    "gh: still running a job (HTTP 422)"),
-                         [runner.IDLE_LIMIT, 60, 60, runner.BUSY_LIMIT])
+    def test_an_outage_neither_cuts_a_job_short_nor_keeps_a_dead_vm(self):
+        for silence in (None, "error connecting to api.github.com"):
+            self.assertEqual(self.replaced_at(lambda _: silence), 100)
+            self.assertEqual(self.replaced_at(lambda _: silence, job_at=95), 165)
+            self.assertEqual(self.replaced_at(lambda at: silence if at < 40 else ""), 40)
 
 
 class RelayTests(unittest.TestCase):
