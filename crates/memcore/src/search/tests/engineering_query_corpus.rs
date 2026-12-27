@@ -299,6 +299,68 @@ fn engineering_query_corpus_fabricated_premise_requires_named_evidence() {
 }
 
 #[test]
+fn quoted_tracking_references_require_the_named_object_not_generic_words() {
+    let mut conn = setup();
+    for (id, text) in [
+        ("eq-generic", "迁移演练的验收结果与回执记录在平台。"),
+        ("eq-spaced", "迁移演练 BR 42 的验收结果和回执记录。"),
+        ("eq-neighbour", "迁移演练 BR-421 的验收结果和回执记录。"),
+        ("eq-prefix", "迁移演练 XBR-42 的验收结果和回执记录。"),
+        ("eq-suffix", "迁移演练 BR-42-OLD 的验收结果和回执记录。"),
+    ] {
+        insert(&mut conn, id, text, &[]);
+    }
+    let queries = [
+        "请找出“迁移演练 BR-42”的验收结果和回执记录。",
+        r#"请找出 "BR-42" 的迁移演练验收结果和回执记录。"#,
+    ];
+    for query in queries {
+        let (rows, receipt) = hybrid_search_with_receipt(&conn, query, &options()).unwrap();
+        assert!(receipt.candidates.unwrap().merged_candidate_count > 0);
+        assert!(
+            rows.is_empty(),
+            "unrelated evidence survived for {query}: {rows:?}"
+        );
+    }
+    insert(
+        &mut conn,
+        "eq-matching",
+        "迁移演练验收结果和回执记录。",
+        &["br-42"],
+    );
+    for query in queries {
+        let rows = hybrid_search(&conn, query, &options()).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.entry.id.as_str()).collect::<Vec<_>>(),
+            ["eq-matching"]
+        );
+    }
+    // Adding a quoted reference must not make an existing required symbol optional.
+    let rows = hybrid_search(
+        &conn,
+        "查找 QuartzLedgerCutover 的“迁移演练 BR-42”验收结果和回执记录。",
+        &options(),
+    )
+    .unwrap();
+    assert!(rows.is_empty());
+    insert(
+        &mut conn,
+        "eq-second",
+        "迁移演练 FC-73 的验收结果和回执记录。",
+        &[],
+    );
+    let rows = hybrid_search(
+        &conn,
+        "对比“迁移演练 BR-42”和“迁移演练 FC-73”的验收结果和回执记录。",
+        &options(),
+    )
+    .unwrap();
+    let mut ids: Vec<_> = rows.iter().map(|r| r.entry.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["eq-matching", "eq-second"]);
+}
+
+#[test]
 fn engineering_query_corpus_identifier_forms_keep_exact_objects_and_reject_prefixes() {
     for (query_name, stored_name) in [
         ("QuartzLedgerCutover", "quartzledgercutover"),
@@ -491,6 +553,11 @@ fn engineering_query_corpus_identifier_gate_precedes_vectors_but_preserves_prose
         "API MCP service history",
         "Explain the `missing discussion",
         "Explain the ```missing``` discussion",
+        "Do we have any ABC-234 migration notes?",
+        "讨论“模型 GPT-4.1”和“编码 UTF-8”的兼容性",
+        "未闭合的“迁移 BR-42",
+        r#"引号不配对 "迁移 BR-42”"#,
+        "在哪里能找到“迁移 BR-42 草案”的记录？",
     ] {
         let rows = hybrid_search(&conn, query, &opts).unwrap();
         assert_eq!(rows.len(), 1, "ordinary query lost vector recall: {query}");
