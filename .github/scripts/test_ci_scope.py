@@ -35,7 +35,7 @@ FULL_SCOPE_PATHS = (
     '.github/scripts/ci_scope.py', '.github/scripts/ci_affected_crates.py',
     '.github/scripts/ci_acceptance.py', '.github/scripts/test_ci_scope.py',
     '.github/scripts/test_ci_affected_crates.py', '.github/scripts/test_ci_acceptance.py',
-    '.github/acceptance-plan.json', '.github/workflows/ci.yml', '.config/nextest.toml',
+    '.github/acceptance-plan.json', '.github/workflows/ci.yml', '.github/workflows/rust-linux.yml', '.config/nextest.toml',
     'crates/tachi-server/src/lib.rs',
     'docs/engineering/architecture/kernel-surface-v1.fixture.json',
     *sorted(RUST_OR_GOVERNANCE_LOCKED_DOCS),

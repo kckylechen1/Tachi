@@ -358,7 +358,7 @@ Tachi 不是通用向量数据库，也不是托管记忆云服务，而是面�
 
 ## 贡献
 
-**Tachi 目前不接受外部贡献。** 项目只有一位维护者和版权持有人，外部 PR 会被 `.github/workflows/close-external-prs.yml` 自动关闭。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。欢迎在 AGPL-3.0-only 条款下使用、fork 和研究 Tachi。
+**Tachi 目前不接受外部贡献。** 项目只有一位维护者和版权持有人，不接受外部 PR。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。欢迎在 AGPL-3.0-only 条款下使用、fork 和研究 Tachi。
 
 ## 许可证
 

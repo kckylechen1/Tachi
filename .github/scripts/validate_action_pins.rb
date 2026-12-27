@@ -40,7 +40,6 @@ AUDITED_PINS = [
   Pin.new("actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09", "v5"),
   Pin.new("actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c", "v8.0.1"),
   Pin.new("actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093", "v4.3.0"),
-  Pin.new("actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b", "v7.1.0"),
   Pin.new("actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1", "v6.3.0"),
   Pin.new("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", "v7.0.1"),
   Pin.new("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", "v4.6.2"),
@@ -60,7 +59,7 @@ AUDITED_CARGO_INSTALLS = {}.freeze
 INSTALL_ACTION = "taiki-e/install-action"
 AUDITED_INSTALL_ACTION_TOOLS = {
   "cargo-audit@0.22.2" => 1,
-  # ci.yml rust, and rust-linux for the same binary on the Linux runner.
+  # ci.yml rust, and rust-linux.yml for the same binary on the Linux runner.
   "nextest@0.9.140" => 2
 }.freeze
 REQUIRED_INSTALL_ACTION_INPUTS = {
