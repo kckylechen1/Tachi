@@ -14,6 +14,14 @@ pub(super) fn version() -> Option<u32> {
     VERSION.with(Cell::get)
 }
 
+pub(super) fn pinned_source(version: u32) -> Option<&'static str> {
+    match version {
+        39 => Some(include_str!("../goldens/required-v39.json")),
+        43 => Some(include_str!("../goldens/required-v43.json")),
+        _ => None,
+    }
+}
+
 pub(crate) fn with_historical_d7<T>(run: impl FnOnce() -> T) -> T {
     with_historical_portable_inventory(39, run)
 }

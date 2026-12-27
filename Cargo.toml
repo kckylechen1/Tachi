@@ -53,7 +53,7 @@ resolver = "2"
 rust-version = "1.99"
 
 [profile.release]
-lto = true
+lto = "thin"
 strip = true
 
 # Trim debug symbols in dev to speed up cold compile of the large tachi-server
