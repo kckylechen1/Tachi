@@ -254,6 +254,7 @@ impl Default for SearchOptions {
 #[derive(Debug)]
 pub struct SearchAccessPlan {
     pub(crate) store_instance_id: u64,
+    pub(crate) physical_db_identity: Option<String>,
     pub(crate) writable: bool,
     pub(crate) query: String,
     pub(crate) local_display_ids: Vec<String>,
@@ -268,6 +269,7 @@ impl SearchAccessPlan {
     fn empty(query: &str, opts: &SearchOptions, writable: bool) -> Self {
         Self {
             store_instance_id: 0,
+            physical_db_identity: None,
             writable,
             query: query.to_string(),
             local_display_ids: Vec::new(),
@@ -943,6 +945,7 @@ fn hybrid_search_inner(
 
     let access_plan = defer_access.then(|| SearchAccessPlan {
         store_instance_id: 0,
+        physical_db_identity: None,
         writable: opts.record_access,
         query: query.to_string(),
         domains: opts.domain_names().map(<[String]>::to_vec),
