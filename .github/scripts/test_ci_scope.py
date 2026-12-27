@@ -423,10 +423,10 @@ class ApplicabilityAcceptanceTests(unittest.TestCase):
             with self.assertRaises(acceptance.InvalidEvidence):
                 acceptance.evaluate(PLAN, needs, profile=profile)
 
-    def test_profile_cannot_exempt_setup_secret_scan_or_windows_inventory(self):
+    def test_profile_cannot_exempt_setup_or_secret_scan(self):
         forbidden = [(profile, job)
                      for profile in ('archive_prose', 'operational_prose', 'docs_prose')
-                     for job in ('gitleaks', 'build-seat-setup', 'physical-db-identity-windows')]
+                     for job in ('gitleaks', 'build-seat-setup')]
         for profile, job in forbidden + [('full', 'rust')]:
             plan = json.loads(json.dumps(PLAN))
             plan['applicability_profiles'][profile].append(job)

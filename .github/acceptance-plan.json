@@ -6,9 +6,7 @@
     "rust",
     "gitleaks"
   ],
-  "observational_jobs": [
-    "physical-db-identity-windows"
-  ],
+  "observational_jobs": [],
   "applicability_profiles": {
     "full": [],
     "archive_prose": [
