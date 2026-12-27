@@ -30,6 +30,10 @@ pub enum LifecycleResult {
     Forbidden,
 }
 
+/// FTS5 starts an automatic merge at four segments on one level, so a healthy
+/// index sits at or below this.
+const FTS_COMPACT_SEGMENTS: i64 = 4;
+
 impl MemoryStore {
     /// Fill `options.recall_config`/`decay_policy` from this store's
     /// host-injected [`crate::KernelPolicy`] when the caller left them
@@ -419,6 +423,46 @@ impl MemoryStore {
         self.conn
             .execute_batch("PRAGMA optimize;")
             .map_err(MemoryError::from)
+    }
+
+    /// Merge each full-text index that has split into more than
+    /// [`FTS_COMPACT_SEGMENTS`] segments, returning how many were merged.
+    ///
+    /// Every upsert deletes and reinserts its FTS rows. FTS5's automatic merge
+    /// leaves the superseded entries in its larger segments, so a rewrite-heavy
+    /// store keeps growing and every MATCH reads the dead entries. A merged
+    /// index stays under the threshold, so an idle store is not rewritten.
+    pub fn compact_fts(&self) -> Result<usize, MemoryError> {
+        let mut merged = 0;
+        for table in ["memories_fts", "memories_symbolic_fts"] {
+            if !db::table_exists(&self.conn, table)? {
+                continue;
+            }
+            let segments: i64 = self.conn.query_row(
+                &format!("SELECT COUNT(DISTINCT segid) FROM {table}_idx"),
+                [],
+                |row| row.get(0),
+            )?;
+            if segments <= FTS_COMPACT_SEGMENTS {
+                continue;
+            }
+            // Writers take the FTS lock inside their transaction; take them in
+            // the same order here.
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            {
+                let _fts = db::acquire_fts_sync_lock();
+                tx.execute(
+                    &format!("INSERT INTO {table}({table}) VALUES('optimize')"),
+                    [],
+                )?;
+            }
+            tx.commit()?;
+            merged += 1;
+        }
+        Ok(merged)
     }
 
     /// Fetch multiple newest entries up to a limit (used for dedup).

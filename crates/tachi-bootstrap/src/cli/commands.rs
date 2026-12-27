@@ -457,6 +457,13 @@ pub enum Commands {
         /// Comma-separated prior memory ids this remember supersedes (tachi#2126).
         #[arg(long, value_delimiter = ',')]
         supersedes: Vec<String>,
+        /// Verified evidence references (`owner/repo#N`, URLs, paths, or `tachi-history://v1/...`).
+        #[arg(
+            long = "references",
+            visible_alias = "reference",
+            value_delimiter = ','
+        )]
+        references: Vec<String>,
     },
     /// Search the wiki bucket. Daemon forwarding uses the owner-only `tachi_wiki(action="search")`.
     WikiSearch {

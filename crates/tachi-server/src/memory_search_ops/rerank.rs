@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 use super::search_helpers::search_score;
 use super::search_memory::high_confidence_exact_token_row_indices;
+use crate::shared_defs::apply_aggregate_evidence_budget;
 use crate::tool_params::{SearchMemoryParams, MAX_SEARCH_CANDIDATES_PER_CHANNEL};
 use crate::utils::stable_hash;
 use crate::MemoryServer;
@@ -107,8 +108,10 @@ pub(crate) async fn apply_search_rerank_policy(
     }
 
     if rows.len() < 2 {
-        rows.truncate(top_k);
-        return (rows, SearchRerankPolicy::NotNeeded);
+        return (
+            finish_reranked_rows(rows, top_k),
+            SearchRerankPolicy::NotNeeded,
+        );
     }
 
     match rerank_gate_decision(
@@ -120,12 +123,16 @@ pub(crate) async fn apply_search_rerank_policy(
             if let Some(obj) = rows.first_mut().and_then(serde_json::Value::as_object_mut) {
                 obj.insert("rerank_policy".into(), json!("skipped_exact_token"));
             }
-            rows.truncate(top_k);
-            return (rows, SearchRerankPolicy::SkippedExactToken);
+            return (
+                finish_reranked_rows(rows, top_k),
+                SearchRerankPolicy::SkippedExactToken,
+            );
         }
         RerankGate::Throttled => {
-            rows.truncate(top_k);
-            return (rows, SearchRerankPolicy::ScoreGapTooWide);
+            return (
+                finish_reranked_rows(rows, top_k),
+                SearchRerankPolicy::ScoreGapTooWide,
+            );
         }
         RerankGate::Proceed => {}
     }
@@ -445,11 +452,30 @@ fn row_requires_cross_encoder_floor(row: &Value) -> bool {
     symbolic < RERANK_THROTTLE_SYMBOLIC_FLOOR
 }
 
+/// Rows searched with `enable_rerank` arrive with complete bodies. Spend the
+/// evidence budget on the order the caller will actually see.
+fn finish_reranked_rows(mut rows: Vec<Value>, top_k: usize) -> Vec<Value> {
+    rows.truncate(top_k);
+    apply_aggregate_evidence_budget(&mut rows);
+    rows
+}
+
 /// Run the configured rerank provider over `rows` and merge its ordering with a
 /// hybrid-score floor so the top-K always contains the strongest lexical
-/// candidates. Returns the reranked rows (truncated to `top_k`) and whether
-/// the model's order was applied, fell back, or was not needed.
+/// candidates. Returns the reranked rows (truncated to `top_k`, within the
+/// evidence budget) and whether the model's order was applied, fell back, or
+/// was not needed. Search the rows with `enable_rerank` so bodies are complete.
 pub(crate) async fn rerank_rows_with_outcome(
+    server: &MemoryServer,
+    query: &str,
+    rows: Vec<Value>,
+    top_k: usize,
+) -> (Vec<Value>, RerankOutcome) {
+    let (rows, outcome) = rerank_full_rows(server, query, rows, top_k).await;
+    (finish_reranked_rows(rows, top_k), outcome)
+}
+
+async fn rerank_full_rows(
     server: &MemoryServer,
     query: &str,
     rows: Vec<Value>,
@@ -579,17 +605,9 @@ mod execution_tests {
     use tachi_llm::llm::{ChatLaneConfig, ProviderRuntimeConfig};
     use tachi_llm::{LlmClient, RerankConfig, RerankProviderKind};
 
-    #[tokio::test]
-    async fn unusable_provider_result_preserves_hybrid_rows_and_reports_fallback() {
-        let response = Arc::new(Mutex::new(json!({"data": []})));
-        let app = Router::new()
-            .route(
-                "/rerank",
-                post(|State(body): State<Arc<Mutex<Value>>>| async move {
-                    Json(body.lock().unwrap().clone())
-                }),
-            )
-            .with_state(response.clone());
+    async fn server_with_local_rerank(
+        app: Router,
+    ) -> (crate::tests::TestServer, tokio::task::AbortHandle) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/rerank", listener.local_addr().unwrap());
         let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -615,6 +633,97 @@ mod execution_tests {
             )
             .unwrap(),
         );
+        (server, provider.abort_handle())
+    }
+
+    /// Every candidate must compete, however long: the evidence budget trims
+    /// the answer, not the reranker's input. Bodies are still screened whole.
+    #[tokio::test]
+    async fn long_candidates_reach_the_reranker_and_the_budget_follows_its_order() {
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        let app = Router::new()
+            .route(
+                "/rerank",
+                post(
+                    |State(sent): State<Arc<Mutex<Vec<String>>>>, Json(body): Json<Value>| async move {
+                        let docs: Vec<String> =
+                            serde_json::from_value(body["documents"].clone()).unwrap();
+                        let mut data: Vec<Value> = docs
+                            .iter()
+                            .enumerate()
+                            .map(|(index, doc)| {
+                                let winner = doc.contains("winning");
+                                json!({"index": index,
+                                    "relevance_score": if winner { 0.99 } else { 0.6 }})
+                            })
+                            .collect();
+                        // Providers answer best first.
+                        data.sort_by_key(|item| item["relevance_score"] != 0.99);
+                        *sent.lock().unwrap() = docs;
+                        Json(json!({ "data": data }))
+                    },
+                ),
+            )
+            .with_state(sent.clone());
+        let (server, provider) = server_with_local_rerank(app).await;
+        let secret = format!("Authorization: Bearer {}", "a".repeat(40));
+        server
+            .with_global_store(|store| {
+                for i in 0..10 {
+                    let mut entry = crate::tests::make_entry(&format!("long-{i}"));
+                    entry.path = format!("/notes/long-{i}");
+                    // Fewer matches push the last ones past the budget's head.
+                    let hits = "longcandidate ".repeat(12 - i);
+                    let topic = if i == 8 { "winning" } else { "ordinary" };
+                    let tail = if i == 9 { secret.as_str() } else { "" };
+                    entry.text = format!("{hits}{topic} {i} {} {tail}", "body ".repeat(2400));
+                    store.upsert(&entry).map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let params: SearchMemoryParams = serde_json::from_value(json!({
+            "query": "longcandidate", "top_k": 5, "enable_rerank": true, "format": "json",
+            "auto_conversation_scope": false,
+        }))
+        .unwrap();
+        let raw = crate::memory_search_ops::handle_search_memory(&server, params, false)
+            .await
+            .unwrap();
+        provider.abort();
+
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 9, "all but the credential-bearing body");
+        assert!(sent.iter().all(|doc| doc.chars().count() == 1024));
+        assert!(!sent.iter().any(|doc| doc.contains("ordinary 9")));
+
+        let rows: Vec<Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(rows.len(), 5, "{raw}");
+        let ids: Vec<_> = rows.iter().map(|row| row["id"].clone()).collect();
+        let winner = rows.iter().find(|row| row["id"] == "long-8");
+        let winner = winner.unwrap_or_else(|| panic!("promoted row missing: {ids:?}"));
+        assert!(winner["text"].as_str().unwrap().len() > 1200, "{winner}");
+        let total: usize = rows
+            .iter()
+            .filter_map(|row| row["text"].as_str())
+            .map(|text| text.chars().count())
+            .sum();
+        assert_eq!(total, 48_000, "the answer still honours the budget");
+    }
+
+    #[tokio::test]
+    async fn unusable_provider_result_preserves_hybrid_rows_and_reports_fallback() {
+        let response = Arc::new(Mutex::new(json!({"data": []})));
+        let app = Router::new()
+            .route(
+                "/rerank",
+                post(|State(body): State<Arc<Mutex<Value>>>| async move {
+                    Json(body.lock().unwrap().clone())
+                }),
+            )
+            .with_state(response.clone());
+        let (server, provider) = server_with_local_rerank(app).await;
         let rows = vec![
             json!({"id": "a", "text": "first candidate", "score": {"final": 0.9},
                 "relevance": 0.8, "recall_quality": {"vector_coverage": 1.0}}),
@@ -672,31 +781,7 @@ mod execution_tests {
                 }),
             )
             .with_state(response.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/rerank", listener.local_addr().unwrap());
-        let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let unused = ChatLaneConfig {
-            base_url: "https://unused.test/v1/chat/completions".into(),
-            model: "unused".into(),
-            api_key_envs: vec![],
-        };
-        let mut server = crate::tests::make_server();
-        server.replace_llm(
-            LlmClient::new_with_config(
-                ProviderRuntimeConfig {
-                    extract: unused.clone(),
-                    summary: unused.clone(),
-                    reasoning: unused.clone(),
-                    distill: unused,
-                    rerank: RerankConfig {
-                        provider: RerankProviderKind::Local,
-                        local_endpoint: Some(endpoint),
-                    },
-                },
-                None,
-            )
-            .unwrap(),
-        );
+        let (server, provider) = server_with_local_rerank(app).await;
         let weak_rows = vec![
             json!({
                 "id": "noise-a",

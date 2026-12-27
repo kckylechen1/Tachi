@@ -515,6 +515,10 @@ pub(crate) async fn handle_save_memory_from_caller(
     .await
 }
 
+pub(crate) fn validate_save_references(references: &[String]) -> Result<(), String> {
+    AuthorizedReferenceMutations::validate(references).map(|_| ())
+}
+
 /// The `tachi_save` facade's memory arm — always a caller-initiated save
 /// (`facade_save_ops::handle_tachi_save` is reached only from the `tachi_save`
 /// tool, `tachi_memory action=save`, and `tachi_memory action=checkpoint`).

@@ -461,6 +461,7 @@ fn project_standard_eval_schema(tool: &mut rmcp::model::Tool) {
         "register",
         "observe",
         "adjudicate",
+        "record",
         "get",
         "candidate_projection",
     ];
@@ -493,7 +494,7 @@ fn project_standard_eval_schema(tool: &mut rmcp::model::Tool) {
     properties.insert("action".to_string(), serde_json::json!({
         "type": "string",
         "enum": ACTIONS,
-        "description": "Native evaluation memory: register, observe, adjudicate, get, or read candidate_projection."
+        "description": "Native evaluation memory: register, observe, adjudicate, record (atomic register+observe+optional adjudicate), get, or read candidate_projection."
     }));
     if let Some(required) = schema
         .get_mut("required")

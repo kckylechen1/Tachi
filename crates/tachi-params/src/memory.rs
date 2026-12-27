@@ -255,6 +255,10 @@ pub struct RememberParams {
     /// Forwarded to save_memory; see SaveMemoryParams::supersedes.
     #[serde(default)]
     pub supersedes: Vec<String>,
+
+    /// Optional verified evidence references (`owner/repo#N`, URL, path, or `tachi-history://v1/...`).
+    #[serde(default)]
+    pub references: Vec<String>,
 }
 
 // ─── Get / List / Delete / Archive ──────────────────────────────────────────

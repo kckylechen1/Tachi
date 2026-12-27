@@ -424,6 +424,7 @@ pub const TACHI_AGENT_EVAL_ACTIONS: &[&str] = &[
     "register",
     "observe",
     "adjudicate",
+    "record",
     "get",
     "route_projection",
     "candidate_projection",
@@ -441,13 +442,13 @@ pub const TACHI_AGENT_EVAL_ACTIONS: &[&str] = &[
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct TachiAgentEvalParams {
     /// aggregate | aggregate_live | telemetry | perf | register | observe |
-    /// adjudicate | get | route_projection | candidate_projection | attach_session | get_attachment |
+    /// adjudicate | record | get | route_projection | candidate_projection | attach_session | get_attachment |
     /// ingest_session_event | get_session_state | mark_session_connection |
     /// reconnect_session | advertise_session_capabilities |
     /// request_intervention | record_intervention_result.
     /// aggregate replays a local JSONL
     /// fixture only when TACHI_AGENT_EVAL_ALLOW_FIXTURE=1 is set.
-    /// register/observe/adjudicate/get (#1066) are the mirror eval intake for
+    /// register/observe/adjudicate/record/get (#1066) are the mirror eval intake for
     /// harness-native subagents — work Tachi did not dispatch and only
     /// observes. route_projection (#1675) is the ledger-backed routing
     /// projection that runs in parallel with the `/eval`-memory path.

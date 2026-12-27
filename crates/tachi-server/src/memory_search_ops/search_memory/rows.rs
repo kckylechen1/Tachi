@@ -1009,7 +1009,12 @@ async fn search_memory_rows_inner(
             explicit_scope: params.conversation_scope.clone(),
         },
     );
-    apply_aggregate_evidence_budget(&mut output);
+    // A caller that reranks needs the complete bodies: the reranker only
+    // receives text it can screen whole, and the budget belongs to the final
+    // order. `memory_search_ops::rerank` applies it on the way out.
+    if !params.enable_rerank {
+        apply_aggregate_evidence_budget(&mut output);
+    }
 
     let pipeline_rule_sources = if only_store.is_some() || literal_reference(&params) {
         Vec::new()

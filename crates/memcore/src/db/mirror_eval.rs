@@ -625,6 +625,41 @@ pub fn append_mirror_eval_adjudication(
     // Acquire the write reservation before snapshot reads. A deferred read-to-write
     // upgrade can return BUSY immediately instead of waiting for another writer.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let result = append_mirror_eval_adjudication_in_tx(&tx, new)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// Append a mirror eval adjudication inside a caller-owned write transaction.
+/// Callers must acquire a write transaction before invoking this helper so
+/// `event_key` replay checks and `insertion_seq` allocation stay serialized.
+pub fn append_mirror_eval_adjudication_in_tx(
+    tx: &Connection,
+    new: &NewMirrorEvalAdjudication,
+) -> Result<MirrorEvalAdjudication, MemoryError> {
+    if new.actor.trim().is_empty() {
+        return Err(MemoryError::InvalidArg(
+            "actor is required to adjudicate a mirror eval run".to_string(),
+        ));
+    }
+    if new.usefulness.trim().is_empty() {
+        return Err(MemoryError::InvalidArg(
+            "usefulness is required to adjudicate a mirror eval run".to_string(),
+        ));
+    }
+    if new.event_key.trim().is_empty() {
+        return Err(MemoryError::InvalidArg(
+            "event_key is required to adjudicate a mirror eval run".to_string(),
+        ));
+    }
+    if new.evidence_ref.trim().is_empty() {
+        return Err(MemoryError::InvalidArg(
+            "evidence_ref is required to adjudicate a mirror eval run".to_string(),
+        ));
+    }
+    if let Some(receipt) = new.adjudication_receipt.as_ref() {
+        receipt.validate_for_write()?;
+    }
 
     let parent_exists: Option<i64> = tx
         .query_row(
@@ -640,7 +675,7 @@ pub fn append_mirror_eval_adjudication(
         )));
     }
 
-    if let Some(existing) = get_adjudication_by_event_key(&tx, &new.event_key)? {
+    if let Some(existing) = get_adjudication_by_event_key(tx, &new.event_key)? {
         if existing.eval_run_id != new.eval_run_id {
             return Err(MemoryError::InvalidArg(
                 "event_key collision or misuse: existing adjudication belongs to a different \
@@ -700,10 +735,9 @@ pub fn append_mirror_eval_adjudication(
             basis,
         ],
     )?;
-    let result = get_adjudication_by_event_key(&tx, &new.event_key)?.ok_or_else(|| {
+    let result = get_adjudication_by_event_key(tx, &new.event_key)?.ok_or_else(|| {
         MemoryError::Internal("inserted mirror eval adjudication vanished".to_string())
     })?;
-    tx.commit()?;
     Ok(result)
 }
 

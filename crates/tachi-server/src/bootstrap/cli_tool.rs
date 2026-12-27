@@ -329,6 +329,7 @@ pub(super) async fn run_cli_command(
             summary,
             force,
             supersedes,
+            references,
         } => {
             // clap enforces exactly one of `text` (positional) / `text_flag`
             // (`--text`) is present via `required_unless_present` +
@@ -372,6 +373,9 @@ pub(super) async fn run_cli_command(
             }
             if !supersedes.is_empty() {
                 args.insert("supersedes".into(), json!(supersedes));
+            }
+            if !references.is_empty() {
+                args.insert("references".into(), json!(references));
             }
 
             let body = dispatch_cli_tool_with_migration_authority(

@@ -137,6 +137,7 @@ async fn standard_profile_exposes_agent_intents_not_execution_internals() {
         "register",
         "observe",
         "adjudicate",
+        "record",
         "get",
         "candidate_projection",
     ] {

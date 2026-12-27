@@ -40,6 +40,7 @@ pub(crate) use save_memory::handle_save_memory;
 pub(crate) use save_memory::handle_save_memory_from_caller;
 pub(crate) use save_memory::handle_save_memory_with_references;
 pub(crate) use save_memory::save_eval_memory;
+pub(crate) use save_memory::validate_save_references;
 pub(crate) use save_memory::{
     handle_save_memory_with_wiki_projection, save_eval_memory_with_authorized_reference_mutations,
 };

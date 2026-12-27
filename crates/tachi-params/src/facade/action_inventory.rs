@@ -99,7 +99,7 @@ pub const TACHI_EVENT_ACTIONS: &[&str] = &[
 
 /// Closed local advisory-mailbox actions (#1751).
 pub const TACHI_A2A_ACTIONS: &[&str] = &[
-    "respond", "send", "status", "receive", "post", "reply", "feed",
+    "respond", "send", "status", "receive", "peek", "post", "reply", "feed",
 ];
 
 /// `tachi_wiki` facade actions. Single source for `facade::tachi_wiki_action_schema`
@@ -205,6 +205,36 @@ pub const TACHI_TASK_ACTION_NOTES: &[ActionParamNote] = &[
         example: r#"{"action":"board","state_filter":"active","limit":20}"#,
         note: Some(TASK_COMPLETION_SEMANTICS_NOTE),
     },
+    ActionParamNote {
+        action: "brief",
+        required: &[],
+        optional: &["task", "flow_id", "stage", "compact"],
+        defaults: &[("compact", "true")],
+        example: r#"{"action":"brief","task":"fix recall","stage":"build"}"#,
+        note: None,
+    },
+    ActionParamNote {
+        action: "claim",
+        required: &[
+            "claim_role",
+            "claim_mode",
+            "claim_scope",
+            "expected_head",
+            "lease_expires_at",
+        ],
+        optional: &["issue_ref", "worktree_path", "branch"],
+        defaults: &[],
+        example: r#"{"action":"claim","claim_role":"builder","claim_mode":"writable","claim_scope":["crates/memcore"],"expected_head":"abc1234","lease_expires_at":"2026-12-23T15:00:00Z","worktree_path":"/tmp/wt"}"#,
+        note: None,
+    },
+    ActionParamNote {
+        action: "complete",
+        required: &["task", "outcome"],
+        optional: &["agent", "flow_id", "issue_ref", "pr_ref", "notes"],
+        defaults: &[],
+        example: r#"{"action":"complete","task":"fix recall","outcome":"success","agent":"claude"}"#,
+        note: None,
+    },
 ];
 
 /// Curated `tachi_memory` notes.
@@ -253,7 +283,7 @@ pub const TACHI_MEMORY_ACTION_NOTES: &[ActionParamNote] = &[
     ActionParamNote {
         action: "search",
         required: &["query"],
-        optional: &["scope", "top_k"],
+        optional: &["scope", "content_scope", "read_library", "top_k"],
         defaults: &[("top_k", "6"), ("scope", "all")],
         example: r#"{"action":"search","query":"briefing cap"}"#,
         note: None,
@@ -264,6 +294,14 @@ pub const TACHI_MEMORY_ACTION_NOTES: &[ActionParamNote] = &[
         optional: &[],
         defaults: &[],
         example: r#"{"action":"get","id":"mem-abc123"}"#,
+        note: None,
+    },
+    ActionParamNote {
+        action: "consolidate",
+        required: &[],
+        optional: &["proposal_id", "review_status", "confirm", "state_filter"],
+        defaults: &[],
+        example: r#"{"action":"consolidate","state_filter":"pending"}"#,
         note: None,
     },
 ];
@@ -544,7 +582,7 @@ mod tests {
         assert_eq!(TACHI_WIKI_ACTIONS, &["search", "browse", "read", "write"]);
         assert_eq!(
             TACHI_A2A_ACTIONS,
-            &["respond", "send", "status", "receive", "post", "reply", "feed"]
+            &["respond", "send", "status", "receive", "peek", "post", "reply", "feed"]
         );
         assert_eq!(
             TACHI_EVENT_ACTIONS,

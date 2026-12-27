@@ -118,6 +118,19 @@ pub fn list_a2a_project_status(
     Ok(rows)
 }
 
+/// Non-consuming preview of pending unexpired incoming messages for the bound
+/// actor and project. Reads the exact same eligible rows as `consume_a2a_for_project`
+/// without advancing state or writing delivery receipts.
+pub fn peek_a2a_for_project(
+    conn: &Connection,
+    actor: &A2aTransitionActor,
+    project: &str,
+    limit: usize,
+    now: &str,
+) -> Result<Vec<A2aEnvelope>, MemoryError> {
+    super::peek_scoped(conn, actor, Some(project), limit, now)
+}
+
 /// A deliberate delivery read. The transaction serializes concurrent readers;
 /// a consumed receipt records adapter intake, not semantic acceptance by a model.
 pub fn consume_a2a_for_project(

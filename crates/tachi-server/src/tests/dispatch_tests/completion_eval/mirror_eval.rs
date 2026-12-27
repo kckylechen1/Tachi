@@ -505,3 +505,95 @@ async fn complete_projects_only_eligible_eval_run_ids_into_aggregation() {
          {aggregate:#}"
     );
 }
+
+#[tokio::test]
+async fn record_persists_atomically_and_rolls_back_on_conflicting_adjudication() {
+    let server = make_server();
+    let register = MirrorEvalRegisterParams {
+        frozen_contract_ref: "kckylechen1/tachi#t4".to_string(),
+        execution_origin: "host_native_subagent".to_string(),
+        lifecycle_owner: "host".to_string(),
+        harness: Some("claude_code_task_tool".to_string()),
+        native_child_id: Some("child-record-ok".to_string()),
+        requested_profile: None,
+        requested_model: Some("claude-sonnet".to_string()),
+        requested_agent: Some("claude".to_string()),
+        requested_task_type: Some("fix_request".to_string()),
+        requested_role: Some("explore".to_string()),
+    };
+    let observe = MirrorEvalObserveParams {
+        eval_run_id: None,
+        native_child_id: None,
+        terminal_outcome: "success".to_string(),
+        duration_ms: Some(1200),
+        cost_tokens: Some(400),
+        cost_usd: None,
+        result_ref: Some("pr#1".to_string()),
+        artifacts: Vec::new(),
+        effective_model: Some("claude-sonnet".to_string()),
+        effective_backend: None,
+        effective_harness: None,
+        effective_role: None,
+        effective_model_revision: None,
+    };
+    let adjudicate = MirrorEvalAdjudicateParams {
+        eval_run_id: None,
+        native_child_id: None,
+        actor: "reviewer".to_string(),
+        verifier_model: Some("gpt-5".to_string()),
+        usefulness: "useful".to_string(),
+        failure_mode: None,
+        first_review_findings: Vec::new(),
+        plan_delta: None,
+        next_prompt_delta: None,
+        evidence_usable: true,
+        used_in_final_claim: true,
+        human_override: false,
+        evidence_ref: "tests pass".to_string(),
+        event_key: Some("record-evt-1".to_string()),
+        rubric: None,
+    };
+
+    let raw = server
+        .tachi_agent_eval(Parameters(TachiAgentEvalParams {
+            action: "record".to_string(),
+            register: Some(register.clone()),
+            observe: Some(observe.clone()),
+            adjudicate: Some(adjudicate.clone()),
+            ..Default::default()
+        }))
+        .await
+        .expect("record shortcut should succeed");
+    let recorded: Value = serde_json::from_str(&raw).expect("record json");
+    let eval_run_id = recorded["eval_run_id"].as_str().expect("eval_run_id");
+    assert_eq!(recorded["observe"]["eval_run_id"], eval_run_id);
+    assert_eq!(recorded["adjudicate"]["eval_run_id"], eval_run_id);
+    assert_eq!(recorded["adjudicate"]["usefulness"], "useful");
+
+    let mut bad_register = register;
+    bad_register.native_child_id = Some("child-record-rollback".to_string());
+    let mut bad_adjudicate = adjudicate;
+    bad_adjudicate.eval_run_id = Some("mismatched-run-id".to_string());
+    let err = server
+        .tachi_agent_eval(Parameters(TachiAgentEvalParams {
+            action: "record".to_string(),
+            register: Some(bad_register),
+            observe: Some(observe),
+            adjudicate: Some(bad_adjudicate),
+            ..Default::default()
+        }))
+        .await
+        .expect_err("mismatched adjudicate eval_run_id must fail and roll back");
+    assert!(err.contains("does not match registered"), "{err}");
+
+    let leaked = server
+        .with_global_store_read(|store| {
+            memcore::get_run_by_native_child_id(store.connection(), "child-record-rollback")
+                .map_err(|e| e.to_string())
+        })
+        .expect("query rollback run");
+    assert!(
+        leaked.is_none(),
+        "rolled back record must leave no orphan run"
+    );
+}

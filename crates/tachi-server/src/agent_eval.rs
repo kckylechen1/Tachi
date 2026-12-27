@@ -77,6 +77,15 @@ pub(crate) async fn handle_agent_eval(
             })?;
             self::mirror::handle_adjudicate(server, adjudicate)
         }
+        "record" => {
+            let register = params
+                .register
+                .ok_or_else(|| "register payload is required for action='record'".to_string())?;
+            let observe = params
+                .observe
+                .ok_or_else(|| "observe payload is required for action='record'".to_string())?;
+            self::mirror::handle_record(server, register, observe, params.adjudicate)
+        }
         "get" => {
             let get = params
                 .get
@@ -193,7 +202,7 @@ pub(crate) async fn handle_agent_eval(
         }
         _ => Err(format!(
             "Invalid eval action '{}'. Use aggregate, aggregate_live, telemetry, perf, \
-             register, observe, adjudicate, get, route_projection, candidate_projection, attach_session, \
+             register, observe, adjudicate, record, get, route_projection, candidate_projection, attach_session, \
              get_attachment, ingest_session_event, get_session_state, mark_session_connection, \
              reconnect_session, advertise_session_capabilities, request_intervention, or \
              record_intervention_result.",
