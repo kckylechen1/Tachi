@@ -19,22 +19,25 @@ were retired 2026-11-18 (owner adjudication; #2143).
 
 Since 2026-10-22 (owner decision) the main ruleset requires only `acceptance`,
 and the former `Linux acceptance` check and its self-hosted seat
-(`tachi-conformance`) are retired. Full CI includes an observational
-Linux Rust job.
+(`tachi-conformance`) are retired. Observational Linux Rust checks run in the
+standalone `.github/workflows/rust-linux.yml` workflow.
 
 Each Rust job owns its workspace target. Hosted jobs use two build jobs and
 four test threads. Dev/test debug symbols are disabled to fit standard runner storage;
 debug assertions, test inventory and feature checks remain enabled.  The VM
 owns cleanup.
 
-The macOS Rust job caches Cargo registry/git sources and `target/debug`, excluding
-incremental state. It does not cache Cargo credentials/configuration, installed
-tools, JUnit reports or acceptance receipts. Cache keys separate runner OS,
-architecture, VM image version, pinned toolchain, manifests/lockfile, Cargo
-configuration and the owning workflow/setup action. A source-SHA suffix records
-each saved build. Fallback stays within the same build inputs. Cargo still
-checks source freshness. Only a successful main job saves a cache. A cache
-hit cannot authorize test reuse. Windows jobs keep isolated cold builds.
+On hosted `macos-15` (`vars.MACOS_RUST_RUNNER == ''`), the macOS Rust job caches
+Cargo registry/git sources and `target/debug`, excluding incremental state. When
+running on the disposable local macOS VM (`MACOS_RUST_RUNNER` set), Actions
+cloud cache restore and save are skipped. It does not cache Cargo
+credentials/configuration, installed tools, JUnit reports or acceptance
+receipts. Cache keys separate runner OS, architecture, VM image version, pinned
+toolchain, manifests/lockfile, Cargo configuration and the owning workflow/setup
+action. A source-SHA suffix records each saved build. Fallback stays within the
+same build inputs. Cargo still checks source freshness. Only a successful main
+job saves a cache. A cache hit cannot authorize test reuse. Windows jobs keep
+isolated cold builds.
 
 A public repository can use these standard hosted runners without consuming
 private-repository minutes. Larger paid runners are not selected. A runner
@@ -61,11 +64,10 @@ The script uses disposable data and a loopback daemon. The artifact and these
 observational checks are not a Windows release or evidence of native Staff,
 cross-host execution, or ext4 certification.
 
-The Linux `rust-linux` job is observational as well. It runs the
-workspace tests and doc tests on `ubuntu-24.04` under the same owner
-admission and applicability as `rust`; the macOS `rust` job remains the
-gate, and the Linux outcome appears in the receipt in the same
-`observational_*_excluded` form.
+The Linux `rust-linux` job is observational as well. It runs in the standalone
+`.github/workflows/rust-linux.yml` workflow on `ubuntu-24.04` under the same
+owner admission and applicability as `rust`; the macOS `rust` job remains the
+gate, and `Full CI`'s `acceptance` job does not wait on Linux runner duration.
 
 ## Optional admission for an external Lander
 
@@ -324,7 +326,8 @@ left finished PRs without their required check. The macOS Rust job may run on
 the owner's Mac instead, only inside a disposable VM. No other job may.
 
 - **Switch.** The repository variable `MACOS_RUST_RUNNER` holds the runner label
-  `tachi-macos-vm`. Delete the variable to return to `macos-15`. If the Mac is
+  `tachi-macos-vm`. Delete the variable to return to `macos-15`. While set, the
+  `rust` job skips GitHub Actions cloud cache restore/save. If the Mac is
   off while it is set, the job waits; switch back and rerun.
 - **One job per VM.** `scripts/macos_ci_runner.py serve` clones the stopped base
   VM, registers the clone as a single-job runner, and deletes it afterwards.
