@@ -44,7 +44,7 @@ tachi-llm = { path = "../tachi-llm" }
 tachi-runtime-core = { path = "../tachi-runtime-core" }
 tachi-clean = { path = "../../tools/cleaner" }
 tachi-exec-env-reaper = { path = "../tachi-exec-env-reaper" }
-rmcp = { version = "3.8.0", features = ["server", "transport-io", "macros", "client", "auth", "transport-child-process", "transport-streamable-http-client", "transport-streamable-http-client-reqwest", "server-side-http", "transport-streamable-http-server", "schemars"] }
+rmcp = { version = "3.8.0", features = ["server", "transport-io", "macros", "client", "transport-child-process", "transport-streamable-http-client", "transport-streamable-http-client-reqwest", "server-side-http", "transport-streamable-http-server", "schemars"] }
 # `http` is needed at the stdio proxy transport layer to forward the bound
 # project identity (X-Tachi-Project) to the daemon via rmcp's custom_headers
 # builder. Pinned to `1` to match the `http` version rmcp 1.2+ resolves to.
@@ -132,56 +132,36 @@ doctest = false
 # Primary product binary name.
 #
 # `test = false` / `bench = false` for the same reason as the `tachi` alias
-# below (Refs #1095): this bin compiles the SAME `src/main.rs`, which is three
-# lines with no `#[test]` / `#[cfg(test)]` / `mod tests`, so its default test
-# TARGET is a full libtest harness that statically links the entire
-# `tachi_server` rlib in order to run ZERO tests. Cargo built it on every
-# `cargo test` / `cargo nextest run` / `--all-targets`.
+# below (Refs #1095): this bin compiles the SAME `src/main.rs`, which has no
+# `#[test]` / `#[cfg(test)]` / `mod tests`, so its default test TARGET is a
+# full libtest harness that statically links `tachi_server` only to run zero
+# tests.
 #
 # What is NOT affected:
 #   * The bin ARTIFACT still builds (`cargo build`, `--bin tachi-server`,
-#     scripts/update_homebrew_formula.py) -- `test`/`bench` only gate
-#     test/bench TARGET discovery.
-#   * `env!("CARGO_BIN_EXE_tachi-server")` in
-#     tests/doctor_run_daily_process.rs still resolves: Cargo sets
-#     CARGO_BIN_EXE_<name> from the bin TARGET, which is untouched here.
-#   * `cargo clippy --all-targets` still lints the bin target itself.
-#   * There is no `[[bench]]` / `#[bench]` in this crate, so `bench = false`
-#     removes nothing.
+#     scripts/package_release_binary.sh which builds `--bin tachi-server` and
+#     packages it as `tachi`, scripts/update_homebrew_formula.py) --
+#     `test`/`bench` only gate test/bench TARGET discovery.
+#   * Integration tests using `env!("CARGO_BIN_EXE_tachi-server")` (such as
+#     tests/doctor_run_daily_process.rs and tests/daemon_memstatus.rs) still
+#     resolve from the bin TARGET.
+#   * `cargo clippy --all-targets` still lints the bin target itself, and there
+#     is no `[[bench]]` / `#[bench]` in this crate.
 [[bin]]
 name = "tachi-server"
 path = "src/main.rs"
 test = false
 bench = false
 
-# Install/PATH compatibility alias for the MemCore/Tachi brand rename
-# (#912 / #890). Compiles the SAME `src/main.rs`, so with default flags
-# `cargo test` / `cargo nextest run` / `--all-targets` / `cargo bench` would
-# build a byte-identical second copy of this (test-free, bench-free) main.rs.
-# `test = false` / `bench = false` drop that redundant copy (Refs #1095).
+# Install/PATH binary target for the MemCore/Tachi brand rename (#912 / #890).
+# Compiles the SAME `src/main.rs`, so `test = false` / `bench = false` skip the
+# redundant empty libtest/bench harness while keeping the bin ARTIFACT intact
+# for `scripts/dev-install.sh` (`--bin tachi`) and integration tests using
+# `env!("CARGO_BIN_EXE_tachi")` (such as tests/daemon_memstatus.rs).
 #
-# Equivalence -- the release binary SET and the tested test SET are both
-# unchanged:
-#   * src/main.rs has NO `#[cfg(test)]` / `#[test]` / `mod tests` (verified by
-#     grep), so disabling this bin's TEST target removes ZERO tests; the only
-#     thing removed is duplicate compilation/linking of an empty test harness.
-#   * `test` / `bench` affect only test/bench TARGET discovery -- `cargo build`
-#     and `cargo build --release` still produce the bin ARTIFACT, so release
-#     packaging (scripts/package_release_binary.sh -> the `tachi` binary) and
-#     the install/PATH surface are unchanged.
-#   * The repo's one `CARGO_BIN_EXE_*` reference
-#     (tests/doctor_run_daily_process.rs -> CARGO_BIN_EXE_tachi-server) names
-#     the `tachi-server` bin, not this alias, and reads the bin TARGET rather
-#     than its test target -- so no integration test depends on this bin's
-#     test target either way; and there is no `[[bench]]` / `#[bench]` in this
-#     crate, so `bench = false` removes nothing.
-#
-# The `memory-server` [[bin]] alias that used to live here (the #890/#912
-# brand-rename PATH-compat shim) is retired (tachi#1132, owner-ratified
-# 2026-07-17): it was compiled on every release build but never distributed —
-# scripts/package_release_binary.sh builds/installs only `tachi`, and the
-# Homebrew formula's only install line is `bin.install "tachi"`. Not to be
-# confused with the Hyperion fork's own, unrelated `memory-server` crate.
+# The `memory-server` [[bin]] alias was retired in tachi#1132 (owner-ratified
+# 2026-07-17); release packaging builds `--bin tachi-server` and installs it as
+# `tachi` (Homebrew formula installs `bin.install "tachi"`).
 [[bin]]
 name = "tachi"
 path = "src/main.rs"
