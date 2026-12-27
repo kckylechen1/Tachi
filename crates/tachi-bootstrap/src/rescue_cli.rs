@@ -10,15 +10,16 @@ mod tests;
 mod types;
 
 use self::{apply::apply_rescue, plan::plan_rescue, render::render_plan};
-use super::print_pretty_json;
+use crate::cli::RescueAction;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use tachi_bootstrap::cli::RescueAction;
 
-pub(super) async fn run_rescue_command(
-    action: RescueAction,
-    home: &Path,
-) -> Result<(), Box<dyn Error>> {
+fn print_pretty_json(value: &serde_json::Value) -> Result<(), Box<dyn Error>> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+pub fn run_rescue_command(action: RescueAction, home: &Path) -> Result<(), Box<dyn Error>> {
     match action {
         RescueAction::Antigravity {
             source,

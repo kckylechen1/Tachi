@@ -12,7 +12,7 @@ use memcore::{
     MemoryStore, RecallCoverageEquivalenceCorpus, RecallCoverageOptions,
 };
 
-pub(super) fn run_recall_coverage_command(
+pub fn run_recall_coverage_command(
     db: &Path,
     top_k: Option<usize>,
     candidates_per_channel: Option<usize>,

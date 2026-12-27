@@ -10,13 +10,13 @@
 //! This is a heuristic, never a classifier and never a gate: it never blocks
 //! a scan, never renames/moves anything, and a false positive costs nothing
 //! but an operator glancing at a sample id. The keyword set intentionally
-//! overlaps the `bootstrap::rescue_cli::classify` re-homing heuristic but is
+//! overlaps the `tachi_bootstrap::rescue_cli::classify` re-homing heuristic but is
 //! independent of that `full`-profile-only operator module. Doctor remains
 //! available without importing rescue policy.
 
 /// Trading-vocabulary substrings used to flag suspect rows. Deliberately
 /// narrow (mirrors the "narrow to avoid misrouting" comment on
-/// `bootstrap::rescue_cli::classify`'s own keyword fallback) — this
+/// `tachi_bootstrap::rescue_cli::classify`'s own keyword fallback) — this
 /// is a tripwire, not a domain classifier, so a missed hit is far cheaper
 /// than a false-positive flood burying real signal.
 pub(super) const TRADING_SUSPECT_KEYWORDS: &[&str] = &[

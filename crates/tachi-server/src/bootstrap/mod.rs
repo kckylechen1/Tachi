@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 use tachi_bootstrap::cli::Cli;
 
-mod antigravity_mcp;
 mod backfill;
 mod broker_cli;
 #[cfg(unix)]
@@ -19,13 +18,12 @@ mod env_cmd;
 mod eval_cli;
 mod harness_cli;
 use tachi_bootstrap::{
-    injection_surface_cli, instruction_drift_sentinel, instruction_manifest, instruction_sync,
+    antigravity_mcp, injection_surface_cli, instruction_drift_sentinel, instruction_manifest,
+    instruction_sync, recall_coverage_cli, rescue_cli,
 };
 mod manifest_cli;
 mod migrate_cli;
 mod poke_cli;
-mod recall_coverage_cli;
-mod rescue_cli;
 mod serve;
 #[cfg(test)]
 pub(crate) use serve::{daemon_http_router, observe_daemon_health_reads_for_test};

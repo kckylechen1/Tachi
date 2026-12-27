@@ -25,3 +25,4 @@ pub mod test_fixtures;
 mod capabilities;
 
 pub use capabilities::{LlmAccess, RuntimeHome, StoreAccess, VaultAccess};
+pub use fs_util::atomic_noreplace;
