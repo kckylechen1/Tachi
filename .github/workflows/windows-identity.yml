@@ -1,0 +1,197 @@
+name: Physical DB identity (Windows, observational)
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scope:
+    name: Classify Windows Rust applicability
+    if: >-
+      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner) ||
+      (github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    outputs:
+      run_rust: ${{ steps.scope.outputs.run_rust }}
+
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 2
+
+      - name: Classify change applicability
+        id: scope
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          python3 scripts/candidate_identity.py --requested-head "$PR_HEAD_SHA" --base "$PR_BASE_SHA" --fetch-missing
+          python3 .github/scripts/ci_scope.py --github-output
+
+  physical-db-identity-windows:
+    name: Physical DB identity fallback (Windows, ${{ matrix.crate }})
+    # Standalone observational Windows workflow (owner adjudication 2026-09-23):
+    # all three crate legs keep executing on windows-latest under the same owner
+    # admission and applicability as Full CI's macOS `rust` gate, without
+    # delaying `acceptance`. Windows releases stay prohibited until #1963 is fixed.
+    needs: scope
+    if: >-
+      needs.scope.outputs.run_rust == 'true' && (
+      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner) ||
+      (github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner))
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [tachi-server, memcore, tachi-clean]
+
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+
+      # #1963 probe: libsimple 0.9's build.rs shells out to `patch`, `cmake`
+      # (Unix Makefiles) and `make`, honouring the PATCH / CMAKE / MAKE env
+      # vars. On windows-latest the first `patch` on PATH is Strawberry Perl's
+      # GNU patch 2.5.9, which asserts on libsimple's patches. Point PATCH at
+      # Git for Windows' patch and print the toolchain the build script sees.
+      - name: Point libsimple build.rs at Git's GNU patch (#1963)
+        shell: pwsh
+        run: |
+          $gitPatch = 'C:\Program Files\Git\usr\bin\patch.exe'
+          if (Test-Path $gitPatch) {
+            "PATCH=$gitPatch" >> $env:GITHUB_ENV
+            # Diagnostic only: a failing --version must not become the step's exit code.
+            & $gitPatch --version 2>&1 | Select-Object -First 1
+            $global:LASTEXITCODE = 0
+          } else {
+            Write-Output "::warning::$gitPatch not found; libsimple falls back to the first patch on PATH"
+          }
+          foreach ($tool in 'patch', 'cmake', 'make', 'gmake', 'mingw32-make') {
+            $found = Get-Command $tool -All -ErrorAction SilentlyContinue | ForEach-Object Source
+            Write-Output ("{0}: {1}" -f $tool, (($found -join '; '), '<none>' | Where-Object { $_ } | Select-Object -First 1))
+          }
+          if (-not (Get-Command make -ErrorAction SilentlyContinue)) {
+            $gnuMake = Get-Command gmake, mingw32-make -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($gnuMake) { "MAKE=$($gnuMake.Source)" >> $env:GITHUB_ENV; Write-Output "MAKE=$($gnuMake.Source)" }
+          }
+
+      - name: Exercise canonical-only inventory fallback
+        if: matrix.crate == 'tachi-server'
+        run: >-
+          cargo test -p tachi-runtime-core --locked --lib
+          physical_db_identity::tests::canonical_fallback_inventory_never_mints_mutation_authority
+          -- --exact
+
+      - name: Verify stable Windows kernel identity
+        if: matrix.crate == 'memcore'
+        run: cargo test -p memcore --locked --lib windows_physical_identity_verifies_opened_handle
+
+      - name: Verify stable Windows cleaner identity refusal
+        if: matrix.crate == 'tachi-clean'
+        run: cargo test -p tachi-clean --locked --lib windows_directory_identity_cannot_authorize_registration
+
+      - name: Verify stable Windows server identity refusals
+        if: matrix.crate == 'tachi-server'
+        run: |
+          cargo test -p tachi-server --locked --lib retained_file_identity_refuses_unproven_windows_object
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p tachi-server --locked --lib windows_directory_metadata_cannot_authorize_object_identity
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p tachi-server --locked --lib windows_dispatch_refuses_active_lease_without_object_identity
+
+      - name: Verify unsupported server operations refuse without mutation
+        if: matrix.crate == 'tachi-server'
+        run: |
+          cargo test -p tachi-server --locked --lib platform_refusal_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p tachi-runtime-core --locked --lib platform_refusal_
+
+      - name: Verify Windows legacy ownership boundary
+        if: matrix.crate == 'tachi-server'
+        run: |
+          $filter = 'task_lifecycle::ownership::windows_legacy::tests'
+          $listed = cargo test -p tachi-server --lib --locked $filter -- --list
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tests = @($listed | Where-Object { $_ -match '^task_lifecycle::ownership::windows_legacy::tests::.+: test$' })
+          if ($tests.Count -eq 0) { throw 'Windows ownership compatibility tests were not collected' }
+          cargo test -p tachi-server --lib --locked $filter -- --test-threads=1
+
+      - name: Verify Windows MCP Tasks and status mutation fences
+        if: matrix.crate == 'tachi-server'
+        run: |
+          cargo test -p tachi-server --locked --lib windows_status::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p tachi-server --locked --lib windows_status_writers -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p tachi-server --locked --lib windows_run_snapshot_reader -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p tachi-server --locked --lib tools::task_facade::tests::staff_result_ -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p tachi-server --locked --lib mcp_tasks::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p tachi-server --locked --lib rmcp_compat::tasks -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p tachi-server --locked --lib acp_native::approval::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p tachi-server --locked --lib native_interactive_permission_denial_never_selects_an_ambiguous_option -- --test-threads=1
+
+      - name: Verify Windows doctor distinguishes database copies from aliases
+        if: matrix.crate == 'tachi-server'
+        run: >-
+          cargo test -p tachi-server --locked --lib
+          doctor::tests::freelist_bloat_distinguishes_copies_and_deduplicates_aliases
+          -- --exact
+
+      - name: Smoke-test the Windows CLI over loopback MCP
+        if: matrix.crate == 'tachi-server'
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python scripts/test_dogfood_e2e.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build -p tachi-server --locked --bin tachi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/dogfood_e2e.py --tachi ./target/debug/tachi.exe --only headerless_connector_learns_what_is_missing,save_get_and_miss,skill_host_lists_gets_and_loads_the_tachi_skill
+
+      - name: Retain the Windows smoke binary for owner-host verification
+        if: matrix.crate == 'tachi-server'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tachi-windows-smoke-${{ github.sha }}
+          path: target/debug/tachi.exe
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Verify unproven fixture owners are retained
+        if: matrix.crate == 'memcore'
+        run: cargo test -p memcore --locked --lib platform_refusal_

@@ -22,19 +22,23 @@ ALL_JOBS = PLAN["required_jobs"] + PLAN["observational_jobs"]
 WINDOWS = "physical-db-identity-windows"
 
 
-def green():
-    needs = {job: {"result": "success", "outputs": {}} for job in ALL_JOBS}
+def green(plan=PLAN):
+    jobs = plan["required_jobs"] + plan["observational_jobs"]
+    needs = {job: {"result": "success", "outputs": {}} for job in jobs}
     needs['build-seat-setup']['outputs'] = {'profile': 'full', 'checkout_tree': ''}
     return needs
 
 
+def plan_with_windows_observer():
+    return dict(PLAN, observational_jobs=[WINDOWS])
+
+
 class AcceptanceTests(unittest.TestCase):
     def test_all_required_jobs_pass(self):
+        self.assertEqual(PLAN["observational_jobs"], [])
         passed, rows = ci.evaluate(PLAN, green())
         self.assertTrue(passed)
         self.assertEqual({rows[job] for job in PLAN["required_jobs"]}, {"passed"})
-        self.assertEqual({rows[job] for job in PLAN["observational_jobs"]},
-                         {"observational_passed"})
 
     def test_each_non_success_is_blocking_for_every_required_job(self):
         for job in PLAN["required_jobs"]:
@@ -51,6 +55,7 @@ class AcceptanceTests(unittest.TestCase):
             self.assertFalse(ci.evaluate(PLAN, needs)[0])
 
     def test_windows_failure_or_nonexecution_never_blocks_but_stays_excluded(self):
+        plan = plan_with_windows_observer()
         expected = {
             "failure": "observational_failed_excluded",
             "cancelled": "observational_cancelled_excluded",
@@ -58,9 +63,9 @@ class AcceptanceTests(unittest.TestCase):
         }
         for result in ("failure", "cancelled", "skipped", "neutral", "pending", "", None, 0, True, [], {}):
             with self.subTest(result=result):
-                needs = green()
+                needs = green(plan)
                 needs[WINDOWS]["result"] = result
-                passed, rows = ci.evaluate(PLAN, needs)
+                passed, rows = ci.evaluate(plan, needs)
                 self.assertTrue(passed)
                 self.assertTrue(rows[WINDOWS].startswith("observational_"))
                 self.assertIn("excluded", rows[WINDOWS])
@@ -68,22 +73,24 @@ class AcceptanceTests(unittest.TestCase):
                     self.assertEqual(rows[WINDOWS], expected[result])
 
     def test_windows_row_malformed_stays_loud_not_blocking(self):
+        plan = plan_with_windows_observer()
         for row in (None, [], "success", {}, {"conclusion": "success"}):
             with self.subTest(row=row):
-                needs = green()
+                needs = green(plan)
                 needs[WINDOWS] = row
-                passed, rows = ci.evaluate(PLAN, needs)
+                passed, rows = ci.evaluate(plan, needs)
                 self.assertTrue(passed)
                 self.assertEqual(rows[WINDOWS], "observational_unknown_excluded")
 
     def test_required_failure_still_blocks_alongside_excluded_windows(self):
-        baseline = green()
+        plan = plan_with_windows_observer()
+        baseline = green(plan)
         baseline[WINDOWS]["result"] = "failure"
-        for job in PLAN["required_jobs"]:
+        for job in plan["required_jobs"]:
             with self.subTest(job=job):
                 needs = {name: dict(row) for name, row in baseline.items()}
                 needs[job]["result"] = "failure"
-                self.assertFalse(ci.evaluate(PLAN, needs)[0])
+                self.assertFalse(ci.evaluate(plan, needs)[0])
 
     def test_failure_cause_is_not_invented(self):
         needs = green()
@@ -132,13 +139,11 @@ class AcceptanceTests(unittest.TestCase):
 
     def test_empty_observational_list_can_restore_windows_as_required(self):
         # The exclusion is a narrow, reversible plan entry: moving the job
-        # back into required_jobs reinstates blocking without schema change.
-        # Only the Windows entry moves; any other observational job keeps
-        # its classification.
+        # into required_jobs reinstates blocking without schema change.
         plan = dict(PLAN, required_jobs=PLAN["required_jobs"] + [WINDOWS],
-                    observational_jobs=[job for job in PLAN["observational_jobs"] if job != WINDOWS])
-        self.assertTrue(ci.evaluate(plan, green())[0])
-        needs = green()
+                    observational_jobs=[])
+        self.assertTrue(ci.evaluate(plan, green(plan))[0])
+        needs = green(plan)
         needs[WINDOWS]["result"] = "failure"
         self.assertFalse(ci.evaluate(plan, needs)[0])
         needs.pop(WINDOWS)
@@ -164,7 +169,7 @@ class AcceptanceTests(unittest.TestCase):
     def test_raw_job_outputs_and_error_payloads_never_print(self):
         sentinel = "DO_NOT_PRINT_PRIVATE_OUTPUT"
         accepted = green()
-        accepted[WINDOWS]["outputs"] = {sentinel: True}
+        accepted["gitleaks"]["outputs"] = {sentinel: True}
         for value in (json.dumps(dict(green(), rust={"result": {sentinel: True}})),
                       json.dumps(accepted),
                       '{"broken": "' + sentinel):
@@ -182,12 +187,10 @@ class AcceptanceTests(unittest.TestCase):
             self.assertEqual(run.returncode, code, run.stderr)
             self.assertEqual(json.loads(run.stdout)["accepted"], code == 0)
 
-    def test_cli_accepts_current_delivery_with_windows_reported_excluded(self):
-        # Mirrors CI attempt 2 (run 35838923274): required lanes green,
-        # Windows legs red -- the aggregate accepts while the receipt names
-        # the excluded job, its raw verdict, and the dated policy.
+    def test_cli_accepts_current_delivery_with_standalone_observational_workflows(self):
+        # Required lanes green -> aggregate accepts, no in-workflow observational
+        # jobs remain in ci.yml, and the dated Windows policy stays recorded.
         needs = green()
-        needs[WINDOWS]["result"] = "failure"
         env = {"CI_NEEDS_JSON": json.dumps(needs)}
         run = subprocess.run([sys.executable, str(ROOT / ".github/scripts/ci_acceptance.py")], env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -195,10 +198,8 @@ class AcceptanceTests(unittest.TestCase):
         self.assertTrue(report["accepted"])
         self.assertEqual(report["required_jobs"],
                          {job: "passed" for job in PLAN["required_jobs"]})
-        self.assertEqual(report["observational_jobs"],
-                         {WINDOWS: "observational_failed_excluded"})
-        self.assertEqual(report["observational_exclusions"],
-                         {WINDOWS: "observational_failed_excluded"})
+        self.assertEqual(report["observational_jobs"], {})
+        self.assertEqual(report["observational_exclusions"], {})
         self.assertIn("2026-09-23", report["policy"])
         self.assertIn("#1963", report["policy"])
 
@@ -207,8 +208,9 @@ class WorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        cls.rust = cls.workflow.split("  rust:\n", 1)[1].split("  physical-db-identity-windows:\n", 1)[0]
-        cls.windows = cls.workflow.split("  physical-db-identity-windows:\n", 1)[1].split("  gitleaks:\n", 1)[0]
+        cls.rust = cls.workflow.split("  rust:\n", 1)[1].split("  gitleaks:\n", 1)[0]
+        cls.windows_workflow = (ROOT / ".github/workflows/windows-identity.yml").read_text()
+        cls.windows = cls.windows_workflow.split("  physical-db-identity-windows:\n", 1)[1]
 
     @staticmethod
     def parsed_workflow(name="ci.yml"):
@@ -223,7 +225,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual({job: data["runs-on"] for job, data in jobs.items()},
                          {"build-seat-setup": "ubuntu-24.04", "rust": "${{ vars.MACOS_RUST_RUNNER || 'macos-15' }}",
                           "gitleaks": "ubuntu-24.04",
-                          "physical-db-identity-windows": "windows-latest",
                           "acceptance": "ubuntu-24.04"})
         self.assertNotIn("self-hosted", self.workflow)
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository",
@@ -302,12 +303,27 @@ class WorkflowTests(unittest.TestCase):
         ):
             self.assertIn("vars.MACOS_RUST_RUNNER == ''", steps[name]["if"], name)
 
-    def test_windows_matrix_stays_defined_unconditional_and_dated(self):
+    def test_windows_matrix_runs_standalone_under_gate_admission_and_dated(self):
+        self.assertNotIn(WINDOWS, PLAN["observational_jobs"])
+        self.assertNotIn(WINDOWS, PLAN["required_jobs"])
+        jobs = self.parsed_workflow()["jobs"]
+        self.assertNotIn(WINDOWS, jobs)
+        win_jobs = self.parsed_workflow("windows-identity.yml")["jobs"]
+        self.assertEqual({job: data["runs-on"] for job, data in win_jobs.items()},
+                         {"scope": "ubuntu-24.04", WINDOWS: "windows-latest"})
+        self.assertEqual(win_jobs["scope"]["if"], jobs["build-seat-setup"]["if"])
+        self.assertEqual(
+            win_jobs[WINDOWS]["if"].replace(
+                "needs.scope.outputs.run_rust",
+                "needs.build-seat-setup.outputs.run_rust",
+            ),
+            jobs["rust"]["if"],
+        )
+        self.assertEqual(win_jobs[WINDOWS]["needs"], "scope")
         self.assertIn("runs-on: windows-latest", self.windows)
         self.assertIn("fail-fast: false", self.windows)
         self.assertEqual(re.search(r"crate: \[([^\]]+)\]", self.windows).group(1),
                          "tachi-server, memcore, tachi-clean")
-        self.assertNotIn("\n    if:", self.windows)
         self.assertIn("2026-09-23", self.windows)
         self.assertIn("#1963", self.windows)
 

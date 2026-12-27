@@ -45,10 +45,11 @@ image, tool download, capacity or storage failure remains a failed or blocked
 check; it never reduces coverage or accepts missing evidence.
 
 The Windows `physical-db-identity-windows` matrix is observational (owner
-adjudication 2026-09-23): all three crate legs still run, and their raw
-outcomes appear in the acceptance receipt as `observational_*_excluded`, but
-they do not block the aggregate. `.github/acceptance-plan.json` records this
-per job. Windows releases remain prohibited until #1963 is fixed.
+adjudication 2026-09-23): all three crate legs run in the standalone
+`.github/workflows/windows-identity.yml` workflow on `windows-latest` under the
+same owner admission and applicability as `rust`, so `Full CI`'s `acceptance`
+job does not wait on Windows runner duration. Windows releases remain
+prohibited until #1963 is fixed.
 
 The tachi-server leg also builds a native debug binary and runs the loopback
 MCP smoke tests. In the Actions run, download the

@@ -126,20 +126,25 @@ class NextestReuse(unittest.TestCase):
         windows = dict(self.jobs[0], name="Physical DB identity fallback (Windows, tachi-clean)",
                        conclusion="failure")
         self.jobs.append(windows)
-        self.assertEqual(set(self.lookup()), {"rust"})
+        # Live acceptance-plan.json has no in-workflow observational jobs, so a
+        # failed Windows job is rejected unless the plan explicitly classifies it.
+        with self.assertRaises(ValueError):
+            self.lookup()
+        with patch.object(ci, "classify_jobs", return_value=(["rust"], ["physical-db-identity-windows"])):
+            self.assertEqual(set(self.lookup()), {"rust"})
+            with patch.dict(windows, conclusion="cancelled"), self.assertRaises(ValueError):
+                self.lookup()
+            with patch.dict(self.jobs[0], conclusion="failure"), self.assertRaises(ValueError):
+                self.lookup()
+            with patch.dict(windows, name="Secret scan (gitleaks)"), self.assertRaises(ValueError):
+                self.lookup()
+            with patch.dict(windows, conclusion="success"), self.assertRaises(ValueError):
+                self.lookup()
+            with self.assertRaises(ValueError):
+                self.lookup(dict(total_count=1, workflow_runs=[dict(run, conclusion="cancelled")]))
         # A display name alone cannot authorize an exclusion.
         with patch.object(ci, "classify_jobs", return_value=(["physical-db-identity-windows"], [])), self.assertRaises(ValueError):
             self.lookup()
-        with patch.dict(windows, conclusion="cancelled"), self.assertRaises(ValueError):
-            self.lookup()
-        with patch.dict(self.jobs[0], conclusion="failure"), self.assertRaises(ValueError):
-            self.lookup()
-        with patch.dict(windows, name="Secret scan (gitleaks)"), self.assertRaises(ValueError):
-            self.lookup()
-        with patch.dict(windows, conclusion="success"), self.assertRaises(ValueError):
-            self.lookup()
-        with self.assertRaises(ValueError):
-            self.lookup(dict(total_count=1, workflow_runs=[dict(run, conclusion="cancelled")]))
 
     def test_real_steps_record_only_successful_workspace_runs(self):
         scripts = (ROOT / ".github/workflows/ci.yml").read_text().split("      - name: Run workspace tests\n")[1:]

@@ -154,16 +154,18 @@ test = false
 bench = false
 
 # Install/PATH binary target for the MemCore/Tachi brand rename (#912 / #890).
-# Compiles the SAME `src/main.rs`, so `test = false` / `bench = false` skip the
-# redundant empty libtest/bench harness while keeping the bin ARTIFACT intact
-# for `scripts/dev-install.sh` (`--bin tachi`) and integration tests using
-# `env!("CARGO_BIN_EXE_tachi")` (such as tests/daemon_memstatus.rs).
+# `src/bin/tachi.rs` includes `src/main.rs` so both bin targets stay identical
+# without triggering Cargo's duplicate-source manifest warning, while
+# `test = false` / `bench = false` skip the redundant empty libtest/bench
+# harness and keep the bin ARTIFACT intact for `scripts/dev-install.sh`
+# (`--bin tachi`) and integration tests using `env!("CARGO_BIN_EXE_tachi")`
+# (such as tests/daemon_memstatus.rs).
 #
 # The `memory-server` [[bin]] alias was retired in tachi#1132 (owner-ratified
 # 2026-07-17); release packaging builds `--bin tachi-server` and installs it as
 # `tachi` (Homebrew formula installs `bin.install "tachi"`).
 [[bin]]
 name = "tachi"
-path = "src/main.rs"
+path = "src/bin/tachi.rs"
 test = false
 bench = false
