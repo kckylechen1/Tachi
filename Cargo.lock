@@ -2824,6 +2824,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tachi-params",
+ "tachi-runtime-core",
  "tempfile",
  "uuid",
 ]
