@@ -18,7 +18,7 @@ const CONFIG_PATHS: &[&str] = &[
 /// The config Antigravity reads: the first location that exists in any form.
 /// A dangling symlink is returned rather than skipped, so an unreadable
 /// config gets reported instead of falling through to the fallback.
-pub(super) fn active_config_path(home: &Path) -> Option<PathBuf> {
+pub fn active_config_path(home: &Path) -> Option<PathBuf> {
     CONFIG_PATHS
         .iter()
         .map(|relative| home.join(relative))
@@ -28,7 +28,7 @@ pub(super) fn active_config_path(home: &Path) -> Option<PathBuf> {
 /// Read a config file. Only a regular file is read: opening a FIFO or a
 /// socket waits for a peer, so anything but a readable regular file (a
 /// dangling symlink included) is an error the caller reports as unreadable.
-pub(super) fn read(path: &Path) -> std::io::Result<String> {
+pub fn read(path: &Path) -> std::io::Result<String> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
@@ -36,7 +36,7 @@ pub(super) fn read(path: &Path) -> std::io::Result<String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum McpBindingState {
+pub enum McpBindingState {
     /// No `mcpServers.tachi` object.
     MissingEntry,
     /// Switched off through `disabled: true` or `enabled: false`.
@@ -53,7 +53,7 @@ pub(super) enum McpBindingState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct McpBinding {
+pub struct McpBinding {
     pub state: McpBindingState,
     /// `x-tachi-agent-identity` is set, whatever the state.
     pub identity: bool,
@@ -64,7 +64,7 @@ pub(super) struct McpBinding {
 
 /// Classify a parsed config. Header names match case-insensitively and blank
 /// values count as absent.
-pub(super) fn classify(config: &Value) -> McpBinding {
+pub fn classify(config: &Value) -> McpBinding {
     let mut binding = McpBinding {
         state: McpBindingState::MissingEntry,
         identity: false,

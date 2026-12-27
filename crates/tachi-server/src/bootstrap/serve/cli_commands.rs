@@ -222,7 +222,7 @@ pub(super) async fn run_pre_serve_command(
             Ok(true)
         }
         Commands::Rescue { action } => {
-            super::super::rescue_cli::run_rescue_command(action.clone(), home).await?;
+            super::super::rescue_cli::run_rescue_command(action.clone(), home)?;
             Ok(true)
         }
         Commands::Status {
