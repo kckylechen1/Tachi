@@ -412,12 +412,12 @@ pub(crate) fn requested_global_scope(
                     .is_some_and(|action| {
                         matches!(
                             action.to_ascii_lowercase().as_str(),
-                            "save" | "checkpoint" | "extract_facts"
+                            "save" | "checkpoint" | "extract_facts" | "update" | "forget"
                         )
                     }));
         if !storage_action {
             return Err(rmcp::ErrorData::invalid_params(
-                "storage_scope is only valid for save/checkpoint/extract_facts; use content_scope for search",
+                "storage_scope is only valid for save/checkpoint/extract_facts/update/forget; use content_scope for search",
                 None,
             ));
         }
@@ -472,7 +472,7 @@ fn public_memory_write(tool_name: &str, args: &JsonObject) -> bool {
             .is_some_and(|action| {
                 matches!(
                     action.to_ascii_lowercase().as_str(),
-                    "save" | "checkpoint" | "extract_facts"
+                    "save" | "checkpoint" | "extract_facts" | "update" | "forget"
                 )
             }))
 }
@@ -586,6 +586,8 @@ fn tachi_memory_action_defaults_to_project(action: &str) -> bool {
             | "extract_facts"
             | "get"
             | "save"
+            | "update"
+            | "forget"
             | "search"
     )
 }
@@ -1749,7 +1751,7 @@ mod tests {
 
     #[test]
     fn unbound_public_memory_writes_require_explicit_global() {
-        for action in ["save", "checkpoint", "extract_facts"] {
+        for action in ["save", "checkpoint", "extract_facts", "update", "forget"] {
             let arguments = args(map_from(&[
                 ("action", json!(action)),
                 ("text", json!("memory")),
@@ -1763,6 +1765,19 @@ mod tests {
                 error.message
             );
             assert!(error.message.contains("X-Tachi-Workspace-Root"));
+        }
+        // Naming a project does not buy an unbound session an edit either.
+        for action in ["update", "forget"] {
+            let arguments = args(map_from(&[
+                ("action", json!(action)),
+                ("id", json!("note")),
+                ("project", json!("other")),
+            ]));
+            assert!(
+                reject_unbound_cross_project_write("tachi_memory", &arguments, None, "HTTP")
+                    .is_err(),
+                "{action} with an explicit project must be refused"
+            );
         }
         let global = args(map_from(&[
             ("action", json!("save")),

@@ -271,7 +271,9 @@ pub fn facade_action_required_bundle(tool_name: &str, action: &str) -> Option<To
         },
         "tachi_memory" => match action.as_str() {
             "search" | "get" | "briefing" | "alerts" | "ask" => Some(ToolBundle::Observe),
-            "save" | "extract_facts" | "checkpoint" => Some(ToolBundle::Remember),
+            "save" | "update" | "forget" | "extract_facts" | "checkpoint" => {
+                Some(ToolBundle::Remember)
+            }
             "consolidate" => Some(ToolBundle::Operate),
             _ => None,
         },
@@ -319,6 +321,17 @@ pub fn facade_action_required_bundle(tool_name: &str, action: &str) -> Option<To
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_edit_requires_remember_and_excludes_delegates() {
+        for action in ["update", "forget"] {
+            let allowed =
+                |profile| facade_action_allowed("tachi_memory", Some(action), Some(profile));
+            assert!(allowed(ToolProfile::standard()));
+            assert!(!allowed(ToolProfile::delegate()));
+            assert!(!allowed(ToolProfile::observe()));
+        }
+    }
 
     #[test]
     fn connection_discovery_never_grants_execution_or_secret_access() {

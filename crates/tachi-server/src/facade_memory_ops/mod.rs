@@ -8,6 +8,7 @@ mod briefing_ops;
 mod checkpoint_ops;
 pub(crate) mod consolidate_ops;
 mod current_work_anchor;
+pub(crate) mod edit;
 mod evidence_format;
 mod handoff;
 mod knowledge_context;

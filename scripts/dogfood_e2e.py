@@ -1115,6 +1115,68 @@ def workspace_header_binds_and_briefing_stays_small(ctx: Context) -> None:
     ctx.done()
 
 
+@scenario("memory-edit")
+def versioned_memory_edits(ctx: Context) -> None:
+    session = ctx.connect(**ctx.workspace_headers, X_Tachi_Memory_Version="2")
+
+    def actions(client):
+        tool = next(t for t in client.list_tools() if t["name"] == "tachi_memory")
+        return set(tool["inputSchema"]["properties"]["action"]["enum"])
+
+    old, new = actions(ctx.session), actions(session)
+    ctx.check("only v2 advertises edits", new - old == {"update", "forget"} and "delete" not in new, sorted(new))
+    for scope in [{}, {"storage_scope": "global"}]:
+        note = f"Release {ctx.tag} for {scope or 'project'} departs on Thursday."
+        ok, saved, raw = session.call("tachi_memory", action="save", path="/scratch/release", text=note, **scope)
+        ctx.require("create ordinary memory", ok and find_key(saved, "id"), raw)
+        key = {"id": find_key(saved, "id")}
+        ok, got, raw = session.call("tachi_memory", action="get", **key)
+        rev = find_key(got, "revision")
+        ctx.require("get returns revision", ok and isinstance(rev, int), raw)
+        guard = dict(key, expected_revision=rev, **scope)
+        body = note.replace("Thursday", "Friday")
+        ok, _, raw = ctx.session.call("tachi_memory", action="forget", **guard)
+        ctx.check("v1 cannot edit", not ok, raw)
+        ok, _, raw = session.call("tachi_memory", action="delete", **key)
+        ctx.check("operator deletion denied", not ok, raw)
+        if scope:
+            ok, _, raw = session.call("tachi_memory", action="forget", expected_revision=rev, **key)
+            ctx.check("no global fallback", not ok, raw)
+        ok, changed, raw = session.call("tachi_memory", action="update", text=body, **guard)
+        ctx.require("update advances revision", ok and find_key(changed, "revision") == rev + 1, raw)
+        ok, _, raw = session.call("tachi_memory", action="forget", **guard)
+        ctx.check("stale forget rejected", not ok, raw)
+        ok, got, raw = session.call("tachi_memory", action="get", **key)
+        ctx.check("read corrected body", ok and find_key(got, "text") == body, raw)
+        guard["expected_revision"] += 1
+        ok, archive, raw = session.call("tachi_memory", action="forget", **guard)
+        ctx.require("forget archives", ok and find_key(archive, "archived") is True, raw)
+        ok, missing, raw = session.call("tachi_memory", action="get", **key)
+        ctx.check("normal lookup misses", ok and find_key(missing, "found") is False, raw)
+        ok, kept, raw = session.call("tachi_memory", action="get", include_archived=True, **key)
+        ctx.check("archived body retained", ok and find_key(kept, "text") == body, raw)
+
+        for options in [{}, {"path": "/scratch/custom-marker", "topic": "release", "category": "fact"}]:
+            note = f"Checkpoint fixture {uuid.uuid4().hex} records the approved release window."
+            ok, saved, raw = session.call("tachi_memory", action="checkpoint", text=note,
+                                          format="json", **options, **scope)
+            ctx.require("create checkpoint", ok and bool(find_key(saved, "id")), raw)
+            key = {"id": find_key(saved, "id")}
+            ok, before, raw = session.call("tachi_memory", action="get", **key)
+            rev = find_key(before, "revision")
+            ctx.require("read original checkpoint", ok and isinstance(rev, int)
+                        and note in (find_key(before, "text") or "")
+                        and find_key(before, "db") == scope.get("storage_scope", "project"), raw)
+            for action, args in [("update", {"text": "This replacement must never be written."}), ("forget", {})]:
+                ok, _, raw = session.call("tachi_memory", action=action, expected_revision=rev,
+                                           **key, **args, **scope)
+                ctx.check(f"checkpoint rejects {action}", not ok and "protected memory" in raw, raw)
+            ok, after, raw = session.call("tachi_memory", action="get", **key)
+            ctx.check("checkpoint still active and unchanged", ok and find_key(after, "revision") == rev
+                      and find_key(after, "text") == find_key(before, "text"), raw)
+    ctx.done()
+
+
 @scenario("memory")
 def save_get_and_miss(ctx: Context) -> None:
     # Exercise explicit global access and fresh project binding separately on Windows.

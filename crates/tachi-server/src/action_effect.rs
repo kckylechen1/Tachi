@@ -198,6 +198,8 @@ pub(crate) fn facade_action_effect(
             &[
                 "search",
                 "save",
+                "update",
+                "forget",
                 "extract_facts",
                 "checkpoint",
                 "consolidate",

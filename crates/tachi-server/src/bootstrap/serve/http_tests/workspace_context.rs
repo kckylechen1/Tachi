@@ -711,3 +711,111 @@ fn http_admitted_unbound_session_dynamically_switches_workspaces_across_tools() 
         });
     });
 }
+
+/// v2 edits cross the same HTTP boundary as `save`: an admitted local agent
+/// without a binding addresses a project by naming it, in either scope
+/// spelling; an anonymous unbound session cannot edit a project at all.
+#[test]
+fn http_edits_follow_the_save_boundary_for_unbound_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    with_tachi_home(temp.path(), || {
+        let _embedding = EnvRestore::set("TACHI_SEARCH_DISABLE_QUERY_EMBEDDING", "1");
+        let global = temp.path().join("global/memory.db");
+        let repo = temp.path().join("Projects/Edge");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+        test_runtime().block_on(async {
+            let server = crate::MemoryServer::new(global.clone(), None).unwrap();
+            let (daemon, cancel, task) = spawn_test_http_daemon(server, &global).await;
+
+            for modern in [false, true] {
+                let mut admitted =
+                    Caller::new(&daemon.url, modern, None, Some("antigravity-local")).await;
+                let mut anonymous = Caller::new(&daemon.url, modern, None, None).await;
+                for caller in [&mut admitted, &mut anonymous] {
+                    caller
+                        .headers
+                        .insert("x-tachi-memory-version", "2".parse().unwrap());
+                }
+                let id = format!("edit-boundary-{modern}");
+                let saved = admitted
+                    .call(
+                        1,
+                        "tachi_memory",
+                        json!({
+                            "action": "save",
+                            "id": id,
+                            "project": repo,
+                            "text": "EDITBOUNDARY original body",
+                            "path": "/notes/edit-boundary",
+                            "category": "fact",
+                            "force": true
+                        }),
+                        None,
+                    )
+                    .await;
+                assert_ne!(saved["result"]["isError"], true, "{saved:#}");
+
+                for (action, text) in [
+                    ("update", Some("anonymous must stay blocked")),
+                    ("forget", None),
+                ] {
+                    for scope in ["project", "PROJECT"] {
+                        let mut args = json!({
+                            "action": action,
+                            "id": id,
+                            "expected_revision": 1,
+                            "project": repo,
+                            "storage_scope": scope
+                        });
+                        if let Some(text) = text {
+                            args["text"] = json!(text);
+                        }
+                        assert_denied(anonymous.call(2, "tachi_memory", args, None).await);
+                    }
+                }
+
+                // Revision 1 still matches: the refused calls changed nothing.
+                let updated = payload(
+                    &admitted
+                        .call(
+                            3,
+                            "tachi_memory",
+                            json!({
+                                "action": "update",
+                                "id": id,
+                                "expected_revision": 1,
+                                "project": repo,
+                                "storage_scope": "project",
+                                "text": "EDITBOUNDARY corrected body"
+                            }),
+                            None,
+                        )
+                        .await,
+                );
+                assert_eq!(updated["db"], "project", "{updated:#}");
+                assert_eq!(updated["revision"], 2, "{updated:#}");
+                let forgotten = payload(
+                    &admitted
+                        .call(
+                            4,
+                            "tachi_memory",
+                            json!({
+                                "action": "forget",
+                                "id": id,
+                                "expected_revision": 2,
+                                "project": repo,
+                                "storage_scope": "PROJECT"
+                            }),
+                            None,
+                        )
+                        .await,
+                );
+                assert_eq!(forgotten["archived"], true, "{forgotten:#}");
+            }
+
+            cancel.cancel();
+            task.await.unwrap();
+        });
+    });
+}

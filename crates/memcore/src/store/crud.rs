@@ -197,6 +197,112 @@ impl MemoryStore {
         self.get_with_options(id, false)
     }
 
+    /// Replace an ordinary memory's body, or soft-archive it when text is absent.
+    /// The active-row check and explicit-ID write share the same writer lock.
+    pub fn edit_active_memory(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+        text: Option<&str>,
+    ) -> Result<i64, MemoryError> {
+        use crate::namespace;
+
+        if self.admitted_partition.is_some() {
+            return Err(MemoryError::PrivatePartitionRefused);
+        }
+        if self.is_wiki_corpus_store() {
+            return Err(MemoryError::InvalidArg("cannot edit Wiki stores".into()));
+        }
+        let _authorization =
+            db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut entry = db::get_active_resource_entry(&tx, id)?
+            .ok_or_else(|| MemoryError::NotFound("active memory".into()))?;
+        if !crate::temporal_normalize::entry_valid_at(
+            &entry.valid_from,
+            entry.valid_until.as_deref(),
+            &entry.timestamp,
+            &crate::time_compat::rfc3339_compat(jiff::Timestamp::now()),
+        ) {
+            return Err(MemoryError::NotFound("active memory".into()));
+        }
+        db::refuse_reserved_write_identity(
+            id,
+            &crate::path_router::normalize_path(&entry.path),
+            &entry.topic,
+            false,
+            false,
+        )?;
+        // Ordinary MCP saves default to durable. Automatic lifecycle cleanup
+        // skips those, but explicit revision-checked edits may change them.
+        let protected = match super::memory_lifecycle::lifecycle_protection_reason(&entry) {
+            Some("retention_policy") => !entry
+                .retention_policy
+                .as_deref()
+                .is_some_and(|policy| policy.trim().eq_ignore_ascii_case("durable")),
+            Some(_) => true,
+            None => false,
+        };
+        // Model receipts and capture replay keys attest to the original
+        // artifact. Only plain MCP saves (including legacy notes) are editable.
+        // DB writes canonicalize mcp to external:mcp. Accept only those
+        // two spellings, never arbitrary external producers. Checkpoints
+        // share this origin, even when saved with a custom path and topic.
+        // Enrichment deduplicates tags without regard to case and can
+        // truncate the list. Also recognize the dated checkpoint envelope.
+        let checkpoint = namespace::path_in_namespace(&entry.path, "/agent/checkpoints")
+            || (entry.text.starts_with("Checkpoint: ")
+                && entry
+                    .text
+                    .rsplit_once("\n\nRecorded at: ")
+                    .is_some_and(|(_, at)| at.trim().parse::<jiff::Timestamp>().is_ok()))
+            || ["checkpoint", "agent-session"].iter().all(|marker| {
+                entry
+                    .keywords
+                    .iter()
+                    .any(|keyword| keyword.trim().eq_ignore_ascii_case(marker))
+            });
+        let ordinary_save = matches!(entry.source.as_str(), "mcp" | "external:mcp")
+            && !checkpoint
+            && entry.metadata.get("capture_replay_key").is_none()
+            && entry.metadata.get("provenance").is_none_or(|p| {
+                p["tool_name"] == "save_memory"
+                    && p["source_kind"] == "memory_write"
+                    && p.get("model_invocation").is_none()
+            });
+        if !ordinary_save
+            || namespace::is_internal_only_row(&entry)
+            || namespace::is_continuity_projection_entry(&entry)
+            || namespace::is_kanban_entry(&entry)
+            || namespace::is_handoff_entry(&entry)
+            || namespace::is_eval_entry(&entry)
+            || namespace::surface_of(&entry) != namespace::Surface::Memory
+            || protected
+        {
+            return Err(MemoryError::InvalidArg("protected memory".into()));
+        }
+        let conflict = || MemoryError::InvalidArg("memory revision conflict".into());
+        if entry.revision != expected_revision {
+            return Err(conflict());
+        }
+        let revision = expected_revision.checked_add(1).ok_or_else(conflict)?;
+        if let Some(body) = text {
+            db::refuse_retired_sticky_row_within_tx(&tx, id, "edited")?;
+            if crate::noise::scrub_think_tags(body).trim().is_empty() {
+                return Err(MemoryError::InvalidArg("empty memory body".into()));
+            }
+            entry.text = body.to_owned();
+            entry.vector = None;
+            db::upsert_within_tx(&tx, &entry, self.vec_available, None)?;
+        } else if !db::archive_memory_revision_within_tx(&tx, id, expected_revision)? {
+            return Err(conflict());
+        }
+        tx.commit()?;
+        Ok(revision)
+    }
+
     /// Fetch a single entry by ID with archive visibility control.
     ///
     /// tachi#1569 deliberately leaves this route ungated, unlike the list

@@ -484,3 +484,144 @@ fn attempted_marker_follows_metadata_across_resaves() {
         .collect();
     assert_eq!(pending, vec![tagged.id.clone()]);
 }
+
+fn ordinary_mcp_note(id: &str) -> MemoryEntry {
+    let mut entry = test_entry(id);
+    entry.source = "mcp".into();
+    entry
+}
+
+#[test]
+fn edit_active_memory_updates_body_and_search_projections_at_one_revision() {
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    let mut store = MemoryStore::open(temp.path().to_str().unwrap()).unwrap();
+    let mut entry = ordinary_mcp_note("editable");
+    entry.text = "obsoleteword".into();
+    entry.metadata = serde_json::json!({"context": {"keep": true}});
+    entry.vector = Some(vec![0.11; 1024]);
+    store.upsert(&entry).unwrap();
+    let before = store.get(&entry.id).unwrap().unwrap();
+    assert_eq!(before.source, "external:mcp");
+    let vector_count = |store: &MemoryStore| -> i64 {
+        store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories_vec WHERE id = 'editable'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    if store.vec_available {
+        assert_eq!(vector_count(&store), 1);
+    }
+    let revision = store
+        .edit_active_memory(&entry.id, before.revision, Some("replacementword"))
+        .unwrap();
+    assert_eq!(revision, before.revision + 1);
+    for text in [Some("stale overwrite"), None] {
+        assert!(matches!(
+            store.edit_active_memory(&entry.id, before.revision, text),
+            Err(MemoryError::InvalidArg(_))
+        ));
+    }
+    let after = store.get(&entry.id).unwrap().unwrap();
+    assert_eq!(after.revision, revision);
+    assert_eq!(after.text, "replacementword");
+    assert_eq!(after.metadata, before.metadata);
+    assert_eq!(after.summary, before.summary);
+    assert_eq!(after.path, before.path);
+    assert_eq!(after.scope, before.scope);
+    assert_eq!(after.source, before.source);
+    assert_eq!(after.domain, before.domain);
+    if store.vec_available {
+        assert_eq!(vector_count(&store), 0);
+    }
+    for (word, count) in [("obsoleteword", 0), ("replacementword", 1)] {
+        let hits: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH ?1 AND id = 'editable'",
+                [word],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, count);
+    }
+}
+
+#[test]
+fn edit_active_memory_forget_is_reversible_and_never_creates_or_revives() {
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    let mut store = MemoryStore::open(temp.path().to_str().unwrap()).unwrap();
+    let mut entry = ordinary_mcp_note("forgettable");
+    entry.retention_policy = None;
+    let try_missing = |store: &mut MemoryStore, revision| {
+        assert!(matches!(
+            store.edit_active_memory(&entry.id, revision, Some("unexpected")),
+            Err(MemoryError::NotFound(_))
+        ));
+    };
+    try_missing(&mut store, 1);
+    assert!(store.get_with_options(&entry.id, true).unwrap().is_none());
+    store.upsert(&entry).unwrap();
+    let revision = store.edit_active_memory(&entry.id, 1, None).unwrap();
+    assert_eq!(revision, 2);
+    try_missing(&mut store, revision);
+    assert!(store.get(&entry.id).unwrap().is_none());
+    assert!(store
+        .restore_archived_if_revision(&entry.id, revision)
+        .unwrap());
+    assert_eq!(store.get(&entry.id).unwrap().unwrap().text, entry.text);
+}
+
+#[test]
+fn edit_active_memory_refuses_protected_and_internal_rows() {
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    let mut store = MemoryStore::open(temp.path().to_str().unwrap()).unwrap();
+    let mut internal = ordinary_mcp_note("internal");
+    internal.path = "/anchors/people/example".into();
+    internal.retention_policy = None;
+    let mut pinned = ordinary_mcp_note("pinned");
+    pinned.retention_policy = Some("pinned".into());
+    let mut permanent = ordinary_mcp_note("permanent");
+    permanent.retention_policy = Some("permanent".into());
+    let mut expired = ordinary_mcp_note("expired");
+    expired.valid_until = Some("2001-01-01T00:00:00Z".into());
+    store.upsert(&expired).unwrap();
+    assert!(matches!(
+        store.edit_active_memory(&expired.id, 1, None),
+        Err(MemoryError::NotFound(_))
+    ));
+    let mut capture = ordinary_mcp_note("session");
+    capture.source = "capture_session".into();
+    capture.retention_policy = Some("ephemeral".into());
+    capture.metadata = serde_json::json!({
+        "capture_replay_key": "capture-replay:session",
+        "provenance": {"tool_name": "capture_session", "source_kind": "session_capture",
+                       "model_invocation": {"id": "receipt"}}
+    });
+    let mut receipt = ordinary_mcp_note("historical-receipt");
+    receipt.metadata = serde_json::json!({"provenance": {
+        "tool_name": "save_memory", "source_kind": "memory_write",
+        "model_invocation": {"id": "preserved"}
+    }});
+    let mut dated = ordinary_mcp_note("dated");
+    dated.path = "/agent/checkpoints/2026-12-21".into();
+    let mut custom = ordinary_mcp_note("custom");
+    custom.keywords = vec!["checkpoint".into(), "agent-session".into()];
+    let mut other = ordinary_mcp_note("other");
+    other.source = "external:mcp_other".into();
+    for entry in [
+        internal, pinned, permanent, capture, receipt, dated, custom, other,
+    ] {
+        store.upsert(&entry).unwrap();
+        for text in [Some("unexpected"), None] {
+            assert!(matches!(
+                store.edit_active_memory(&entry.id, 1, text),
+                Err(MemoryError::InvalidArg(_))
+            ));
+        }
+        assert_eq!(store.get(&entry.id).unwrap().unwrap().revision, 1);
+    }
+}
