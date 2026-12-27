@@ -23,4 +23,5 @@ uuid = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
+tachi-runtime-core = { path = "../tachi-runtime-core" }
 tempfile = "3"

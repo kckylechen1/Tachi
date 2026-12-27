@@ -26,7 +26,6 @@ ORDINARY_PROSE_PATHS = (
     'docs/engineering/operations/test-failure-injection.md',
     'docs/engineering/operations/current-store-admission-preparation.md',
     'docs/engineering/operations/portable-version-admission.md',
-    'docs/engineering/operations/fts-split-repair.md',
     'docs/engineering/operations/legacy-entrypoints.md',
     'docs/UPGRADING.md',
     'wiki/skills/eng-auto-checkpoint.md',
