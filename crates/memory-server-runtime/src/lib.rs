@@ -971,7 +971,9 @@ impl DbRuntime {
             // identity through an attached twin either: go straight to the
             // request-owned direct read.
             BoundReadRoute::RequireDirectRead => {
-                let _gate = read_or_recover(&self.global_rw_gate, "path_db_read_gate");
+                let _global_gate = self
+                    .targets_global_db(&key)
+                    .then(|| read_or_recover(&self.global_rw_gate, "path_db_read_gate"));
                 let mut store = open_read_store(&key, label, &self.kernel_policy)?;
                 return f(&mut store);
             }
@@ -1006,9 +1008,17 @@ impl DbRuntime {
             });
         }
 
-        let _gate = read_or_recover(&self.global_rw_gate, "path_db_read_gate");
+        let _global_gate = self
+            .targets_global_db(&key)
+            .then(|| read_or_recover(&self.global_rw_gate, "path_db_read_gate"));
         let mut store = open_read_store(&key, label, &self.kernel_policy)?;
         f(&mut store)
+    }
+
+    fn targets_global_db(&self, canonical_key: &Path) -> bool {
+        self.global_db_path.as_path() == canonical_key
+            || std::fs::canonicalize(self.global_db_path.as_path())
+                .is_ok_and(|global_canonical| global_canonical == canonical_key)
     }
 
     /// Write a DB whose manifest role the caller has already resolved — the
@@ -1127,10 +1137,12 @@ impl DbRuntime {
             }
         }
 
-        // This gate protects the open itself just as the existing unattached
-        // read closure does. It is dropped before the request session escapes.
+        // Only acquire the global gate when opening the global DB itself.
+        // Dropped before the request session escapes.
         let store = {
-            let _gate = read_or_recover(&self.global_rw_gate, "path_db_read_gate");
+            let _global_gate = self
+                .targets_global_db(&key)
+                .then(|| read_or_recover(&self.global_rw_gate, "path_db_read_gate"));
             open_read_store(&key, StoreLabel::Declared(label), &self.kernel_policy)?
         };
         Ok(Some(RequestScopedReadStore { store }))

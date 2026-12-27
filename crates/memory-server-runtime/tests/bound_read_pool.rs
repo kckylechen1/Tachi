@@ -245,3 +245,61 @@ fn replaced_bound_path_is_refused_before_serving_cached_data() {
     assert!(!called, "a stale bound identity reached the callback");
     assert!(result.unwrap_err().contains("physical identity"));
 }
+
+#[test]
+fn unattached_project_read_does_not_hold_the_unrelated_global_gate() {
+    let fixture = Fixture::new(Some("named"));
+    let unattached = fixture.root.join("unattached").join("tachi-memory.db");
+    std::fs::create_dir(unattached.parent().unwrap()).expect("unattached dir");
+    drop(
+        MemoryStore::open_with_label(unattached.to_str().unwrap(), "unattached")
+            .expect("seed unattached store"),
+    );
+    let runtime = fixture.runtime();
+    runtime
+        .with_path_store_read_with_label(&unattached, "unattached", |_| {
+            assert!(
+                runtime.global_rw_gate.try_write().is_ok(),
+                "an unattached project read acquired the unrelated global gate"
+            );
+            Ok(())
+        })
+        .expect("unattached project read");
+    assert!(runtime.attached_project_dbs.read().unwrap().is_empty());
+}
+
+#[test]
+fn unattached_read_session_open_does_not_wait_on_global_write_gate() {
+    let fixture = Fixture::new(Some("named"));
+    let unattached = fixture
+        .root
+        .join("unattached-session")
+        .join("tachi-memory.db");
+    std::fs::create_dir(unattached.parent().unwrap()).expect("unattached session dir");
+    drop(
+        MemoryStore::open_with_label(unattached.to_str().unwrap(), "unattached")
+            .expect("seed unattached store"),
+    );
+    let runtime = fixture.runtime();
+    let _global_write = runtime.global_rw_gate.write().unwrap();
+    let session = runtime
+        .open_unattached_path_store_read_session_with_label(&unattached, "unattached")
+        .expect("unattached read session must not block on global write gate");
+    assert!(session.is_some());
+}
+
+#[test]
+fn direct_path_read_targeting_global_db_still_holds_global_gate() {
+    let fixture = Fixture::new(Some("named"));
+    let runtime = fixture.runtime();
+    let global_path = runtime.global_db_path_buf();
+    runtime
+        .with_path_store_read(&global_path, |_| {
+            assert!(
+                runtime.global_rw_gate.try_write().is_err(),
+                "a direct path read targeting global_db_path must hold global_rw_gate"
+            );
+            Ok(())
+        })
+        .expect("direct global path read");
+}
