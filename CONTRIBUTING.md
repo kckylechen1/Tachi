@@ -6,7 +6,7 @@ Thank you for your interest in Tachi.
 
 Tachi is maintained by a single author. To keep the copyright, licensing, and
 product direction unified, pull requests from outside contributors are not
-accepted and will be closed automatically.
+accepted.
 
 You are welcome to:
 
@@ -17,5 +17,4 @@ You are welcome to:
   advisory.
 
 For all other feedback, suggestions, or questions, please use GitHub Discussions
-or open an issue. Opening a pull request will trigger an automated close with a
-link to this document.
+or open an issue.

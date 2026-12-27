@@ -445,7 +445,7 @@ Tachi is not a general-purpose vector database or a managed memory cloud. It is 
 
 ## Contributing
 
-**Tachi is currently not accepting external contributions.** The project has a single maintainer and copyright holder; outside pull requests are closed automatically by `.github/workflows/close-external-prs.yml`. See [CONTRIBUTING.md](CONTRIBUTING.md). You are welcome to use, fork, and study Tachi under AGPL-3.0-only.
+**Tachi is currently not accepting external contributions.** The project has a single maintainer and copyright holder; outside pull requests are not accepted and will be closed. See [CONTRIBUTING.md](CONTRIBUTING.md). You are welcome to use, fork, and study Tachi under AGPL-3.0-only.
 
 ## License
 

@@ -245,6 +245,12 @@ impl SharedWriteHoldWatchdog {
 }
 
 impl WriteHoldWatchdog {
+    /// Pre-initialize the shared timer worker before acquiring store locks so
+    /// one-time OS thread creation never inflates a write hold duration.
+    pub(crate) fn ensure_started() {
+        let _ = SharedWriteHoldWatchdog::global();
+    }
+
     /// Register with the shared timer worker instead of creating one OS
     /// thread per write. `0` means the worker failed to start.
     pub(crate) fn arm(label: &str, gate_wait: Duration, store_wait: Duration) -> Self {
@@ -300,6 +306,7 @@ pub(crate) struct WriteHoldWarnGuard<'a> {
 
 impl<'a> WriteHoldWarnGuard<'a> {
     pub(crate) fn new(label: &'a str) -> Self {
+        WriteHoldWatchdog::ensure_started();
         Self {
             label,
             gate_wait: Duration::ZERO,
@@ -311,14 +318,13 @@ impl<'a> WriteHoldWarnGuard<'a> {
 
     /// Record the observed waits and pin `acquired` to NOW — called
     /// immediately after `lock_or_recover` returned on the store mutex, so
-    /// the hold is measured from store-lock acquisition. Also arms the
-    /// in-hold watchdog at the same instant (the closure is now holding the
-    /// lock and may never return).
+    /// the hold is measured from store-lock acquisition. Arms the in-hold
+    /// watchdog first so registration overhead never inflates `acquired`.
     pub(crate) fn arm(&mut self, gate_wait: Duration, store_wait: Duration) {
         self.gate_wait = gate_wait;
         self.store_wait = store_wait;
-        self.acquired = Some(Instant::now());
         self.watchdog = Some(WriteHoldWatchdog::arm(self.label, gate_wait, store_wait));
+        self.acquired = Some(Instant::now());
     }
 }
 

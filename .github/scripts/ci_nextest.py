@@ -17,7 +17,7 @@ from ci_acceptance import classify_jobs, decode
 from ci_scope import git
 
 
-JOBS = {"rust": "Rust workspace", "rust-linux": "Rust workspace (Linux, observational)"}
+JOBS = {"rust": "Rust workspace"}
 SHA = re.compile(r"[0-9a-f]{40}")
 KEY = re.compile(r"[0-9a-f]{64}")
 MARKER = "Full nextest v1 "
@@ -49,8 +49,6 @@ def only_observers_failed(rows):
     plan = Path(__file__).resolve().parents[1] / "acceptance-plan.json"
     _, observers = classify_jobs(decode(plan.read_text(encoding="utf-8")))
     allowed = set()
-    if "rust-linux" in observers:
-        allowed.add(JOBS["rust-linux"])
     if "physical-db-identity-windows" in observers:
         allowed.update(f"Physical DB identity fallback (Windows, {crate})"
                        for crate in ("tachi-server", "memcore", "tachi-clean"))
@@ -138,8 +136,6 @@ def fingerprint(root, env, number, head):
                   rustc=subprocess.check_output(["rustc", "-vV"], text=True, timeout=10),
                   cargo=subprocess.check_output(["cargo", "-V"], text=True, timeout=10),
                   nextest=hashlib.sha256(Path(env["AUDITED_NEXTEST"]).read_bytes()).hexdigest())
-    if env["GITHUB_JOB"] == "rust-linux":
-        inputs["bwrap"] = hashlib.sha256(Path("/usr/bin/bwrap").read_bytes()).hexdigest()
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 

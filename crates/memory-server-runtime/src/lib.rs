@@ -1486,6 +1486,7 @@ impl DbRuntime {
             return f(&mut store);
         };
 
+        WriteHoldWatchdog::ensure_started();
         let gate_wait_started = Instant::now();
         let mut gate_wait = Duration::ZERO;
         let mut gate_hold_started = None;
@@ -1502,7 +1503,6 @@ impl DbRuntime {
             let resource_wait_started = Instant::now();
             let mut store = lock_or_recover(&self.global_store, "global_store");
             resource_wait = resource_wait_started.elapsed();
-            resource_hold_started = Some(Instant::now());
             // issue #1588 R8: the in-hold watchdog was armed only on the
             // non-recorder path, so a forever-hold through the recorder
             // branch was silent (post-hold-only timing). Arm the same
@@ -1510,6 +1510,7 @@ impl DbRuntime {
             // when the closure returns OR panics. The post-hold warn and the
             // recorder receipt below are unchanged.
             let _watchdog = WriteHoldWatchdog::arm("global_store", gate_wait, resource_wait);
+            resource_hold_started = Some(Instant::now());
             let result = f(&mut store);
             resource_hold = resource_hold_started
                 .expect("resource hold timer set before measured write")
@@ -4080,13 +4081,15 @@ mod tests {
         std::fs::create_dir_all(global_db.parent().expect("global parent")).expect("global dir");
         let runtime = Arc::new(test_runtime(global_db));
 
+        let _ = SharedWriteHoldWatchdog::global();
         let baseline = WRITE_HOLD_WARN_COUNT.load(Ordering::Relaxed);
 
-        // Shrink the threshold so a sub-second hold is measurable.
-        WRITE_HOLD_WARN_THRESHOLD_OVERRIDE_MILLIS.store(50, Ordering::Relaxed);
+        // Shrink the threshold so a sub-second hold is measurable while
+        // keeping enough scheduling headroom for 8-thread VM CI runs.
+        WRITE_HOLD_WARN_THRESHOLD_OVERRIDE_MILLIS.store(150, Ordering::Relaxed);
 
         // Phase A — the fast path stays silent: a sub-threshold hold (5ms <
-        // 50ms) must warn 0 times. The in-hold watchdog wakes after the
+        // 150ms) must warn 0 times. The in-hold watchdog wakes after the
         // threshold, finds the hold already disarmed by the guard's Drop, and
         // fires nothing.
         runtime
@@ -4102,19 +4105,19 @@ mod tests {
         );
 
         // Phase B — a slow-returning hold: the in-hold watchdog fires at the
-        // 50ms threshold while the 200ms closure is still sleeping, and the
+        // 150ms threshold while the 350ms closure is still sleeping, and the
         // Drop guard fires again at release with the final total — exactly
         // two events, distinct phases.
         runtime
             .with_global_store(|_store| {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(350));
                 Ok(())
             })
             .expect("slow write");
         assert_eq!(
             WRITE_HOLD_WARN_COUNT.load(Ordering::Relaxed) - baseline,
             2,
-            "a 200ms hold with a 50ms threshold must warn twice: the in-hold \
+            "a 350ms hold with a 150ms threshold must warn twice: the in-hold \
              watchdog tier at the threshold plus the post-hold Drop tier at \
              release (two events, distinct phases)"
         );
@@ -4146,7 +4149,7 @@ mod tests {
         // The closure is provably blocked INSIDE the hold: it sent `held` only
         // after acquiring the store lock and cannot return until `release` is
         // sent. The in-hold warn must bump the counter while it is blocked.
-        let inhold_deadline = Instant::now() + Duration::from_millis(50 * 20);
+        let inhold_deadline = Instant::now() + Duration::from_millis(150 * 20);
         while WRITE_HOLD_WARN_COUNT.load(Ordering::Relaxed) - before_inhold == 0 {
             assert!(
                 Instant::now() < inhold_deadline,
@@ -4176,7 +4179,7 @@ mod tests {
         let before_panic = WRITE_HOLD_WARN_COUNT.load(Ordering::Relaxed);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.with_global_store::<()>(|_store| {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(350));
                 panic!("intentional panic for the write-hold warn on unwind (#1588 R3)")
             })
         }));
@@ -4223,7 +4226,7 @@ mod tests {
         // The closure is provably blocked INSIDE the hold (it sent `held`
         // after acquiring the store lock and cannot return until `release` is
         // sent). The in-hold warn must bump the counter while it is blocked.
-        let inhold_deadline = Instant::now() + Duration::from_millis(50 * 20);
+        let inhold_deadline = Instant::now() + Duration::from_millis(150 * 20);
         while WRITE_HOLD_WARN_COUNT.load(Ordering::Relaxed) - before_recorder == 0 {
             assert!(
                 Instant::now() < inhold_deadline,
@@ -4259,9 +4262,9 @@ mod tests {
         assert_eq!(receipt.action, "write");
         assert!(receipt.completed, "the released write completed Ok");
         assert!(
-            receipt.resource_hold >= Duration::from_millis(50),
+            receipt.resource_hold >= Duration::from_millis(150),
             "the recorded hold must include the parked over-threshold duration \
-             (measured {}, threshold 50ms)",
+             (measured {}, threshold 150ms)",
             receipt.resource_hold.as_millis()
         );
 

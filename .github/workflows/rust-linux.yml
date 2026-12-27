@@ -1,0 +1,205 @@
+name: Rust Linux (observational)
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scope:
+    name: Classify Linux Rust applicability
+    if: >-
+      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner) ||
+      (github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    outputs:
+      run_rust: ${{ steps.scope.outputs.run_rust }}
+
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 2
+
+      - name: Classify change applicability
+        id: scope
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          python3 scripts/candidate_identity.py --requested-head "$PR_HEAD_SHA" --base "$PR_BASE_SHA" --fetch-missing
+          python3 .github/scripts/ci_scope.py --github-output
+
+  rust-linux:
+    name: Rust workspace (Linux, observational)
+    # Standalone observational Linux Rust workflow: runs workspace tests,
+    # portable-kernel checks, and doc tests on ubuntu-24.04 under the same
+    # owner admission and applicability as Full CI's macOS `rust` gate, without
+    # delaying `acceptance`.
+    needs: scope
+    if: >-
+      needs.scope.outputs.run_rust == 'true' && (
+      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner) ||
+      (github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      # With debug = 0 cargo defaults to `-C strip=debuginfo`. Nothing here ships; skip the strip.
+      CARGO_PROFILE_DEV_STRIP: "none"
+      CARGO_PROFILE_TEST_STRIP: "none"
+      NEXTEST_TEST_THREADS: "4"
+      RUST_TEST_THREADS: "4"
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 2
+
+      - name: Setup Rust
+        id: rust_setup
+        uses: ./.github/actions/setup-rust
+
+      - name: Identify runner image for Rust cache
+        id: rust_cache_image
+        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' }}
+        shell: bash
+        run: |
+          : "${ImageOS:?runner image OS is required}"
+          : "${ImageVersion:?runner image version is required}"
+          printf 'os=%s\nversion=%s\n' "$ImageOS" "$ImageVersion" >> "$GITHUB_OUTPUT"
+
+      # Restore-only here. Only main pushes save (see "Save Rust cache" at job end).
+      - name: Restore Rust dependencies and build outputs
+        id: rust_cache
+        if: ${{ !cancelled() && steps.rust_cache_image.outcome == 'success' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target/debug
+            !target/debug/incremental
+          key: rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_cache_image.outputs.os }}-${{ steps.rust_cache_image.outputs.version }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', '.github/workflows/rust-linux.yml', '.github/actions/setup-rust/**') }}-${{ github.sha }}
+          restore-keys: |
+            rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_cache_image.outputs.os }}-${{ steps.rust_cache_image.outputs.version }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', '.github/workflows/rust-linux.yml', '.github/actions/setup-rust/**') }}-
+
+      - name: Mark cargo-nextest install
+        id: nextest_mark
+        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' }}
+        run: bash .github/scripts/bind_audited_tool.sh --mark cargo-nextest
+
+      - name: Install cargo-nextest
+        id: nextest_install
+        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' }}
+        uses: taiki-e/install-action@c295c25a8d3df7288fa86db860a4f8062bf76ad8 # releases/nextest snapshot 2026-07-25
+        with:
+          tool: nextest@0.9.140
+          checksum: true
+          fallback: none
+
+      - name: Bind audited cargo-nextest
+        id: nextest_bind
+        if: ${{ !cancelled() && steps.nextest_install.outcome == 'success' }}
+        run: bash .github/scripts/bind_audited_tool.sh AUDITED_NEXTEST cargo-nextest nextest 0.9.140
+
+      - name: Verify nextest retry acceptance
+        if: ${{ !cancelled() && steps.nextest_bind.outcome == 'success' }}
+        run: python3 .github/scripts/verify_nextest_retry_policy.py
+
+      - name: Install Linux sandbox primitive (bubblewrap)
+        id: bwrap_setup
+        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' && steps.nextest_install.outcome == 'success' && steps.nextest_bind.outcome == 'success' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          /usr/bin/bwrap --ro-bind / / --dev /dev --proc /proc -- /bin/true
+
+      - name: Run workspace tests
+        id: workspace_tests
+        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' && steps.nextest_install.outcome == 'success' && steps.nextest_bind.outcome == 'success' && steps.bwrap_setup.outcome == 'success' }}
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          : "${AUDITED_NEXTEST:?}"
+          MEMCORE_TEST_TEMPLATE_DIR="$(mktemp -d)"
+          export MEMCORE_TEST_TEMPLATE_DIR
+          trap 'rm -rf -- "$MEMCORE_TEST_TEMPLATE_DIR"' EXIT
+          if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" ]]; then
+            scope_args=()
+            while IFS= read -r arg; do
+              [[ -n "$arg" ]] && scope_args+=("$arg")
+            done < <(python3 .github/scripts/ci_affected_crates.py --nextest-args)
+            if ((${#scope_args[@]} == 0)); then
+              scope_args=(--workspace)
+            fi
+            "${AUDITED_NEXTEST:?}" nextest run "${scope_args[@]}" --locked --profile ci
+          else
+            "${AUDITED_NEXTEST:?}" nextest run --workspace --locked --profile ci
+          fi
+
+      - name: Verify portable-kernel feature boundary
+        id: portable
+        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' }}
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]] || python3 .github/scripts/ci_affected_crates.py --includes portable-kernel; then
+            cargo test -p portable-kernel --features portable-contract-test --locked
+          else
+            echo "Skipping portable-kernel feature boundary: portable-kernel not in affected crate set"
+          fi
+
+      - name: Run doc tests
+        id: doctests
+        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' }}
+        run: cargo test --workspace --locked --doc
+
+      - name: Save Rust cache
+        if: >-
+          ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+              steps.rust_cache.outputs.cache-hit != 'true' &&
+              (steps.workspace_tests.outcome == 'success' || steps.rust_cache.outputs.cache-matched-key == '') }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target/debug
+            !target/debug/incremental
+          key: ${{ steps.rust_cache.outputs.cache-primary-key }}

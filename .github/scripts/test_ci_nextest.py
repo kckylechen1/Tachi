@@ -67,8 +67,7 @@ class NextestReuse(unittest.TestCase):
         self.suite = dict(success, name="Run workspace tests", number=8)
         self.marker = dict(success, name=ci.MARKER + key, number=9)
         self.jobs = [dict(job, name="acceptance"),
-                     dict(job, name=ci.JOBS["rust"], steps=[self.suite, self.marker]),
-                     dict(job, name=ci.JOBS["rust-linux"], steps=[self.suite])]
+                     dict(job, name=ci.JOBS["rust"], steps=[self.suite, self.marker])]
 
     def lookup(self, latest=None):
         responses = iter([[self.pr], self.runs, dict(total_count=len(self.jobs), jobs=self.jobs),
@@ -128,27 +127,23 @@ class NextestReuse(unittest.TestCase):
                        conclusion="failure")
         self.jobs.append(windows)
         self.assertEqual(set(self.lookup()), {"rust"})
-        self.jobs.pop()
-        linux = self.jobs[2]
-        linux.update(conclusion="failure", steps=[self.suite, self.marker])
-        self.assertEqual(set(self.lookup()), {"rust"})
         # A display name alone cannot authorize an exclusion.
-        with patch.object(ci, "classify_jobs", return_value=(["rust-linux"], [])), self.assertRaises(ValueError):
+        with patch.object(ci, "classify_jobs", return_value=(["physical-db-identity-windows"], [])), self.assertRaises(ValueError):
             self.lookup()
-        with patch.dict(linux, conclusion="cancelled"), self.assertRaises(ValueError):
+        with patch.dict(windows, conclusion="cancelled"), self.assertRaises(ValueError):
             self.lookup()
         with patch.dict(self.jobs[0], conclusion="failure"), self.assertRaises(ValueError):
             self.lookup()
-        with patch.dict(linux, name="Secret scan (gitleaks)"), self.assertRaises(ValueError):
+        with patch.dict(windows, name="Secret scan (gitleaks)"), self.assertRaises(ValueError):
             self.lookup()
-        with patch.dict(linux, conclusion="success"), self.assertRaises(ValueError):
+        with patch.dict(windows, conclusion="success"), self.assertRaises(ValueError):
             self.lookup()
         with self.assertRaises(ValueError):
             self.lookup(dict(total_count=1, workflow_runs=[dict(run, conclusion="cancelled")]))
 
     def test_real_steps_record_only_successful_workspace_runs(self):
         scripts = (ROOT / ".github/workflows/ci.yml").read_text().split("      - name: Run workspace tests\n")[1:]
-        self.assertEqual(len(scripts), 2)
+        self.assertEqual(len(scripts), 1)
         selector = self.repo / ".github/scripts/ci_affected_crates.py"
         selector.parent.mkdir(parents=True)
         output = self.base / "output"
