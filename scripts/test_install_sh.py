@@ -146,6 +146,7 @@ class InstallScriptTests(unittest.TestCase):
             "TACHI_HOME": str(self.db.parents[1]),
             "TACHI_DAEMON_GLOBAL_DB": str(self.db),
         }
+        self.base_env.pop("TACHI_DAEMON_SQLITE_MEMSTATUS", None)
 
     def tearDown(self) -> None:
         self.tempdir.cleanup()
@@ -1020,6 +1021,75 @@ launchctl() {
         self.assertIn("master.env", res.stderr)
         self.assertEqual(plist.read_bytes(), before)
         master.unlink()
+
+    def test_existing_sqlite_memstatus_zero_is_preserved_across_reinstall(self) -> None:
+        plist = self.launch_agents() / f"{LABEL}.plist"
+        self.write_launch_agent(
+            plist,
+            "--global-db",
+            str(self.db),
+            "--no-project-db",
+            environment={"TACHI_DAEMON_SQLITE_MEMSTATUS": "0"},
+        )
+        self.write_loaded_job(
+            "--global-db",
+            str(self.db),
+            "--no-project-db",
+            pid=4242,
+            environment={"TACHI_DAEMON_SQLITE_MEMSTATUS": "0"},
+        )
+        self.status.write_text(running(4242), encoding="utf-8")
+
+        result = self.run_bash(self.service_driver(), {"DRAIN_MANAGED_JOB": "1"})
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        parsed = plistlib.loads(plist.read_bytes())
+        self.assertEqual(parsed["EnvironmentVariables"].get("TACHI_DAEMON_SQLITE_MEMSTATUS"), "0")
+
+    def test_sqlite_memstatus_env_override_and_validation(self) -> None:
+        plist = self.launch_agents() / f"{LABEL}.plist"
+        self.status.write_text('{"state":"none"}', encoding="utf-8")
+
+        # Explicit 0 opts in on a fresh install.
+        res = self.run_bash(self.service_driver(), {"TACHI_DAEMON_SQLITE_MEMSTATUS": "0"})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        parsed = plistlib.loads(plist.read_bytes())
+        self.assertEqual(parsed["EnvironmentVariables"].get("TACHI_DAEMON_SQLITE_MEMSTATUS"), "0")
+
+        # Explicit 1 or empty clears an existing 0 back to default (omitted).
+        for reset_value in ("1", ""):
+            with self.subTest(reset_value=reset_value):
+                for marker in ("launchctl", "bootstrapped", "draining"):
+                    (self.root / marker).unlink(missing_ok=True)
+                self.write_launch_agent(
+                    plist,
+                    "--global-db",
+                    str(self.db),
+                    "--no-project-db",
+                    environment={"TACHI_DAEMON_SQLITE_MEMSTATUS": "0"},
+                )
+                self.status.write_text('{"state":"none"}', encoding="utf-8")
+                res = self.run_bash(
+                    self.service_driver(), {"TACHI_DAEMON_SQLITE_MEMSTATUS": reset_value}
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                parsed = plistlib.loads(plist.read_bytes())
+                self.assertNotIn("TACHI_DAEMON_SQLITE_MEMSTATUS", parsed["EnvironmentVariables"])
+
+        # Invalid value fails closed before touching existing plist or launchctl.
+        (self.root / "launchctl").unlink(missing_ok=True)
+        before = self.write_launch_agent(
+            plist,
+            "--global-db",
+            str(self.db),
+            "--no-project-db",
+            environment={"TACHI_DAEMON_SQLITE_MEMSTATUS": "0"},
+        )
+        res = self.run_bash(self.service_driver(), {"TACHI_DAEMON_SQLITE_MEMSTATUS": "false"})
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("Invalid TACHI_DAEMON_SQLITE_MEMSTATUS=false", res.stderr)
+        self.assertEqual(plist.read_bytes(), before)
+        self.assertFalse((self.root / "launchctl").exists())
 
 
 if __name__ == "__main__":

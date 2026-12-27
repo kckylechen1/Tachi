@@ -164,7 +164,11 @@ Use this only if the daemon and its extensions can run without SQLite
 (`sqlite3_memory_used`, `sqlite3_memory_highwater`, `sqlite3_status64`) and
 [soft and hard heap limits](https://www.sqlite.org/c3ref/hard_heap_limit64.html).
 SQLite cannot enforce those limits with accounting off. Unset the variable
-and restart the daemon to restore the defaults.
+and restart the daemon to restore the defaults. When reinstalling the
+LaunchAgent via `scripts/install.sh`, an existing plist entry of
+`TACHI_DAEMON_SQLITE_MEMSTATUS=0` is preserved automatically; pass
+`TACHI_DAEMON_SQLITE_MEMSTATUS=0` to opt in during install or
+`TACHI_DAEMON_SQLITE_MEMSTATUS=1` to restore defaults.
 
 Homebrew remains the recommended way to install and upgrade the binary. The
 release formula update script also emits a `service do` block so the tap can

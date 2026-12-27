@@ -321,6 +321,7 @@ check_existing_plist_scope() {
   local plist="$1" expected="$2" domain="$3" count arg i key
   local -a arguments=() metadata=()
   [[ -e "$plist" || -L "$plist" ]] || return 0
+  existing_plist_present=1
   plutil -lint -s "$plist" || return 1
   count=$(plutil -extract ProgramArguments raw -expect array "$plist") || return 1
   for ((i = 0; i < count; i++)); do
@@ -350,6 +351,12 @@ check_existing_plist_scope() {
         metadata+=("$key=${arg%.}")
       fi
     done
+    if plutil -type "EnvironmentVariables.TACHI_DAEMON_SQLITE_MEMSTATUS" "$plist" >/dev/null 2>&1; then
+      arg=$(plutil -extract "EnvironmentVariables.TACHI_DAEMON_SQLITE_MEMSTATUS" raw -expect string -n "$plist" && printf '.') || return 1
+      if [[ "${arg%.}" == "0" ]]; then
+        existing_sqlite_memstatus_zero=1
+      fi
+    fi
   fi
   check_launch_agent_db "$expected" "Existing LaunchAgent plist $plist" "$domain" \
     ${metadata[@]+"${metadata[@]}"} -- ${arguments[@]+"${arguments[@]}"} >/dev/null
@@ -377,6 +384,8 @@ read_launchctl_scope() {
               'inherited environment') inherited+=("$entry") ;;
               environment) environment+=("$entry") ;;
             esac
+          elif [[ "$section" == environment && "$entry" == 'TACHI_DAEMON_SQLITE_MEMSTATUS => 0' ]]; then
+            launch_sqlite_memstatus_zero=1
           elif [[ "$entry" != *' => '* ]]; then
             return 1
           fi
@@ -405,7 +414,7 @@ read_launchctl_scope() {
 check_loaded_job_scope() {
   local job="$1" expected="$2" target="$3" scope_kind
   local -a launch_arguments=() launch_metadata=()
-  local launch_environment_seen=0
+  local launch_environment_seen=0 launch_sqlite_memstatus_zero=0
   read_launchctl_scope "$job" "$target" || return 1
   scope_kind=$(check_launch_agent_db "$expected" "Loaded LaunchAgent $target" '' \
     ${launch_metadata[@]+"${launch_metadata[@]}"} -- \
@@ -413,6 +422,9 @@ check_loaded_job_scope() {
   if [[ "$scope_kind" != absolute ]] && ((!launch_environment_seen)); then
     printf '❌ Cannot read the loaded LaunchAgent environment for %s\n' "$target" >&2
     return 1
+  fi
+  if ((!existing_plist_present && launch_sqlite_memstatus_zero)); then
+    existing_sqlite_memstatus_zero=1
   fi
   local loaded_arg
   for loaded_arg in ${launch_arguments[@]+"${launch_arguments[@]}"}; do
@@ -733,6 +745,15 @@ install_locked_daemon_service() {
   local plist="$launch_agents/$label.plist"
   local expected job service_target absolute_db managed_pid="" print_error
   local existing_allow_schema_migration=0 migration_arg=""
+  local sqlite_memstatus="${TACHI_DAEMON_SQLITE_MEMSTATUS-}"
+  local sqlite_memstatus_set="${TACHI_DAEMON_SQLITE_MEMSTATUS+1}"
+  local existing_sqlite_memstatus_zero=0 existing_plist_present=0
+  local sqlite_memstatus_environment=""
+
+  if [[ -n "$sqlite_memstatus_set" && -n "$sqlite_memstatus" && "$sqlite_memstatus" != "0" && "$sqlite_memstatus" != "1" ]]; then
+    printf '❌ Invalid TACHI_DAEMON_SQLITE_MEMSTATUS=%s (use 0 to opt in, or 1/empty to restore default)\n' "$sqlite_memstatus" >&2
+    exit 1
+  fi
 
   # Ordinary installs use the default Agent surface. Preserve an explicitly
   # configured legacy restriction; daemon startup validates its selector.
@@ -801,6 +822,13 @@ install_locked_daemon_service() {
   if ((existing_allow_schema_migration)); then
     migration_arg=$'\n    <string>--allow-schema-migration</string>'
   fi
+  if [[ -n "$sqlite_memstatus_set" ]]; then
+    if [[ "$sqlite_memstatus" == "0" ]]; then
+      sqlite_memstatus_environment=$'\n    <key>TACHI_DAEMON_SQLITE_MEMSTATUS</key>\n    <string>0</string>'
+    fi
+  elif ((existing_sqlite_memstatus_zero)); then
+    sqlite_memstatus_environment=$'\n    <key>TACHI_DAEMON_SQLITE_MEMSTATUS</key>\n    <string>0</string>'
+  fi
   mkdir -p "$launch_agents" "$logs_dir" "$(dirname "$global_db")"
   install_plist_tmp=$(mktemp "$launch_agents/$label.plist.XXXXXX")
   if ! cat >"$install_plist_tmp" <<PLIST
@@ -831,7 +859,7 @@ install_locked_daemon_service() {
     <string>$(xml_escape "$app_home")</string>
 $profile_environment
     <key>TACHI_DAEMON_IDLE_TIMEOUT_SECS</key>
-    <string>0</string>
+    <string>0</string>${sqlite_memstatus_environment}
   </dict>
   <key>RunAtLoad</key>
   <true/>
