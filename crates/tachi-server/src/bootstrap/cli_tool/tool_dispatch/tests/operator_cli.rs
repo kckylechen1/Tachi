@@ -56,10 +56,9 @@ fn cli_daemon_scope_mismatch_preserves_global_and_explicit_project_intent() {
 
 #[test]
 fn cli_daemon_scope_mismatch_preserves_domain_route_authority() {
-    // A daemon statically bound to the routed destination has a separate
-    // pre-existing affinity limitation; this checks global-only and matching
-    // workspace daemons without claiming to change that policy.
-    assert_cli_daemon_scope_matrix(true, &[None, Some("cli-scope")]);
+    // The route decides for every daemon posture, including a daemon that is
+    // itself bound to the routed destination while the workspace is not.
+    assert_cli_daemon_scope_matrix(true, &[None, Some("cli-scope"), Some("other-scope")]);
 }
 
 fn assert_cli_daemon_scope_matrix(domain_routes: bool, daemon_projects: &[Option<&str>]) {

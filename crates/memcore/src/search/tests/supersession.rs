@@ -301,3 +301,88 @@ fn supersede_edge_is_immutable_after_the_first_write() {
     );
     assert_eq!(after.0.as_deref(), Some("immutable-target-c"));
 }
+
+#[test]
+fn project_correction_retires_old_synthesis_but_preserves_history() {
+    let mut conn = setup();
+    insert(
+        &mut conn,
+        "prior",
+        "OrbitConfig uses isolated credentials",
+        &["orbitconfig"],
+    );
+    let mut derived = memory_entry(
+        "distilled",
+        "OrbitConfig requires isolated credentials",
+        &["orbitconfig"],
+    );
+    derived.source = "foundry_distill".into();
+    derived.metadata = json!({"source_memory_ids":["prior"]});
+    insert_entry(&mut conn, derived);
+    let mut opts = SearchOptions {
+        top_k: 10,
+        record_access: false,
+        ..Default::default()
+    };
+    let ids = |conn: &mut Connection, opts: &SearchOptions| {
+        hybrid_search(conn, "OrbitConfig", opts)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.entry.id)
+            .collect::<Vec<_>>()
+    };
+    assert!(ids(&mut conn, &opts).iter().any(|id| id == "distilled"));
+    insert(
+        &mut conn,
+        "current",
+        "OrbitConfig now shares the provider account",
+        &["orbitconfig"],
+    );
+    crate::db::supersede_memory(&conn, "prior", "current").unwrap();
+    assert_eq!(ids(&mut conn, &opts), ["current"]);
+    opts.include_superseded = true;
+    assert!(ids(&mut conn, &opts).iter().any(|id| id == "distilled"));
+}
+
+#[test]
+fn distill_provenance_checks_withdrawal_revision_and_own_archival() {
+    let mut conn = setup();
+    insert(
+        &mut conn,
+        "base",
+        "VoiceScope shared credentials",
+        &["voicescope"],
+    );
+    let mut derived = memory_entry("derived", "VoiceScope shared account", &["voicescope"]);
+    derived.source = "foundry_distill".into();
+    let base = memory_entry("base", "VoiceScope shared credentials", &["voicescope"]);
+    derived.metadata = json!({"source_memory_ids":["base"],"source_revisions":{"base":1},"source_content_sha256":{"base":base.distill_content_digest()}});
+    insert_entry(&mut conn, derived.clone());
+    let stale = |conn: &Connection| {
+        super::super::filtering::stale_distills(conn, std::iter::once(&derived))
+            .unwrap()
+            .contains("derived")
+    };
+    assert!(!stale(&conn));
+    conn.execute(
+        "UPDATE memories SET revision=revision+1 WHERE id='base'",
+        [],
+    )
+    .unwrap();
+    assert!(!stale(&conn), "maintenance-only revision");
+    conn.execute("UPDATE memories SET text='corrected' WHERE id='base'", [])
+        .unwrap();
+    assert!(stale(&conn));
+    conn.execute(
+        "UPDATE memories SET text=?1,archived=1,revision=1 WHERE id='base'",
+        [&base.text],
+    )
+    .unwrap();
+    assert!(stale(&conn));
+    conn.execute(
+        "UPDATE memories SET superseded_by='derived' WHERE id='base'",
+        [],
+    )
+    .unwrap();
+    assert!(!stale(&conn));
+}

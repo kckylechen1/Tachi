@@ -215,11 +215,32 @@ pub(crate) fn handle_connections(
     if params.action != ConnectionAction::List && records.is_empty() {
         return Err("Connection is unavailable to this consumer or project".into());
     }
+    let access = server
+        .with_global_store_read(|store| {
+            store
+                .vault_access_state()
+                .map_err(|_| "Cannot inspect vault state".to_string())
+        })
+        .ok();
+    let vault_state = server.vault_read();
+    let vault_unlocked = access.as_ref().is_some_and(|access| {
+        !access.manually_locked && access.generation == vault_state.access_generation
+    }) && vault_state.key.is_some()
+        && !vault_state.auto_lock_expired();
+    let vault_manually_locked = access
+        .as_ref()
+        .map(|access| access.manually_locked)
+        .unwrap_or(false);
+    drop(vault_state);
     let mut response = json!({
         "catalog_revision": catalog.revision,
         "current_executor": context.node,
         "current_project": context.project,
-        "execution": "not_started"
+        "execution": "not_started",
+        "vault_status": {
+            "unlocked": vault_unlocked,
+            "manually_locked": vault_manually_locked,
+        },
     });
     if params.action == ConnectionAction::List {
         response["truncated"] = json!(records.len() > limit);

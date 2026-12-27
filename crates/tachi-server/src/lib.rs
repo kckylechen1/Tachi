@@ -5,53 +5,13 @@
 // through the gated global/project `MemoryStore`, global reads through the
 // shared `ReadStorePool` (see `server_state::init`).
 
-//! # Feature sets: `full` (default) vs `portable` (Refs #924 / #770 #790 #798)
-//!
-//! `tachi-server` declares two Cargo feature sets (see `[features]` in
-//! `Cargo.toml`):
-//!
-//! * **`full`** (default) — today's product runtime, unchanged. Memory kernel
-//!   plus every operator/product surface. Every existing build resolves this
-//!   profile, so behavior is byte-identical for full-profile users.
-//!
-//! * **`portable`** - a dependency partition and source-gating skeleton. It was
-//!   introduced for the HyperMem cutover, but Hyperion-HyperTachi separated
-//!   from Tachi on 2026-07-14 and is no longer the target consumer.
+//! `tachi-server` is the full Tachi product runtime (MemCore plus operator and
+//! workflow surfaces). The portable memory compile boundary lives in
+//! `portable-kernel` and its companion `portable-server` binary.
 //!
 //! Owner ruling #1195 retains `portable-kernel` and `portable-server` as
 //! candidate boundaries for a future ZeroClaw-native memory module. No direct
-//! ZeroClaw Cargo integration has landed, and that direction does not make
-//! this unfinished `tachi-server` feature set a current ZeroClaw runtime.
-//! (The `tachi-server` portable feature itself is tracked at #924; the
-//! library-boundary consumer contract is #1585's, on `portable-kernel`.)
-//!
-//! ## `portable`: what is IN
-//!
-//! * Memory facades: `save` / `search` / `get` / `briefing` / `checkpoint`.
-//! * Serving: stdio MCP + HTTP, daemon mode with per-scope pid/lock isolation.
-//! * `status` / health readiness.
-//! * The #791 `DecayPolicy` / `hybrid_score_with_policy` scorer hook (in
-//!   `memcore`), so A-share scoring re-lands downstream as policy config, not
-//!   fork patches.
-//! * Opens DBs written by full Tachi (admin tables present but unused — this is
-//!   guaranteed by `portable-kernel`'s `default-features = false` memcore).
-//!
-//! ## `portable`: what is OUT (operator/product surfaces)
-//!
-//! * Vault secrets, hub / skill catalog, foundry job queue, dispatch /
-//!   ship. The crates backing these
-//!   (`tachi-hub`, `tachi-foundry`, and `tachi-dispatch`) are `optional`
-//!   deps enabled only by `full`. The folded Hub registry, manifest audit,
-//!   and rescue CLI modules keep the same `full` source gate.
-//!
-//! ## Status (skeleton, #924)
-//!
-//! The Cargo dependency partition is landed. The source-level module/router
-//! gates that make `cargo check --no-default-features --features portable`
-//! actually COMPILE are the staged follow-up (the operator surfaces are
-//! interleaved through `MemoryServer`'s constructor, the `Commands` CLI enum,
-//! the ~17 tool routers, and `status_ops`; see the issue's staged plan). Until
-//! those gates land, `full` is the only compiling profile.
+//! ZeroClaw Cargo integration has landed in this repository.
 
 // Crate-level clippy allows are a debt ledger, not a style preference.
 // New lints must not be added here quietly — scripts/check_clippy_allow_metadata.py

@@ -515,6 +515,10 @@ pub(crate) async fn handle_save_memory_from_caller(
     .await
 }
 
+pub(crate) fn validate_save_references(references: &[String]) -> Result<(), String> {
+    AuthorizedReferenceMutations::validate(references).map(|_| ())
+}
+
 /// The `tachi_save` facade's memory arm — always a caller-initiated save
 /// (`facade_save_ops::handle_tachi_save` is reached only from the `tachi_save`
 /// tool, `tachi_memory action=save`, and `tachi_memory action=checkpoint`).
@@ -728,18 +732,21 @@ async fn handle_save_memory_impl(
     // authoritative single-winner decision when concurrent callers both miss
     // this read.
     if params.id.is_none() && !wiki_projection {
-        if let Some(existing_id) = find_exact_path_text_duplicate(
+        let (existing_id, opened_db) = find_exact_path_text_duplicate(
             server,
             &params.path,
             &safe_text,
             target_db,
             named_project.as_deref(),
-        )? {
+        )?;
+        if let Some(existing_id) = existing_id {
             let response = build_duplicate_save_response(
+                server,
                 &existing_id,
                 &params.path,
                 target_db,
                 named_project.as_deref(),
+                opened_db.as_deref().map(std::path::Path::new),
             );
             return serde_json::to_string(&serde_json::Value::Object(response))
                 .map_err(|e| format!("Failed to serialize response: {}", e));
@@ -797,6 +804,8 @@ async fn handle_save_memory_impl(
         target_db,
         existing_entry.as_ref(),
     )?;
+
+    let needs_summary = needs_summary && !crate::enrichment::embedding_only(&entry);
 
     // #1041 F3/C5: `build_save_entry` -> `inject_provenance` resolves
     // `provenance.db_path` from `target_db` alone, which only ever knows
@@ -919,7 +928,8 @@ async fn handle_save_memory_impl(
     let mut wiki_duplicates_superseded = None;
     let mut wiki_previous_revision = None;
     let mut near_duplicate: Option<memcore::db::NearDuplicateOutcome> = None;
-    if wiki_projection {
+    // The database file the persist opened, for the receipt.
+    let opened_db: Option<String> = if wiki_projection {
         let result = upsert_wiki_projection_entry(
             server,
             &mut entry,
@@ -930,12 +940,15 @@ async fn handle_save_memory_impl(
         )?;
         wiki_duplicates_superseded = Some(result.duplicates_superseded);
         wiki_previous_revision = result.previous_revision;
+        let db_path = result.db_path;
         if let memcore::db::IdlessUpsertResult::Duplicate { id } = result.upsert {
             let mut response = build_duplicate_save_response(
+                server,
                 &id,
                 &entry.path,
                 target_db,
                 named_project.as_deref(),
+                db_path.as_deref().map(std::path::Path::new),
             );
             response.insert(
                 "wiki_duplicates_superseded".into(),
@@ -944,8 +957,9 @@ async fn handle_save_memory_impl(
             return serde_json::to_string(&serde_json::Value::Object(response))
                 .map_err(|error| format!("Failed to serialize response: {error}"));
         }
+        db_path
     } else if let Some(identity) = idless_identity.as_deref() {
-        let (upsert, found_near_duplicate) = upsert_idless_save_entry(
+        let (upsert, found_near_duplicate, opened) = upsert_idless_save_entry(
             server,
             &mut entry,
             identity,
@@ -959,15 +973,18 @@ async fn handle_save_memory_impl(
             }
             memcore::db::IdlessUpsertResult::Duplicate { id } => {
                 let response = build_duplicate_save_response(
+                    server,
                     &id,
                     &entry.path,
                     target_db,
                     named_project.as_deref(),
+                    opened.as_deref().map(std::path::Path::new),
                 );
                 return serde_json::to_string(&serde_json::Value::Object(response))
                     .map_err(|error| format!("Failed to serialize response: {error}"));
             }
         }
+        opened
     } else {
         upsert_save_entry(
             server,
@@ -975,8 +992,8 @@ async fn handle_save_memory_impl(
             target_db,
             named_project.as_deref(),
             &evidence_write,
-        )?;
-    }
+        )?
+    };
 
     // tachi#1446 signal D. The save has committed; if a caller named an
     // existing memory's id, that memory was used. Deliberately AFTER the
@@ -1031,10 +1048,12 @@ async fn handle_save_memory_impl(
         enrichment_revision,
     );
     let mut response = build_save_response(
+        server,
         &entry,
         &timestamp,
         target_db,
         named_project.as_deref(),
+        opened_db.as_deref().map(std::path::Path::new),
         enrichment_enqueued,
         needs_embedding,
         needs_summary,

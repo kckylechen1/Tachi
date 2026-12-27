@@ -427,7 +427,7 @@ pub(super) fn rank_candidate_entries(
     // `opts.mmr_threshold.is_some()` so a benchmark can compare the same
     // query both ways without a per-MMR timer.
     let mmr_enabled = opts.mmr_threshold.is_some();
-    let mut deferred = deferred_vectors.then(|| DeferredVectors::new(conn));
+    let mut deferred = deferred_vectors.then(|| DeferredVectors::new(conn, opts.domain_names()));
     let ranked_ids: Vec<String> = if let Some(threshold) = opts.mmr_threshold {
         apply_mmr_diversity(
             &ranked,
@@ -829,10 +829,7 @@ fn passes_non_test_candidate_eligibility(
             .path_prefix
             .as_ref()
             .is_some_and(|prefix| !entry.path.starts_with(prefix))
-        || opts
-            .domain
-            .as_ref()
-            .is_some_and(|domain| entry.domain.as_deref() != Some(domain.as_str()))
+        || !opts.allows_domain(entry.domain.as_deref())
     {
         return false;
     }
@@ -1640,6 +1637,7 @@ const DEFERRED_VECTOR_MIN_BATCH: usize = 16;
 /// Embeddings for rows that were fetched without them, loaded on demand
 /// (audit B4). Every id asked for is looked up at most once.
 struct DeferredVectors<'c> {
+    domains: Option<&'c [String]>,
     conn: &'c Connection,
     /// Loaded embeddings; ids whose row has none are absent.
     loaded: HashMap<String, Vec<f32>>,
@@ -1650,9 +1648,10 @@ struct DeferredVectors<'c> {
 }
 
 impl<'c> DeferredVectors<'c> {
-    fn new(conn: &'c Connection) -> Self {
+    fn new(conn: &'c Connection, domains: Option<&'c [String]>) -> Self {
         Self {
             conn,
+            domains,
             loaded: HashMap::new(),
             requested: HashSet::new(),
             frontier: 0,
@@ -1700,7 +1699,7 @@ impl<'c> DeferredVectors<'c> {
             return Ok(());
         }
         self.loaded
-            .extend(fetch_embeddings_by_ids(self.conn, &missing)?);
+            .extend(fetch_embeddings_by_ids(self.conn, &missing, self.domains)?);
         Ok(())
     }
 }

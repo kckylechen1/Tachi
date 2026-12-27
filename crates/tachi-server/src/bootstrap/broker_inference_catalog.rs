@@ -22,13 +22,60 @@ use serde::{Deserialize, Serialize};
 pub(super) const ALIAS: &str = "openai.default";
 pub(super) const ENDPOINT: &str = "https://api.openai.com/v1/responses";
 const DEPLOYMENT: &str = "reiclaw:openai-responses";
+const DEFAULT_AGENT: &str = "default";
+const DEFAULT_PURPOSE: &str = "chat";
 const CONSUMER: &str = "reiclaw";
 const RECIPIENT: &str = "api.openai.com";
 const PROVIDER: &str = "openai";
 type ResultBox<T> = Result<T, Box<dyn std::error::Error>>;
 
+fn default_grant_agent() -> String {
+    DEFAULT_AGENT.to_string()
+}
+
+fn default_grant_purpose() -> String {
+    DEFAULT_PURPOSE.to_string()
+}
+
+fn deployment_id_for_alias(alias: &str) -> String {
+    if alias == ALIAS {
+        DEPLOYMENT.to_string()
+    } else {
+        format!("{DEPLOYMENT}:{alias}")
+    }
+}
+
+fn valid_alias_name(alias: &str) -> bool {
+    let Some(suffix) = alias.strip_prefix("openai.") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && alias.len() <= 128
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn valid_scope_token(token: &str, allow_wildcard: bool) -> bool {
+    if allow_wildcard && token == "*" {
+        return true;
+    }
+    !token.is_empty()
+        && token.len() <= 128
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ResolveError {
+    Denied,
+    Unavailable(String),
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct InferenceProfile {
+    pub(super) alias: String,
     pub(super) model: String,
     pub(super) context_tokens: u32,
     pub(super) pricing_revision: String,
@@ -48,6 +95,17 @@ struct Grant {
     recipient: String,
     account_id: String,
     auth_ref: String,
+    #[serde(default = "default_grant_agent")]
+    agent: String,
+    #[serde(default = "default_grant_purpose")]
+    purpose: String,
+}
+
+impl Grant {
+    fn permits(&self, agent: &str, purpose: &str) -> bool {
+        (self.agent == "*" || self.agent == agent)
+            && (self.purpose == "*" || self.purpose == purpose)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -124,12 +182,27 @@ fn valid_model(model: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+#[cfg(test)]
 fn read_profile(conn: &Connection) -> ResultBox<(InferenceProfile, String)> {
-    let alias = get_model_alias(conn, ALIAS)?.ok_or("Inference alias has not been provisioned")?;
+    read_profile_for_alias(conn, ALIAS)
+}
+
+fn read_profile_for_alias(
+    conn: &Connection,
+    alias_name: &str,
+) -> ResultBox<(InferenceProfile, String)> {
+    if !valid_alias_name(alias_name) {
+        return Err("Inference alias is not valid".into());
+    }
+    let deployment_id = deployment_id_for_alias(alias_name);
+    let alias =
+        get_model_alias(conn, alias_name)?.ok_or("Inference alias has not been provisioned")?;
     let grant: Grant = serde_json::from_str(&alias.constraints)?;
     if alias.status != ALIAS_STATUS_ACTIVE
         || grant.consumer != CONSUMER
         || grant.recipient != RECIPIENT
+        || !valid_scope_token(&grant.agent, true)
+        || !valid_scope_token(&grant.purpose, true)
         || serde_json::from_str::<serde_json::Value>(&alias.required_capabilities)?
             != required_capabilities()
     {
@@ -138,13 +211,13 @@ fn read_profile(conn: &Connection) -> ResultBox<(InferenceProfile, String)> {
     let bindings = list_model_alias_bindings(conn)?;
     let mut active = bindings
         .iter()
-        .filter(|b| b.alias_name == ALIAS && !b.retired);
-    if active.next().map(|b| b.deployment_id.as_str()) != Some(DEPLOYMENT)
+        .filter(|b| b.alias_name == alias_name && !b.retired);
+    if active.next().map(|b| b.deployment_id.as_str()) != Some(deployment_id.as_str())
         || active.next().is_some()
     {
         return Err("Inference requires exactly one enrolled deployment".into());
     }
-    let deployment = get_model_deployment(conn, DEPLOYMENT)?
+    let deployment = get_model_deployment(conn, &deployment_id)?
         .ok_or("Deployment is missing")?
         .into_authoritative_at(&jiff::Timestamp::now().to_string())
         .map_err(|e| e.to_string())?
@@ -161,7 +234,8 @@ fn read_profile(conn: &Connection) -> ResultBox<(InferenceProfile, String)> {
     {
         return Err("Deployment does not match the enrolled Responses profile".into());
     }
-    if let Some(health) = memcore::db::model_catalog::get_model_deployment_health(conn, DEPLOYMENT)?
+    if let Some(health) =
+        memcore::db::model_catalog::get_model_deployment_health(conn, &deployment_id)?
     {
         use memcore::catalog::health::{
             DEPLOYMENT_HEALTH_STATE_COOLDOWN, DEPLOYMENT_HEALTH_STATE_OK,
@@ -195,6 +269,7 @@ fn read_profile(conn: &Connection) -> ResultBox<(InferenceProfile, String)> {
     prices.validate()?;
     Ok((
         InferenceProfile {
+            alias: alias_name.into(),
             model: deployment.provider_model_id,
             context_tokens: deployment
                 .context_window
@@ -214,6 +289,7 @@ fn read_profile(conn: &Connection) -> ResultBox<(InferenceProfile, String)> {
     ))
 }
 
+#[cfg(test)]
 pub(super) fn resolve(store: &MemoryStore) -> Result<InferenceProfile, String> {
     let snapshot = store
         .connection()
@@ -222,6 +298,63 @@ pub(super) fn resolve(store: &MemoryStore) -> Result<InferenceProfile, String> {
     read_profile(&snapshot)
         .map(|(profile, _)| profile)
         .map_err(|e| e.to_string())
+}
+
+pub(super) fn resolve_scoped(
+    store: &MemoryStore,
+    alias: &str,
+    agent: &str,
+    purpose: &str,
+) -> Result<InferenceProfile, ResolveError> {
+    if !valid_alias_name(alias) {
+        return Err(ResolveError::Denied);
+    }
+    let snapshot = store
+        .connection()
+        .unchecked_transaction()
+        .map_err(|e| ResolveError::Unavailable(e.to_string()))?;
+    if get_model_alias(&snapshot, alias)
+        .map_err(|e| ResolveError::Unavailable(e.to_string()))?
+        .is_none()
+    {
+        return Err(ResolveError::Denied);
+    }
+    let (profile, _) = read_profile_for_alias(&snapshot, alias)
+        .map_err(|e| ResolveError::Unavailable(e.to_string()))?;
+    if !profile.grant.permits(agent, purpose) {
+        return Err(ResolveError::Denied);
+    }
+    Ok(profile)
+}
+
+pub(super) fn list_routes(store: &MemoryStore) -> Vec<serde_json::Value> {
+    let Ok(snapshot) = store.connection().unchecked_transaction() else {
+        return Vec::new();
+    };
+    let Ok(aliases) = list_model_aliases(&snapshot) else {
+        return Vec::new();
+    };
+    let mut routes = Vec::new();
+    for alias in aliases {
+        if alias.status != ALIAS_STATUS_ACTIVE || !valid_alias_name(&alias.alias_name) {
+            continue;
+        }
+        let Ok(grant) = serde_json::from_str::<Grant>(&alias.constraints) else {
+            continue;
+        };
+        if grant.consumer == CONSUMER
+            && grant.recipient == RECIPIENT
+            && valid_scope_token(&grant.agent, true)
+            && valid_scope_token(&grant.purpose, true)
+        {
+            routes.push(serde_json::json!({
+                "alias": alias.alias_name,
+                "agent": grant.agent,
+                "purpose": grant.purpose,
+            }));
+        }
+    }
+    routes
 }
 
 pub(super) fn lease(
@@ -236,7 +369,8 @@ pub(super) fn lease(
             store
                 .verify_opened_physical_db_identity(&server.global_db_path_buf())
                 .map_err(|e| e.to_string())?;
-            let (current, target) = read_profile(store.connection()).map_err(|e| e.to_string())?;
+            let (current, target) = read_profile_for_alias(store.connection(), &expected.alias)
+                .map_err(|e| e.to_string())?;
             if &current != expected {
                 return Err("Inference authorization changed".into());
             }
@@ -261,8 +395,20 @@ pub(super) fn lease(
     .map_err(|_| "Inference credential is unavailable".into())
 }
 
+pub(super) struct ProvisionRequest<'a> {
+    pub(super) account_id: &'a str,
+    pub(super) model: &'a str,
+    pub(super) context_tokens: u32,
+    pub(super) prompt_micros_per_mtok: u64,
+    pub(super) completion_micros_per_mtok: u64,
+    pub(super) alias: Option<&'a str>,
+    pub(super) agent: Option<&'a str>,
+    pub(super) purpose: Option<&'a str>,
+}
+
 /// Initial enrollment only. A conflicting or retired alias or deployment can
 /// never be revived by rerunning setup. Alias plan and deployment commit together.
+#[cfg(test)]
 pub(super) fn provision(
     store: &mut MemoryStore,
     account_id: &str,
@@ -271,7 +417,46 @@ pub(super) fn provision(
     prompt_micros_per_mtok: u64,
     completion_micros_per_mtok: u64,
 ) -> Result<(), String> {
-    let mut enroll = || -> ResultBox<()> {
+    provision_scoped(
+        store,
+        ProvisionRequest {
+            account_id,
+            model,
+            context_tokens,
+            prompt_micros_per_mtok,
+            completion_micros_per_mtok,
+            alias: None,
+            agent: None,
+            purpose: None,
+        },
+    )
+}
+
+pub(super) fn provision_scoped(
+    store: &mut MemoryStore,
+    req: ProvisionRequest<'_>,
+) -> Result<(), String> {
+    let ProvisionRequest {
+        account_id,
+        model,
+        context_tokens,
+        prompt_micros_per_mtok,
+        completion_micros_per_mtok,
+        alias,
+        agent,
+        purpose,
+    } = req;
+    let alias_name = alias.unwrap_or(ALIAS);
+    let agent_scope = agent.unwrap_or(DEFAULT_AGENT);
+    let purpose_scope = purpose.unwrap_or(DEFAULT_PURPOSE);
+    let deployment_id = deployment_id_for_alias(alias_name);
+    let enroll = || -> ResultBox<()> {
+        if !valid_alias_name(alias_name) {
+            return Err("Invalid OpenAI alias name (must start with `openai.`)".into());
+        }
+        if !valid_scope_token(agent_scope, true) || !valid_scope_token(purpose_scope, true) {
+            return Err("Invalid inference scope agent or purpose".into());
+        }
         let prices = UnitPrices {
             prompt_micros_per_mtok,
             completion_micros_per_mtok,
@@ -286,11 +471,13 @@ pub(super) fn provision(
         let (account, _) = account_authority(&tx, account_id)?;
         let aliases = list_model_aliases(&tx)?;
         let bindings = list_model_alias_bindings(&tx)?;
-        if aliases.iter().any(|a| a.alias_name == ALIAS) {
-            let (current, _) = read_profile(&tx)?;
+        if aliases.iter().any(|a| a.alias_name == alias_name) {
+            let (current, _) = read_profile_for_alias(&tx, alias_name)?;
             if current.model == model
                 && current.context_tokens == context_tokens
                 && current.grant.account_id == account_id
+                && current.grant.agent == agent_scope
+                && current.grant.purpose == purpose_scope
                 && current.prompt_micros_per_mtok == prompt_micros_per_mtok
                 && current.completion_micros_per_mtok == completion_micros_per_mtok
             {
@@ -298,8 +485,8 @@ pub(super) fn provision(
             }
             return Err("Inference alias is already enrolled with different settings".into());
         }
-        if get_model_deployment(&tx, DEPLOYMENT)?.is_some()
-            || bindings.iter().any(|b| b.alias_name == ALIAS)
+        if get_model_deployment(&tx, &deployment_id)?.is_some()
+            || bindings.iter().any(|b| b.alias_name == alias_name)
         {
             return Err("Existing deployment or binding conflicts with initial enrollment".into());
         }
@@ -312,7 +499,7 @@ pub(super) fn provision(
         );
         upsert_pricing_snapshot(&tx, &snapshot)?;
         let mut deployment = NewModelDeployment::observed(
-            DEPLOYMENT,
+            &deployment_id,
             account_id,
             ProtocolKind::OpenAiResponses,
             model,
@@ -331,29 +518,31 @@ pub(super) fn provision(
             auth_ref: account
                 .auth_ref
                 .ok_or("Account has no credential reference")?,
+            agent: agent_scope.into(),
+            purpose: purpose_scope.into(),
         };
         let plan = BoundAliasPlan {
             bindings: AliasPlanBindings {
                 policy_revision: alias_set_policy_revision(&aliases, &bindings),
                 aliases: vec![AliasRevisionBinding {
-                    alias_name: ALIAS.into(),
+                    alias_name: alias_name.into(),
                     revision: None,
                 }],
                 deployments: vec![DeploymentRevisionBinding {
-                    deployment_id: DEPLOYMENT.into(),
+                    deployment_id: deployment_id.clone(),
                     revision: Some(1),
                 }],
             },
             actions: vec![
                 AliasAction::DeclareAlias {
-                    alias_name: ALIAS.into(),
+                    alias_name: alias_name.into(),
                     required_capabilities: required_capabilities().to_string(),
                     constraints: serde_json::to_string(&grant)?,
                     source_refs: vec!["reiclaw".into()],
                 },
                 AliasAction::BindDeployment {
-                    alias_name: ALIAS.into(),
-                    deployment_id: DEPLOYMENT.into(),
+                    alias_name: alias_name.into(),
+                    deployment_id,
                     priority: 0,
                 },
             ],
@@ -367,7 +556,13 @@ pub(super) fn provision(
 
 #[cfg(test)]
 pub(super) fn fixture_profile() -> InferenceProfile {
+    fixture_profile_for(ALIAS, DEFAULT_AGENT, DEFAULT_PURPOSE)
+}
+
+#[cfg(test)]
+pub(super) fn fixture_profile_for(alias: &str, agent: &str, purpose: &str) -> InferenceProfile {
     InferenceProfile {
+        alias: alias.into(),
         model: "fixture-model".into(),
         context_tokens: 65536,
         pricing_revision: "fixture-price".into(),
@@ -382,6 +577,8 @@ pub(super) fn fixture_profile() -> InferenceProfile {
             recipient: RECIPIENT.into(),
             account_id: "fixture-account".into(),
             auth_ref: "fixture-ref".into(),
+            agent: agent.into(),
+            purpose: purpose.into(),
         },
     }
 }
@@ -538,5 +735,57 @@ mod tests {
         }
         assert!(lease(&server, &refreshed, uuid::Uuid::new_v4()).is_err());
         assert!(server.vault_write().key.is_none());
+    }
+
+    #[test]
+    fn scoped_grants_default_legacy_rows_and_enforce_alias_scope() {
+        let legacy: Grant = serde_json::from_str(
+            r#"{"consumer":"reiclaw","recipient":"api.openai.com","account_id":"acct","auth_ref":"ref"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.agent, DEFAULT_AGENT);
+        assert_eq!(legacy.purpose, DEFAULT_PURPOSE);
+        assert!(legacy.permits("default", "chat"));
+        assert!(!legacy.permits("coder", "review"));
+
+        let mut store = MemoryStore::open_in_memory().unwrap();
+        let default_profile = enroll(&mut store).unwrap();
+        assert_eq!(default_profile.alias, ALIAS);
+
+        provision_scoped(
+            &mut store,
+            ProvisionRequest {
+                account_id: "account",
+                model: "coder-model",
+                context_tokens: 65536,
+                prompt_micros_per_mtok: 1,
+                completion_micros_per_mtok: 2,
+                alias: Some("openai.coder"),
+                agent: Some("coder"),
+                purpose: Some("review"),
+            },
+        )
+        .unwrap();
+
+        let routes = list_routes(&store);
+        assert_eq!(routes.len(), 2);
+        assert!(routes
+            .iter()
+            .any(|r| r["alias"] == ALIAS && r["agent"] == "default" && r["purpose"] == "chat"));
+        assert!(routes.iter().any(|r| r["alias"] == "openai.coder"
+            && r["agent"] == "coder"
+            && r["purpose"] == "review"));
+
+        let resolved = resolve_scoped(&store, "openai.coder", "coder", "review").unwrap();
+        assert_eq!(resolved.alias, "openai.coder");
+        assert_eq!(resolved.model, "coder-model");
+        assert_eq!(
+            resolve_scoped(&store, "openai.coder", "default", "chat").err(),
+            Some(ResolveError::Denied)
+        );
+        assert_eq!(
+            resolve_scoped(&store, "openai.missing", "default", "chat").err(),
+            Some(ResolveError::Denied)
+        );
     }
 }

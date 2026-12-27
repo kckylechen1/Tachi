@@ -1,7 +1,15 @@
 //! CLI contract and startup helpers for the Tachi server binary.
 
+pub mod antigravity_mcp;
 pub mod build_info;
 pub mod cli;
+pub mod injection_surface_cli;
+pub mod instruction_drift_sentinel;
+pub mod instruction_manifest;
+pub mod instruction_sync;
+pub mod manifest_audit;
+pub mod recall_coverage_cli;
+pub mod rescue_cli;
 
 use clap::Parser;
 use std::error::Error;

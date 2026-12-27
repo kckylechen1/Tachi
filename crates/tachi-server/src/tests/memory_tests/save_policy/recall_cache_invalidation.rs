@@ -327,6 +327,39 @@ async fn provider_failure_does_not_replay_cached_semantic_result() {
 }
 
 #[tokio::test]
+async fn rerank_outage_does_not_cache_a_degraded_answer_as_success() {
+    let _cache = RecallCacheTestOverride::enabled();
+    let server = make_server();
+    let mut vector = vec![0.0_f32; 1024];
+    vector[0] = 1.0;
+    server
+        .with_global_store(|store| {
+            for ordinal in ["one", "two", "three"] {
+                let mut row = make_entry(&format!("fallback-{ordinal}"));
+                row.path = format!("/scratch/tachi/fallback-{ordinal}");
+                row.summary = "Tie probe".into();
+                row.text = format!("tie probe shared sentinel {ordinal}");
+                row.vector = Some(vector.clone());
+                store.upsert(&row).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut params = json_search_params("tie probe shared sentinel");
+    params.query_vec = Some(vector);
+    params.enable_rerank = true;
+    params.include_metadata = true;
+    let before = global_recall_cache_entries(&server);
+    let rows = search_rows_with_params(&server, params.clone()).await;
+    assert_eq!(rows[0]["rerank_diagnostics"]["policy"], "fallback");
+    assert_eq!(global_recall_cache_entries(&server), before);
+    params.enable_rerank = false;
+    let rows = search_rows_with_params(&server, params).await;
+    assert_eq!(rows[0]["rerank_diagnostics"]["policy"], "disabled");
+    assert!(global_recall_cache_entries(&server) > before);
+}
+
+#[tokio::test]
 async fn explicit_query_vector_remains_cacheable_and_hits_when_unchanged() {
     let _cache = RecallCacheTestOverride::enabled();
     let server = make_server();

@@ -322,6 +322,7 @@ fn multi_channel_order_and_pairwise_decay_zero_inversions_are_exact() {
         Some("multi channel"),
         &RecallConfig::default(),
         Some(&payload),
+        None,
     )
     .unwrap();
     let report = crate::replay_recall_impression_group(&conn, "pairwise-group").unwrap();
@@ -456,6 +457,7 @@ fn impression_insert_failure_rolls_back_access_and_group_atomically() {
         Some("atomic"),
         &RecallConfig::default(),
         Some(&payload),
+        None,
     )
     .is_err());
     let (access_count, groups): (i64, i64) = conn

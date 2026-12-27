@@ -247,15 +247,23 @@ pub(super) fn run_broker_command(
             context_tokens,
             prompt_micros_per_mtok,
             completion_micros_per_mtok,
+            alias,
+            agent,
+            purpose,
         } => {
             let mut store = open_cli_store(global_db_path)?;
-            super::broker_inference_catalog::provision(
+            super::broker_inference_catalog::provision_scoped(
                 &mut store,
-                &account_id,
-                &model,
-                context_tokens,
-                prompt_micros_per_mtok,
-                completion_micros_per_mtok,
+                super::broker_inference_catalog::ProvisionRequest {
+                    account_id: &account_id,
+                    model: &model,
+                    context_tokens,
+                    prompt_micros_per_mtok,
+                    completion_micros_per_mtok,
+                    alias: alias.as_deref(),
+                    agent: agent.as_deref(),
+                    purpose: purpose.as_deref(),
+                },
             )?;
             println!("OpenAI Responses profile enrolled.");
         }

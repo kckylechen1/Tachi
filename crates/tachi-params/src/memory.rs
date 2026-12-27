@@ -1,4 +1,6 @@
+#[cfg(feature = "admin")]
 use jiff::Timestamp;
+#[cfg(feature = "admin")]
 use memcore::MemoryEntry;
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
@@ -253,6 +255,10 @@ pub struct RememberParams {
     /// Forwarded to save_memory; see SaveMemoryParams::supersedes.
     #[serde(default)]
     pub supersedes: Vec<String>,
+
+    /// Optional verified evidence references (`owner/repo#N`, URL, path, or `tachi-history://v1/...`).
+    #[serde(default)]
+    pub references: Vec<String>,
 }
 
 // ─── Get / List / Delete / Archive ──────────────────────────────────────────
@@ -330,6 +336,7 @@ pub const MIN_FACT_CHAR_COUNT: usize = 30;
 /// capture gate rejects the fact. Callers that need to surface *why* a fact was
 /// dropped (e.g. `extract_facts`, so `facts_extracted` vs `facts_saved` gaps are
 /// explainable) should call [`fact_to_entry_with_reason`] instead.
+#[cfg(feature = "admin")]
 pub fn fact_to_entry(
     fact: &serde_json::Value,
     source: &str,
@@ -347,6 +354,7 @@ pub const FACT_DROP_NOISE: &str = "noise";
 /// Build a MemoryEntry from a JSON fact value, or return the capture-gate
 /// rejection reason. This is the single source of truth for the gate; keep
 /// `fact_to_entry`'s behavior identical by routing it through here.
+#[cfg(feature = "admin")]
 pub fn fact_to_entry_with_reason(
     fact: &serde_json::Value,
     source: &str,
@@ -363,6 +371,7 @@ pub fn fact_to_entry_with_reason(
 /// defaults remain shared with legacy callers while identity is assigned only
 /// after persisted-value normalization. Callers that want the historical
 /// random identity should continue using [`fact_to_entry_with_reason`].
+#[cfg(feature = "admin")]
 pub fn fact_to_entry_candidate_with_reason(
     fact: &serde_json::Value,
     source: &str,

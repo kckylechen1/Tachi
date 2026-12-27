@@ -101,7 +101,4 @@ fn resolve_relative_path(base: &Path, raw: &str) -> PathBuf {
     }
 }
 
-pub(crate) fn resolve_home_arg(home: Option<PathBuf>) -> Result<PathBuf, String> {
-    home.or_else(dirs::home_dir)
-        .ok_or_else(|| "Cannot determine home directory".to_string())
-}
+pub(crate) use tachi_runtime_core::fs_util::resolve_home_arg;

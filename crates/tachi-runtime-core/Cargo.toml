@@ -10,12 +10,14 @@ description = "Leaf runtime utilities and MemoryServer capability traits for the
 doctest = false
 
 [dependencies]
+dirs = "5.0"
 memcore = { path = "../memcore" }
 libc = "0.2"
 regex = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
-uuid = { workspace = true }

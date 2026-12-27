@@ -8,7 +8,7 @@
 use rusqlite::{
     backup::{Backup, StepResult},
     hooks::{AuthAction, AuthContext, Authorization},
-    params, Connection, OpenFlags,
+    Connection, OpenFlags,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +31,7 @@ pub(crate) enum RacePoint {
     /// When the work prepares its first transaction statement.
     Transaction,
     /// When the work prepares its first write.
+    #[cfg(feature = "admin")]
     FirstWrite,
 }
 
@@ -46,13 +47,14 @@ pub(crate) fn file_backed_connection(path: &Path) -> Connection {
 }
 
 /// Commit one audit row; the racing write most tests need.
+#[cfg(feature = "admin")]
 pub(crate) fn commit_one_audit_row(other: &Connection) -> bool {
     other
         .execute(
             "INSERT INTO audit_log (timestamp, server_id, tool_name, args_hash, success,
                 duration_ms, error_kind, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
+            rusqlite::params![
                 jiff::Timestamp::now().to_string(),
                 "mcp:racing-writer",
                 "racing_write",
@@ -88,6 +90,7 @@ pub(crate) fn with_racing_write<T>(
     conn.authorizer(Some(move |context: AuthContext<'_>| {
         let reached = match point {
             RacePoint::Transaction => matches!(context.action, AuthAction::Transaction { .. }),
+            #[cfg(feature = "admin")]
             RacePoint::FirstWrite => matches!(
                 context.action,
                 AuthAction::Insert { .. } | AuthAction::Update { .. } | AuthAction::Delete { .. }

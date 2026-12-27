@@ -196,8 +196,7 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(report["required_jobs"],
                          {job: "passed" for job in PLAN["required_jobs"]})
         self.assertEqual(report["observational_jobs"],
-                         {WINDOWS: "observational_failed_excluded",
-                          "rust-linux": "observational_passed"})
+                         {WINDOWS: "observational_failed_excluded"})
         self.assertEqual(report["observational_exclusions"],
                          {WINDOWS: "observational_failed_excluded"})
         self.assertIn("2026-09-23", report["policy"])
@@ -212,26 +211,30 @@ class WorkflowTests(unittest.TestCase):
         cls.windows = cls.workflow.split("  physical-db-identity-windows:\n", 1)[1].split("  gitleaks:\n", 1)[0]
 
     @staticmethod
-    def parsed_workflow():
+    def parsed_workflow(name="ci.yml"):
         return json.loads(subprocess.check_output([
             "ruby", "-rjson", "-ryaml", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))",
-            str(ROOT / ".github/workflows/ci.yml")], text=True))
+            str(ROOT / ".github/workflows" / name)], text=True))
 
-    def test_required_jobs_run_on_hosted_runners(self):
+    def test_only_the_macos_gate_can_leave_hosted_runners(self):
+        # Owner decision 2026-12-24: one job, one repository variable, hosted
+        # fallback. PR admission stays owner-only (see the shared `if`).
         jobs = self.parsed_workflow()["jobs"]
         self.assertEqual({job: data["runs-on"] for job, data in jobs.items()},
-                         {"build-seat-setup": "ubuntu-24.04", "rust": "macos-15",
+                         {"build-seat-setup": "ubuntu-24.04", "rust": "${{ vars.MACOS_RUST_RUNNER || 'macos-15' }}",
                           "gitleaks": "ubuntu-24.04",
                           "physical-db-identity-windows": "windows-latest",
-                          "rust-linux": "ubuntu-24.04",
                           "acceptance": "ubuntu-24.04"})
         self.assertNotIn("self-hosted", self.workflow)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository",
+                      jobs["rust"]["if"])
+        self.assertIn("github.actor == github.repository_owner", jobs["rust"]["if"])
 
     def test_hosted_rust_job_bounds_parallelism_and_preserves_assertions(self):
         env = self.parsed_workflow()["jobs"]["rust"]["env"]
-        self.assertEqual(env["CARGO_BUILD_JOBS"], "2")
-        self.assertEqual(env["NEXTEST_TEST_THREADS"], "4")
-        self.assertEqual(env["RUST_TEST_THREADS"], "4")
+        for name, local, hosted in (("CARGO_BUILD_JOBS", 12, 2), ("NEXTEST_TEST_THREADS", 8, 4),
+                                    ("RUST_TEST_THREADS", 8, 4)):
+            self.assertEqual(env[name], f"${{{{ vars.MACOS_RUST_RUNNER && '{local}' || '{hosted}' }}}}")
         self.assertEqual(env["CARGO_PROFILE_DEV_DEBUG"], "0")
         self.assertEqual(env["CARGO_PROFILE_TEST_DEBUG"], "0")
         self.assertNotIn("RUSTFLAGS", env)
@@ -257,23 +260,47 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([name.strip() for name in needs.split(",")], ALL_JOBS)
 
     def test_linux_rust_job_runs_the_suite_under_the_gate_job_admission(self):
-        # The macOS `rust` job stays the gate: Linux is observational, so its
-        # raw outcome is reported without deciding acceptance.
-        self.assertIn("rust-linux", PLAN["observational_jobs"])
+        # The macOS `rust` job stays the gate: Linux is observational and runs
+        # in its own standalone workflow so `acceptance` does not wait on it.
+        self.assertNotIn("rust-linux", PLAN["observational_jobs"])
         self.assertNotIn("rust-linux", PLAN["required_jobs"])
         jobs = self.parsed_workflow()["jobs"]
-        self.assertEqual(jobs["rust-linux"]["runs-on"], "ubuntu-24.04")
-        self.assertEqual(jobs["rust"]["runs-on"], "macos-15")
-        self.assertEqual(jobs["rust-linux"]["if"], jobs["rust"]["if"])
-        self.assertEqual(jobs["rust-linux"]["needs"], jobs["rust"]["needs"])
-        self.assertGreaterEqual(jobs["rust-linux"]["timeout-minutes"], jobs["rust"]["timeout-minutes"])
-        linux = self.workflow.split("  rust-linux:\n", 1)[1]
+        self.assertNotIn("rust-linux", jobs)
+        self.assertTrue(jobs["rust"]["runs-on"].endswith("|| 'macos-15' }}"))
+        linux_workflow_text = (ROOT / ".github/workflows/rust-linux.yml").read_text()
+        linux_jobs = self.parsed_workflow("rust-linux.yml")["jobs"]
+        self.assertEqual({job: data["runs-on"] for job, data in linux_jobs.items()},
+                         {"scope": "ubuntu-24.04", "rust-linux": "ubuntu-24.04"})
+        self.assertEqual(linux_jobs["scope"]["if"], jobs["build-seat-setup"]["if"])
+        self.assertEqual(
+            linux_jobs["rust-linux"]["if"].replace(
+                "needs.scope.outputs.run_rust",
+                "needs.build-seat-setup.outputs.run_rust",
+            ),
+            jobs["rust"]["if"],
+        )
+        self.assertEqual(linux_jobs["rust-linux"]["needs"], "scope")
+        self.assertGreaterEqual(linux_jobs["rust-linux"]["timeout-minutes"], jobs["rust"]["timeout-minutes"])
+        linux = linux_workflow_text.split("  rust-linux:\n", 1)[1]
         commands = [line.strip().removeprefix("run: ") for line in linux.splitlines()]
         for command in ('"${AUDITED_NEXTEST:?}" nextest run "${scope_args[@]}" --locked --profile ci',
                         '"${AUDITED_NEXTEST:?}" nextest run --workspace --locked --profile ci',
                         "cargo test --workspace --locked --doc"):
             self.assertEqual(commands.count(command), 1, command)
         self.assertLess(linux.index("Setup Rust"), linux.index("Run workspace tests"))
+
+    def test_macos_rust_cache_skips_local_vm_runner(self):
+        steps = {
+            step["name"]: step
+            for step in self.parsed_workflow()["jobs"]["rust"]["steps"]
+            if "name" in step
+        }
+        for name in (
+            "Identify runner image for Rust cache",
+            "Restore Rust dependencies and build outputs",
+            "Save Rust cache",
+        ):
+            self.assertIn("vars.MACOS_RUST_RUNNER == ''", steps[name]["if"], name)
 
     def test_windows_matrix_stays_defined_unconditional_and_dated(self):
         self.assertIn("runs-on: windows-latest", self.windows)

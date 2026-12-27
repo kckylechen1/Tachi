@@ -388,6 +388,38 @@ class SetupAgentMcpTests(unittest.TestCase):
                 },
             })
 
+    def test_antigravity_user_scope_warns_when_workspace_binding_is_absent(self):
+        workspace = self.home / "repo"
+        workspace.mkdir()
+        user = self.home / ".gemini/config/mcp_config.json"
+        user.parent.mkdir(parents=True)
+        user.write_text("{}")
+
+        unscoped = self.preview(workspace, "--agent", "antigravity", "--config-scope", "user")
+        self.assertIn("neither x-tachi-workspace-root", unscoped.stderr)
+
+        dynamic = self.preview(
+            workspace,
+            "--agent",
+            "antigravity",
+            "--config-scope",
+            "user",
+            "--agent-identity",
+            "antigravity",
+        )
+        self.assertIn("uses x-tachi-agent-identity without x-tachi-workspace-root", dynamic.stderr)
+
+        bound = self.preview(
+            workspace,
+            "--agent",
+            "antigravity",
+            "--config-scope",
+            "user",
+            "--workspace-root",
+            str(workspace),
+        )
+        self.assertEqual(bound.stderr, "")
+
 
 if __name__ == "__main__":
     unittest.main()

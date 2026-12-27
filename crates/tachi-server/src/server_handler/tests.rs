@@ -38,7 +38,7 @@ fn projected_a2a_schema_matches_profile_action_gate() {
         .expect("observe a2a properties");
     assert_eq!(
         observe_properties["action"]["enum"],
-        json!(["status", "feed"]),
+        json!(["status", "peek", "feed"]),
         "projection must advertise exactly the call-time-allowed action"
     );
     for respond_only in [
@@ -81,7 +81,7 @@ fn projected_a2a_schema_matches_profile_action_gate() {
         .expect("remember a2a properties");
     assert_eq!(
         remember_properties["action"]["enum"],
-        json!(["respond", "send", "status", "receive", "post", "reply", "feed"])
+        json!(["respond", "send", "status", "receive", "peek", "post", "reply", "feed"])
     );
     for respond_field in [
         "recipient_agent_identity_id",
@@ -558,6 +558,17 @@ fn native_project_tool_schema_advertises_bound_alias_normalization() {
     assert!(description.contains("same canonical DB"));
     assert!(description.contains("normalized to the immutable bound identity"));
     assert!(description.contains("other-project writes and destructive actions are forbidden"));
+}
+
+#[test]
+fn rerank_requests_bypass_the_outer_tool_cache_even_with_implicit_opt_in() {
+    let mut args = json!({"query":"tie"});
+    let map = args.as_object_mut().unwrap();
+    assert!(tool_request_can_be_cached("tachi_search", Some(map)));
+    crate::memory_search_ops::default_interactive_rerank("tachi_search", map, true);
+    assert!(!tool_request_can_be_cached("tachi_search", Some(map)));
+    map.insert("enable_rerank".into(), json!(false));
+    assert!(tool_request_can_be_cached("tachi_search", Some(map)));
 }
 
 #[test]

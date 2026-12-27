@@ -303,6 +303,25 @@ def diagnose_bindings(agent, workspace, scope, current, planned):
               f"in {user} may override the same name in {local}; verify the active binding "
               "or rename the user entry", file=sys.stderr)
 
+    if agent == "antigravity" and scope == "user" and isinstance(planned, dict) and not scoped(planned):
+        planned_headers = binding(planned)
+        if planned_headers.get("x-tachi-agent-identity"):
+            print(
+                f"[warn] antigravity: {path} mcpServers.{key} uses x-tachi-agent-identity without "
+                "x-tachi-workspace-root or x-tachi-project; Antigravity Desktop does not advertise "
+                "MCP Roots, so sessions start unbound until calls pass project=<repo path> "
+                "(or pass --workspace-root <repo> for single-repo auto-binding)",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"[warn] antigravity: {path} mcpServers.{key} has neither x-tachi-workspace-root / "
+                "x-tachi-project nor x-tachi-agent-identity; Antigravity Desktop does not advertise "
+                "MCP Roots, so sessions will remain unbound (pass --workspace-root <repo> or "
+                "--agent-identity antigravity)",
+                file=sys.stderr,
+            )
+
 
 def backup_file(path):
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")

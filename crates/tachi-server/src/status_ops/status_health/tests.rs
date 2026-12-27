@@ -653,7 +653,7 @@ fn model_lanes_report_the_resolved_extract_lane_not_a_hardcoded_literal() {
 /// `the_import_projects_the_running_client_not_the_ambient_environment`. The
 /// import side takes the injected config explicitly (as production does, via
 /// `LlmClient::runtime_config()`); the status side goes through
-/// `model_lanes_json_for_running_client(&config)`, the same production entry
+/// `model_lanes_json_for_running_client(&client)`, the same production entry
 /// point `status_ops::runtime` calls with `server.llm.runtime_config()`. If
 /// status ever regresses to reading env instead, `extract`'s reported model
 /// and endpoint would flip to the poisoned ambient values and the divergence
@@ -725,7 +725,8 @@ fn model_lane_status_equals_the_catalog_rows_the_running_client_imports() {
     .expect("rows read");
     assert_eq!(stored.len(), 5, "four chat lanes plus the embedding lane");
 
-    let lanes = model_lanes_json_for_running_client(&config);
+    let client = tachi_llm::LlmClient::new_with_config(config.clone(), None).unwrap();
+    let lanes = model_lanes_json_for_running_client(&client);
     assert_eq!(
         lanes["extract"]["model"],
         json!("injected/extract-model"),

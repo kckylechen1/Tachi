@@ -4,8 +4,11 @@
 // pre-seam `rerank_voyage` path. Local is config-gated: unconfigured fails
 // closed with a typed error (never silent voyage fallback).
 
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::CONTENT_TYPE;
 use serde_json::{json, Value};
+use tachi_model_api::ModelError;
+pub(super) use tachi_model_http::non_empty_rerank_documents;
+use tachi_model_http::{self as voyage, remap_filtered_indices};
 
 use super::catalog_import::DeploymentAttribution;
 use super::helpers::{read_upstream_body, redact_provider_response};
@@ -137,28 +140,18 @@ impl RerankConfig {
     }
 }
 
-/// Drop empty/whitespace documents and retain original indices for remapping.
-pub(super) fn non_empty_rerank_documents(documents: &[String]) -> (Vec<&String>, Vec<usize>) {
-    documents
-        .iter()
-        .enumerate()
-        .filter(|(_, doc)| !doc.trim().is_empty())
-        .map(|(idx, doc)| (doc, idx))
-        .unzip()
-}
-
 /// Voyage rerank request body — frozen shape for default-path parity.
 pub(super) fn voyage_rerank_request_body(
     query: &str,
     filtered_docs: &[&String],
     effective_top_k: usize,
 ) -> Value {
-    json!({
-        "model": voyage_rerank_model(),
-        "query": query,
-        "documents": filtered_docs,
-        "top_k": effective_top_k,
-    })
+    voyage::rerank_body(
+        &voyage_rerank_model(),
+        query,
+        filtered_docs,
+        effective_top_k,
+    )
 }
 
 /// Local OpenAI-compatible `/rerank` request body (query + documents + top_k).
@@ -198,26 +191,6 @@ pub(super) fn parse_rerank_response_items(json: &Value) -> Result<Vec<(usize, f6
         out.push((filtered_index, relevance));
     }
     Ok(out)
-}
-
-fn remap_filtered_indices(
-    pairs: Vec<(usize, f64)>,
-    index_map: &[usize],
-) -> Result<Vec<(usize, f64)>, String> {
-    if pairs.is_empty() {
-        return Err("Invalid rerank response: no results".to_string());
-    }
-    pairs
-        .into_iter()
-        .map(|(filtered_index, relevance)| {
-            // Indices refer to the submitted, non-empty documents. Falling
-            // back to the filtered index can silently score a different row.
-            index_map
-                .get(filtered_index)
-                .map(|&orig_index| (orig_index, relevance))
-                .ok_or_else(|| "Invalid rerank response: index out of range".to_string())
-        })
-        .collect()
 }
 
 impl super::LlmClient {
@@ -287,15 +260,14 @@ impl super::LlmClient {
             else {
                 continue;
             };
-            let response = self
-                .http_client()
-                .post(&url)
-                .timeout(Self::recall_request_timeout())
-                .header(CONTENT_TYPE, "application/json")
-                .header(AUTHORIZATION, format!("Bearer {}", selected.value))
-                .json(&body)
-                .send()
-                .await;
+            let response = voyage::send(
+                &self.http_client(),
+                &url,
+                &selected.value,
+                Self::recall_request_timeout(),
+                &body,
+            )
+            .await;
             let response = match response {
                 // Connect/send outcome only proves headers *might* arrive —
                 // it does not prove the connection is healthy end to end.
@@ -314,13 +286,7 @@ impl super::LlmClient {
                 }
             };
 
-            let status = response.status();
-            let retry_after = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok());
-            let text = read_upstream_body(response).await.map_err(|e| {
+            let response = voyage::read_response(response).await.map_err(|e| {
                 // Headers-then-stall (#926 review): the body read carries its
                 // own share of the request's `.timeout()` budget and can time
                 // out even though `send()` already returned Ok. Record it as
@@ -336,7 +302,11 @@ impl super::LlmClient {
             // gating on it would silently skip accounting on the common 429
             // rate-limit path (which returns before reaching parse).
             self.note_recall_provider_outcome(false);
-            if status.as_u16() == 429 {
+            let retry_after = response.retry_after_seconds();
+            let status = response.status;
+            let error = response.error();
+            let text = response.text;
+            if matches!(error, Some(ModelError::RateLimited { .. })) {
                 // Unattributed: the env import does not project a rerank
                 // deployment row (#1681 D7 PR-B), so there is nothing in the
                 // catalog this outcome could be evidence about.
@@ -355,7 +325,7 @@ impl super::LlmClient {
                 }
                 return Err(last_err);
             }
-            if status.as_u16() == 401 || status.as_u16() == 403 {
+            if error == Some(ModelError::Unauthorized) {
                 self.mark_secret_auth_failed(
                     &selected,
                     Some(&format!("Voyage rerank auth failure {status}")),
@@ -367,17 +337,14 @@ impl super::LlmClient {
                     redact_provider_response(&text)
                 ));
             }
-            if !status.is_success() {
+            if error.is_some() {
                 return Err(format!(
                     "Voyage rerank API error: {} - {}",
                     status,
                     redact_provider_response(&text)
                 ));
             }
-            json = Some(
-                serde_json::from_str(&text)
-                    .map_err(|e| format!("Failed to parse Voyage rerank response: {}", e))?,
-            );
+            json = Some(voyage::decode_rerank(&text)?);
             self.mark_secret_success(&selected, DeploymentAttribution::Unattributed);
             break;
         }
@@ -388,25 +355,7 @@ impl super::LlmClient {
                 last_err
             }
         })?;
-        // Voyage-only parse (data + relevance_score) — keep error strings identical
-        // to the pre-seam path.
-        let data = json["data"]
-            .as_array()
-            .ok_or("Invalid Voyage rerank response: missing data array")?;
-        let mut pairs = Vec::with_capacity(data.len());
-        for item in data {
-            let filtered_index = usize::try_from(
-                item["index"]
-                    .as_u64()
-                    .ok_or("Invalid Voyage rerank response: missing index")?,
-            )
-            .map_err(|_| "Invalid Voyage rerank response: index out of range")?;
-            let relevance = item["relevance_score"]
-                .as_f64()
-                .ok_or("Invalid Voyage rerank response: missing relevance_score")?;
-            pairs.push((filtered_index, relevance));
-        }
-        remap_filtered_indices(pairs, &index_map)
+        voyage::parse_rerank(&json, &index_map)
     }
 
     /// Local OpenAI-compatible `/rerank` HTTP arm. No model download.

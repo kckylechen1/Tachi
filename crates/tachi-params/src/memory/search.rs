@@ -1,21 +1,26 @@
+use crate::portable::{
+    normalized_candidates_per_channel, normalized_top_k, DEFAULT_GRAPH_EXPAND_HOPS,
+    DEFAULT_MMR_THRESHOLD, DEFAULT_SEARCH_CANDIDATES_PER_CHANNEL, DEFAULT_SEARCH_TOP_K,
+};
+pub use crate::portable::{MAX_SEARCH_CANDIDATES_PER_CHANNEL, MAX_SEARCH_TOP_K};
 use memcore::{HybridWeights, RecallConfig, SearchOptions};
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 
 fn default_top_k() -> usize {
-    6
+    DEFAULT_SEARCH_TOP_K
 }
 
 fn default_candidates() -> usize {
-    20
+    DEFAULT_SEARCH_CANDIDATES_PER_CHANNEL
 }
 
 fn default_mmr_threshold() -> Option<f64> {
-    Some(0.85)
+    DEFAULT_MMR_THRESHOLD
 }
 
 fn default_graph_hops() -> u32 {
-    1
+    DEFAULT_GRAPH_EXPAND_HOPS
 }
 
 fn default_find_similar_top_k() -> usize {
@@ -45,9 +50,6 @@ fn default_auto_conversation_scope() -> bool {
 fn default_multi_evidence_pack() -> bool {
     true
 }
-
-pub const MAX_SEARCH_TOP_K: usize = 100;
-pub const MAX_SEARCH_CANDIDATES_PER_CHANNEL: usize = 500;
 
 // ─── Search ─────────────────────────────────────────────────────────────────
 
@@ -206,18 +208,12 @@ pub struct SearchMemoryParams {
 
 impl SearchMemoryParams {
     pub fn normalized_top_k(&self) -> usize {
-        self.top_k.clamp(1, MAX_SEARCH_TOP_K)
+        normalized_top_k(Some(self.top_k))
     }
 
     pub fn normalized_candidates_per_channel(&self) -> usize {
-        let requested = if self.candidates_per_channel == 0 {
-            default_candidates()
-        } else {
-            self.candidates_per_channel
-        };
-        requested
-            .max(self.normalized_top_k())
-            .min(MAX_SEARCH_CANDIDATES_PER_CHANNEL)
+        let requested = (self.candidates_per_channel != 0).then_some(self.candidates_per_channel);
+        normalized_candidates_per_channel(requested, self.normalized_top_k())
     }
 
     /// Build SearchOptions from params, only differing by vec_available per DB.
@@ -351,18 +347,12 @@ pub struct FindSimilarMemoryParams {
 
 impl FindSimilarMemoryParams {
     pub fn normalized_top_k(&self) -> usize {
-        self.top_k.clamp(1, MAX_SEARCH_TOP_K)
+        normalized_top_k(Some(self.top_k))
     }
 
     pub fn normalized_candidates_per_channel(&self) -> usize {
-        let requested = if self.candidates_per_channel == 0 {
-            default_candidates()
-        } else {
-            self.candidates_per_channel
-        };
-        requested
-            .max(self.normalized_top_k())
-            .min(MAX_SEARCH_CANDIDATES_PER_CHANNEL)
+        let requested = (self.candidates_per_channel != 0).then_some(self.candidates_per_channel);
+        normalized_candidates_per_channel(requested, self.normalized_top_k())
     }
 }
 

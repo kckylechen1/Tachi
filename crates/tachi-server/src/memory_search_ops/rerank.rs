@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 use super::search_helpers::search_score;
 use super::search_memory::high_confidence_exact_token_row_indices;
+use crate::shared_defs::apply_aggregate_evidence_budget;
 use crate::tool_params::{SearchMemoryParams, MAX_SEARCH_CANDIDATES_PER_CHANNEL};
 use crate::utils::stable_hash;
 use crate::MemoryServer;
@@ -46,6 +47,29 @@ impl SearchRerankPolicy {
             Self::Fallback => "fallback",
             Self::ScoreGapTooWide => "score_gap_too_wide",
         }
+    }
+}
+
+/// Apply the operator's opt-in only to interactive MCP memory reads.
+/// Preserve explicit false and malformed values for normal schema validation.
+pub(crate) fn default_interactive_rerank(
+    tool: &str,
+    args: &mut serde_json::Map<String, Value>,
+    enabled: bool,
+) {
+    if !enabled || args.contains_key("enable_rerank") {
+        return;
+    }
+    let interactive = match tool {
+        "tachi_search" => true,
+        "tachi_memory" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("search") || a.eq_ignore_ascii_case("ask")),
+        _ => false,
+    };
+    if interactive {
+        args.insert("enable_rerank".into(), Value::Bool(true));
     }
 }
 
@@ -84,8 +108,10 @@ pub(crate) async fn apply_search_rerank_policy(
     }
 
     if rows.len() < 2 {
-        rows.truncate(top_k);
-        return (rows, SearchRerankPolicy::NotNeeded);
+        return (
+            finish_reranked_rows(rows, top_k),
+            SearchRerankPolicy::NotNeeded,
+        );
     }
 
     match rerank_gate_decision(
@@ -97,12 +123,16 @@ pub(crate) async fn apply_search_rerank_policy(
             if let Some(obj) = rows.first_mut().and_then(serde_json::Value::as_object_mut) {
                 obj.insert("rerank_policy".into(), json!("skipped_exact_token"));
             }
-            rows.truncate(top_k);
-            return (rows, SearchRerankPolicy::SkippedExactToken);
+            return (
+                finish_reranked_rows(rows, top_k),
+                SearchRerankPolicy::SkippedExactToken,
+            );
         }
         RerankGate::Throttled => {
-            rows.truncate(top_k);
-            return (rows, SearchRerankPolicy::ScoreGapTooWide);
+            return (
+                finish_reranked_rows(rows, top_k),
+                SearchRerankPolicy::ScoreGapTooWide,
+            );
         }
         RerankGate::Proceed => {}
     }
@@ -206,6 +236,80 @@ pub(crate) fn rerank_gate_decision(
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    #[test]
+    fn interactive_defaults_respect_operator_and_caller_opt_out() {
+        for (tool, action, expected) in [
+            ("tachi_search", "", true),
+            ("tachi_memory", "search", true),
+            ("tachi_memory", "ask", true),
+            ("tachi_memory", "briefing", false),
+            ("tachi_memory", "save", false),
+            ("tachi_task", "search", false),
+        ] {
+            let mut args = json!({"action":action, "query":"synthetic"});
+            let map = args.as_object_mut().unwrap();
+            default_interactive_rerank(tool, map, false);
+            assert!(!map.contains_key("enable_rerank"));
+            default_interactive_rerank(tool, map, true);
+            assert_eq!(
+                map.get("enable_rerank").and_then(Value::as_bool),
+                expected.then_some(true)
+            );
+            for supplied in [json!(false), json!(true), Value::Null] {
+                map.insert("enable_rerank".into(), supplied.clone());
+                default_interactive_rerank(tool, map, true);
+                assert_eq!(map["enable_rerank"], supplied);
+            }
+        }
+    }
+
+    #[test]
+    fn rerank_payload_scrubs_before_clipping_unicode_candidates() {
+        let token = "a".repeat(40);
+        let row = json!({"text": format!("{} Authorization: Bearer {token}", "中".repeat(995))});
+        let doc = build_rerank_document(&row);
+        assert!(doc.is_empty());
+        assert!(!doc.contains("aaaa"));
+        assert_eq!(
+            build_rerank_document(&json!({"text":"中".repeat(2000)}))
+                .chars()
+                .count(),
+            1024
+        );
+    }
+
+    #[test]
+    fn rerank_never_sends_unscreenable_body_fragments() {
+        for row in [
+            json!({"summary":"safe", "excerpt":"partial"}),
+            json!({"text":"-----BEGIN PRIVATE KEY-----\nexample"}),
+            json!({"text":"unmarked tail", "path":"/notes/test/c001"}),
+            json!({"text":"unmarked tail", "text_fragment":true}),
+            json!({"summary":"safe", "excerpt":"partial", "text_omitted_budget":true}),
+            json!({"summary":"safe", "text":"partial...", "text_truncated":true}),
+        ] {
+            assert!(build_rerank_document(&row).is_empty());
+        }
+    }
+
+    #[test]
+    fn capture_summary_cannot_reintroduce_a_partial_credential() {
+        let body = format!(
+            "{} Authorization: Bearer {}",
+            "中".repeat(72),
+            "a".repeat(40)
+        );
+        let summary = body.chars().take(100).collect::<String>();
+        assert!(summary.ends_with("aaaa"));
+        let mut row = json!({"text":body,"summary":summary,"keywords":[summary],"topic":summary,"excerpt":summary});
+        assert!(!build_rerank_document(&row).contains("aaaa"));
+        row["text"] = json!("complete clean body");
+        assert_eq!(build_rerank_document(&row), "complete clean body");
+        row.as_object_mut().unwrap().remove("text");
+        row["text_omitted_budget"] = json!(true);
+        assert!(build_rerank_document(&row).is_empty());
+    }
 
     fn row(final_score: f64) -> Value {
         json!({"id": final_score.to_string(), "score": {"final": final_score}})
@@ -348,17 +452,36 @@ fn row_requires_cross_encoder_floor(row: &Value) -> bool {
     symbolic < RERANK_THROTTLE_SYMBOLIC_FLOOR
 }
 
+/// Rows searched with `enable_rerank` arrive with complete bodies. Spend the
+/// evidence budget on the order the caller will actually see.
+fn finish_reranked_rows(mut rows: Vec<Value>, top_k: usize) -> Vec<Value> {
+    rows.truncate(top_k);
+    apply_aggregate_evidence_budget(&mut rows);
+    rows
+}
+
 /// Run the configured rerank provider over `rows` and merge its ordering with a
 /// hybrid-score floor so the top-K always contains the strongest lexical
-/// candidates. Returns the reranked rows (truncated to `top_k`) and whether
-/// the model's order was applied, fell back, or was not needed.
+/// candidates. Returns the reranked rows (truncated to `top_k`, within the
+/// evidence budget) and whether the model's order was applied, fell back, or
+/// was not needed. Search the rows with `enable_rerank` so bodies are complete.
 pub(crate) async fn rerank_rows_with_outcome(
     server: &MemoryServer,
     query: &str,
     rows: Vec<Value>,
     top_k: usize,
 ) -> (Vec<Value>, RerankOutcome) {
-    if rows.len() <= 1 {
+    let (rows, outcome) = rerank_full_rows(server, query, rows, top_k).await;
+    (finish_reranked_rows(rows, top_k), outcome)
+}
+
+async fn rerank_full_rows(
+    server: &MemoryServer,
+    query: &str,
+    rows: Vec<Value>,
+    top_k: usize,
+) -> (Vec<Value>, RerankOutcome) {
+    if rows.len() <= 1 || tachi_runtime_core::secret_scan::contains_secret_like(query) {
         return (
             rows.into_iter().take(top_k).collect(),
             RerankOutcome::NotNeeded,
@@ -366,6 +489,19 @@ pub(crate) async fn rerank_rows_with_outcome(
     }
 
     let docs = rows.iter().map(build_rerank_document).collect::<Vec<_>>();
+    // Both adapters drop empty documents and map scores back to the original indices.
+    if docs
+        .iter()
+        .filter(|doc| !doc.trim().is_empty())
+        .take(2)
+        .count()
+        < 2
+    {
+        return (
+            rows.into_iter().take(top_k).collect(),
+            RerankOutcome::NotNeeded,
+        );
+    }
     match server.llm.rerank(query, &docs, docs.len()).await {
         Ok(order) => {
             if !order.iter().any(|&(index, _)| index < rows.len()) {
@@ -432,58 +568,33 @@ pub(crate) async fn rerank_rows_with_outcome(
 }
 
 fn build_rerank_document(row: &Value) -> String {
-    let summary = value_str(row, "summary");
-    let text = value_str(row, "text");
-    let body = if text.trim().is_empty() {
-        value_str(row, "excerpt")
-    } else {
-        text
+    // Derived fields (including capture_session's 100-character summary)
+    // can contain fragments that no longer match a credential detector.
+    // Never reconstruct missing evidence from them, even for legacy rows.
+    if [
+        "text_truncated",
+        "text_omitted_budget",
+        "text_fragment",
+        "text_budget_truncated",
+    ]
+    .iter()
+    .any(|key| row[*key] == true)
+    {
+        return String::new();
+    }
+    let Some(body) = row.get("text").and_then(Value::as_str) else {
+        return String::new();
     };
-    let include_summary = !summary.trim().is_empty() && !body.contains(summary.trim());
-    let topic = value_str(row, "topic");
-    let keywords = value_string_array(row, "keywords");
-    let mut parts = Vec::with_capacity(4);
-    if include_summary {
-        parts.push(summary);
+    // Old cache rows may only retain the remember child path.
+    let legacy_child = row["path"]
+        .as_str()
+        .and_then(|path| path.rsplit('/').next())
+        .and_then(|leaf| leaf.strip_prefix('c'))
+        .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit()));
+    if legacy_child || tachi_runtime_core::secret_scan::contains_secret_like(body) {
+        return String::new();
     }
-    if !body.trim().is_empty() {
-        parts.push(body);
-    }
-    if !topic.trim().is_empty() {
-        parts.push(topic);
-    }
-    let kw = keywords.join(", ");
-    if !kw.trim().is_empty() {
-        parts.push(kw);
-    }
-    let doc = parts.join("\n");
-    // Voyage (and similar) reject empty documents with HTTP 400; fall back to a
-    // non-empty placeholder so one blank row cannot poison the whole batch (#876).
-    if doc.trim().is_empty() {
-        "(empty memory entry)".to_string()
-    } else {
-        doc
-    }
-}
-
-fn value_str(row: &Value, key: &str) -> String {
-    row.get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
-}
-
-fn value_string_array(row: &Value, key: &str) -> Vec<String> {
-    row.get(key)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
+    body.chars().take(1024).collect()
 }
 
 #[cfg(test)]
@@ -494,17 +605,9 @@ mod execution_tests {
     use tachi_llm::llm::{ChatLaneConfig, ProviderRuntimeConfig};
     use tachi_llm::{LlmClient, RerankConfig, RerankProviderKind};
 
-    #[tokio::test]
-    async fn unusable_provider_result_preserves_hybrid_rows_and_reports_fallback() {
-        let response = Arc::new(Mutex::new(json!({"data": []})));
-        let app = Router::new()
-            .route(
-                "/rerank",
-                post(|State(body): State<Arc<Mutex<Value>>>| async move {
-                    Json(body.lock().unwrap().clone())
-                }),
-            )
-            .with_state(response.clone());
+    async fn server_with_local_rerank(
+        app: Router,
+    ) -> (crate::tests::TestServer, tokio::task::AbortHandle) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/rerank", listener.local_addr().unwrap());
         let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -530,6 +633,97 @@ mod execution_tests {
             )
             .unwrap(),
         );
+        (server, provider.abort_handle())
+    }
+
+    /// Every candidate must compete, however long: the evidence budget trims
+    /// the answer, not the reranker's input. Bodies are still screened whole.
+    #[tokio::test]
+    async fn long_candidates_reach_the_reranker_and_the_budget_follows_its_order() {
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        let app = Router::new()
+            .route(
+                "/rerank",
+                post(
+                    |State(sent): State<Arc<Mutex<Vec<String>>>>, Json(body): Json<Value>| async move {
+                        let docs: Vec<String> =
+                            serde_json::from_value(body["documents"].clone()).unwrap();
+                        let mut data: Vec<Value> = docs
+                            .iter()
+                            .enumerate()
+                            .map(|(index, doc)| {
+                                let winner = doc.contains("winning");
+                                json!({"index": index,
+                                    "relevance_score": if winner { 0.99 } else { 0.6 }})
+                            })
+                            .collect();
+                        // Providers answer best first.
+                        data.sort_by_key(|item| item["relevance_score"] != 0.99);
+                        *sent.lock().unwrap() = docs;
+                        Json(json!({ "data": data }))
+                    },
+                ),
+            )
+            .with_state(sent.clone());
+        let (server, provider) = server_with_local_rerank(app).await;
+        let secret = format!("Authorization: Bearer {}", "a".repeat(40));
+        server
+            .with_global_store(|store| {
+                for i in 0..10 {
+                    let mut entry = crate::tests::make_entry(&format!("long-{i}"));
+                    entry.path = format!("/notes/long-{i}");
+                    // Fewer matches push the last ones past the budget's head.
+                    let hits = "longcandidate ".repeat(12 - i);
+                    let topic = if i == 8 { "winning" } else { "ordinary" };
+                    let tail = if i == 9 { secret.as_str() } else { "" };
+                    entry.text = format!("{hits}{topic} {i} {} {tail}", "body ".repeat(2400));
+                    store.upsert(&entry).map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let params: SearchMemoryParams = serde_json::from_value(json!({
+            "query": "longcandidate", "top_k": 5, "enable_rerank": true, "format": "json",
+            "auto_conversation_scope": false,
+        }))
+        .unwrap();
+        let raw = crate::memory_search_ops::handle_search_memory(&server, params, false)
+            .await
+            .unwrap();
+        provider.abort();
+
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 9, "all but the credential-bearing body");
+        assert!(sent.iter().all(|doc| doc.chars().count() == 1024));
+        assert!(!sent.iter().any(|doc| doc.contains("ordinary 9")));
+
+        let rows: Vec<Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(rows.len(), 5, "{raw}");
+        let ids: Vec<_> = rows.iter().map(|row| row["id"].clone()).collect();
+        let winner = rows.iter().find(|row| row["id"] == "long-8");
+        let winner = winner.unwrap_or_else(|| panic!("promoted row missing: {ids:?}"));
+        assert!(winner["text"].as_str().unwrap().len() > 1200, "{winner}");
+        let total: usize = rows
+            .iter()
+            .filter_map(|row| row["text"].as_str())
+            .map(|text| text.chars().count())
+            .sum();
+        assert_eq!(total, 48_000, "the answer still honours the budget");
+    }
+
+    #[tokio::test]
+    async fn unusable_provider_result_preserves_hybrid_rows_and_reports_fallback() {
+        let response = Arc::new(Mutex::new(json!({"data": []})));
+        let app = Router::new()
+            .route(
+                "/rerank",
+                post(|State(body): State<Arc<Mutex<Value>>>| async move {
+                    Json(body.lock().unwrap().clone())
+                }),
+            )
+            .with_state(response.clone());
+        let (server, provider) = server_with_local_rerank(app).await;
         let rows = vec![
             json!({"id": "a", "text": "first candidate", "score": {"final": 0.9},
                 "relevance": 0.8, "recall_quality": {"vector_coverage": 1.0}}),
@@ -538,6 +732,10 @@ mod execution_tests {
                     "degraded": "lexical_only: unavailable embedding"}}),
             json!({"id": "c", "text": "third candidate", "score": {"final": 0.4}}),
         ];
+        let (local, outcome) =
+            rerank_rows_with_outcome(&server, "-----BEGIN PRIVATE KEY-----", rows.clone(), 2).await;
+        assert_eq!(outcome, RerankOutcome::NotNeeded);
+        assert_eq!(local, rows[..2]);
         for body in [
             json!({"data": []}),
             json!({"data": [{"index": 3, "relevance_score": 0.9}]}),
@@ -583,31 +781,7 @@ mod execution_tests {
                 }),
             )
             .with_state(response.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/rerank", listener.local_addr().unwrap());
-        let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let unused = ChatLaneConfig {
-            base_url: "https://unused.test/v1/chat/completions".into(),
-            model: "unused".into(),
-            api_key_envs: vec![],
-        };
-        let mut server = crate::tests::make_server();
-        server.replace_llm(
-            LlmClient::new_with_config(
-                ProviderRuntimeConfig {
-                    extract: unused.clone(),
-                    summary: unused.clone(),
-                    reasoning: unused.clone(),
-                    distill: unused,
-                    rerank: RerankConfig {
-                        provider: RerankProviderKind::Local,
-                        local_endpoint: Some(endpoint),
-                    },
-                },
-                None,
-            )
-            .unwrap(),
-        );
+        let (server, provider) = server_with_local_rerank(app).await;
         let weak_rows = vec![
             json!({
                 "id": "noise-a",

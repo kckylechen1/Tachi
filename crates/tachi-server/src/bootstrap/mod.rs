@@ -17,16 +17,13 @@ mod cli_tool;
 mod env_cmd;
 mod eval_cli;
 mod harness_cli;
-mod injection_surface_cli;
-mod instruction_drift_sentinel;
-mod instruction_manifest;
-mod instruction_sync;
+use tachi_bootstrap::{
+    antigravity_mcp, injection_surface_cli, instruction_drift_sentinel, instruction_manifest,
+    instruction_sync, recall_coverage_cli, rescue_cli,
+};
 mod manifest_cli;
 mod migrate_cli;
 mod poke_cli;
-mod recall_coverage_cli;
-#[cfg(feature = "full")]
-mod rescue_cli;
 mod serve;
 #[cfg(test)]
 pub(crate) use serve::{daemon_http_router, observe_daemon_health_reads_for_test};

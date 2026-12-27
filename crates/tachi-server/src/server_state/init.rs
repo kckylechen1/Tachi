@@ -448,6 +448,7 @@ impl MemoryServer {
             })),
             staff_presence: Arc::new(crate::staffing_ops::presence::Registry::default()),
             request_project: None,
+            request_project_from_arguments: false,
             agent_runtime: Arc::new(StdRwLock::new(AgentRuntime {
                 agent_profile: None,
                 tool_profile: Some(tachi_hub::default_tool_profile()),
@@ -463,6 +464,7 @@ impl MemoryServer {
                 published_daemon_mcp_url: None,
                 session_dispatch_depth: None,
                 rate_limit_session_id: uuid::Uuid::new_v4().to_string(),
+                in_process_caller: false,
             })),
             bound_agent_id: Arc::new(StdRwLock::new(bound_agent_id)),
             home_dir,

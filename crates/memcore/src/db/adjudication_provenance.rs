@@ -178,6 +178,7 @@ impl AdjudicationReceipt {
 
 /// Stable subset of a stored receipt column. `Err(())` marks a stored value
 /// that fails structural validation; it never equals any replay.
+#[cfg(feature = "admin")]
 pub(crate) fn stored_stable_subset(raw: Option<&str>) -> Result<Option<ReceiptStableSubset>, ()> {
     match raw {
         None => Ok(None),
@@ -188,6 +189,7 @@ pub(crate) fn stored_stable_subset(raw: Option<&str>) -> Result<Option<ReceiptSt
 }
 
 /// Same-key replays are identical only when the stable receipt subsets match.
+#[cfg(feature = "admin")]
 pub(crate) fn receipt_replay_matches(
     stored: Option<&str>,
     replay: Option<&AdjudicationReceipt>,
@@ -253,6 +255,7 @@ fn adjudication_basis_for_subject(
 }
 
 /// Serialized receipt plus its normalized basis, ready to bind on INSERT.
+#[cfg(feature = "admin")]
 pub(crate) fn receipt_columns(
     receipt: Option<&AdjudicationReceipt>,
     row: ReceiptRowSubject<'_>,

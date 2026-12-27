@@ -4,6 +4,7 @@ use std::path::Path;
 use serde_json::json;
 
 use crate::server_state::MemoryServer;
+use crate::status_ops::{DistillOutcome, DistillScan};
 use tachi_foundry::{
     build_fallback_user_payload, plan_daily_distill_batches, DISTILL_DAILY_SYSTEM_PROMPT_SINGLE,
 };
@@ -41,6 +42,7 @@ pub async fn run_daily_batch_distill_with_options(
     run_consolidate: bool,
 ) -> Result<DistillBatchReport, String> {
     let mut report = DistillBatchReport::default();
+    let mut scan = DistillScan::default();
     let mut seen_canonical_dbs = std::collections::HashSet::new();
 
     let bound_name = server.project_db_path_buf().and_then(|p| {
@@ -59,6 +61,7 @@ pub async fn run_daily_batch_distill_with_options(
             derive_project_label(server.project_db_path_buf().as_deref()),
             run_consolidate,
             &mut report,
+            &mut scan,
         )
         .await;
     }
@@ -88,6 +91,7 @@ pub async fn run_daily_batch_distill_with_options(
             name.clone(),
             run_consolidate,
             &mut report,
+            &mut scan,
         )
         .await;
     }
@@ -100,7 +104,7 @@ pub async fn run_daily_batch_distill_with_options(
 
 pub(crate) async fn run_background_batch_distill(
     server: &MemoryServer,
-) -> Result<DistillBatchReport, String> {
+) -> Result<(DistillBatchReport, DistillScan), String> {
     // The pinned store also reloads manifest policy at the point of use,
     // including after each asynchronous model call. Keep those checks and
     // the writes they authorize together on the blocking worker.
@@ -111,9 +115,12 @@ pub(crate) async fn run_background_batch_distill(
         .map_err(|e| format!("daily distill worker failed: {e}"))?
 }
 
-async fn distill_background_targets(server: &MemoryServer) -> Result<DistillBatchReport, String> {
+async fn distill_background_targets(
+    server: &MemoryServer,
+) -> Result<(DistillBatchReport, DistillScan), String> {
     let round = crate::server_methods::BackgroundRound::for_server(server)?;
     let mut report = DistillBatchReport::default();
+    let mut scan = DistillScan::default();
     let mut targets = Vec::new();
     if let Some(path) = server.project_db_path_buf() {
         let selected = round.configured(&path).and_then(|mut binding| {
@@ -143,6 +150,7 @@ async fn distill_background_targets(server: &MemoryServer) -> Result<DistillBatc
                     label,
                     true,
                     &mut report,
+                    &mut scan,
                 )
                 .await;
             }
@@ -151,7 +159,31 @@ async fn distill_background_targets(server: &MemoryServer) -> Result<DistillBatc
         }
     }
     let _ = server.llm_recorder.cleanup_expired();
-    Ok(report)
+    Ok((report, scan))
+}
+
+impl DistillScan {
+    pub(crate) fn marker(&self, report: &DistillBatchReport) -> serde_json::Value {
+        let outcome = match (report.errors.is_empty(), report.groups_distilled) {
+            (false, 0) => DistillOutcome::Error,
+            (false, _) => DistillOutcome::Partial,
+            (true, 0) if report.projects_scanned == 0 => DistillOutcome::NoTargets,
+            (true, 0) if self.eligible_groups == 0 => DistillOutcome::NoEligibleGroups,
+            (true, 0) => DistillOutcome::Skipped,
+            (true, _) => DistillOutcome::Distilled,
+        };
+        json!({
+            "ts": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
+            "outcome": outcome,
+            "projects_scanned": report.projects_scanned,
+            "batches_dispatched": report.batches_dispatched,
+            "scan": self,
+            "groups_distilled": report.groups_distilled,
+            "groups_skipped": report.groups_skipped,
+            "fallback_used": report.fallback_used,
+            "errors": report.errors.len(),
+        })
+    }
 }
 
 /// Record per-store failures so an independent project can still run.
@@ -161,8 +193,9 @@ async fn distill_one_project(
     project_label: String,
     run_consolidate: bool,
     report: &mut DistillBatchReport,
+    scan: &mut DistillScan,
 ) {
-    let mut candidates = match collect_candidate_groups(server, project) {
+    let mut candidates = match collect_candidate_groups(server, project, scan) {
         Ok(candidates) => candidates,
         Err(err) => {
             report
@@ -174,6 +207,30 @@ async fn distill_one_project(
     if candidates.is_empty() {
         return;
     }
+
+    // Consolidation can archive sources. Reject a whole topic before that
+    // mutation or any partitioning could separate a correction from its case.
+    let mut manifest: Vec<SourceManifestEntry> = Vec::new();
+    let backend = resolve_distill_backend();
+    candidates.retain(|group| {
+        let Err(reason) = group.validate_evidence() else {
+            return true;
+        };
+        report.groups_skipped += 1;
+        // Retained evidence is an intentional skip, not a provider failure.
+        tracing::info!(group = %group.group_id, %reason, "Skipping partial evidence");
+        manifest.push(SourceManifestEntry {
+            group_id: group.group_id.clone(),
+            path_prefix: group.path_prefix.clone(),
+            coherence_key: group.coherence_key.clone(),
+            source_memory_ids: group.entries.iter().map(|e| e.id.clone()).collect(),
+            written_memory_id: None,
+            backend: backend.as_str(),
+            fallback_used: false,
+            skip_reason: Some(reason),
+        });
+        false
+    });
 
     if run_consolidate {
         match consolidate_duplicate_candidates(server, project, &mut candidates) {
@@ -200,8 +257,6 @@ async fn distill_one_project(
         .join(&batch_run_id);
     let _ = std::fs::create_dir_all(&runs_root);
 
-    let mut manifest: Vec<SourceManifestEntry> = Vec::new();
-    let backend = resolve_distill_backend();
     let batch_size = resolve_batch_size();
 
     let batches = plan_daily_distill_batches(candidates, batch_size);
@@ -604,6 +659,8 @@ async fn fallback_distill_with_receipt(
     llm: &LlmClient,
     group: &CandidateGroup,
 ) -> Result<Generated<GroupPayload>, String> {
+    // A shorter fallback envelope cannot override a refused single-group input.
+    build_batch_user_payload(std::slice::from_ref(group))?;
     let user = build_fallback_user_payload(group)?;
     let response = llm
         .call_distill_llm_with_receipt(DISTILL_DAILY_SYSTEM_PROMPT_SINGLE, &user, None, 0.4, 2048)

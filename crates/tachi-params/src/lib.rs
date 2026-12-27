@@ -6,19 +6,32 @@ mod coerce;
 /// #1693 consumer read surface. Exposed as a named module for the same
 /// reason as `taskintent` — its item names (`AssertionV1`, `PredicateV1`,
 /// …) are truth-shaped, not param-shaped.
+#[cfg(feature = "admin")]
 pub mod current_truth;
+#[cfg(feature = "admin")]
 mod dlq;
+#[cfg(feature = "admin")]
 mod facade;
+#[cfg(feature = "admin")]
 mod foundry;
+#[cfg(feature = "admin")]
 mod hub;
+#[cfg(feature = "admin")]
 mod knowledge_artifact;
+#[cfg(feature = "admin")]
 mod lane_card_governance;
 mod memory;
+#[cfg(feature = "admin")]
 mod peer;
+pub mod portable;
 mod project_db;
+#[cfg(feature = "admin")]
 mod recall_evidence;
+#[cfg(feature = "admin")]
 mod refinery;
+#[cfg(feature = "admin")]
 mod sandbox;
+#[cfg(feature = "admin")]
 mod status;
 /// Host TaskIntent bridge (tachi#1840): the V2a vertical over existing
 /// staffing/dispatch/eval truth — wire types + golden, TB-7 idempotency,
@@ -26,9 +39,11 @@ mod status;
 /// Exposed as a named module (its item names — `TaskRef`, `Capability`,
 /// … — are bridge-shaped, not param-shaped; callers read better
 /// qualified).
+#[cfg(feature = "admin")]
 pub mod taskintent;
 /// chrono-parity timestamp strings during the jiff migration (#2361):
 /// persisted/wire-visible formats keep chrono's to_rfc3339 normal form.
+#[cfg(feature = "admin")]
 mod time_compat;
 pub mod util;
 /// Unified Work Read Model (#1693): the rebuildable projection over
@@ -37,23 +52,35 @@ pub mod util;
 /// lands) delivery. Exposed as a named module for the same reason as
 /// `current_truth` — its item names (`WorkReadModelV1`, `WorkKey`, …) are
 /// projection-shaped, not param-shaped.
+#[cfg(feature = "admin")]
 pub mod work_read_model;
 
+#[cfg(feature = "admin")]
 pub use dlq::*;
+#[cfg(feature = "admin")]
 pub use facade::*;
+#[cfg(feature = "admin")]
 pub use foundry::*;
+#[cfg(feature = "admin")]
 pub use hub::{
     AuditLogParams, ExportSkillsParams, HubDiscoverParams, HubFeedbackParams, HubGetParams,
     HubRegisterParams, HubReviewParams, HubSetEnabledParams,
 };
+#[cfg(feature = "admin")]
 pub use knowledge_artifact::*;
+#[cfg(feature = "admin")]
 pub use lane_card_governance::*;
 pub use memory::*;
+#[cfg(feature = "admin")]
 pub use peer::*;
 pub use project_db::*;
+#[cfg(feature = "admin")]
 pub use recall_evidence::*;
+#[cfg(feature = "admin")]
 pub use refinery::*;
+#[cfg(feature = "admin")]
 pub use sandbox::*;
+#[cfg(feature = "admin")]
 pub use status::*;
 
 /// Public value-level coercion helpers shared with callers outside this

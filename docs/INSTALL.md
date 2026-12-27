@@ -164,7 +164,11 @@ Use this only if the daemon and its extensions can run without SQLite
 (`sqlite3_memory_used`, `sqlite3_memory_highwater`, `sqlite3_status64`) and
 [soft and hard heap limits](https://www.sqlite.org/c3ref/hard_heap_limit64.html).
 SQLite cannot enforce those limits with accounting off. Unset the variable
-and restart the daemon to restore the defaults.
+and restart the daemon to restore the defaults. When reinstalling the
+LaunchAgent via `scripts/install.sh`, an existing plist entry of
+`TACHI_DAEMON_SQLITE_MEMSTATUS=0` is preserved automatically; pass
+`TACHI_DAEMON_SQLITE_MEMSTATUS=0` to opt in during install or
+`TACHI_DAEMON_SQLITE_MEMSTATUS=1` to restore defaults.
 
 Homebrew remains the recommended way to install and upgrade the binary. The
 release formula update script also emits a `service do` block so the tap can
@@ -402,7 +406,22 @@ Tachi requires at minimum one API key:
 | `VOYAGE_API_KEY` | **Yes** | [Voyage AI](https://dash.voyageai.com/) | Vector embeddings (Voyage-4) |
 | `SILICONFLOW_API_KEY` | Recommended | [SiliconFlow](https://siliconflow.cn/) | Fact extraction, summaries, foundry distillation (Qwen3.5-27B) |
 
+Set `TACHI_AUTO_DISTILL=0` in the daemon environment and restart to leave interpretation to the host agent. This skips scheduled distillation, including startup runs. Explicit `tachi doctor --run-daily` still processes eligible stores and can incur provider charges. Check `auto_distill_enabled` in daemon status. Unset preserves scheduling. Only 1, true, yes or on explicitly enable it. Vector recovery runs independently.
+
 Phase 2 simplified the background lanes. Extraction, summary, and daily distillation go through configured OpenAI-compatible API lanes; a distinct configured provider fallback is tried before loud `LANE_OUTAGE` recording when a chain is exhausted. `FOUNDRY_DISTILL_BACKEND=claude_cli` remains a compatibility selector but still calls the API distill lane, not a Claude subprocess. Ordinary reasoning/chat is separate: it tries Claude CLI first, then the configured API fallback; provider-only callers intentionally omit CLI. For most deployments, only `VOYAGE_API_KEY` + `SILICONFLOW_API_KEY` are needed.
+
+### Optional Luna profile and adaptive reranking
+
+Set `TACHI_CHAT_PROFILE=openai-luna` and restart to use `gpt-6-luna` at
+OpenAI for Extract, Summary, Distill and Reasoning. Supply `OPENAI_API_KEY`.
+The profile takes precedence over per-lane settings and Vault overlays,
+disables Claude CLI and provider fallback for these calls, and leaves
+embedding and reranking separate. Unset the profile to restore prior routing.
+
+Set `TACHI_ADAPTIVE_RERANK=1` to allow eligible MCP searches to send
+the query and candidate excerpts to the configured reranker. Known credential
+patterns are filtered. Other sensitive content may remain. Pass
+`enable_rerank=false` to opt out on a search.
 
 ### Optional Per-Lane Overrides
 

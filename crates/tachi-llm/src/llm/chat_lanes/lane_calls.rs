@@ -91,6 +91,34 @@ impl ProviderTierFailure {
 }
 
 impl super::super::LlmClient {
+    fn chat_request_body(
+        endpoint: &str,
+        model: &str,
+        system: &str,
+        user: &str,
+        temperature: f32,
+        max_tokens: u32,
+    ) -> Value {
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user}
+            ]
+        });
+        // Match only the verified deployment. Compatible gateways keep
+        // their own dialect even when they expose the same model name.
+        if model == "gpt-6-luna" && endpoint == "https://api.openai.com/v1/chat/completions" {
+            body["max_completion_tokens"] = max_tokens.into();
+            body["reasoning_effort"] = "none".into();
+        } else {
+            body["temperature"] = serde_json::json!(temperature);
+            body["max_tokens"] = max_tokens.into();
+            Self::apply_thinking_suppression(&mut body, endpoint, model);
+        }
+        body
+    }
+
     pub(super) fn should_disable_thinking(base_url: &str, model: &str) -> bool {
         // Check environment variable for explicit override.
         //
@@ -569,6 +597,16 @@ impl super::super::LlmClient {
                 latency_ms: tier_started.elapsed().as_millis(),
                 safe_detail,
             })?;
+            if attempt_authority.pins_luna()
+                && model_override.is_some_and(|name| name != bound.model)
+            {
+                return Err(ProviderTierFailure {
+                    class: ProviderInvocationFailureClass::LaneOutage,
+                    provider_attempts,
+                    latency_ms: tier_started.elapsed().as_millis(),
+                    safe_detail: "model override conflicts with pinned chat profile".into(),
+                });
+            }
             let model = model_override.unwrap_or(bound.model.as_str());
             // Which catalog deployment this tier's requests are attributable to
             // (#1681 D4, PR-C). Identity only — the store checks the endpoint and
@@ -581,16 +619,14 @@ impl super::super::LlmClient {
                 model,
             };
 
-            let mut body = serde_json::json!({
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user}
-                ],
-                "temperature": temperature,
-                "max_tokens": max_tokens
-            });
-            Self::apply_thinking_suppression(&mut body, &bound.base_url, model);
+            let body = Self::chat_request_body(
+                &bound.base_url,
+                model,
+                system,
+                user,
+                temperature,
+                max_tokens,
+            );
 
             let attempt_started = Instant::now();
             provider_attempts += 1;
@@ -1413,6 +1449,34 @@ mod thinking_suppression_alias_tests {
                 OFFICIAL,
                 "deepseek-v4-flash"
             ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod luna_tests {
+    use crate::LlmClient;
+
+    #[test]
+    fn only_official_luna_uses_the_completion_budget() {
+        let endpoint = "https://api.openai.com/v1/chat/completions";
+        let request =
+            |url, model| LlmClient::chat_request_body(url, model, "policy", "input", 0.3, 512);
+        let body = request(endpoint, "gpt-6-luna");
+        assert_eq!(body["max_completion_tokens"], 512);
+        assert_eq!(body["reasoning_effort"], "none");
+        assert!(body.get("temperature").is_none() && body.get("max_tokens").is_none());
+        for other in [
+            request(
+                "https://api.openai.com.example/v1/chat/completions",
+                "gpt-6-luna",
+            ),
+            request(endpoint, "gpt-6-luna-custom"),
+        ] {
+            assert_eq!(other["max_tokens"], 512);
+            assert_eq!(other["temperature"], 0.3f32 as f64);
+            assert!(other.get("max_completion_tokens").is_none());
+            assert!(other.get("reasoning_effort").is_none());
         }
     }
 }

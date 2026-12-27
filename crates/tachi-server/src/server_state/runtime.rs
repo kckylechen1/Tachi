@@ -38,6 +38,10 @@ pub(crate) struct AgentRuntime {
     /// each `clone_for_mcp_session` so sessions do not inherit each other's
     /// burst counters. Not a client-facing session token.
     pub(crate) rate_limit_session_id: String,
+    /// Set on the transient CLI server: that process is the caller, so the
+    /// unbound-write guard of the MCP path does not apply and the
+    /// process-wide project DB is its own write target.
+    pub(crate) in_process_caller: bool,
     // #1099: `handoff_memos` (in-memory duplicate of the persisted
     // `handoff:<id>` store rows, LRU-capped, populated only by the retired
     // `handoff_leave`/`handoff_check` handlers) removed — it was the
@@ -143,6 +147,7 @@ mod debug_tests {
             published_daemon_mcp_url: Some("http://127.0.0.1:6919/mcp".to_string()),
             session_dispatch_depth: None,
             rate_limit_session_id: "rate-1".to_string(),
+            in_process_caller: false,
         };
         let rendered = format!("{runtime:?}");
         assert!(!rendered.contains("owner-proxy-capability"), "{rendered}");

@@ -61,6 +61,7 @@ pub(crate) async fn wiki_hygiene_counts(
         "orphans": parsed.get("orphans").and_then(|v| v.as_array()).map(|rows| rows.len()).unwrap_or(0),
         "stale_nodes": parsed.get("stale_nodes").and_then(|v| v.as_array()).map(|rows| rows.len()).unwrap_or(0),
         "duplicates": parsed.get("duplicates").and_then(|v| v.as_array()).map(|rows| rows.len()).unwrap_or(0),
+        "pending_review": parsed.get("pending_review").and_then(|v| v.as_array()).map(|rows| rows.len()).unwrap_or(0),
     }))
 }
 
@@ -122,6 +123,7 @@ pub(crate) async fn handle_wiki_lint(
 
     let mut orphans = Vec::new();
     let mut stale_nodes = Vec::new();
+    let mut pending_review = Vec::new();
     let mut contradiction_candidates = Vec::new();
     let mut missing_edge_hints = Vec::new();
     let mut dirty_data = Vec::new();
@@ -189,6 +191,14 @@ pub(crate) async fn handle_wiki_lint(
     for node in &nodes {
         let entry = &node.entry;
         let store_ref = &node.store;
+        if derive_wiki_lifecycle(&entry.metadata, &entry.path) == WikiLifecycleV1::PendingReview {
+            pending_review.push(json!({
+                "id": entry.id,
+                "path": entry.path,
+                "db": store_db_label(store_ref),
+                "store": store_ref,
+            }));
+        }
         if check_stale {
             if let Some(ts) = crate::utils::Rfc3339Stamp::order_key(&entry.timestamp) {
                 if stale_cutoff.is_some_and(|cutoff| ts < cutoff)
@@ -391,6 +401,7 @@ pub(crate) async fn handle_wiki_lint(
         "checks": checks,
         "orphans": orphans,
         "stale_nodes": stale_nodes,
+        "pending_review": pending_review,
         "contradiction_candidates": contradiction_candidates,
         "missing_edge_hints": missing_edge_hints,
         "dirty_data": dirty_data,

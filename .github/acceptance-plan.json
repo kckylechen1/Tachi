@@ -7,8 +7,7 @@
     "gitleaks"
   ],
   "observational_jobs": [
-    "physical-db-identity-windows",
-    "rust-linux"
+    "physical-db-identity-windows"
   ],
   "applicability_profiles": {
     "full": [],

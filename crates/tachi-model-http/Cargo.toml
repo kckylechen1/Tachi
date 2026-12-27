@@ -1,0 +1,19 @@
+[package]
+name = "tachi-model-http"
+version = "2.2.0"
+edition = "2021"
+rust-version = { workspace = true }
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+reqwest = { package = "reqwest", version = "0.13", default-features = false, features = ["charset", "json", "rustls-no-provider", "system-proxy"] }
+rustls = { workspace = true }
+serde_json = { workspace = true }
+tachi-model-api = { path = "../tachi-model-api" }
+zeroize = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "time"] }

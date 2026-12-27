@@ -227,8 +227,7 @@ impl ProviderMaterializationSnapshot {
         llm: &LlmClient,
         overlay: &LaneConfigOverlay,
     ) -> Result<ProviderRuntimeConfig, String> {
-        let resolved_logical_names = self.resolved_pools.keys().cloned().collect::<HashSet<_>>();
-        llm.validated_runtime_config_with_lane_config_overlay(overlay, &resolved_logical_names)
+        llm.validated_runtime_config_with_lane_config_overlay(overlay, &self.resolved_pools)
     }
 
     fn publish<P>(

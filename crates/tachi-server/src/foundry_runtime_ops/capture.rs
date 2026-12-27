@@ -219,6 +219,7 @@ pub(super) fn capture_search_options(
         },
         record_access: false,
         domain: None,
+        domains: None,
         surface: None,
         // Overwritten by `MemoryStore::search` from the store's own
         // identity (tachi#1569); stated here only because this literal

@@ -100,7 +100,9 @@ mod recall_impressions;
 pub mod relation_ontology;
 pub mod scorer;
 pub mod search;
+pub mod snapshot_export;
 pub mod store;
+pub use store::crud::{LifecycleAction, LifecycleResult};
 pub mod temporal_normalize;
 pub mod time_compat;
 pub mod types;
@@ -244,11 +246,12 @@ pub use db::harness_session_interventions::{
 };
 #[cfg(feature = "admin")]
 pub use db::mirror_eval::{
-    append_mirror_eval_adjudication, get_mirror_eval_run_view, get_observation, get_run_by_id,
-    get_run_by_native_child_id, list_adjudications_for_run, list_mirror_eval_run_views,
-    record_mirror_eval_observation, register_mirror_eval_run, run_is_adjudicated,
-    MirrorEvalAdjudication, MirrorEvalObservation, MirrorEvalRun, MirrorEvalRunView,
-    NewMirrorEvalAdjudication, NewMirrorEvalObservation, NewMirrorEvalRun,
+    append_mirror_eval_adjudication, append_mirror_eval_adjudication_in_tx,
+    get_mirror_eval_run_view, get_observation, get_run_by_id, get_run_by_native_child_id,
+    list_adjudications_for_run, list_mirror_eval_run_views, record_mirror_eval_observation,
+    register_mirror_eval_run, run_is_adjudicated, MirrorEvalAdjudication, MirrorEvalObservation,
+    MirrorEvalRun, MirrorEvalRunView, NewMirrorEvalAdjudication, NewMirrorEvalObservation,
+    NewMirrorEvalRun,
 };
 /// tachi#1643 durable outbox (#1630 A1). Ungated: the outbox is portable
 /// surface, so a `StoreProfile::PortableKernel` database carries it and a
@@ -407,10 +410,10 @@ pub use scorer::{
 pub use search::{
     apply_blend_relevance, hybrid_search, hybrid_search_with_receipt,
     merge_rerank_order_with_hybrid_floor, AccessRecordingPhaseReceipt, CandidateLegEvidence,
-    CandidatePhaseReceipt, ChannelPhaseReceipt, FetchPhaseReceipt, FtsExpansionGroupReceipt,
-    GraphPhaseReceipt, LayerAvailability, RankPhaseReceipt, SearchOptions, SearchPhaseReceipt,
-    SearchReceiptDatabaseScope, SearchReceiptOperation, TypoFallbackPhaseReceipt,
-    HYBRID_HEAD_FRACTION,
+    CandidatePhaseReceipt, ChannelPhaseReceipt, DomainFilter, FetchPhaseReceipt,
+    FtsExpansionGroupReceipt, GraphPhaseReceipt, LayerAvailability, RankPhaseReceipt,
+    SearchOptions, SearchPhaseReceipt, SearchReceiptDatabaseScope, SearchReceiptOperation,
+    TypoFallbackPhaseReceipt, HYBRID_HEAD_FRACTION,
 };
 pub use store::maintenance::{
     SupersededValidityRepairOutcome, SupersededValidityRepairReport,

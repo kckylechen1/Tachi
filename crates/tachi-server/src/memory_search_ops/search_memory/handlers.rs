@@ -12,7 +12,7 @@ use super::rows::{
 use crate::agent_markdown::{format_search_memory_markdown, wants_explicit_json};
 use crate::memory_search_ops::{
     apply_search_rerank_policy, expand_search_params_for_rerank, normalize_json_relevance,
-    search_rerank_diagnostics,
+    search_rerank_diagnostics, SearchRerankPolicy,
 };
 use crate::tool_params::{SearchMemoryParams, StoreRef};
 use crate::MemoryServer;
@@ -289,7 +289,10 @@ async fn handle_search_memory_inner(
     // can never interleave; checking outside the lock and only writing
     // inside it would reopen the exact race this guard exists to close.
     // Discarding is always safe: the next miss just recomputes fresh.
-    if let Some((key, generation_before_search)) = cache_write_context {
+    // A transient provider failure must be retried on the next request.
+    if let Some((key, generation_before_search)) = cache_write_context
+        .filter(|_| !params.enable_rerank || rerank_policy == SearchRerankPolicy::Applied)
+    {
         if !rows.is_empty() {
             match recall_cache_generation_fingerprint_with_named_project_reads(
                 server,
@@ -308,7 +311,7 @@ async fn handle_search_memory_inner(
                         &params.query,
                         &serialized,
                         rows.len() as i64,
-                        params.enable_rerank,
+                        rerank_policy == SearchRerankPolicy::Applied,
                     );
                     match wrote {
                         Ok(true) => {}

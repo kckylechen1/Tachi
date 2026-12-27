@@ -31,8 +31,8 @@ pub(crate) use recall_degradation::{
     short_reason as recall_short_reason,
 };
 pub(crate) use rerank::{
-    apply_search_rerank_policy, expand_search_params_for_rerank, rerank_rows_with_outcome,
-    search_rerank_diagnostics, RerankOutcome, SearchRerankPolicy,
+    apply_search_rerank_policy, default_interactive_rerank, expand_search_params_for_rerank,
+    rerank_rows_with_outcome, search_rerank_diagnostics, RerankOutcome, SearchRerankPolicy,
 };
 pub(crate) use save_memory::handle_remember;
 pub(crate) use save_memory::handle_save_memory;
@@ -40,16 +40,21 @@ pub(crate) use save_memory::handle_save_memory;
 pub(crate) use save_memory::handle_save_memory_from_caller;
 pub(crate) use save_memory::handle_save_memory_with_references;
 pub(crate) use save_memory::save_eval_memory;
+pub(crate) use save_memory::validate_save_references;
 pub(crate) use save_memory::{
     handle_save_memory_with_wiki_projection, save_eval_memory_with_authorized_reference_mutations,
 };
 pub(crate) use search_helpers::explicit_workspace_project;
-pub(crate) use search_helpers::list_available_named_projects;
+pub(crate) use search_helpers::inspect_named_projects_in_home;
 pub(crate) use search_helpers::named_project_db_exists;
+pub(crate) use search_helpers::named_project_opens;
 pub(crate) use search_helpers::normalize_json_relevance;
+pub(crate) use search_helpers::project_name_of_store;
 pub(crate) use search_helpers::require_named_project_exists;
 pub(crate) use search_helpers::resolve_effective_named_project;
 pub(crate) use search_helpers::resolve_workspace_named_project;
+pub(crate) use search_helpers::strip_plan_c_hash_suffix;
+pub(crate) use search_helpers::NamedProjectAmbiguity;
 
 /// Apply the same think-tag and secret scrub used by the ordinary save path to
 /// a server-generated durable artifact before its first write.

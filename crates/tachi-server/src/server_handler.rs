@@ -126,6 +126,20 @@ fn attach_dlq_capture_refusal_fallback(
     }));
 }
 
+// The outer cache cannot distinguish a successful ranking from fallback.
+// Leave these requests to the outcome-aware recall cache.
+fn tool_request_can_be_cached(
+    name: &str,
+    args: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> bool {
+    CACHEABLE_TOOLS.contains(&name)
+        && !(name == "tachi_search"
+            && args
+                .and_then(|a| a.get("enable_rerank"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true))
+}
+
 fn tool_result_can_be_cached(result: &rmcp::model::CallToolResult) -> bool {
     !result.is_error.unwrap_or(false)
 }
@@ -447,6 +461,7 @@ fn project_standard_eval_schema(tool: &mut rmcp::model::Tool) {
         "register",
         "observe",
         "adjudicate",
+        "record",
         "get",
         "candidate_projection",
     ];
@@ -479,7 +494,7 @@ fn project_standard_eval_schema(tool: &mut rmcp::model::Tool) {
     properties.insert("action".to_string(), serde_json::json!({
         "type": "string",
         "enum": ACTIONS,
-        "description": "Native evaluation memory: register, observe, adjudicate, get, or read candidate_projection."
+        "description": "Native evaluation memory: register, observe, adjudicate, record (atomic register+observe+optional adjudicate), get, or read candidate_projection."
     }));
     if let Some(required) = schema
         .get_mut("required")

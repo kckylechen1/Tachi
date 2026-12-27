@@ -14,7 +14,7 @@ pub(crate) fn is_checkpoint_path(path: &str) -> bool {
     path == PREFIX.trim_end_matches('/') || path.starts_with(PREFIX)
 }
 
-fn checkpoint_date(path: &str) -> Option<&str> {
+pub(super) fn checkpoint_date(path: &str) -> Option<&str> {
     let date = path.strip_prefix(PREFIX)?;
     (date.len() == 10 && jiff::civil::Date::strptime("%Y-%m-%d", date).is_ok()).then_some(date)
 }

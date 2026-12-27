@@ -120,6 +120,7 @@ pub fn fetch_by_ids_excluding_store_internal(
         include_archived,
         wiki_corpus_store,
         memories_vec_available(conn),
+        None,
     )
 }
 
@@ -141,11 +142,13 @@ pub(crate) fn fetch_by_ids_with_vector_table(
     include_archived: bool,
     wiki_corpus_store: bool,
     has_vector_table: bool,
+    domains: Option<&[String]>,
 ) -> Result<HashMap<String, MemoryEntry>, MemoryError> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
 
+    let bound = domains.map(crate::search::domain_json);
     let mut out = HashMap::new();
     for batch in ids.chunks(IN_BATCH_SIZE) {
         let placeholders = batch
@@ -186,15 +189,21 @@ pub(crate) fn fetch_by_ids_with_vector_table(
             has_vector_table,
         ));
 
+        if bound.is_some() {
+            sql.push_str(" AND domain IN (SELECT value FROM json_each(?))");
+        }
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(batch.iter()), |row| {
-            let mut entry = row_to_entry_indexed(row)?;
-            if has_vector_table {
-                entry.vector =
-                    decode_embedding_column(row, MEMORY_EMBEDDING_COLUMN_INDEX, &entry.id)?;
-            }
-            Ok(entry)
-        })?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(batch.iter().chain(bound.iter())),
+            |row| {
+                let mut entry = row_to_entry_indexed(row)?;
+                if has_vector_table {
+                    entry.vector =
+                        decode_embedding_column(row, MEMORY_EMBEDDING_COLUMN_INDEX, &entry.id)?;
+                }
+                Ok(entry)
+            },
+        )?;
 
         for r in rows {
             let entry = r?;
@@ -247,25 +256,33 @@ fn decode_embedding_column(
 pub(crate) fn fetch_embeddings_by_ids(
     conn: &Connection,
     ids: &[String],
+    domains: Option<&[String]>,
 ) -> Result<HashMap<String, Vec<f32>>, MemoryError> {
+    let bound = domains.map(crate::search::domain_json);
     let mut out = HashMap::new();
     for batch in ids.chunks(IN_BATCH_SIZE) {
         let placeholders = (1..=batch.len())
             .map(|i| format!("?{i}"))
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!(
+        let mut sql = format!(
             "SELECT m.id, v.embedding
              FROM memories m
              LEFT JOIN memories_vec v ON v.id = m.id
              WHERE m.id IN ({placeholders})"
         );
+        if bound.is_some() {
+            sql.push_str(" AND m.domain IN (SELECT value FROM json_each(?))");
+        }
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(batch.iter()), |row| {
-            let id: String = row.get(0)?;
-            let vector = decode_embedding_column(row, 1, &id)?;
-            Ok((id, vector))
-        })?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(batch.iter().chain(bound.iter())),
+            |row| {
+                let id: String = row.get(0)?;
+                let vector = decode_embedding_column(row, 1, &id)?;
+                Ok((id, vector))
+            },
+        )?;
         for row in rows {
             let (id, vector) = row?;
             if let Some(vector) = vector {
@@ -433,7 +450,8 @@ pub(crate) fn list_visible_by_path(
             ids.push(id);
         }
     }
-    let mut entries = fetch_by_ids_with_vector_table(conn, &ids, include_archived, false, false)?;
+    let mut entries =
+        fetch_by_ids_with_vector_table(conn, &ids, include_archived, false, false, None)?;
     ids.iter()
         .map(|id| {
             entries

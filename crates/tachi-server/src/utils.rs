@@ -1,8 +1,6 @@
 mod env;
 mod file;
 mod locks;
-#[cfg(any(test, feature = "delivery-test-api", feature = "vault-test-api"))]
-mod test_fixtures;
 mod text;
 mod validation;
 mod workspace;
@@ -24,9 +22,6 @@ pub(super) use self::file::{
 #[cfg(test)]
 pub(crate) use self::locks::global_test_lock;
 pub(super) use self::locks::{lock_or_recover, read_or_recover, write_or_recover};
-#[allow(unused_imports)]
-#[cfg(any(test, feature = "delivery-test-api", feature = "vault-test-api"))]
-pub(crate) use self::test_fixtures::{test_fixture_path, test_fixture_root};
 pub(super) use self::text::redact_sensitive_value;
 pub(crate) use self::text::{append_warning, compact_text_line, sanitize_safe_path_name, Redacted};
 pub(super) use self::validation::{is_trusted_command, normalize_supported_values};
@@ -37,6 +32,9 @@ pub(crate) use self::validation::{
 pub(super) use tachi_params::util::{
     is_execution_environment_name, is_shell_env_name, stable_hash,
 };
+#[allow(unused_imports)]
+#[cfg(any(test, feature = "delivery-test-api", feature = "vault-test-api"))]
+pub(crate) use tachi_runtime_core::test_fixtures::{test_fixture_path, test_fixture_root};
 // #1120 PR1: `find_git_root_from` is now also used by production code
 // (`project_db_ops::resolve_or_register_workspace_root`, resolving an
 // `X-Tachi-Workspace-Root` path to its git root), not just `utils/tests`

@@ -220,6 +220,27 @@ pub(crate) struct LatestFailedJob {
     pub(crate) inferred_invalid_provider: Option<String>,
 }
 
+/// Counts within the configured scan windows, before consolidation and batch splitting.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DistillScan {
+    pub(crate) candidates_scanned: usize,
+    pub(crate) already_processed: usize,
+    pub(crate) filtered: usize,
+    pub(crate) eligible_entries: usize,
+    pub(crate) eligible_groups: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DistillOutcome {
+    Error,
+    Partial,
+    Distilled,
+    NoTargets,
+    NoEligibleGroups,
+    Skipped,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct DistillMarkerStatus {
     pub(crate) path: String,
@@ -227,6 +248,14 @@ pub(crate) struct DistillMarkerStatus {
     pub(crate) age_seconds: i64,
     pub(crate) age: String,
     pub(crate) is_stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) outcome: Option<DistillOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) projects_scanned: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) batches_dispatched: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) scan: Option<DistillScan>,
     /// Last batch's distill-quality summary, parsed from the JSON marker.
     /// `None` for legacy bare-timestamp markers written before this field existed.
     pub(crate) groups_distilled: Option<usize>,

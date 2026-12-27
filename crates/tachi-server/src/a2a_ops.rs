@@ -196,6 +196,48 @@ fn status(server: &MemoryServer, params: TachiA2aParams) -> Result<String, Strin
     .map_err(|error| error.to_string())
 }
 
+fn envelope_message_json(envelope: memcore::A2aEnvelope) -> serde_json::Value {
+    serde_json::json!({
+        "envelope_id": envelope.envelope_id, "kind": envelope.kind,
+        "issuer_agent_identity_id": envelope.issuer_agent_identity_id,
+        "recipient_agent_identity_id": envelope.recipient_agent_identity_id,
+        "subject_ref": envelope.subject_ref, "body_digest": envelope.body_digest,
+        "body": envelope.body.map(|body| crate::memory_search_ops::scrub_generated_memory_text(&body)),
+        "current_state": envelope.current_state, "state_version": envelope.state_version,
+        "created_at": envelope.created_at, "expires_at": envelope.expires_at,
+    })
+}
+
+fn peek(server: &MemoryServer, params: TachiA2aParams) -> Result<String, String> {
+    if params.recipient_agent_identity_id.is_some()
+        || params.subject_ref.is_some()
+        || params.text.is_some()
+        || params.idempotency_key.is_some()
+        || params.ttl_days.is_some()
+    {
+        return Err("send/respond fields are not accepted for action=peek".into());
+    }
+    let project = project_key(server)?.ok_or("peek requires a project-bound connection")?;
+    let (agent_identity_id, connection_id) = current_local_issuer(server)?;
+    let actor = memcore::A2aTransitionActor {
+        agent_identity_id,
+        connection_id,
+    };
+    let envelopes = server.with_global_store_read(|store| {
+        memcore::db::a2a::peek_a2a_for_project(
+            store.connection(),
+            &actor,
+            &project,
+            params.limit.unwrap_or(DEFAULT_STATUS_LIMIT),
+            &memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
+        )
+        .map_err(|e| e.to_string())
+    })?;
+    let messages: Vec<_> = envelopes.into_iter().map(envelope_message_json).collect();
+    serde_json::to_string(&serde_json::json!({"contract":"tachi.a2a.v1", "action":"peek", "status":"completed", "messages":messages,
+        "consumption_basis":"non_consuming_peek", "grants_authority":false})).map_err(|e| e.to_string())
+}
+
 fn receive(server: &MemoryServer, params: TachiA2aParams) -> Result<String, String> {
     if params.recipient_agent_identity_id.is_some()
         || params.subject_ref.is_some()
@@ -221,15 +263,7 @@ fn receive(server: &MemoryServer, params: TachiA2aParams) -> Result<String, Stri
         )
         .map_err(|e| e.to_string())
     })?;
-    let messages: Vec<_> = envelopes.into_iter().map(|envelope| serde_json::json!({
-        "envelope_id": envelope.envelope_id, "kind": envelope.kind,
-        "issuer_agent_identity_id": envelope.issuer_agent_identity_id,
-        "recipient_agent_identity_id": envelope.recipient_agent_identity_id,
-        "subject_ref": envelope.subject_ref, "body_digest": envelope.body_digest,
-        "body": envelope.body.map(|body| crate::memory_search_ops::scrub_generated_memory_text(&body)),
-        "current_state": envelope.current_state, "state_version": envelope.state_version,
-        "created_at": envelope.created_at, "expires_at": envelope.expires_at,
-    })).collect();
+    let messages: Vec<_> = envelopes.into_iter().map(envelope_message_json).collect();
     serde_json::to_string(&serde_json::json!({"contract":"tachi.a2a.v1", "action":"receive", "status":"completed", "messages":messages,
         "consumption_basis":"delivery_adapter_intake", "grants_authority":false})).map_err(|e| e.to_string())
 }
@@ -389,6 +423,7 @@ pub(crate) fn handle_tachi_a2a(
         TachiA2aAction::Respond | TachiA2aAction::Send => respond(server, params),
         TachiA2aAction::Status => status(server, params),
         TachiA2aAction::Receive => receive(server, params),
+        TachiA2aAction::Peek => peek(server, params),
     }
 }
 
@@ -564,5 +599,113 @@ mod tests {
             })
             .expect("read denied action-field count");
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn peek_returns_body_without_consuming_for_subsequent_receive() {
+        let (server, _project_db) = crate::tests::make_server_with_project_fixture("a2a-peek");
+        server.set_session_identity(Some("test".to_string()), Some("a2a-peek".to_string()), None);
+        seed_offline_recipient_and_sender(&server);
+
+        let sent: serde_json::Value = serde_json::from_str(
+            &handle_tachi_a2a(
+                &server,
+                TachiA2aParams {
+                    action: TachiA2aAction::Send,
+                    recipient_agent_identity_id: Some("agent.recipient".to_string()),
+                    subject_ref: Some("coordination:peek-1".to_string()),
+                    text: Some("hello peek body".to_string()),
+                    idempotency_key: Some("peek-key-1".to_string()),
+                    ttl_days: Some(3),
+                    limit: None,
+                    thread_id: None,
+                    after: None,
+                    shared: None,
+                },
+            )
+            .expect("send message"),
+        )
+        .unwrap();
+        let envelope_id = sent["envelope_id"].as_str().unwrap().to_string();
+
+        // Re-bind current local connection as the recipient in the same project.
+        crate::claims_ops::admit_agent_connection(
+            &server,
+            Some("agent.recipient".to_string()),
+            true,
+        )
+        .expect("admit recipient connection");
+
+        let peeked: serde_json::Value = serde_json::from_str(
+            &handle_tachi_a2a(
+                &server,
+                TachiA2aParams {
+                    action: TachiA2aAction::Peek,
+                    recipient_agent_identity_id: None,
+                    subject_ref: None,
+                    text: None,
+                    idempotency_key: None,
+                    ttl_days: None,
+                    limit: Some(5),
+                    thread_id: None,
+                    after: None,
+                    shared: None,
+                },
+            )
+            .expect("peek message"),
+        )
+        .unwrap();
+        assert_eq!(peeked["action"], "peek");
+        assert_eq!(peeked["consumption_basis"], "non_consuming_peek");
+        assert_eq!(peeked["grants_authority"], false);
+        assert_eq!(peeked["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(peeked["messages"][0]["envelope_id"], envelope_id);
+        assert_eq!(peeked["messages"][0]["body"], "hello peek body");
+        assert_eq!(peeked["messages"][0]["current_state"], "received");
+
+        let received: serde_json::Value = serde_json::from_str(
+            &handle_tachi_a2a(
+                &server,
+                TachiA2aParams {
+                    action: TachiA2aAction::Receive,
+                    recipient_agent_identity_id: None,
+                    subject_ref: None,
+                    text: None,
+                    idempotency_key: None,
+                    ttl_days: None,
+                    limit: Some(5),
+                    thread_id: None,
+                    after: None,
+                    shared: None,
+                },
+            )
+            .expect("receive after peek"),
+        )
+        .unwrap();
+        assert_eq!(received["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(received["messages"][0]["envelope_id"], envelope_id);
+        assert_eq!(received["messages"][0]["body"], "hello peek body");
+        assert_eq!(received["messages"][0]["current_state"], "consumed");
+
+        let empty_peek: serde_json::Value = serde_json::from_str(
+            &handle_tachi_a2a(
+                &server,
+                TachiA2aParams {
+                    action: TachiA2aAction::Peek,
+                    recipient_agent_identity_id: None,
+                    subject_ref: None,
+                    text: None,
+                    idempotency_key: None,
+                    ttl_days: None,
+                    limit: Some(5),
+                    thread_id: None,
+                    after: None,
+                    shared: None,
+                },
+            )
+            .expect("second peek"),
+        )
+        .unwrap();
+        assert!(empty_peek["messages"].as_array().unwrap().is_empty());
     }
 }

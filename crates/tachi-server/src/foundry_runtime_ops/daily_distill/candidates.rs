@@ -1,4 +1,5 @@
 use crate::server_state::MemoryServer;
+use crate::status_ops::DistillScan;
 use memcore::{MemoryEntry, MemoryStore};
 use tachi_foundry::{
     build_daily_distill_candidate_groups, should_skip_daily_distill_candidate, CandidateGroup,
@@ -24,6 +25,7 @@ fn scan_distill_inputs(
     processed_scan_limit: i64,
     candidate_scan_limit: i64,
     wiki_project: bool,
+    scan: &mut DistillScan,
 ) -> Result<Vec<MemoryEntry>, String> {
     let processed_ids = store
         .distill_processed_source_ids(FOUNDRY_DISTILL_SOURCE, processed_scan_limit)
@@ -31,11 +33,19 @@ fn scan_distill_inputs(
     let candidates = store
         .distill_candidate_entries(FOUNDRY_DISTILL_SOURCE, candidate_scan_limit)
         .map_err(|e| format!("query candidate rows: {e}"))?;
+    scan.candidates_scanned += candidates.len();
     Ok(candidates
         .into_iter()
         .filter(|entry| {
-            !processed_ids.contains(&entry.id)
-                && !should_skip_daily_distill_candidate(entry, wiki_project)
+            if processed_ids.contains(&entry.id) {
+                scan.already_processed += 1;
+                false
+            } else if should_skip_daily_distill_candidate(entry, wiki_project) {
+                scan.filtered += 1;
+                false
+            } else {
+                true
+            }
         })
         .collect())
 }
@@ -45,6 +55,7 @@ fn scan_distill_inputs(
 pub(crate) fn collect_candidate_groups<'a>(
     server: &MemoryServer,
     project: impl Into<super::DistillTarget<'a>>,
+    scan: &mut DistillScan,
 ) -> Result<Vec<CandidateGroup>, String> {
     let processed_scan_limit = resolve_processed_scan_limit() as i64;
     let candidate_scan_limit = resolve_candidate_scan_limit() as i64;
@@ -62,6 +73,7 @@ pub(crate) fn collect_candidate_groups<'a>(
             processed_scan_limit,
             candidate_scan_limit,
             wiki_project,
+            scan,
         )
     })?;
 
@@ -69,5 +81,8 @@ pub(crate) fn collect_candidate_groups<'a>(
         return Ok(Vec::new());
     }
 
-    Ok(build_daily_distill_candidate_groups(candidate_entries))
+    scan.eligible_entries += candidate_entries.len();
+    let groups = build_daily_distill_candidate_groups(candidate_entries);
+    scan.eligible_groups += groups.len();
+    Ok(groups)
 }

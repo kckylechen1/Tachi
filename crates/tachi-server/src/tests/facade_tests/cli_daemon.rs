@@ -149,6 +149,7 @@ async fn cli_client_in_process_remember_round_trips_through_handler() {
             valid_until: None,
             force: true, // bypass noise filter for the deterministic test string,
             supersedes: Vec::new(),
+            references: Vec::new(),
         },
     )
     .await

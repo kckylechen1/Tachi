@@ -1,10 +1,20 @@
+mod rate_limiter;
+mod write_watchdog;
+
+pub use rate_limiter::{
+    IdenticalCallPolicy, RateLimitRejection, RateLimiter, DEFAULT_RATE_LIMIT_BURST,
+    DEFAULT_RATE_LIMIT_RPM, RATE_LIMIT_BURST_WINDOW, RATE_LIMIT_MAX_BURST_KEYS,
+    RATE_LIMIT_MAX_SESSIONS, STUCK_SOFT_WARN_THRESHOLD,
+};
+use write_watchdog::*;
+
 use memcore::MemoryStore;
 use memcore::{DbOpenContext, KernelPolicy, MigrationAuthority, ProfileRequirement, StoreProfile};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "test-support")]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::Barrier;
 use std::sync::{Arc, Condvar, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
@@ -526,177 +536,6 @@ impl VaultState {
         };
         self.auto_lock_after_secs > 0
             && unlock_time.elapsed() > Duration::from_secs(self.auto_lock_after_secs)
-    }
-}
-
-pub struct RateLimiter {
-    pub windows: HashMap<String, VecDeque<Instant>>,
-    pub bursts: HashMap<String, VecDeque<Instant>>,
-    pub rpm: u64,
-    pub burst: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RateLimitRejection {
-    pub message: String,
-}
-
-/// Host-derived call semantics; this never changes the session RPM budget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdenticalCallPolicy {
-    DetectLoop,
-    /// Repeating a canonical status read is polling, not an identical-call loop.
-    AllowPolling,
-}
-
-impl RateLimiter {
-    pub fn check_tool_call(
-        &mut self,
-        tool_name: &str,
-        args_hash: &str,
-        session_id: &str,
-        rpm_override: Option<u64>,
-        burst_override: Option<u64>,
-    ) -> Result<Option<String>, RateLimitRejection> {
-        self.check_tool_call_with_policy(
-            tool_name,
-            args_hash,
-            session_id,
-            rpm_override,
-            burst_override,
-            IdenticalCallPolicy::DetectLoop,
-        )
-    }
-
-    pub fn check_tool_call_with_policy(
-        &mut self,
-        tool_name: &str,
-        args_hash: &str,
-        session_id: &str,
-        rpm_override: Option<u64>,
-        burst_override: Option<u64>,
-        identical_call_policy: IdenticalCallPolicy,
-    ) -> Result<Option<String>, RateLimitRejection> {
-        let now = Instant::now();
-        let effective_rpm = rpm_override.unwrap_or(self.rpm);
-        let effective_burst = burst_override.unwrap_or(self.burst);
-
-        if effective_rpm > 0 {
-            Self::reserve_entry_capacity(
-                &mut self.windows,
-                RATE_LIMIT_MAX_SESSIONS,
-                now - Duration::from_secs(120),
-                session_id,
-            );
-
-            let window = self.windows.entry(session_id.to_string()).or_default();
-            let cutoff = now - Duration::from_secs(60);
-            while let Some(&front) = window.front() {
-                if front < cutoff {
-                    window.pop_front();
-                } else {
-                    break;
-                }
-            }
-
-            if window.len() as u64 >= effective_rpm {
-                let oldest = window.front().copied().unwrap_or(now);
-                let retry_after = Duration::from_secs(60)
-                    .checked_sub(now.duration_since(oldest))
-                    .unwrap_or(Duration::from_secs(1));
-                return Err(RateLimitRejection {
-                    message: format!(
-                        "Rate limited: {} calls/min exceeded (limit={}). Retry in {:.0}s.",
-                        window.len(),
-                        effective_rpm,
-                        retry_after.as_secs_f64()
-                    ),
-                });
-            }
-
-            window.push_back(now);
-        }
-
-        let mut soft_warning: Option<String> = None;
-        if effective_burst > 0 && identical_call_policy == IdenticalCallPolicy::DetectLoop {
-            let burst_key = format!("{session_id}:{tool_name}:{args_hash}");
-            Self::reserve_entry_capacity(
-                &mut self.bursts,
-                RATE_LIMIT_MAX_BURST_KEYS,
-                now - RATE_LIMIT_BURST_WINDOW,
-                &burst_key,
-            );
-
-            let stamps = self.bursts.entry(burst_key).or_default();
-            let cutoff = now - RATE_LIMIT_BURST_WINDOW;
-            while let Some(&front) = stamps.front() {
-                if front < cutoff {
-                    stamps.pop_front();
-                } else {
-                    break;
-                }
-            }
-
-            if stamps.len() as u64 >= effective_burst {
-                return Err(RateLimitRejection {
-                    message: format!(
-                        "Loop detected: tool '{}' called {} times with identical arguments within {}s (burst_limit={}). \
-                         Stop before retrying the same path. Call tachi_memory(action='alerts') with the current context, inspect prior lessons with tachi_memory(action='search'), or request feature context with tachi_task(action='brief'); if still blocked, ask another agent with the evidence gathered.",
-                        tool_name,
-                        stamps.len() + 1,
-                        RATE_LIMIT_BURST_WINDOW.as_secs(),
-                        effective_burst
-                    ),
-                });
-            }
-
-            let upcoming_count = stamps.len() as u64 + 1;
-            if upcoming_count >= STUCK_SOFT_WARN_THRESHOLD && upcoming_count < effective_burst {
-                soft_warning = Some(format!(
-                    "⚠️ stuck-detection: tool '{}' has been called {} times with identical arguments within {}s. \
-                     Hard block triggers at {} repeats. Call tachi_memory(action='alerts') with the current context, search prior lessons with tachi_memory(action='search'), \
-                     request feature context with tachi_task(action='brief'), or ask another agent with the evidence gathered.",
-                    tool_name,
-                    upcoming_count,
-                    RATE_LIMIT_BURST_WINDOW.as_secs(),
-                    effective_burst
-                ));
-            }
-
-            stamps.push_back(now);
-        }
-
-        Ok(soft_warning)
-    }
-
-    pub fn entry_counts(&self) -> (usize, usize) {
-        (self.windows.len(), self.bursts.len())
-    }
-
-    fn reserve_entry_capacity(
-        map: &mut HashMap<String, VecDeque<Instant>>,
-        max_entries: usize,
-        stale_cutoff: Instant,
-        new_key: &str,
-    ) {
-        if max_entries == 0 || map.contains_key(new_key) {
-            return;
-        }
-
-        if map.len() >= max_entries {
-            map.retain(|_, deque| deque.back().is_some_and(|&t| t >= stale_cutoff));
-        }
-
-        while map.len() >= max_entries {
-            let Some(oldest_key) = map
-                .iter()
-                .min_by_key(|(_, deque)| deque.back().copied().unwrap_or(stale_cutoff))
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            map.remove(&oldest_key);
-        }
     }
 }
 
@@ -1647,6 +1486,7 @@ impl DbRuntime {
             return f(&mut store);
         };
 
+        WriteHoldWatchdog::ensure_started();
         let gate_wait_started = Instant::now();
         let mut gate_wait = Duration::ZERO;
         let mut gate_hold_started = None;
@@ -1663,7 +1503,6 @@ impl DbRuntime {
             let resource_wait_started = Instant::now();
             let mut store = lock_or_recover(&self.global_store, "global_store");
             resource_wait = resource_wait_started.elapsed();
-            resource_hold_started = Some(Instant::now());
             // issue #1588 R8: the in-hold watchdog was armed only on the
             // non-recorder path, so a forever-hold through the recorder
             // branch was silent (post-hold-only timing). Arm the same
@@ -1671,6 +1510,7 @@ impl DbRuntime {
             // when the closure returns OR panics. The post-hold warn and the
             // recorder receipt below are unchanged.
             let _watchdog = WriteHoldWatchdog::arm("global_store", gate_wait, resource_wait);
+            resource_hold_started = Some(Instant::now());
             let result = f(&mut store);
             resource_hold = resource_hold_started
                 .expect("resource hold timer set before measured write")
@@ -1947,352 +1787,6 @@ fn project_db_leaf_exists_without_symlink(db_path: &Path) -> Result<bool, String
             "inspect project DB path {}: {error}",
             db_path.display()
         )),
-    }
-}
-
-/// Default requests-per-minute limit per session (0 = unlimited)
-pub const DEFAULT_RATE_LIMIT_RPM: u64 = 0;
-/// Default max identical (tool+args) calls within the burst window (0 = unlimited)
-pub const DEFAULT_RATE_LIMIT_BURST: u64 = 8;
-/// Burst detection window
-pub const RATE_LIMIT_BURST_WINDOW: Duration = Duration::from_secs(60);
-/// Maximum tracked sessions in rate limiter before stale eviction
-pub const RATE_LIMIT_MAX_SESSIONS: usize = 1024;
-/// Maximum tracked burst keys in rate limiter before stale eviction
-pub const RATE_LIMIT_MAX_BURST_KEYS: usize = 4096;
-/// Soft warning threshold before the hard duplicate-call block kicks in.
-pub const STUCK_SOFT_WARN_THRESHOLD: u64 = 3;
-
-/// issue #1588 FIX-B: a writer entry-point hold (store mutex acquired ->
-/// closure returned) longer than this threshold emits a `tracing::warn!`
-/// with wait/hold forensics. // provisional (dispatch clause 9): calibrate
-/// from telemetry
-const WRITE_HOLD_WARN_THRESHOLD: Duration = Duration::from_secs(2);
-
-/// issue #1588 FIX-B test override: millis below the default threshold,
-/// visible to the crate's tests so they can shrink it. `0` (the default)
-/// means "no override". Only compiled into test builds.
-#[cfg(test)]
-static WRITE_HOLD_WARN_THRESHOLD_OVERRIDE_MILLIS: AtomicU64 = AtomicU64::new(0);
-/// issue #1588 FIX-B test observer: bumped once per warn emission, so tests
-/// can assert exact warn counts without installing a subscriber. Only
-/// compiled into test builds.
-#[cfg(test)]
-static WRITE_HOLD_WARN_COUNT: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
-static WRITE_HOLD_WATCHDOG_THREAD_SPAWNS: AtomicU64 = AtomicU64::new(0);
-
-fn write_hold_warn_threshold() -> Duration {
-    #[cfg(test)]
-    {
-        let millis = WRITE_HOLD_WARN_THRESHOLD_OVERRIDE_MILLIS.load(Ordering::Relaxed);
-        if millis != 0 {
-            return Duration::from_millis(millis);
-        }
-    }
-    WRITE_HOLD_WARN_THRESHOLD
-}
-
-/// issue #1588 FIX-B: emit one write-hold forensics warn past the threshold.
-/// `still_held` distinguishes the two phases: `true` is the in-hold watchdog
-/// tier (the closure had NOT returned when the threshold elapsed — the lock
-/// may be held for far longer, up to forever), `false` is the post-hold Drop
-/// tier (the hold returned and the store+gate guards have been released).
-/// The tiers share the payload; the post-hold tier's `held_ms` is the final
-/// total, the in-hold tier's is the elapsed so far (≈ threshold).
-fn emit_write_hold_warn(
-    label: &str,
-    gate_wait: Duration,
-    store_wait: Duration,
-    held: Duration,
-    still_held: bool,
-) {
-    #[cfg(test)]
-    WRITE_HOLD_WARN_COUNT.fetch_add(1, Ordering::Relaxed);
-    tracing::warn!(
-        label = %label,
-        wait_ms = gate_wait.as_millis() as u64,
-        lock_ms = store_wait.as_millis() as u64,
-        held_ms = held.as_millis() as u64,
-        still_held = still_held,
-        "write hold exceeded threshold",
-    );
-}
-
-/// issue #1588 FIX-B: emit the write-hold forensics warn when `held`
-/// (store-lock acquired -> store+gate guards released) exceeds the threshold.
-/// `label` is the lock/store name at the call site (e.g. "global_store",
-/// "project_store", or the caller-declared named label). `gate_wait` is the
-/// time spent acquiring the write gate; `store_wait` the time spent acquiring
-/// the store mutex. Timing + warn only — deliberately no recorder framework.
-fn warn_if_write_hold_exceeds_threshold(
-    label: &str,
-    gate_wait: Duration,
-    store_wait: Duration,
-    held: Duration,
-) {
-    if held <= write_hold_warn_threshold() {
-        return;
-    }
-    emit_write_hold_warn(label, gate_wait, store_wait, held, false);
-}
-
-/// issue #1588 FIX-B (W1): one shared timer worker owns all in-hold watchdogs.
-/// Registering a write adds a unique deadline entry; Drop removes it through
-/// the same scheduler lock. The worker wakes for the earliest deadline and
-/// claims due entries before logging outside the lock, so short writes do not
-/// create an OS thread and a cancelled hold cannot fire after disarm.
-struct WriteHoldWatchdog {
-    id: u64,
-}
-
-#[derive(Clone)]
-struct SharedWriteHoldWatchdog {
-    shared: Arc<WatchdogShared>,
-    worker_available: Arc<AtomicBool>,
-}
-
-struct WatchdogShared {
-    state: StdMutex<WatchdogState>,
-    wake: Condvar,
-}
-
-#[derive(Default)]
-struct WatchdogState {
-    next_id: u64,
-    entries: BTreeMap<u64, WatchdogEntry>,
-}
-
-struct WatchdogEntry {
-    started: Instant,
-    deadline: Instant,
-    label: String,
-    gate_wait: Duration,
-    store_wait: Duration,
-}
-
-impl SharedWriteHoldWatchdog {
-    fn global() -> &'static Self {
-        static REGISTRY: OnceLock<SharedWriteHoldWatchdog> = OnceLock::new();
-        REGISTRY.get_or_init(|| {
-            let registry = Self {
-                shared: Arc::new(WatchdogShared {
-                    state: StdMutex::new(WatchdogState {
-                        next_id: 1,
-                        entries: BTreeMap::new(),
-                    }),
-                    wake: Condvar::new(),
-                }),
-                worker_available: Arc::new(AtomicBool::new(false)),
-            };
-            let worker = registry.clone();
-            let worker_available = registry.worker_available.clone();
-            match std::thread::Builder::new()
-                .name("write-hold-watchdog".to_string())
-                .spawn(move || worker.run())
-            {
-                Ok(_handle) => {
-                    worker_available.store(true, Ordering::Release);
-                    #[cfg(test)]
-                    WRITE_HOLD_WATCHDOG_THREAD_SPAWNS.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "shared write-hold watchdog failed to start; only post-hold warnings remain available");
-                }
-            }
-            registry
-        })
-    }
-
-    fn arm(&self, label: &str, gate_wait: Duration, store_wait: Duration) -> u64 {
-        if !self.worker_available.load(Ordering::Acquire) {
-            return 0;
-        }
-        let started = Instant::now();
-        let deadline = started + write_hold_warn_threshold();
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let id = loop {
-            let candidate = state.next_id;
-            state.next_id = state.next_id.wrapping_add(1);
-            if candidate != 0 && !state.entries.contains_key(&candidate) {
-                break candidate;
-            }
-        };
-        state.entries.insert(
-            id,
-            WatchdogEntry {
-                started,
-                deadline,
-                label: label.to_owned(),
-                gate_wait,
-                store_wait,
-            },
-        );
-        self.shared.wake.notify_one();
-        id
-    }
-
-    fn disarm(&self, id: u64) {
-        if id == 0 {
-            return;
-        }
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entries
-            .remove(&id);
-        self.shared.wake.notify_one();
-    }
-
-    fn run(&self) {
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
-            let now = Instant::now();
-            let due = state
-                .entries
-                .iter()
-                .find_map(|(id, entry)| (entry.deadline <= now).then_some(*id));
-            if let Some(id) = due {
-                let entry = state
-                    .entries
-                    .remove(&id)
-                    .expect("due watchdog entry remains present");
-                drop(state);
-                // Removal is the claim. A disarm that won the scheduler lock
-                // first removed the entry; this firing held at its deadline.
-                emit_write_hold_warn(
-                    &entry.label,
-                    entry.gate_wait,
-                    entry.store_wait,
-                    entry.started.elapsed(),
-                    true,
-                );
-                state = self
-                    .shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                continue;
-            }
-            if let Some(next_deadline) = state.entries.values().map(|entry| entry.deadline).min() {
-                let wait = next_deadline.saturating_duration_since(Instant::now());
-                state = self
-                    .shared
-                    .wake
-                    .wait_timeout(state, wait)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .0;
-            } else {
-                state = self
-                    .shared
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-        }
-    }
-}
-
-impl WriteHoldWatchdog {
-    /// Register with the shared timer worker instead of creating one OS
-    /// thread per write. `0` means the worker failed to start.
-    fn arm(label: &str, gate_wait: Duration, store_wait: Duration) -> Self {
-        Self {
-            id: SharedWriteHoldWatchdog::global().arm(label, gate_wait, store_wait),
-        }
-    }
-
-    fn disarm(&self) {
-        SharedWriteHoldWatchdog::global().disarm(self.id);
-    }
-}
-
-impl Drop for WriteHoldWatchdog {
-    fn drop(&mut self) {
-        self.disarm();
-    }
-}
-
-/// issue #1588 FIX-B (R3): emits the write-hold forensics warn from `Drop`,
-/// AFTER the store mutex and the write gate have BOTH been released — on the
-/// success path and on a panicking closure's unwind.
-///
-/// Declared BEFORE the gate/store guards at the call site, so Rust's
-/// reverse-declaration-order drop runs this guard LAST, after both guards are
-/// gone. `arm` is called immediately after the store lock is acquired: it
-/// records the gate/store wait times and pins the acquisition instant, so
-/// `Drop` measures `held` from store-lock acquisition (not from before it) to
-/// store+gate release. A guard that was never armed (store lock never
-/// acquired) warns nothing.
-///
-/// The warn is emitted during unwind for a panicking closure; the payload is
-/// plain counters + `tracing::warn!` (no panicking operations), so the Drop
-/// cannot double-panic.
-///
-/// issue #1588 FIX-B (W1): `arm` ALSO arms the in-hold watchdog (same three
-/// entry points as the Drop guard). The watchdog fires once at the threshold
-/// while the hold is still held (`still_held: true`); this Drop then disarms
-/// it and fires the post-hold total (`still_held: false`) for holds that
-/// return over-threshold. Two events, distinct phases: a returning over-
-/// threshold hold emits both; a sub-threshold hold emits neither; a
-/// forever-hold emits only the in-hold tier.
-struct WriteHoldWarnGuard<'a> {
-    label: &'a str,
-    gate_wait: Duration,
-    store_wait: Duration,
-    acquired: Option<Instant>,
-    /// The in-hold watchdog armed at acquisition; disarmed by this guard's
-    /// Drop so a hold that returns at or before the threshold never
-    /// double-warns.
-    watchdog: Option<WriteHoldWatchdog>,
-}
-
-impl<'a> WriteHoldWarnGuard<'a> {
-    fn new(label: &'a str) -> Self {
-        Self {
-            label,
-            gate_wait: Duration::ZERO,
-            store_wait: Duration::ZERO,
-            acquired: None,
-            watchdog: None,
-        }
-    }
-
-    /// Record the observed waits and pin `acquired` to NOW — called
-    /// immediately after `lock_or_recover` returned on the store mutex, so
-    /// the hold is measured from store-lock acquisition. Also arms the
-    /// in-hold watchdog at the same instant (the closure is now holding the
-    /// lock and may never return).
-    fn arm(&mut self, gate_wait: Duration, store_wait: Duration) {
-        self.gate_wait = gate_wait;
-        self.store_wait = store_wait;
-        self.acquired = Some(Instant::now());
-        self.watchdog = Some(WriteHoldWatchdog::arm(self.label, gate_wait, store_wait));
-    }
-}
-
-impl Drop for WriteHoldWarnGuard<'_> {
-    fn drop(&mut self) {
-        // Disarm the in-hold watchdog FIRST: the hold is over (the guards
-        // have dropped), so a still-sleeping watchdog must not fire — the
-        // post-hold total below is the sole event for the released hold.
-        if let Some(watchdog) = &self.watchdog {
-            watchdog.disarm();
-        }
-        let Some(acquired) = self.acquired else {
-            return;
-        };
-        let held = acquired.elapsed();
-        warn_if_write_hold_exceeds_threshold(self.label, self.gate_wait, self.store_wait, held);
     }
 }
 
@@ -4587,13 +4081,15 @@ mod tests {
         std::fs::create_dir_all(global_db.parent().expect("global parent")).expect("global dir");
         let runtime = Arc::new(test_runtime(global_db));
 
+        let _ = SharedWriteHoldWatchdog::global();
         let baseline = WRITE_HOLD_WARN_COUNT.load(Ordering::Relaxed);
 
-        // Shrink the threshold so a sub-second hold is measurable.
-        WRITE_HOLD_WARN_THRESHOLD_OVERRIDE_MILLIS.store(50, Ordering::Relaxed);
+        // Shrink the threshold so a sub-second hold is measurable while
+        // keeping enough scheduling headroom for 8-thread VM CI runs.
+        WRITE_HOLD_WARN_THRESHOLD_OVERRIDE_MILLIS.store(150, Ordering::Relaxed);
 
         // Phase A — the fast path stays silent: a sub-threshold hold (5ms <
-        // 50ms) must warn 0 times. The in-hold watchdog wakes after the
+        // 150ms) must warn 0 times. The in-hold watchdog wakes after the
         // threshold, finds the hold already disarmed by the guard's Drop, and
         // fires nothing.
         runtime
@@ -4609,19 +4105,19 @@ mod tests {
         );
 
         // Phase B — a slow-returning hold: the in-hold watchdog fires at the
-        // 50ms threshold while the 200ms closure is still sleeping, and the
+        // 150ms threshold while the 350ms closure is still sleeping, and the
         // Drop guard fires again at release with the final total — exactly
         // two events, distinct phases.
         runtime
             .with_global_store(|_store| {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(350));
                 Ok(())
             })
             .expect("slow write");
         assert_eq!(
             WRITE_HOLD_WARN_COUNT.load(Ordering::Relaxed) - baseline,
             2,
-            "a 200ms hold with a 50ms threshold must warn twice: the in-hold \
+            "a 350ms hold with a 150ms threshold must warn twice: the in-hold \
              watchdog tier at the threshold plus the post-hold Drop tier at \
              release (two events, distinct phases)"
         );
@@ -4653,7 +4149,7 @@ mod tests {
         // The closure is provably blocked INSIDE the hold: it sent `held` only
         // after acquiring the store lock and cannot return until `release` is
         // sent. The in-hold warn must bump the counter while it is blocked.
-        let inhold_deadline = Instant::now() + Duration::from_millis(50 * 20);
+        let inhold_deadline = Instant::now() + Duration::from_millis(150 * 20);
         while WRITE_HOLD_WARN_COUNT.load(Ordering::Relaxed) - before_inhold == 0 {
             assert!(
                 Instant::now() < inhold_deadline,
@@ -4683,7 +4179,7 @@ mod tests {
         let before_panic = WRITE_HOLD_WARN_COUNT.load(Ordering::Relaxed);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.with_global_store::<()>(|_store| {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(350));
                 panic!("intentional panic for the write-hold warn on unwind (#1588 R3)")
             })
         }));
@@ -4730,7 +4226,7 @@ mod tests {
         // The closure is provably blocked INSIDE the hold (it sent `held`
         // after acquiring the store lock and cannot return until `release` is
         // sent). The in-hold warn must bump the counter while it is blocked.
-        let inhold_deadline = Instant::now() + Duration::from_millis(50 * 20);
+        let inhold_deadline = Instant::now() + Duration::from_millis(150 * 20);
         while WRITE_HOLD_WARN_COUNT.load(Ordering::Relaxed) - before_recorder == 0 {
             assert!(
                 Instant::now() < inhold_deadline,
@@ -4766,9 +4262,9 @@ mod tests {
         assert_eq!(receipt.action, "write");
         assert!(receipt.completed, "the released write completed Ok");
         assert!(
-            receipt.resource_hold >= Duration::from_millis(50),
+            receipt.resource_hold >= Duration::from_millis(150),
             "the recorded hold must include the parked over-threshold duration \
-             (measured {}, threshold 50ms)",
+             (measured {}, threshold 150ms)",
             receipt.resource_hold.as_millis()
         );
 

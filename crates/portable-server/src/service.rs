@@ -1,394 +1,27 @@
-//! The MCP service object: the minimal downstream keep-set of memory tools
-//! (`save` / `search` / `get` / `status`) over `portable-kernel`.
+//! Portable MCP memory, lifecycle and embedding tools over portable-kernel.
 //!
 //! Deliberately excluded (the #924 "denied surface"): briefing/checkpoint
 //! (entangled with dispatch/handoff), the removed `tachi_gh`, dispatch/ship, hub CLI,
 //! foundry job queue, vault secrets, PR lifecycle. Those live in `tachi-server`
 //! and cannot be reached from here — this crate does not depend on it.
 
-use std::collections::HashSet;
+use crate::config::HostPolicy;
+use portable_kernel::{DomainFilter, LifecycleAction};
 use std::sync::{Arc, Mutex};
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{ServerCapabilities, ServerConfig};
-use rmcp::schemars::{self, JsonSchema};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler};
-use serde::{Deserialize, Deserializer};
 use serde_json::json;
 
-use portable_kernel::{
-    DecayPolicy, HybridWeights, MemoryEntry, MemoryStore, RecordWriter, SearchOptions,
+use portable_kernel::{DecayPolicy, MemoryEntry, MemoryStore, RecordWriter, SearchOptions};
+use tachi_params::portable::{normalized_candidates_per_channel, normalized_top_k};
+pub use tachi_params::portable::{
+    BackfillParams, EmbeddingParams, GetParams, LifecycleParams, MemoryActionParams, SaveParams,
+    SearchParams, StatusParams,
 };
-
-/// Save an ordinary note or one immutable typed record. Ordinary fields stay
-/// optional until routing so mixed typed/note payloads can be refused.
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
-pub struct SaveParams {
-    /// Full text content, required for an ordinary note.
-    #[serde(default)]
-    pub text: Option<String>,
-    /// Immutable typed input. Requires trusted startup configuration.
-    #[serde(default)]
-    pub typed_record: Option<serde_json::Value>,
-    /// Optional predecessor for an atomic typed supersession append.
-    #[serde(default)]
-    pub predecessor: Option<String>,
-    /// Optional stable id; when omitted a UUID v4 is generated. Reusing an id updates in place.
-    #[serde(default)]
-    pub id: Option<String>,
-    /// Short summary (<=100 chars).
-    #[serde(default)]
-    pub summary: Option<String>,
-    /// Hierarchical path, e.g. "/trading/notes".
-    #[serde(default)]
-    pub path: Option<String>,
-    /// Category: "fact" | "decision" | "experience" | "preference" | "entity" | "other".
-    #[serde(default)]
-    pub category: Option<String>,
-    /// Scope: "user" | "project" | "general".
-    #[serde(default)]
-    pub scope: Option<String>,
-    /// Domain scoping key (e.g. "domain-pack"); None = unscoped.
-    #[serde(default)]
-    pub domain: Option<String>,
-    /// Retention policy: "ephemeral" | "durable" | "permanent" | "pinned".
-    #[serde(default)]
-    pub retention_policy: Option<String>,
-    /// 0.0-1.0 importance score.
-    #[serde(default)]
-    pub importance: Option<f64>,
-    /// Keyword tags for recall/FTS.
-    #[serde(default)]
-    pub keywords: Option<Vec<String>>,
-    /// Entity names mentioned by the memory. Downstream adapters use this for
-    /// durable retrieval anchors; portable keeps it domain-neutral.
-    #[serde(default)]
-    pub entities: Option<Vec<String>>,
-    /// Arbitrary caller metadata, preserved verbatim in the kernel entry.
-    #[serde(default)]
-    pub metadata: Option<serde_json::Value>,
-}
-
-impl SaveParams {
-    fn require_typed_only(&self) -> Result<(), String> {
-        if self.text.is_some()
-            || self.id.is_some()
-            || self.summary.is_some()
-            || self.path.is_some()
-            || self.category.is_some()
-            || self.scope.is_some()
-            || self.domain.is_some()
-            || self.retention_policy.is_some()
-            || self.importance.is_some()
-            || self.keywords.is_some()
-            || self.entities.is_some()
-            || self.metadata.is_some()
-        {
-            return Err("typed_record cannot be mixed with ordinary note fields or scope; typed writes use the configured global store".to_string());
-        }
-        Ok(())
-    }
-}
-
-/// Default `top_k` when the caller omits it, mirroring `SearchOptions::default()`.
-const DEFAULT_SEARCH_TOP_K: usize = 6;
-
-/// Upper bound on `top_k`, mirroring `tachi-params::MAX_SEARCH_TOP_K` (100). Not
-/// depended on directly: `tachi-params` pulls in full `memcore` (admin on),
-/// which would reintroduce admin-feature unification into this crate's build
-/// graph and defeat the portable isolation guarantee, so the cap is mirrored
-/// as a plain constant instead of imported.
-const MAX_SEARCH_TOP_K: usize = 100;
-
-/// Portable mirror of `tachi-params::MAX_SEARCH_CANDIDATES_PER_CHANNEL`. Keep
-/// the candidate pool bounded, but never below the requested result count: the
-/// latter would silently make a valid `top_k` unattainable.
-const DEFAULT_SEARCH_CANDIDATES_PER_CHANNEL: usize = 20;
-const MAX_SEARCH_CANDIDATES_PER_CHANNEL: usize = 500;
-
-/// Clamp a caller-supplied `top_k` into `[1, MAX_SEARCH_TOP_K]`, defaulting to
-/// `DEFAULT_SEARCH_TOP_K` when absent. An unbounded `top_k` would let a caller
-/// force `hybrid_search` to rank/return an unbounded result set — a cheap DoS
-/// lever over a store containing arbitrarily many rows.
-fn normalized_top_k(requested: Option<usize>) -> usize {
-    requested
-        .unwrap_or(DEFAULT_SEARCH_TOP_K)
-        .clamp(1, MAX_SEARCH_TOP_K)
-}
-
-fn normalized_candidates_per_channel(requested: Option<usize>, top_k: usize) -> usize {
-    requested
-        .unwrap_or(DEFAULT_SEARCH_CANDIDATES_PER_CHANNEL)
-        .max(top_k)
-        .min(MAX_SEARCH_CANDIDATES_PER_CHANNEL)
-}
-
-fn default_mmr_threshold() -> Option<f64> {
-    Some(0.85)
-}
-
-fn default_graph_expand_hops() -> Option<u32> {
-    Some(1)
-}
-
-/// Params for the `search` tool.
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
-pub struct SearchParams {
-    /// Query string (hybrid text + FTS + optional vector).
-    pub query: String,
-    /// Max results to return. Defaults to 6, clamped to at most 100.
-    #[serde(default)]
-    pub top_k: Option<usize>,
-    /// Optional path-prefix filter, e.g. "/trading".
-    #[serde(default)]
-    pub path: Option<String>,
-    /// Quant/full-Tachi spelling for `path`; takes precedence when both are
-    /// supplied so a caller can migrate without rewriting its request shape.
-    #[serde(default)]
-    pub path_prefix: Option<String>,
-    #[serde(default)]
-    pub domain: Option<String>,
-    #[serde(default)]
-    pub include_archived: bool,
-    /// Include explicitly marked synthetic/test-fixture memories in recall.
-    #[serde(default)]
-    pub include_test: bool,
-    #[serde(default)]
-    pub candidates_per_channel: Option<usize>,
-    /// MMR diversity threshold. Omission keeps Quant's 0.85 default; explicit
-    /// null disables MMR, matching the downstream wire contract.
-    #[serde(default = "default_mmr_threshold")]
-    pub mmr_threshold: Option<f64>,
-    /// Graph expansion defaults to one hop in the Quant/full-Tachi contract.
-    #[serde(default = "default_graph_expand_hops")]
-    pub graph_expand_hops: Option<u32>,
-    #[serde(default)]
-    pub graph_relation_filter: Option<String>,
-    #[serde(default)]
-    pub weights: Option<HybridWeightsParams>,
-    #[serde(default)]
-    pub context_symbols: Vec<String>,
-    #[serde(default)]
-    pub query_vec: Option<Vec<f32>>,
-    #[serde(default)]
-    pub as_of: Option<String>,
-}
-
-/// Sparse caller override for the kernel's hybrid scorer. Omitted fields keep
-/// the portable kernel defaults rather than becoming accidental zero weights.
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
-pub struct HybridWeightsParams {
-    #[serde(default)]
-    pub semantic: Option<f64>,
-    #[serde(default)]
-    pub fts: Option<f64>,
-    #[serde(default)]
-    pub symbolic: Option<f64>,
-    #[serde(default)]
-    pub decay: Option<f64>,
-    #[serde(default)]
-    pub use_rrf: Option<bool>,
-}
-
-impl HybridWeightsParams {
-    fn apply_to(self, mut weights: HybridWeights) -> HybridWeights {
-        if let Some(value) = self.semantic {
-            weights.semantic = value;
-        }
-        if let Some(value) = self.fts {
-            weights.fts = value;
-        }
-        if let Some(value) = self.symbolic {
-            weights.symbolic = value;
-        }
-        if let Some(value) = self.decay {
-            weights.decay = value;
-        }
-        if let Some(value) = self.use_rrf {
-            weights.use_rrf = value;
-        }
-        weights
-    }
-}
-
-impl SearchParams {
-    fn resolved_path_prefix(&self) -> Option<String> {
-        self.path_prefix.clone().or_else(|| self.path.clone())
-    }
-
-    fn query_with_context_symbols(&self) -> String {
-        let symbols = self
-            .context_symbols
-            .iter()
-            .map(|symbol| symbol.trim())
-            .filter(|symbol| !symbol.is_empty())
-            .collect::<Vec<_>>();
-        if symbols.is_empty() {
-            self.query.clone()
-        } else {
-            format!("{} {}", self.query, symbols.join(" "))
-        }
-    }
-}
-
-/// Params for the `get` tool.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct GetParams {
-    /// Entry id to fetch.
-    pub id: String,
-    /// Read the configured global typed-record table instead of ordinary notes.
-    #[serde(default)]
-    pub typed: bool,
-}
-
-/// Params for the `status` tool (no arguments).
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct StatusParams {}
-
-/// Params for the downstream `hapi_memory` / `tachi_memory` aliases. The
-/// portable profile deliberately supports only save and search actions.
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
-pub struct MemoryActionParams {
-    pub action: String,
-    #[serde(default)]
-    pub typed_record: Option<serde_json::Value>,
-    #[serde(default)]
-    pub predecessor: Option<String>,
-    #[serde(default)]
-    pub text: Option<String>,
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub summary: Option<String>,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub category: Option<String>,
-    #[serde(default)]
-    pub scope: Option<String>,
-    #[serde(default)]
-    pub domain: Option<String>,
-    #[serde(default)]
-    pub retention_policy: Option<String>,
-    #[serde(default)]
-    pub importance: Option<f64>,
-    #[serde(default)]
-    pub keywords: Option<Vec<String>>,
-    #[serde(default)]
-    pub entities: Option<Vec<String>>,
-    #[serde(default)]
-    pub metadata: Option<serde_json::Value>,
-    #[serde(default)]
-    pub query: Option<String>,
-    #[serde(default)]
-    pub top_k: Option<usize>,
-    #[serde(default)]
-    pub path_prefix: Option<String>,
-    #[serde(default)]
-    pub include_archived: Option<bool>,
-    #[serde(default)]
-    pub include_test: Option<bool>,
-    #[serde(default)]
-    pub candidates_per_channel: Option<usize>,
-    #[serde(default, deserialize_with = "present_option")]
-    pub mmr_threshold: Option<Option<f64>>,
-    #[serde(default, deserialize_with = "present_option")]
-    pub graph_expand_hops: Option<Option<u32>>,
-    #[serde(default)]
-    pub graph_relation_filter: Option<String>,
-    #[serde(default)]
-    pub weights: Option<HybridWeightsParams>,
-    #[serde(default)]
-    pub context_symbols: Option<Vec<String>>,
-    #[serde(default)]
-    pub query_vec: Option<Vec<f32>>,
-    #[serde(default)]
-    pub as_of: Option<String>,
-}
-
-/// Preserve an omitted field separately from an explicit null. Alias search
-/// defaults are applied only after routing, so typed saves can reject even
-/// explicitly supplied ordinary defaults without changing search semantics.
-fn present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
-impl MemoryActionParams {
-    fn save_params(self) -> Result<SaveParams, String> {
-        if self.typed_record.is_some()
-            && (self.query.is_some()
-                || self.top_k.is_some()
-                || self.path_prefix.is_some()
-                || self.include_archived.is_some()
-                || self.include_test.is_some()
-                || self.candidates_per_channel.is_some()
-                || self.mmr_threshold.is_some()
-                || self.graph_expand_hops.is_some()
-                || self.graph_relation_filter.is_some()
-                || self.weights.is_some()
-                || self.context_symbols.is_some()
-                || self.query_vec.is_some()
-                || self.as_of.is_some())
-        {
-            return Err("typed_record cannot be mixed with search fields".to_string());
-        }
-        let text = if self.typed_record.is_some() {
-            self.text
-        } else {
-            Some(
-                self.text
-                    .filter(|text| !text.trim().is_empty())
-                    .ok_or_else(|| "hapi_memory action=save requires text".to_string())?,
-            )
-        };
-        Ok(SaveParams {
-            text,
-            typed_record: self.typed_record,
-            predecessor: self.predecessor,
-            id: self.id,
-            summary: self.summary,
-            path: self.path,
-            category: self.category,
-            scope: self.scope,
-            domain: self.domain,
-            retention_policy: self.retention_policy,
-            importance: self.importance,
-            keywords: self.keywords,
-            entities: self.entities,
-            metadata: self.metadata,
-        })
-    }
-
-    fn search_params(self) -> Result<SearchParams, String> {
-        let query = self
-            .query
-            .filter(|query| !query.trim().is_empty())
-            .ok_or_else(|| "hapi_memory action=search requires query".to_string())?;
-        Ok(SearchParams {
-            query,
-            top_k: self.top_k,
-            path: self.path,
-            path_prefix: self.path_prefix,
-            domain: self.domain,
-            include_archived: self.include_archived.unwrap_or(false),
-            include_test: self.include_test.unwrap_or(false),
-            candidates_per_channel: self.candidates_per_channel,
-            mmr_threshold: self.mmr_threshold.unwrap_or_else(default_mmr_threshold),
-            graph_expand_hops: self
-                .graph_expand_hops
-                .unwrap_or_else(default_graph_expand_hops),
-            graph_relation_filter: self.graph_relation_filter,
-            weights: self.weights,
-            context_symbols: self.context_symbols.unwrap_or_default(),
-            query_vec: self.query_vec,
-            as_of: self.as_of,
-        })
-    }
-}
+#[cfg(test)]
+use tachi_params::portable::{HybridWeightsParams, DEFAULT_SEARCH_TOP_K, MAX_SEARCH_TOP_K};
 
 #[derive(Clone)]
 struct StoreHandle {
@@ -520,6 +153,7 @@ fn per_store_search_options(options: &SearchOptions) -> SearchOptions {
         top_k: options.top_k,
         path_prefix: options.path_prefix.clone(),
         domain: options.domain.clone(),
+        domains: options.domains.clone(),
         query_vec: options.query_vec.clone(),
         include_archived: options.include_archived,
         include_test: options.include_test,
@@ -539,6 +173,9 @@ fn per_store_search_options(options: &SearchOptions) -> SearchOptions {
 /// never awaits while the lock is held.
 #[derive(Clone)]
 pub struct PortableServer {
+    pub(crate) host: HostPolicy,
+    #[cfg(feature = "remote-retrieval")]
+    pub(crate) retrieval: portable_kernel::retrieval::RetrievalService,
     stores: StoreSet,
     decay_policy: Option<Arc<dyn DecayPolicy>>,
     decay_policy_name: String,
@@ -561,12 +198,136 @@ impl PortableServer {
         db_path: String,
     ) -> Self {
         Self {
+            #[cfg(feature = "remote-retrieval")]
+            retrieval: Default::default(),
+            host: Default::default(),
             stores: StoreSet::new(store, db_path.clone(), attached_stores),
             decay_policy,
             decay_policy_name,
             db_path,
             typed_records_enabled: false,
             typed_writer: None,
+        }
+    }
+
+    fn single_store(&self, scope: Option<&str>) -> Result<&StoreHandle, String> {
+        match scope {
+            None if self.stores.attached.is_empty() => Ok(&self.stores.global),
+            None => Err("explicit scope required with multiple stores".into()),
+            Some(name) => {
+                let mut matches = self
+                    .stores
+                    .all()
+                    .filter(|s| s.name.eq_ignore_ascii_case(name));
+                match (matches.next(), matches.next()) {
+                    (Some(store), None) => Ok(store),
+                    _ => Err("scope must identify one attached store".into()),
+                }
+            }
+        }
+    }
+
+    async fn lifecycle(
+        &self,
+        p: LifecycleParams,
+        action: LifecycleAction,
+    ) -> Result<String, String> {
+        if action == LifecycleAction::Delete && !self.host.allow_delete {
+            return Err("Forbidden: deletion disabled".into());
+        }
+        let target = self.single_store(p.scope.as_deref())?;
+        let store = target.store.clone();
+        let domains = self.host.filter(p.domain, None)?;
+        let result = run_store_work(move || {
+            let mut db = store.lock().map_err(|_| "store lock poisoned")?;
+            db.apply_lifecycle_scoped(&p.id, action, &domains, p.expected_revision)
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+        Ok(json!({"scope":target.name,"result":result}).to_string())
+    }
+    #[tool(description = "Archive a memory in one store.")]
+    pub async fn memory_archive(
+        &self,
+        Parameters(p): Parameters<LifecycleParams>,
+    ) -> Result<String, String> {
+        self.lifecycle(p, LifecycleAction::Archive).await
+    }
+    #[tool(description = "Restore an archived memory in one store.")]
+    pub async fn memory_restore(
+        &self,
+        Parameters(p): Parameters<LifecycleParams>,
+    ) -> Result<String, String> {
+        self.lifecycle(p, LifecycleAction::Restore).await
+    }
+    #[tool(description = "Permanently delete a memory when enabled by the host.")]
+    pub async fn memory_delete(
+        &self,
+        Parameters(p): Parameters<LifecycleParams>,
+    ) -> Result<String, String> {
+        self.lifecycle(p, LifecycleAction::Delete).await
+    }
+
+    #[tool(description = "Read embedding coverage in one store.")]
+    pub async fn memory_embedding_status(
+        &self,
+        Parameters(p): Parameters<EmbeddingParams>,
+    ) -> Result<String, String> {
+        let store = self.single_store(p.scope.as_deref())?.store.clone();
+        let domains = self.host.filter(p.domain, p.domains)?;
+        #[cfg(feature = "remote-retrieval")]
+        let service = self.retrieval.clone();
+        run_store_work(move || {
+            #[cfg(feature = "remote-retrieval")]
+            {
+                let status = service.status_scoped(&store, false, &domains).map_err(|e| e.to_string())?;
+                serde_json::to_string(&status).map_err(|e| e.to_string())
+            }
+            #[cfg(not(feature = "remote-retrieval"))]
+            {
+                let counts = store.lock().map_err(|_| "store lock poisoned")?
+                    .vector_backfill_counts_scoped(Default::default(), &domains).map_err(|e| e.to_string())?;
+                Ok(json!({"mode":"offline","spec":null,"eligible":counts.total,"pending":counts.pending}).to_string())
+            }
+        }).await
+    }
+
+    #[tool(description = "Backfill missing embeddings in one store. Defaults to dry run.")]
+    pub async fn memory_backfill(
+        &self,
+        Parameters(p): Parameters<BackfillParams>,
+    ) -> Result<String, String> {
+        let dry = p.dry_run.unwrap_or(true);
+        #[cfg(not(feature = "remote-retrieval"))]
+        {
+            if !dry {
+                return Err("offline: embedding unavailable".into());
+            }
+            self.memory_embedding_status(Parameters(p.selection)).await
+        }
+        #[cfg(feature = "remote-retrieval")]
+        {
+            let store = self
+                .single_store(p.selection.scope.as_deref())?
+                .store
+                .clone();
+            let domains = self.host.filter(p.selection.domain, p.selection.domains)?;
+            let service = self.retrieval.clone();
+            let runtime = tokio::runtime::Handle::current();
+            run_store_work(move || {
+                let report = runtime
+                    .block_on(service.backfill(
+                        &store,
+                        portable_kernel::retrieval::BackfillRequest {
+                            domains,
+                            dry_run: dry,
+                            ..Default::default()
+                        },
+                    ))
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_string(&report).map_err(|e| e.to_string())
+            })
+            .await
         }
     }
 
@@ -588,6 +349,10 @@ impl PortableServer {
         description = "Save an ordinary note (text required; existing id updates) or an immutable typed_record (trusted private-stdio startup configuration required). Typed writes use only configured global storage, accept no ordinary fields/scope, and corrections supply predecessor. External links validate shape, not external truth."
     )]
     pub async fn save(&self, Parameters(params): Parameters<SaveParams>) -> Result<String, String> {
+        let allowed = self.host.allowed.clone();
+        if !allowed.allows(params.domain.as_deref()) {
+            return Err("Forbidden domain".into());
+        }
         if params.typed_record.is_some() {
             params.require_typed_only()?;
             let writer = self.typed_writer.clone().ok_or_else(|| {
@@ -662,15 +427,44 @@ impl PortableServer {
 
         let store = Arc::clone(&target.store);
         let entry_id = id.clone();
-        let (existed, entry) = run_store_work(move || {
+        #[cfg(feature = "remote-retrieval")]
+        let retrieval = self.retrieval.clone();
+        let saved = run_store_work(move || {
             let mut store = store
                 .lock()
                 .map_err(|_| "store lock poisoned".to_string())?;
-            let existed = store.get(&entry_id).map_err(|e| e.to_string())?.is_some();
-            store.upsert(&entry).map_err(|e| e.to_string())?;
-            Ok((existed, entry))
+            let existed = if allowed == DomainFilter::AllAuthorized {
+                let existed = store.get(&entry_id).map_err(|e| e.to_string())?.is_some();
+                store.upsert(&entry).map_err(|e| e.to_string())?;
+                existed
+            } else {
+                store
+                    .upsert_scoped(&entry, &allowed)
+                    .map_err(|e| e.to_string())?
+            };
+            Ok((
+                existed,
+                entry,
+                #[cfg(feature = "remote-retrieval")]
+                retrieval.saved_document_scoped(&store, &entry_id, &allowed),
+            ))
         })
         .await?;
+        #[cfg(feature = "remote-retrieval")]
+        if let Ok(snapshot) = saved.2 {
+            if let Ok(write) = self.retrieval.embed_saved(snapshot).await {
+                let store = target.store.clone();
+                // Enrichment failure must never turn a committed save into a failed save.
+                let _ = run_store_work(move || {
+                    let mut store = store
+                        .lock()
+                        .map_err(|_| "store lock poisoned".to_string())?;
+                    Ok(write.commit(&mut store))
+                })
+                .await;
+            }
+        }
+        let (existed, entry) = (saved.0, saved.1);
         Ok(json!({
             "id": id,
             "path": entry.path,
@@ -695,7 +489,7 @@ impl PortableServer {
         let mut options = SearchOptions {
             top_k,
             path_prefix,
-            domain: params.domain,
+            domains: Some(self.host.filter(params.domain, params.domains)?),
             query_vec: params.query_vec,
             include_archived: params.include_archived,
             include_test: params.include_test,
@@ -713,6 +507,14 @@ impl PortableServer {
         if let Some(weights) = params.weights {
             options.weights = weights.apply_to(options.weights);
         }
+        #[cfg(feature = "remote-retrieval")]
+        let rerank_query = {
+            self.retrieval
+                .prepare_query(&query, &mut options)
+                .await
+                .map_err(|e| e.to_string())?;
+            query.clone()
+        };
         // Same store order and lock sequence as before (one store locked at a
         // time). Prepare performs no access writes; only the merged winners
         // below are finalized as displays.
@@ -745,8 +547,11 @@ impl PortableServer {
                 .final_score
                 .total_cmp(&left.1.score.final_score)
         });
-        let mut seen = HashSet::new();
-        results.retain(|result| seen.insert(result.1.entry.id.clone()));
+
+        #[cfg(feature = "remote-retrieval")]
+        self.retrieval
+            .rerank(&rerank_query, &mut results, top_k)
+            .await;
         results.truncate(top_k);
 
         let stores = self.stores.clone();
@@ -771,9 +576,20 @@ impl PortableServer {
             Ok(results)
         })
         .await?;
+        #[derive(serde::Serialize)]
+        struct Hit<'a> {
+            #[serde(flatten)]
+            result: portable_kernel::SearchResult,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            store: Option<&'a str>,
+        }
+        let handles = self.stores.all().collect::<Vec<_>>();
         let results = results
             .into_iter()
-            .map(|(_, result)| result)
+            .map(|(index, result)| Hit {
+                result,
+                store: (handles.len() > 1).then_some(handles[index].name.as_str()),
+            })
             .collect::<Vec<_>>();
         serde_json::to_string(&results).map_err(|e| e.to_string())
     }
@@ -782,7 +598,11 @@ impl PortableServer {
         description = "Fetch an ordinary note by id, or use typed=true for an immutable record in the explicitly configured global typed store. Returns null when not found."
     )]
     pub async fn get(&self, Parameters(params): Parameters<GetParams>) -> Result<String, String> {
+        let allowed = self.host.allowed.clone();
         if params.typed {
+            if !allowed.allows(None) {
+                return Err("Forbidden domain".into());
+            }
             if !self.typed_records_enabled {
                 return Err(
                     "typed records are disabled; require trusted startup configuration".to_string(),
@@ -807,7 +627,9 @@ impl PortableServer {
                     .lock()
                     .map_err(|_| "store lock poisoned".to_string())?;
                 if let Some(entry) = store.get(&params.id).map_err(|e| e.to_string())? {
-                    return Ok(Some(entry));
+                    if allowed.allows(entry.domain.as_deref()) {
+                        return Ok(Some(entry));
+                    }
                 }
             }
             Ok(None)
@@ -852,12 +674,15 @@ impl PortableServer {
         &self,
         Parameters(_params): Parameters<StatusParams>,
     ) -> Result<String, String> {
-        let database_status = |handle: &StoreHandle| -> Result<serde_json::Value, String> {
+        let allowed = self.host.allowed.clone();
+        let database_status = move |handle: &StoreHandle| -> Result<serde_json::Value, String> {
             let store = handle
                 .store
                 .lock()
                 .map_err(|_| "store lock poisoned".to_string())?;
-            let entry_count = store.memory_count(true).map_err(|e| e.to_string())?;
+            let entry_count = store
+                .memory_count_scoped(true, &allowed)
+                .map_err(|e| e.to_string())?;
             Ok(json!({
                 "name": handle.name,
                 "path": handle.path,
@@ -1102,7 +927,10 @@ impl ServerHandler for PortableServer {
 
 #[cfg(test)]
 mod tests {
+    mod mcp_golden;
     mod protocol_boundaries;
+    #[cfg(feature = "remote-retrieval")]
+    mod remote_retrieval;
     mod typed_records;
 
     use super::*;
@@ -1137,6 +965,198 @@ mod tests {
     /// Boot the rmcp service object in-process, save an entry, then prove
     /// search + get round-trip it back. This is the #924 smoke: the stripped
     /// server serves the memory kernel with no operator surface present.
+
+    #[tokio::test]
+    async fn domain_policy_covers_aliases_overwrites_reads_and_maintenance() {
+        let mut server = boot(None, "default");
+        for name in ["ani", "global", "rei", "untagged"] {
+            let mut p = save_params(&format!("citrine {name}"), "/notes");
+            p.id = Some(name.into());
+            p.domain = (name != "untagged").then(|| name.into());
+            server.save(Parameters(p)).await.unwrap();
+        }
+        let search = |domains| SearchParams {
+            query: "citrine".into(),
+            domains: Some(domains),
+            ..Default::default()
+        };
+        assert!(server
+            .search(Parameters(search(vec!["agent".into()])))
+            .await
+            .is_err());
+        server.host =
+            crate::config::Config::parse(["--allowed-domains".into(), "ani,global".into()], |k| {
+                (k == "PORTABLE_AGENT_DOMAIN").then(|| "ani".into())
+            })
+            .unwrap()
+            .host;
+        for params in [
+            search(vec![]),
+            search(vec!["ani".into(), "rei".into()]),
+            SearchParams {
+                domain: Some("ani".into()),
+                ..search(vec!["ani".into()])
+            },
+        ] {
+            assert!(server.search(Parameters(params)).await.is_err());
+        }
+        let params = search(vec!["agent".into(), "ani".into(), "global".into()]);
+        assert_eq!(
+            server.host.filter(None, params.domains.clone()).unwrap(),
+            DomainFilter::AnyOf(vec!["ani".into(), "global".into()])
+        );
+        for p in [
+            params,
+            SearchParams {
+                query: "citrine".into(),
+                ..Default::default()
+            },
+        ] {
+            let hits = server.search(Parameters(p)).await.unwrap();
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&hits).unwrap();
+            let mut ids = rows
+                .iter()
+                .map(|r| r["entry"]["id"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            ids.sort();
+            assert_eq!(ids, ["ani", "global"]);
+        }
+        let mut overwrite = save_params("stolen", "/notes");
+        overwrite.id = Some("rei".into());
+        overwrite.domain = Some("ani".into());
+        assert!(server.save(Parameters(overwrite)).await.is_err());
+        assert_eq!(
+            server
+                .get(Parameters(GetParams {
+                    id: "rei".into(),
+                    typed: false
+                }))
+                .await
+                .unwrap(),
+            "null"
+        );
+        let blocked = server
+            .memory_archive(Parameters(
+                serde_json::from_value(json!({"id":"rei"})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert!(blocked.contains("Forbidden"));
+        let counts = server
+            .memory_backfill(Parameters(
+                serde_json::from_value(json!({"domains":["agent"]})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&counts).unwrap()["eligible"],
+            1
+        );
+        let status = server.status(Parameters(StatusParams {})).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&status).unwrap()["entry_count"],
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_ids_keep_store_identity_and_require_explicit_mutation_scope() {
+        let mut server = PortableServer::new(
+            MemoryStore::open_in_memory().unwrap(),
+            vec![(
+                "project".into(),
+                "project.db".into(),
+                MemoryStore::open_in_memory().unwrap(),
+            )],
+            None,
+            "default".into(),
+            "global.db".into(),
+        );
+        for scope in ["global", "project"] {
+            let mut p = save_params(&format!("quartz {scope}"), "/notes");
+            p.scope = Some(scope.into());
+            p.id = Some("shared".into());
+            server.save(Parameters(p)).await.unwrap();
+        }
+        let hits = server
+            .search(Parameters(SearchParams {
+                query: "quartz".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&hits).unwrap();
+        assert_eq!(rows.len(), 2);
+        for scope in ["global", "project"] {
+            assert!(rows
+                .iter()
+                .any(|r| r["store"] == scope && r["entry"]["id"] == "shared"));
+        }
+        let p = LifecycleParams {
+            id: "shared".into(),
+            domain: None,
+            scope: Some("project".into()),
+            expected_revision: None,
+        };
+        assert!(server
+            .memory_delete(Parameters(p.clone()))
+            .await
+            .unwrap_err()
+            .contains("Forbidden"));
+        server.host.allow_delete = true;
+        for action in [
+            LifecycleAction::Archive,
+            LifecycleAction::Restore,
+            LifecycleAction::Delete,
+        ] {
+            assert!(server
+                .lifecycle(
+                    LifecycleParams {
+                        scope: None,
+                        ..p.clone()
+                    },
+                    action
+                )
+                .await
+                .is_err());
+            assert!(server
+                .lifecycle(
+                    LifecycleParams {
+                        expected_revision: Some(-1),
+                        ..p.clone()
+                    },
+                    action
+                )
+                .await
+                .unwrap()
+                .contains("RevisionConflict"));
+            assert!(server
+                .lifecycle(p.clone(), action)
+                .await
+                .unwrap()
+                .contains("Applied"));
+            assert!(server
+                .stores
+                .global
+                .store
+                .lock()
+                .unwrap()
+                .get("shared")
+                .unwrap()
+                .is_some());
+        }
+        assert!(server
+            .stores
+            .project()
+            .unwrap()
+            .store
+            .lock()
+            .unwrap()
+            .get_with_options("shared", true)
+            .unwrap()
+            .is_none());
+    }
+
     #[tokio::test]
     async fn boot_save_search_round_trip() {
         let server = boot(None, "default");

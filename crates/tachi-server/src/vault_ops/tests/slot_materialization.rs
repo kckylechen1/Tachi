@@ -1007,3 +1007,68 @@ async fn lane_slot_read_ignores_legacy_rotation_members() {
     assert_eq!(usable, "deepseek-secret-bytes");
     assert_ne!(usable, "leftover-rotation-member");
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // reason=Serialize process-wide provider environment overrides across async fixture setup; expires=2027-03-07; owner=kckylechen1
+async fn vault_foundry_endpoints_do_not_borrow_extraction_keys_or_block_embeddings() {
+    let _lock = crate::utils::global_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _env = [
+        EnvRestore::remove("DEEPSEEK_API_KEY"),
+        EnvRestore::remove("BIGMODEL_API_KEY"),
+        EnvRestore::remove("ZAI_API_KEY"),
+        EnvRestore::remove("REASONING_API_KEY"),
+        EnvRestore::remove("DISTILL_API_KEY"),
+        EnvRestore::remove("VOYAGE_API_KEY"),
+        EnvRestore::set("EXTRACT_API_KEY", "vault:SILICONFLOW_API_KEY"),
+        EnvRestore::set(
+            "REASONING_BASE_URL",
+            "https://api.siliconflow.cn/v1/chat/completions",
+        ),
+    ];
+    let server = fixture().await;
+    seed(&server, "VOYAGE_API_KEY", "synthetic-embedding");
+    seed(&server, "SILICONFLOW_API_KEY", "synthetic-extraction");
+    seed(
+        &server,
+        "REASONING_BASE_URL",
+        "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+    );
+    seed(
+        &server,
+        "DISTILL_BASE_URL",
+        "https://api.minimaxi.com/v1/chat/completions",
+    );
+    server
+        .refresh_llm_provider_secrets_from_vault()
+        .expect("independent Voyage pool");
+    let config = server.llm.runtime_config();
+    assert_eq!(config.reasoning.api_key_envs, ["BIGMODEL_API_KEY"]);
+    assert_eq!(config.distill.api_key_envs, ["DISTILL_API_KEY"]);
+    for lane in [&config.reasoning, &config.distill] {
+        assert!(!server.llm.has_usable_secret_readonly(&lane.api_key_envs));
+    }
+    assert!(server.llm.has_usable_secret_readonly(&["VOYAGE_API_KEY"]));
+    assert!(server
+        .llm
+        .has_usable_secret_readonly(&config.extract.api_key_envs));
+    seed(&server, "BIGMODEL_API_KEY", "synthetic-reasoning");
+    server.refresh_llm_provider_secrets_from_vault().unwrap();
+    assert_eq!(
+        server
+            .llm
+            .provider_key_id_for_tests(&server.llm.runtime_config().reasoning.api_key_envs)
+            .as_deref(),
+        Some("BIGMODEL_API_KEY")
+    );
+    seed(&server, "DISTILL_API_KEY", "vault:SILICONFLOW_API_KEY");
+    let err = server
+        .refresh_llm_provider_secrets_from_vault()
+        .expect_err("foreign slot account");
+    assert!(err.contains("account does not match pinned"), "{err}");
+    assert!(!server
+        .llm
+        .has_usable_secret_readonly(&config.distill.api_key_envs));
+    assert!(server.llm.has_usable_secret_readonly(&["VOYAGE_API_KEY"]));
+}

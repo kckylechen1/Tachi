@@ -70,6 +70,13 @@ fn consolidate_one_group(
         buckets.entry(key).or_default().push(idx);
     }
 
+    // Leave oversized groups intact for budget partitioning or refusal.
+    // No source may be archived just to make an input fit.
+    if buckets.len() < group.entries.len()
+        && tachi_foundry::build_batch_user_payload(std::slice::from_ref(group)).is_err()
+    {
+        return Ok(0);
+    }
     let mut drop_indices: Vec<usize> = Vec::new();
     for mut indices in buckets.into_values() {
         if indices.len() < 2 {

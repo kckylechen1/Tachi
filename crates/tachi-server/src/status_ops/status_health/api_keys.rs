@@ -677,12 +677,14 @@ mod lane_tests {
             ["extract fallback"]
         );
         assert!(row("EXTRACT_FALLBACK_API_KEY").missing_required());
-        let lanes = crate::status_ops::status_health::model_lanes_json_for_running_client(
-            &client.runtime_config(),
+        let lanes = crate::status_ops::status_health::model_lanes_json_for_running_client(&client);
+        assert_eq!(
+            lanes["extract"]["keys"],
+            serde_json::json!(["DEEPSEEK_API_KEY"])
         );
         assert_eq!(
             lanes["recall_rerank_cache"]["query_generation_keys"],
-            serde_json::json!(["DEEPSEEK_API_KEY"])
+            serde_json::json!([])
         );
         assert_eq!(lanes["rerank"]["provider"], "local");
         assert!(!lanes["recall_rerank_cache"]["auth_failure_hint"]

@@ -855,12 +855,13 @@ async fn handle_tachi_status_detail(
             "warnings": warnings,
             "recall_eval": recall_eval,
             "daily_pipeline": snapshot.last_daily_report,
+            "auto_distill_enabled": crate::foundry_runtime_ops::auto_distill_enabled(),
             "distill": snapshot.distill_marker,
             "api_keys": snapshot.api_keys,
             "provider_health": status_provider_health_json(server),
             "provider_pools": server.llm.provider_pool_statuses(),
             "provider_probe_cache": snapshot.provider_probe_cache,
-            "models": status_health::model_lanes_json_for_running_client(&server.llm.runtime_config()),
+            "models": status_health::model_lanes_json_for_running_client(&server.llm),
             "agent_readiness": readiness,
         });
         render_status_response(&value, format)
@@ -879,6 +880,10 @@ async fn handle_tachi_status_detail(
             json!({
                 "is_stale": marker.is_stale,
                 "age": marker.age,
+                "outcome": marker.outcome,
+                "projects_scanned": marker.projects_scanned,
+                "batches_dispatched": marker.batches_dispatched,
+                "scan": marker.scan,
             })
         });
         // Compact surface: the agent default doesn't need the full ~20-entry
@@ -912,6 +917,7 @@ async fn handle_tachi_status_detail(
                 "stuck": total_stuck,
                 "terminal_history": total_terminal,
             },
+            "auto_distill_enabled": crate::foundry_runtime_ops::auto_distill_enabled(),
             "distill": distill,
             "vector_coverage_issues": low_coverage.len(),
             "vector_orphans": vector_orphan_dbs.len(),
@@ -930,6 +936,13 @@ async fn handle_tachi_status_detail(
             "provider_probe_cache": snapshot.provider_probe_cache,
             "doctor_hint": status_health::doctor_hint(&server.tachi_home_dir()),
         });
+        if server.llm.pins_luna() {
+            let cfg = server.llm.runtime_config();
+            response["chat_models"] = json!({
+                "extract":cfg.extract.model, "summary":cfg.summary.model,
+                "distill":cfg.distill.model, "reasoning":cfg.reasoning.model,
+            });
+        }
         if total_outcome_events > 0 {
             response
                 .as_object_mut()

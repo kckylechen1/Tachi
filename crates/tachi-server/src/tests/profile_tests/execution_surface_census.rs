@@ -186,6 +186,7 @@ fn standard_eval_schema_exposes_only_usable_native_loop() {
             "candidate_projection",
             "get",
             "observe",
+            "record",
             "register",
         ]
     );

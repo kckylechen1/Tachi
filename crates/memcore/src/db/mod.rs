@@ -37,7 +37,6 @@ pub mod foundry_config;
 #[cfg(feature = "admin")]
 pub mod foundry_jobs;
 mod fts_projection;
-#[cfg(test)]
 pub(crate) use fts_projection::acquire_fts_sync_lock;
 #[cfg(test)]
 pub(crate) use fts_projection::probe_fault;
@@ -56,6 +55,9 @@ mod hub_db;
 #[cfg(test)]
 pub(crate) mod legacy_schema_fixture;
 mod memory_crud;
+pub(crate) use graph::graph_expand_scoped;
+pub(crate) use memory_crud::{delete_memory_within_tx, search_vec_with_domains};
+pub(crate) use memory_crud::{update_enrichment_checked, write_keyword_status};
 pub mod migrations;
 #[cfg(feature = "admin")]
 pub mod mirror_eval;

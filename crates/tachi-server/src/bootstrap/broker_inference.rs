@@ -38,12 +38,39 @@ const CONNECTIONS: usize = 32;
 const INFLIGHT: usize = 4;
 
 trait Credentials: Send + Sync + 'static {
-    fn resolve(&self) -> Result<InferenceProfile, String>;
+    fn resolve(
+        &self,
+        alias: &str,
+        agent: &str,
+        purpose: &str,
+    ) -> Result<InferenceProfile, catalog::ResolveError>;
+    fn routes(&self) -> Vec<Value>;
     fn lease(&self, profile: &InferenceProfile, attempt: Uuid) -> Result<ZeroizingString, String>;
 }
 impl Credentials for MemoryServer {
-    fn resolve(&self) -> Result<InferenceProfile, String> {
-        self.with_global_store_read_identity_checked(|s| catalog::resolve(s))
+    fn resolve(
+        &self,
+        alias: &str,
+        agent: &str,
+        purpose: &str,
+    ) -> Result<InferenceProfile, catalog::ResolveError> {
+        self.with_global_store_read_identity_checked(|s| {
+            catalog::resolve_scoped(s, alias, agent, purpose).map_err(|e| match e {
+                catalog::ResolveError::Denied => "route_denied".to_owned(),
+                catalog::ResolveError::Unavailable(msg) => msg,
+            })
+        })
+        .map_err(|e| {
+            if e == "route_denied" {
+                catalog::ResolveError::Denied
+            } else {
+                catalog::ResolveError::Unavailable(e)
+            }
+        })
+    }
+    fn routes(&self) -> Vec<Value> {
+        self.with_global_store_read_identity_checked(|s| Ok(catalog::list_routes(s)))
+            .unwrap_or_default()
     }
     fn lease(&self, p: &InferenceProfile, attempt: Uuid) -> Result<ZeroizingString, String> {
         catalog::lease(self, p, attempt)
@@ -77,7 +104,7 @@ impl Entry {
         Ok(self.receipt(id))
     }
     fn receipt(&self, id: &str) -> Value {
-        json!({"v":1,"id":id,"binding":self.binding,"alias":catalog::ALIAS,"recipient":"api.openai.com","model":self.profile.model,
+        json!({"v":1,"id":id,"binding":self.binding,"alias":self.profile.alias,"recipient":"api.openai.com","model":self.profile.model,
             "alias_revision":self.profile.alias_revision,"deployment_revision":self.profile.deployment_revision,
             "pricing":{"revision":self.profile.pricing_revision,"context_tokens":self.profile.context_tokens,"prompt_micros_per_mtok":self.profile.prompt_micros_per_mtok,"completion_micros_per_mtok":self.profile.completion_micros_per_mtok},
             "attempt":self.attempt,"state":self.outcome.state,"detail":self.outcome.detail,"retry_after_secs":self.outcome.retry_after_secs,
@@ -274,9 +301,14 @@ impl Broker {
             Request::Hello {} => {
                 let entries = self.entries.lock().await;
                 let active = entries.values().filter(|e| e.active()).count();
+                drop(entries);
+                let creds = self.credentials.clone();
+                let routes = tokio::task::spawn_blocking(move || creds.routes())
+                    .await
+                    .unwrap_or_default();
                 Ok(json!({
                     "v":1, "epoch":self.epoch,"tick":self.started.elapsed().as_secs(),
-                    "paused":self.paused(),"active":active,"alias":catalog::ALIAS,"wire":"responses",
+                    "paused":self.paused(),"active":active,"alias":catalog::ALIAS,"routes":routes,"wire":"responses",
                     "capabilities":["text","function_tools","stream","cancel","uncapped_calls"],
                     "limits":{"frame_bytes":MAX_REQUEST,"output_tokens":8192,"deadline_ms":60000,"inflight":INFLIGHT,"ttl_seconds":TTL}
                 }))
@@ -287,7 +319,7 @@ impl Broker {
                 alias,
                 call,
             } => {
-                if !scope.allowed() || alias != catalog::ALIAS {
+                if !scope.allowed() {
                     return Err("route_denied");
                 }
                 let expires = self.expires(&id).ok_or("expired_id")?;
@@ -299,10 +331,16 @@ impl Broker {
                     return Err("admission_paused");
                 }
                 let creds = self.credentials.clone();
-                let profile = tokio::task::spawn_blocking(move || creds.resolve())
-                    .await
-                    .map_err(|_| "route_unavailable")?
-                    .map_err(|_| "route_unavailable")?;
+                let agent = scope.agent().to_owned();
+                let purpose = scope.purpose().to_owned();
+                let profile =
+                    tokio::task::spawn_blocking(move || creds.resolve(&alias, &agent, &purpose))
+                        .await
+                        .map_err(|_| "route_unavailable")?
+                        .map_err(|err| match err {
+                            catalog::ResolveError::Denied => "route_denied",
+                            catalog::ResolveError::Unavailable(_) => "route_unavailable",
+                        })?;
                 call.body(&profile.model)?;
                 if call.max_output_tokens > profile.context_tokens {
                     return Err("unsupported_request");

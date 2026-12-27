@@ -168,10 +168,25 @@ fn claim_distilled_sources<'a>(
         .get_memory(&distill_entry.id)?
         .ok_or_else(|| MemoryError::NotFound(distill_entry.id.clone()))?;
     let mut claimed = Vec::new();
-    for source in source_entries.iter().filter(|entry| {
-        should_archive_daily_distill_source(entry)
-            && memcore::store::memory_lifecycle::lifecycle_protection_reason(entry).is_none()
-    }) {
+    for source in source_entries {
+        if !should_archive_daily_distill_source(source)
+            || memcore::store::memory_lifecycle::lifecycle_protection_reason(source).is_some()
+        {
+            // Kept sources have no supersession claim to detect concurrent
+            // deletion, replacement or edits after the model read them.
+            if !replacement.memory_is_active_unsuperseded(&source.id)?
+                || !replacement.get_memory(&source.id)?.is_some_and(|current| {
+                    current.revision == source.revision
+                        && current.distill_content_digest() == source.distill_content_digest()
+                })
+            {
+                return Err(MemoryError::InvalidArg(format!(
+                    "daily_distill_source_drift: {}",
+                    source.id
+                )));
+            }
+            continue;
+        }
         // A false claim is an operation-wide conflict: this new distilled
         // candidate must not persist its own row, derived projection, or any
         // graph/archive side effect when an input already has an immutable
@@ -381,6 +396,8 @@ fn persist_distill_memory_with_optional_receipt(
         server,
         json!({
             "source_memory_ids": source_memory_ids.clone(),
+            "source_content_sha256": group.entries.iter().map(|e| (&e.id, e.distill_content_digest())).collect::<std::collections::BTreeMap<_,_>>(),
+            "source_revisions": group.entries.iter().map(|e| (&e.id, e.revision)).collect::<std::collections::BTreeMap<_,_>>(),
             "source_set_contract": DAILY_DISTILL_SOURCE_SET_CONTRACT,
             "source_set_identity": memory_id,
             "source_path_prefix": group.path_prefix,

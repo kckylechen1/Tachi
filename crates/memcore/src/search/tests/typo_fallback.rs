@@ -689,3 +689,33 @@ fn sampled_impression_records_content_free_fallback_activation_and_contribution(
         "fallback telemetry must remain content-free"
     );
 }
+
+#[test]
+fn scoped_typo_fallback_filters_before_comparing_candidates() {
+    let mut conn = setup();
+    for name in ["ani", "global", "rei"] {
+        let mut entry=memory_entry(name,"Persistent memory retrieval boundaries keep candidate recovery separate from final ranking policy",&["persistent","memory","retrieval","boundaries"]);
+        entry.domain = Some(name.into());
+        insert_entry(&mut conn, entry);
+    }
+    let opts = SearchOptions {
+        domains: Some(crate::DomainFilter::AnyOf(vec![
+            "ani".into(),
+            "global".into(),
+        ])),
+        ..typo_opts()
+    };
+    let (rows, receipt) = hybrid_search_with_receipt(&conn, TYPO_QUERY, &opts).unwrap();
+    let mut ids = result_ids(rows);
+    ids.sort();
+    assert_eq!(ids, ["ani", "global"]);
+    assert_eq!(
+        receipt
+            .candidates
+            .unwrap()
+            .typo_fallback
+            .unwrap()
+            .compared_candidate_count,
+        2
+    );
+}

@@ -3,7 +3,7 @@
 // Uses raw reqwest for OpenAI-compatible chat completions.
 // SiliconFlow/Qwen still gets `enable_thinking: false` to avoid empty content.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -185,6 +185,11 @@ impl LlmClient {
         self.runtime_config_from_overlay(&state.lane_config_overlay)
     }
 
+    /// Whether this client bypasses Claude CLI and pins all chat lanes to Luna.
+    pub fn pins_luna(&self) -> bool {
+        self.lane_authority[provider_health::ChatLane::Reasoning.index()].pins_luna()
+    }
+
     /// Configured secondary lanes, for diagnostics that must account for the
     /// running client's credentials rather than re-reading ambient selectors.
     pub fn runtime_fallback_config(&self) -> LaneFallbackConfig {
@@ -196,10 +201,36 @@ impl LlmClient {
         }
     }
 
+    // A slot alias can outlive a URL change. Check the account against
+    // the narrowed chain both before publication and at point of use
+    // (including pools retained from a previous generation).
+    fn permits_lane_account(
+        &self,
+        lane: provider_health::ChatLane,
+        overlay: &LaneConfigOverlay,
+        keys: &[&str],
+        account: &str,
+    ) -> bool {
+        use provider_health::ChatLane;
+        let pinned = self.lane_authority[lane.index()].pins_luna()
+            || match lane {
+                ChatLane::Reasoning => overlay.reasoning.base_url.is_some(),
+                ChatLane::Distill => overlay.distill.base_url.is_some(),
+                _ => false,
+            };
+        !self.rebind_selected_provider
+            || !pinned
+            || keys.contains(&account)
+            || keys.iter().any(|key| {
+                !crate::provider_names::is_lane_slot_secret_name(key)
+                    && memcore::vault::api_key_pool_member_index(account, key).is_some()
+            })
+    }
+
     pub(crate) fn validated_runtime_config_with_lane_config_overlay(
         &self,
         overlay: &LaneConfigOverlay,
-        resolved_logical_names: &HashSet<String>,
+        pools: &HashMap<String, Vec<ProviderSecret>>,
     ) -> Result<ProviderRuntimeConfig, String> {
         let bind_lane = |lane| {
             let (cfg, authority) = self.lane_with_overlay_and_authority(lane, overlay);
@@ -209,7 +240,7 @@ impl LlmClient {
                 provider_health::ChatLane::Reasoning => &overlay.reasoning,
                 provider_health::ChatLane::Distill => &overlay.distill,
             };
-            if fields.is_empty() {
+            if fields.is_empty() && !authority.pins_luna() {
                 return Ok(cfg);
             }
             // Selector provenance is authority, not a property of a currently
@@ -221,8 +252,13 @@ impl LlmClient {
                 .api_key_envs
                 .iter()
                 .copied()
-                .filter(|name| resolved_logical_names.contains(*name))
+                .filter(|name| pools.contains_key(*name))
             {
+                if pools[logical_name].iter().any(|member| {
+                    !self.permits_lane_account(lane, overlay, &cfg.api_key_envs, &member.key_id)
+                }) {
+                    return Err(format!("Vault account does not match pinned '{}' endpoint; refusing snapshot publication", lane.as_str()));
+                }
                 let bound = provider_health::bind_lane_config_to_selected_key(
                     lane,
                     &cfg,

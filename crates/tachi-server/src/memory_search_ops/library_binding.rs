@@ -127,6 +127,12 @@ pub(crate) fn library_binding_receipt(
     let mut binding = json!({
         "global_path": global_path.display().to_string(),
         "project_path": project_path.as_ref().map(|p| p.display().to_string()),
+        // A project store this caller's implicit save lands in: the session's
+        // bound project, or the process-wide DB for a caller that is itself
+        // the process. A project named by this call alone does not count, the
+        // next implicit save is refused all the same. `readiness.project_bound` keeps its older, narrower
+        // meaning (the session itself is bound to a project).
+        "project_store_bound": server.implicit_project_save_is_bound(),
         "single_db_mode": single_db_mode,
         "explicit_project": explicit,
         "session_project": session_project,
@@ -440,6 +446,19 @@ mod tests {
         assert!(
             !receipt_has_single_db_workspace_warning(&dual_receipt),
             "project-bound must not emit single_db workspace warning; receipt={dual_receipt}"
+        );
+        // An unbound MCP session is refused an implicit project save even on
+        // this daemon; only a bound session, or the process itself, writes to
+        // the project DB it holds.
+        assert_eq!(
+            dual_receipt["project_store_bound"],
+            json!(false),
+            "no session and not the process: {dual_receipt}"
+        );
+        dual.set_in_process_caller();
+        assert_eq!(
+            library_binding_receipt(&dual, None)["project_store_bound"],
+            json!(true)
         );
     }
 }

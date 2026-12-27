@@ -84,16 +84,11 @@ fn build_shipped_inventory(profile: StoreProfile) -> Result<RequiredInventory, M
 }
 
 pub(crate) fn pinned_inventory(version: u32) -> Result<Value, MemoryError> {
+    #[cfg(test)]
+    if let Some(source) = historical::pinned_source(version) {
+        return Ok(serde_json::from_str(source)?);
+    }
     let source = match version {
-        39 => include_str!("goldens/required-v39.json"),
-        40 => include_str!("goldens/required-v40.json"),
-        41 => include_str!("goldens/required-v41.json"),
-        42 => include_str!("goldens/required-v42.json"),
-        43 => include_str!("goldens/required-v43.json"),
-        44 => include_str!("goldens/required-v44.json"),
-        45 => include_str!("goldens/required-v45.json"),
-        46 => include_str!("goldens/required-v46.json"),
-        47 => include_str!("goldens/required-v47.json"),
         48 => include_str!("goldens/required-v48.json"),
         _ => {
             return Err(MemoryError::InvalidArg(format!(

@@ -462,6 +462,35 @@ pub fn update_enrichment_fields(
     metadata_receipt: Option<&str>,
     keywords_receipt: Option<&str>,
 ) -> Result<bool, MemoryError> {
+    update_enrichment_checked(
+        conn,
+        id,
+        raw_summary,
+        new_vec,
+        new_keywords,
+        new_entities,
+        expected_revision,
+        None,
+        summary_receipt,
+        metadata_receipt,
+        keywords_receipt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // reason=bounded enrichment-receipt argument list shared by the checked and unchecked update callers; expires=2027-06-07; owner=kckylechen1
+pub(crate) fn update_enrichment_checked(
+    conn: &mut Connection,
+    id: &str,
+    raw_summary: Option<&str>,
+    new_vec: Option<&[u8]>,
+    new_keywords: Option<&[String]>,
+    new_entities: Option<&[String]>,
+    expected_revision: i64,
+    expected_entry: Option<&crate::MemoryEntry>,
+    summary_receipt: Option<&str>,
+    metadata_receipt: Option<&str>,
+    keywords_receipt: Option<&str>,
+) -> Result<bool, MemoryError> {
     // Seam layer: scrub think-tags first, then normalize the scrubbed
     // summary (and the empty keyword/entity slices) to None before
     // classification. Order matters: the SQL below binds `clean_summary`,
@@ -531,8 +560,16 @@ pub fn update_enrichment_fields(
     // only turn this into a clean `false`, never split fields from receipts.
     let existing_metadata: Option<String> = tx
         .query_row(
-            "SELECT metadata FROM memories WHERE id = ?1 AND revision = ?2",
-            params![id, expected_revision],
+            "SELECT metadata FROM memories WHERE id = ?1 AND revision = ?2
+             AND (?3 = 0 OR (domain IS ?4 AND text = ?5 AND summary = ?6))",
+            params![
+                id,
+                expected_revision,
+                expected_entry.is_some(),
+                expected_entry.and_then(|e| e.domain.as_deref()),
+                expected_entry.map(|e| &e.text),
+                expected_entry.map(|e| &e.summary)
+            ],
             |row| row.get(0),
         )
         .optional()?;
@@ -1033,55 +1070,40 @@ pub fn set_keyword_enrichment_status(
     id: &str,
     status: &str,
 ) -> Result<(), MemoryError> {
+    write_keyword_status(conn, id, status, None, false).map(|_| ())
+}
+
+/// Pending cannot replace a terminal result for the same revision.
+pub fn set_keyword_enrichment_pending_if_unset(
+    conn: &Connection,
+    id: &str,
+) -> Result<bool, MemoryError> {
+    write_keyword_status(conn, id, "pending", None, true)
+}
+
+pub(crate) fn write_keyword_status(
+    conn: &Connection,
+    id: &str,
+    status: &str,
+    expected_revision: Option<i64>,
+    only_if_unset: bool,
+) -> Result<bool, MemoryError> {
     let now = now_utc_iso();
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     super::refuse_retired_sticky_row_within_tx(&tx, id, "given keyword enrichment status")?;
-    tx.execute(
+    let rows = tx.execute(
         r#"UPDATE memories
            SET metadata = json_set(
                  CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
                  '$.enrichment.keywords_status', ?1
                ),
                updated_at = ?2
-           WHERE id = ?3"#,
-        params![status, &now, id],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// Stamp `keywords_status=pending` only when absent or already pending.
-///
-/// Returns `true` when a row was updated. Terminal statuses
-/// (`enriched` / `skipped` / `failed`) are never overwritten — this closes the
-/// race where a late pending write lands after a fast worker already finished
-/// (#943).
-pub fn set_keyword_enrichment_pending_if_unset(
-    conn: &Connection,
-    id: &str,
-) -> Result<bool, MemoryError> {
-    let now = now_utc_iso();
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    super::refuse_retired_sticky_row_within_tx(&tx, id, "marked pending for keyword enrichment")?;
-    let rows = tx.execute(
-        r#"UPDATE memories
-           SET metadata = json_set(
-                 CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-                 '$.enrichment.keywords_status', 'pending'
-               ),
-               updated_at = ?1
-           WHERE id = ?2
-             AND (
-               json_extract(
+           WHERE id = ?3 AND (?4 IS NULL OR revision = ?4)
+             AND (NOT ?5 OR COALESCE(json_extract(
                  CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
                  '$.enrichment.keywords_status'
-               ) IS NULL
-               OR json_extract(
-                 CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-                 '$.enrichment.keywords_status'
-               ) = 'pending'
-             )"#,
-        params![&now, id],
+             ), 'pending') = 'pending')"#,
+        params![status, &now, id, expected_revision, only_if_unset],
     )?;
     tx.commit()?;
     Ok(rows > 0)

@@ -8,22 +8,37 @@ license = "AGPL-3.0-only"
 [lib]
 doctest = false
 
+[features]
+default = ["admin"]
+# Operator/product parameter, projection, refinery, and taskintent modules.
+# Disabled by `portable-server` (`default-features = false`) so the portable
+# build graph resolves `memcore` without `admin` or product-only crates.
+admin = [
+    "memcore/admin",
+    "dep:thiserror",
+    "dep:rusqlite",
+    "dep:tracing",
+    "dep:uuid",
+    "dep:ring",
+    "dep:blake2",
+]
+
 [dependencies]
-memcore = { path = "../memcore" }
+memcore = { path = "../memcore", default-features = false }
 jiff = { workspace = true }
 # Typed error enums for the taskintent bridge module (tachi#1840). Already a
 # workspace dependency compiled for memcore; this adds no new crate to the
 # build, only a direct-dependency edge.
-thiserror = { workspace = true }
+thiserror = { workspace = true, optional = true }
 # rusqlite for the taskintent bridge's read-only ingest adapter over
 # existing dispatch_outcomes truth (tachi#1840). Already resolved in this
 # workspace's dependency graph (memcore's store layer); direct edge only.
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, optional = true }
 rmcp = { version = "3.8.0", features = ["schemars"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tracing = { workspace = true }
-uuid = { workspace = true }
+tracing = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 # Cryptographic SHA-256 for the #1002 Issue Refinery's frozen hashing contract
 # (issue body hash / canonical-JSON snapshot hash — docs/engineering/architecture/
 # issue-refinery-memory-lanes.md §5 requires SHA-256 specifically, not a
@@ -31,7 +46,6 @@ uuid = { workspace = true }
 # dependency graph (it is the rustls crypto provider selected via
 # `rustls = { features = ["ring"] }` at the workspace level — see root
 # Cargo.toml), so this adds no new crate to the build, only a direct-dependency
-# edge onto something already compiled (same rationale as the `blake2`/`argon2`
-# edge in tachi-server's Cargo.toml).
-ring = "0.17"
-blake2 = "0.10"
+# edge onto something already compiled.
+ring = { version = "0.17", optional = true }
+blake2 = { version = "0.10", optional = true }

@@ -454,7 +454,7 @@ fn collect_entries_for_status(
         let mut row = json!({
             "id": entry.id,
             "path": entry.path,
-            "summary": entry.summary,
+            "summary": crate::shared_defs::current_evidence_summary(&entry),
             "updated_at": entry.timestamp,
             "topic": entry.topic,
             "category": entry.category,

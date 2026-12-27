@@ -407,7 +407,7 @@ pub(super) fn search_fts_with_expansion_normalized_and_domain(
     sample: bool,
     surface: Option<Surface>,
     wiki_corpus_store: bool,
-    domain: Option<&str>,
+    domain: Option<&[String]>,
     has_vector_hits: bool,
 ) -> Result<FtsScoresWithGroups, MemoryError> {
     let mut merged = HashMap::new();

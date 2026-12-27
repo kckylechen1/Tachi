@@ -13,8 +13,8 @@
 
 ## 四条铁律
 
-1. **先搜后写**。任何"我记得我们之前……"念头，先 `tachi_memory(action="search")`。命中就引用，未命中再 `tachi_memory(action="save")`。
-2. **结构化保存**。`tachi_memory(action="save")` 必须带 `path`、`topic`、`entities`、`keywords`。乱写一句话进 `/` 是垃圾，会被 capture gate 拦截或 distill 误吞。
+1. **先核对绑定**。按当前会话的工具和权限操作。核对实例、工作区和项目，已绑定时省略 `project`。绑定不明就报告缺口，不能自动改用全局库。
+2. **由宿主判断和归纳**。接手时用 `briefing` 恢复进度。需要证据时用 `ask` 提出具体问题，它只返回证据。宿主区分建议、决定和执行回执，核对实时状态，保留分歧。仅在用户授权和宿主许可范围内写入，核对回执后再报告成功。
 3. **Skill 优先**。复杂任务先使用宿主的 Skill 加载器。Tachi 保留文档管理能力，不提供默认 Skill 执行入口。
 4. **原生 subagent 优先**。普通本地派工使用宿主 harness 自带的 subagent；Tachi 默认只负责 memory、policy、claims、ledger、receipt 和 eval。只有用户明确要求、任务必须跨当前会话持久化、跨设备/远程接力，或宿主没有可用 subagent 时，才使用带 typed `staffing_reason` 的 `tachi_staff(action="start")`。
 
@@ -22,7 +22,7 @@
 
 | 场景 | 工具 | 备注 |
 |---|---|---|
-| 记忆 | `tachi_memory(action=...)` | `search` / `get` / `save` / `briefing` / `checkpoint` / `alerts` / `ask` / `extract_facts` / `consolidate`。保存使用 `/<project>/<topic>/<subtopic>` 等具体路径；服务健康使用 `tachi status` / `tachi doctor`。 |
+| 记忆 | `tachi_memory(action=...)` | `briefing` 接手，`ask` 取证，`save` 保存已确认的决定、更正或可复用的实测结果，`checkpoint` 记录里程碑或交接时的进度、缺口和下一步。 |
 | 任务与回执 | `tachi_task(action=...)` | `intake` / `claim` / `heartbeat` / `handoff` / `release` / `board` / `status` / `complete` / `adjudicate` / `brief` 为 memory/ledger 面；带 `flow_id`/issue/PR 引用的 `status` 返回嵌套 cycle read model。外部 worker 例外见下方 `tachi_staff`，不是默认 subagent。PR 生命周期在 GitHub 上完成（已无 GitHub 写控制 facade）。Operator-only dispatch diagnostics stay outside the model-facing Task surface. |
 | 原生 Worker 经验 | `tachi_agent_eval(action=...)` | 记录、观察、裁定和读取有界执行经验；宿主负责模型选择与执行。 |
 | 外部 staffing | `tachi_staff(action=...)` | `start`（要求 typed `staffing_reason`）派出可跟踪 worker，`status` 读运行状态；普通本地并行仍使用宿主原生 subagent，不因 Tachi 存在而切换执行器。 |
@@ -41,20 +41,18 @@ Hub 文档管理使用 `tachi hub ...`。残留诊断、治理和验证 handler 
 
 ## `tachi_memory(action="save")` 范式
 
-```jsonc
-// ✅ 好
-{
-  "text": "Tachi v1.5 引入 tachi_verify，用于记录后台验证证据并供 safe_merge gate 消费。",
-  "path": "/tachi/workflow/verification",
-  "topic": "verify-ledger",
-  "category": "decision",
-  "entities": ["tachi_verify", "safe_merge", "verification.json"],
-  "keywords": ["verify", "merge", "evidence"],
-  "importance": 0.8
-}
+宿主直接提炼一条最小记录，附短摘要和可核实的来源。需要精确检索时用 `search`，用 `get` 核对原文。明确更正时先核对原记录和版本，再把旧 ID 放进 `supersedes`。目标不明确就保留分歧。
 
-// ❌ 坏（会被 capture gate 拦截或 GC / distill 误处理）
-{ "text": "fixed it" }
+```json
+{
+  "action": "save",
+  "storage_scope": "project",
+  "path": "/redwood/decisions/stocktake",
+  "category": "decision",
+  "text": "仓库负责人已确认红杉仓每周三盘点，通知发送状态待核实。",
+  "summary": "红杉仓每周三盘点。",
+  "references": ["example/redwood#42"]
+}
 ```
 
 ## `tachi` CLI
@@ -88,7 +86,7 @@ tachi clean target --dry-run    # 只打印 target 清理计划；加 --force �
 
 - 不要往 `/foundry/*` 手动写。
 - 不要 `path = "/"` + `topic = ""`。
-- 不要把整段对话当 text 塞进 `tachi_memory(action="save")`；用 `tachi_memory(action="extract_facts")` 或 `ingest_event`。
+- 不保存整段对话或秘密。仅在明确授权批量导入时使用 `extract_facts`，它会调用模型并写库。核对导入结果，避免重复保存。维护时才使用 `alerts` 和 `consolidate`。
 - 不要在 ghost topic 上 publish 后立刻自己 subscribe 同一 topic 自我喂养。
 - 不要无 `coherence_key`/`topic`/`entity` 的高频写入 —— 会被 distill 跳过，浪费配额。
 - 不要把活的 SQLite 库放进 iCloud / Dropbox / OneDrive；同步加密 bundle 和 event log 即可。

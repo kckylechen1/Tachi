@@ -353,10 +353,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
  "serde",
- "wasm-bindgen",
  "windows-link",
 ]
 
@@ -924,10 +922,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "wasi",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -1711,25 +1707,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oauth2"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51e219e79014df21a225b1860a479e2dcd7cbd9130f4defd4bd0e191ea31d67d"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "getrandom 0.2.17",
- "http",
- "rand 0.8.6",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "sha2 0.10.9",
- "thiserror 1.0.69",
- "url",
-]
-
-[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1857,6 +1834,8 @@ dependencies = [
  "memcore",
  "rusqlite",
  "serde_json",
+ "tachi-model-api",
+ "tachi-retrieval",
  "tempfile",
 ]
 
@@ -1873,6 +1852,8 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tachi-model-http",
+ "tachi-params",
  "tokio",
  "uuid",
 ]
@@ -2163,7 +2144,6 @@ dependencies = [
  "http-body-util",
  "indexmap",
  "libc",
- "oauth2",
  "pastey",
  "pin-project-lite",
  "process-wrap",
@@ -2181,7 +2161,6 @@ dependencies = [
  "tokio-util",
  "tower-service",
  "tracing",
- "url",
  "uuid",
 ]
 
@@ -2744,7 +2723,20 @@ dependencies = [
 name = "tachi-bootstrap"
 version = "2.2.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
+ "jiff",
+ "libc",
+ "memcore",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tachi-params",
+ "tachi-runtime-core",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -2808,6 +2800,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tachi-params",
+ "tachi-runtime-core",
  "tempfile",
  "uuid",
 ]
@@ -2829,9 +2822,13 @@ name = "tachi-dispatch"
 version = "2.2.0"
 dependencies = [
  "libc",
+ "regex",
  "serde",
  "serde_json",
  "tachi-params",
+ "tachi-runtime-core",
+ "tempfile",
+ "tracing",
  "uuid",
 ]
 
@@ -2884,10 +2881,34 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tachi-model-api",
+ "tachi-model-http",
  "tempfile",
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "tachi-model-api"
+version = "2.2.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "tachi-model-http"
+version = "2.2.0"
+dependencies = [
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tachi-model-api",
+ "thiserror 2.0.18",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2908,14 +2929,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "tachi-retrieval"
+version = "2.2.0"
+dependencies = [
+ "memcore",
+ "serde",
+ "serde_json",
+ "tachi-model-api",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "tachi-runtime-core"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "libc",
  "memcore",
  "regex",
  "rusqlite",
  "serde",
+ "serde_json",
  "tempfile",
  "uuid",
 ]
@@ -3291,7 +3326,6 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
- "serde_derive",
 ]
 
 [[package]]

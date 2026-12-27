@@ -19,6 +19,7 @@ pub struct VectorBackfillScope {
 pub struct VectorBackfillEntry {
     pub id: String,
     pub text: String,
+    pub domain: Option<String>,
     pub summary: String,
     pub revision: i64,
 }
@@ -73,6 +74,15 @@ impl MemoryStore {
         &self,
         scope: VectorBackfillScope,
     ) -> Result<VectorBackfillCounts, MemoryError> {
+        self.vector_backfill_counts_scoped(scope, &crate::DomainFilter::AllAuthorized)
+    }
+    pub fn vector_backfill_counts_scoped(
+        &self,
+        scope: VectorBackfillScope,
+        domains: &crate::DomainFilter,
+    ) -> Result<VectorBackfillCounts, MemoryError> {
+        domains.validate()?;
+        let bound = domains.names().map(crate::search::domain_json);
         let where_clause = vector_backfill_eligible_where(scope, true);
         let (total, with_vector): (i64, i64) = self.conn.query_row(
             &format!(
@@ -80,9 +90,9 @@ impl MemoryStore {
                         COALESCE(SUM(CASE WHEN v.id IS NOT NULL THEN 1 ELSE 0 END), 0)
                  FROM memories m
                  LEFT JOIN memories_vec v ON v.id = m.id
-                 WHERE {where_clause}"
+                 WHERE {where_clause} AND (?1 IS NULL OR m.domain IN (SELECT value FROM json_each(?1)))"
             ),
-            [],
+            [bound],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let total = total.max(0) as usize;
@@ -101,24 +111,35 @@ impl MemoryStore {
         scope: VectorBackfillScope,
         limit: Option<usize>,
     ) -> Result<Vec<VectorBackfillEntry>, MemoryError> {
+        self.vector_backfill_entries_scoped(scope, limit, &crate::DomainFilter::AllAuthorized)
+    }
+    pub fn vector_backfill_entries_scoped(
+        &self,
+        scope: VectorBackfillScope,
+        limit: Option<usize>,
+        domains: &crate::DomainFilter,
+    ) -> Result<Vec<VectorBackfillEntry>, MemoryError> {
+        domains.validate()?;
+        let bound = domains.names().map(crate::search::domain_json);
         let where_clause = vector_backfill_eligible_where(scope, true);
         let order_by = crate::embed_config::embed_selection_order_by("m.");
         let limit = limit.map(|value| value as i64).unwrap_or(-1);
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT m.id, m.text, m.summary, m.revision
+            "SELECT m.id, m.text, m.summary, m.revision, m.domain
              FROM memories m
              LEFT JOIN memories_vec v ON v.id = m.id
              WHERE {where_clause}
-               AND v.id IS NULL
+               AND v.id IS NULL AND (?2 IS NULL OR m.domain IN (SELECT value FROM json_each(?2)))
              {order_by}
              LIMIT ?1"
         ))?;
-        let rows = stmt.query_map(rusqlite::params![limit], |row| {
+        let rows = stmt.query_map(rusqlite::params![limit, bound], |row| {
             Ok(VectorBackfillEntry {
                 id: row.get(0)?,
                 text: row.get(1)?,
                 summary: row.get(2)?,
                 revision: row.get(3)?,
+                domain: row.get(4)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)

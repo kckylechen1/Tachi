@@ -6,7 +6,7 @@ use std::path::PathBuf;
 /// Existing alias bindings change through plan and apply.
 #[derive(Subcommand, Debug, Clone)]
 pub enum BrokerAction {
-    /// Enroll the initial official OpenAI Responses profile using an existing Vault account.
+    /// Enroll an official OpenAI Responses profile using an existing Vault account.
     #[cfg(unix)]
     EnrollResponses {
         #[arg(long)]
@@ -20,6 +20,15 @@ pub enum BrokerAction {
         prompt_micros_per_mtok: u64,
         #[arg(long)]
         completion_micros_per_mtok: u64,
+        /// Model alias name to enroll (defaults to `openai.default`).
+        #[arg(long)]
+        alias: Option<String>,
+        /// Permitted caller agent scope (or `*` for any; defaults to `default`).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Permitted caller purpose scope (or `*` for any; defaults to `chat`).
+        #[arg(long)]
+        purpose: Option<String>,
     },
     /// Show the recorded alias set and its policy revision. Read-only.
     Aliases {

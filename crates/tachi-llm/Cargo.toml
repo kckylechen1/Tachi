@@ -10,6 +10,8 @@ default = []
 test-support = ["memcore/test-support"]
 
 [dependencies]
+tachi-model-api = { path = "../tachi-model-api" }
+tachi-model-http = { path = "../tachi-model-http" }
 memcore = { path = "../memcore" }
 # #1558: content-hash binding for `PersistedModelInvocationReceiptV1`
 # (BLAKE2s-256, matching the existing content-hash convention in

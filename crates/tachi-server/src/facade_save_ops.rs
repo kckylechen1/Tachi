@@ -122,15 +122,20 @@ pub(crate) async fn handle_tachi_save(
                     DbScope::Project => server.with_project_store_identity_checked(probe)?,
                 }
             }
-            let (abs_note_path, rel_note_path) = crate::notes_ops::write_note_file(
-                &server.tachi_home_dir(),
-                &params.text,
-                params.path.as_deref(),
-                params.title.as_deref(),
-                params.topic.as_deref(),
-                params.category.as_deref(),
-                &params.keywords,
-            )?;
+            let (abs_note_path, rel_note_path) = {
+                if !params.references.is_empty() {
+                    crate::memory_search_ops::validate_save_references(&params.references)?;
+                }
+                crate::notes_ops::write_note_file(
+                    &server.tachi_home_dir(),
+                    &params.text,
+                    params.path.as_deref(),
+                    params.title.as_deref(),
+                    params.topic.as_deref(),
+                    params.category.as_deref(),
+                    &params.keywords,
+                )?
+            };
 
             let db_path = format!("/notes/{}", rel_note_path);
             let db_scope = params
@@ -165,6 +170,7 @@ pub(crate) async fn handle_tachi_save(
                 valid_until: params.valid_until.clone(),
                 force: params.force,
                 supersedes: params.supersedes.clone(),
+                references: params.references.clone(),
             };
             let mut result_str = handle_remember(server, remember_params).await?;
 

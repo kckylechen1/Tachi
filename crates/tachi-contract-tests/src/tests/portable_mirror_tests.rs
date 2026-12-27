@@ -5,13 +5,12 @@
 //! `mmr_threshold=Some(0.85)`, `graph_expand_hops=1`, and kernel default hybrid
 //! weights `0.35 / 0.25 / 0.20 / 0.20` with `use_rrf=true`).
 //!
-//! `crates/portable-server` is a zero-`tachi-server` binary crate whose own
-//! unit tests (`quant_search_controls_keep_defaults_null_semantics_and_candidate_floor`
-//! and `normalized_top_k_clamps_range` in `crates/portable-server/src/service.rs`)
-//! verify the portable binary's `SearchParams`/`MemoryActionParams` against
-//! these exact defaults and bounds. This module verifies the full/facade side
-//! via real typed deserialization and `SearchOptions` construction rather than
-//! parsing `.rs` source files as text.
+//! `crates/portable-server` is a zero-`tachi-server` binary crate that imports
+//! these shared types, defaults, and bounds directly from
+//! `tachi_params::portable` (with `tachi-params`'s `admin` feature disabled).
+//! This module verifies the full/facade side via real typed deserialization
+//! and `SearchOptions` construction rather than parsing `.rs` source files as
+//! text.
 
 use serde_json::json;
 use tachi_params::{
@@ -198,4 +197,40 @@ fn facade_and_similarity_search_defaults_match_search_memory_contract() {
         clamped_similar.normalized_candidates_per_channel(),
         PORTABLE_MAX_CANDIDATES_PER_CHANNEL
     );
+}
+
+#[test]
+fn portable_and_full_search_params_share_bounds_and_clamping() {
+    use tachi_params::portable::{
+        normalized_candidates_per_channel, normalized_top_k, SearchParams,
+        DEFAULT_GRAPH_EXPAND_HOPS, DEFAULT_MMR_THRESHOLD, DEFAULT_SEARCH_CANDIDATES_PER_CHANNEL,
+        DEFAULT_SEARCH_TOP_K, MAX_SEARCH_CANDIDATES_PER_CHANNEL as PORTABLE_MAX_CANDIDATES,
+        MAX_SEARCH_TOP_K as PORTABLE_MAX_TOP_K,
+    };
+
+    assert_eq!(MAX_SEARCH_TOP_K, PORTABLE_MAX_TOP_K);
+    assert_eq!(MAX_SEARCH_CANDIDATES_PER_CHANNEL, PORTABLE_MAX_CANDIDATES);
+
+    let portable: SearchParams = serde_json::from_value(json!({ "query": "memory" }))
+        .expect("deserialize portable SearchParams");
+    let full: SearchMemoryParams = serde_json::from_value(json!({ "query": "memory" }))
+        .expect("deserialize SearchMemoryParams");
+
+    assert_eq!(normalized_top_k(portable.top_k), DEFAULT_SEARCH_TOP_K);
+    assert_eq!(full.top_k, DEFAULT_SEARCH_TOP_K);
+    assert_eq!(
+        normalized_candidates_per_channel(
+            portable.candidates_per_channel,
+            normalized_top_k(portable.top_k)
+        ),
+        DEFAULT_SEARCH_CANDIDATES_PER_CHANNEL
+    );
+    assert_eq!(
+        full.candidates_per_channel,
+        DEFAULT_SEARCH_CANDIDATES_PER_CHANNEL
+    );
+    assert_eq!(portable.mmr_threshold, DEFAULT_MMR_THRESHOLD);
+    assert_eq!(full.mmr_threshold, DEFAULT_MMR_THRESHOLD);
+    assert_eq!(portable.graph_expand_hops, Some(DEFAULT_GRAPH_EXPAND_HOPS));
+    assert_eq!(full.graph_expand_hops, DEFAULT_GRAPH_EXPAND_HOPS);
 }

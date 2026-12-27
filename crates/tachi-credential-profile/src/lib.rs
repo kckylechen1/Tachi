@@ -16,7 +16,7 @@ mod safety;
 mod types;
 
 #[cfg(test)]
-mod test_fixtures;
+pub(crate) use tachi_runtime_core::test_fixtures;
 #[cfg(test)]
 mod tests;
 

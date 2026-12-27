@@ -30,7 +30,7 @@ pub(crate) fn health_score_from_deductions(deductions: &[HealthDeduction]) -> u8
 }
 
 pub(crate) fn calculate_health_deductions(
-    _daemon: &crate::status_ops::DaemonStatus,
+    daemon: &crate::status_ops::DaemonStatus,
     dbs: &[DbStatus],
     distill_marker: Option<&crate::status_ops::DistillMarkerStatus>,
     api_keys: &[ApiKeyStatus],
@@ -130,9 +130,10 @@ pub(crate) fn calculate_health_deductions(
     // Stale marker OR a fresh failure marker (error_reason present but not yet
     // stale) both warrant a deduction. Without the error_reason branch, a just-
     // failed distill would be invisible for 36h until the marker ages past stale.
+    let scheduled = daemon.automatic_distillation();
     let needs_deduction = distill_marker
-        .map(|m| m.is_stale || m.error_reason.is_some())
-        .unwrap_or(true);
+        .map(|m| (scheduled && m.is_stale) || m.error_reason.is_some())
+        .unwrap_or(scheduled);
     if needs_deduction {
         push_deduction(
             &mut deductions,

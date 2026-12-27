@@ -253,6 +253,21 @@ fn text_excerpt(text: &str, max_chars: usize) -> Option<String> {
     Some(compact)
 }
 
+/// PATCH preserves an omitted authored summary for get, but a handoff or
+/// search hit must describe the current body, not the prior revision.
+pub(crate) fn current_evidence_summary(entry: &memcore::MemoryEntry) -> std::borrow::Cow<'_, str> {
+    if entry
+        .metadata
+        .pointer("/provenance/summary_predates_body")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        crate::utils::compact_text_line(&entry.text, SEARCH_EXCERPT_PREVIEW_CHARS).into()
+    } else {
+        entry.summary.as_str().into()
+    }
+}
+
 /// Short single-line preview for listing UIs (token-cheap).
 const SEARCH_EXCERPT_PREVIEW_CHARS: usize = 480;
 
@@ -380,6 +395,17 @@ pub(super) fn slim_search_result(
     obj.insert("id".into(), json!(entry.id));
     obj.insert("db".into(), json!(db.as_str()));
     obj.insert("path".into(), json!(entry.path));
+    // A stored child may already have lost a credential prefix before ingestion.
+    // Preserve this fact even when the client omitted metadata.
+    if entry.metadata["auto_chunked"] == true
+        || entry.metadata.get("chunk_index").is_some()
+        || entry
+            .metadata
+            .pointer("/provenance/context/chunk_index")
+            .is_some()
+    {
+        obj.insert("text_fragment".into(), json!(true));
+    }
     obj.insert("timestamp".into(), json!(entry.timestamp));
     obj.insert("revision".into(), json!(entry.revision));
     let freshness_key = crate::memory_search_ops::checkpoint_freshness::TRANSIENT_KEY;
@@ -408,8 +434,9 @@ pub(super) fn slim_search_result(
     if !entry.topic.is_empty() {
         obj.insert("topic".into(), json!(entry.topic));
     }
-    if !entry.summary.is_empty() {
-        obj.insert("summary".into(), json!(entry.summary));
+    let summary = current_evidence_summary(entry);
+    if !summary.is_empty() {
+        obj.insert("summary".into(), json!(summary));
     }
     if let Some(excerpt) = text_excerpt(&entry.text, SEARCH_EXCERPT_PREVIEW_CHARS) {
         obj.insert("excerpt".into(), json!(excerpt));
@@ -799,6 +826,34 @@ mod slim_search_result_graph_tests {
         );
         assert_eq!(text, body.trim());
         assert!(row.get("text_truncated").is_none());
+    }
+
+    #[test]
+    fn legacy_chunks_keep_fragment_marker_without_metadata() {
+        for metadata in [
+            jsonval!({"auto_chunked":true}),
+            jsonval!({"provenance":{"context":{"chunk_index":1}}}),
+        ] {
+            let mut e = entry("legacy");
+            e.text = "credential tail without prefix".into();
+            e.metadata = metadata;
+            let result = SearchResult {
+                entry: e,
+                score: HybridScore {
+                    vector: 0.1,
+                    fts: 0.1,
+                    symbolic: 0.0,
+                    decay: 1.0,
+                    final_score: 0.1,
+                },
+                superseded_by: None,
+                graph_injected: false,
+                graph_provenance: None,
+            };
+            let row = slim_search_result(&result, DbScope::Project, false);
+            assert!(row.get("metadata").is_none());
+            assert_eq!(row["text_fragment"], true);
+        }
     }
 
     /// tachi#2114: oversized bodies truncate with a flag rather than unbounded.

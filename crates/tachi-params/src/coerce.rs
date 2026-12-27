@@ -35,6 +35,7 @@ pub fn opt_u64_from_value(v: &serde_json::Value) -> Option<u64> {
     }
 }
 
+#[cfg(feature = "admin")]
 pub fn opt_u64_from_string_or_number<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: de::Deserializer<'de>,
@@ -66,6 +67,7 @@ where
     }
 }
 
+#[cfg(feature = "admin")]
 pub fn opt_u32_from_string_or_number<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
 where
     D: de::Deserializer<'de>,
@@ -91,6 +93,7 @@ where
     }
 }
 
+#[cfg(feature = "admin")]
 pub fn opt_i64_from_string_or_number<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: de::Deserializer<'de>,
@@ -155,6 +158,7 @@ where
 // so the advertised JSON Schema and runtime deserializer agree. They include
 // `null` because every field using them is `Option<T>`.
 
+#[cfg(feature = "admin")]
 pub(crate) fn opt_integer_from_string_or_number_schema(_generator: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({
         "anyOf": [

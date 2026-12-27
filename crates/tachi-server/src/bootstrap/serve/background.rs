@@ -291,6 +291,15 @@ fn gc_project_store(store: &mut MemoryStore, label: &str) -> Result<serde_json::
     Ok(gc)
 }
 
+/// Runs on the GC cadence, not the WAL one: a merge rewrites the whole index.
+fn compact_search_indexes(store: &MemoryStore, label: &str) {
+    match store.compact_fts() {
+        Ok(merged) if merged > 0 => eprintln!("[gc] {label}: merged {merged} full-text index(es)"),
+        Err(error) => eprintln!("[gc] {label} full-text merge skipped: {error}"),
+        _ => (),
+    }
+}
+
 fn run_background_gc(gc_server: &MemoryServer, maintain_named_projects: bool) {
     run_background_gc_observed(gc_server, maintain_named_projects, |_| {});
 }
@@ -307,7 +316,9 @@ fn run_background_gc_observed(
         |store, label, global| {
             if !global {
                 observe(store);
-                let result = gc_project_store(store, label)?;
+                let result = gc_project_store(store, label);
+                compact_search_indexes(store, label);
+                let result = result?;
                 eprintln!("[gc] {label}: {result}");
                 return Ok(());
             }
@@ -358,6 +369,7 @@ fn run_background_gc_observed(
                 Err(e) => eprintln!("[gc] archive_stale_memories error: {}", e),
             }
             eprintln!("[gc] Global DB: {gc}");
+            compact_search_indexes(store, label);
             Ok(())
         },
     );
@@ -552,7 +564,7 @@ fn spawn_daily_distill(
                 let marker = marker.to_path_buf();
                 async move {
                     match crate::foundry_runtime_ops::run_background_batch_distill(&server).await {
-                        Ok(report) => {
+                        Ok((report, scan)) => {
                             eprintln!(
                                 "[distill] daily batch: dispatched={} distilled={} skipped={} fallback={} errors={}",
                                 report.batches_dispatched,
@@ -575,14 +587,7 @@ fn spawn_daily_distill(
                             // degradation and so hard errors reach the health score.
                             // read_distill_marker stays backward-compatible with the
                             // legacy bare-timestamp format.
-                            let marker_body = serde_json::json!({
-                                "ts": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-                                "groups_distilled": report.groups_distilled,
-                                "groups_skipped": report.groups_skipped,
-                                "fallback_used": report.fallback_used,
-                                "errors": report.errors.len(),
-                            })
-                            .to_string();
+                            let marker_body = scan.marker(&report).to_string();
                             if let Err(err) = tokio::fs::write(&marker, marker_body).await {
                                 eprintln!(
                                     "[distill] failed to write marker {}: {err}",
@@ -608,6 +613,7 @@ fn spawn_daily_distill(
                             }
                             let marker_body = serde_json::json!({
                                 "ts": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
+                                "outcome": crate::status_ops::DistillOutcome::Error,
                                 "error": err.to_string(),
                                 "groups_distilled": 0,
                                 "groups_skipped": 0,

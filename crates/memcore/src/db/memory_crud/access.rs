@@ -196,6 +196,7 @@ pub(crate) fn record_access(
         query,
         &crate::RecallConfig::default(),
         None,
+        None,
     )
     .map(|_| ())
 }
@@ -214,16 +215,22 @@ fn existing_ids_refusing_retired_sticky<'a>(
     tx: &Connection,
     candidate_ids: Vec<&'a str>,
     operation: &str,
+    domains: Option<&[String]>,
 ) -> Result<Vec<&'a str>, MemoryError> {
     type StickyColumns = (rusqlite::Result<String>, rusqlite::Result<String>);
     let mut existing: HashMap<String, StickyColumns> = HashMap::with_capacity(candidate_ids.len());
     for batch in candidate_ids.chunks(IN_BATCH_SIZE) {
         let placeholders = numbered_placeholders(1, batch.len());
-        let sql = format!("SELECT id, path, category FROM memories WHERE id IN ({placeholders})");
-        let values = batch
+        let mut sql =
+            format!("SELECT id, path, category FROM memories WHERE id IN ({placeholders})");
+        let mut values = batch
             .iter()
             .map(|id| Value::Text((*id).to_string()))
             .collect::<Vec<_>>();
+        if let Some(names) = domains {
+            sql.push_str(" AND domain IN (SELECT value FROM json_each(?))");
+            values.push(Value::Text(crate::search::domain_json(names)));
+        }
         let mut stmt = tx.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
             Ok((
@@ -276,6 +283,7 @@ fn existing_ids_refusing_retired_sticky<'a>(
 /// internal similarity, auto-link, contradiction, auto-ingest and capture
 /// searches all set it so), and `recall_count` moves only for ids present in
 /// `fts_hits`.
+#[allow(clippy::too_many_arguments)] // reason=bounded access-recording argument list shared by the hybrid search and sticky callers; expires=2027-06-07; owner=kckylechen1
 pub(crate) fn record_access_with_updates(
     conn: &Connection,
     displayed_ids: &[String],
@@ -284,6 +292,7 @@ pub(crate) fn record_access_with_updates(
     query: Option<&str>,
     recall_config: &crate::RecallConfig,
     impression: Option<&crate::recall_impressions::RecallImpressionPayload>,
+    domains: Option<&[String]>,
 ) -> Result<HashMap<String, AccessUpdate>, MemoryError> {
     if displayed_ids.is_empty() && scored_ids.is_empty() {
         return Ok(HashMap::new());
@@ -304,7 +313,7 @@ pub(crate) fn record_access_with_updates(
             .filter(|id| !displayed_set.contains(id)),
     );
     let existing_ids =
-        existing_ids_refusing_retired_sticky(&tx, candidate_ids, "recorded as recalled")?;
+        existing_ids_refusing_retired_sticky(&tx, candidate_ids, "recorded as recalled", domains)?;
     if existing_ids.is_empty() {
         tx.commit()?;
         return Ok(HashMap::new());
@@ -570,7 +579,7 @@ pub fn record_memory_use(
 
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let existing_ids =
-        existing_ids_refusing_retired_sticky(&tx, unique_id_order(ids), "recorded as used")?;
+        existing_ids_refusing_retired_sticky(&tx, unique_id_order(ids), "recorded as used", None)?;
     if existing_ids.is_empty() {
         tx.commit()?;
         return Ok(0);
@@ -1060,6 +1069,7 @@ mod get_access_times_tests {
                     Some("sticky batch"),
                     &crate::RecallConfig::default(),
                     None,
+                    None,
                 )
                 .map(|_| ()),
                 "use" => {
@@ -1133,6 +1143,7 @@ mod get_access_times_tests {
             Some("sticky order"),
             &crate::RecallConfig::default(),
             None,
+            None,
         )
         .expect_err("a displayed sticky member must refuse the access batch");
         assert_eq!(
@@ -1150,6 +1161,7 @@ mod get_access_times_tests {
             &[],
             Some("sticky order"),
             &crate::RecallConfig::default(),
+            None,
             None,
         )
         .expect_err("a scored-only sticky member must refuse the access batch");
@@ -1193,6 +1205,7 @@ mod get_access_times_tests {
             &["mm-ordinary".to_string()],
             Some("ordinary"),
             &crate::RecallConfig::default(),
+            None,
             None,
         )
         .expect("ordinary access batch still records after a refusal");
