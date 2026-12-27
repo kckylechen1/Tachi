@@ -15,13 +15,55 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The caller owns a fresh private directory for one immutable test run and
-/// removes it after all test children exit. Without it, keep fresh initialization.
+/// The caller may supply a fresh private directory for one immutable test run
+/// via `MEMCORE_TEST_TEMPLATE_DIR`. Otherwise, under `cargo nextest`
+/// (`NEXTEST_RUN_ID`), reuse a run-scoped template directory inside
+/// `suite_fixture_root()` (reclaimed by stale-fixture GC after
+/// `TEST_FIXTURE_MAX_AGE`). Plain `cargo test` keeps fresh initialization.
 pub(crate) fn memory_connection() -> Connection {
-    match std::env::var_os("MEMCORE_TEST_TEMPLATE_DIR") {
-        Some(root) => template_connection(Path::new(&root), || {}),
-        None => fresh_memory_connection(),
+    if let Some(root) = std::env::var_os("MEMCORE_TEST_TEMPLATE_DIR") {
+        return template_connection(Path::new(&root), || {});
     }
+    if let Some(root) = nextest_template_root() {
+        return template_connection(&root, || {});
+    }
+    fresh_memory_connection()
+}
+
+fn nextest_run_template_dir_name(run_id: &str) -> Option<String> {
+    let trimmed = run_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(format!("nextest-tpl-{trimmed}"))
+}
+
+fn nextest_template_root() -> Option<PathBuf> {
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let run_id = std::env::var("NEXTEST_RUN_ID").ok()?;
+        let dir_name = nextest_run_template_dir_name(&run_id)?;
+        let suite = suite_fixture_root();
+        let dir = suite.join(dir_name);
+        if !dir.is_absolute() {
+            return None;
+        }
+        std::fs::create_dir_all(&suite).ok()?;
+        let _ = gc_stale_test_fixtures(
+            &suite,
+            TEST_FIXTURE_MAX_AGE,
+            std::time::SystemTime::now(),
+            Some(dir.as_path()),
+        );
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    })
+    .clone()
 }
 
 /// The moment at which [`with_racing_write`] lets a second connection try to
@@ -603,5 +645,51 @@ mod tests {
         );
         assert_eq!(test_fixture_root(), run_dir);
         assert!(run_dir.is_dir());
+    }
+
+    #[test]
+    fn nextest_run_template_dir_name_validates_run_id() {
+        assert_eq!(
+            nextest_run_template_dir_name("50fb9574-d7e1-49b8-9d68-0c72bd7f6098"),
+            Some("nextest-tpl-50fb9574-d7e1-49b8-9d68-0c72bd7f6098".to_string())
+        );
+        assert_eq!(
+            nextest_run_template_dir_name("  run_01  "),
+            Some("nextest-tpl-run_01".to_string())
+        );
+        for invalid in [
+            "",
+            "   ",
+            "../escape",
+            "a/b",
+            "a b",
+            "café",
+            &"a".repeat(129),
+        ] {
+            assert_eq!(
+                nextest_run_template_dir_name(invalid),
+                None,
+                "invalid run id must be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gc_stale_test_fixtures_reclaims_aged_nextest_template_dirs_except_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale_tpl = dir.path().join("nextest-tpl-old-run");
+        let active_tpl = dir.path().join("nextest-tpl-current-run");
+        std::fs::create_dir(&stale_tpl).unwrap();
+        std::fs::write(stale_tpl.join("memcore.sqlite"), b"old").unwrap();
+        std::fs::create_dir(&active_tpl).unwrap();
+        std::fs::write(active_tpl.join("memcore.sqlite"), b"current").unwrap();
+        let now =
+            std::time::SystemTime::now() + TEST_FIXTURE_MAX_AGE + std::time::Duration::from_secs(5);
+        assert_eq!(
+            gc_stale_test_fixtures(dir.path(), TEST_FIXTURE_MAX_AGE, now, Some(&active_tpl)),
+            1
+        );
+        assert!(!stale_tpl.exists());
+        assert!(active_tpl.join("memcore.sqlite").exists());
     }
 }
