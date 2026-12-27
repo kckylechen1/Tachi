@@ -606,10 +606,16 @@ pub(crate) fn daemon_http_router(
     };
 
     let vault_router = super::super::vault_cli::daemon::vault_admin_router(server.clone());
+    let activity_server = server.clone();
     let health_server = server.clone();
     static HEALTH_SEATS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
     let health_seats = HEALTH_SEATS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone();
+    static ACTIVITY_SEATS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let activity_seats = ACTIVITY_SEATS
         .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
         .clone();
 
@@ -677,12 +683,171 @@ pub(crate) fn daemon_http_router(
                 }
             }),
         )
+        .route(
+            "/harness-activity",
+            axum::routing::get(move |headers, query| {
+                let activity_server = activity_server.clone();
+                let activity_seats = activity_seats.clone();
+                async move {
+                    handle_harness_activity(activity_server, activity_seats, headers, query, None)
+                        .await
+                }
+            }),
+        )
         .nest_service("/mcp", service)
         .layer(axum::middleware::from_fn(
             normalize_malformed_mcp_json_response,
         ))
         // Outermost: it runs before any route, including `/health`.
         .layer(axum::middleware::from_fn(require_loopback_host))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HarnessActivityHttpQuery {
+    harness: Option<String>,
+    limit: Option<u8>,
+    active_window_secs: Option<u64>,
+}
+
+fn has_browser_csrf_header(headers: &axum::http::HeaderMap) -> bool {
+    [
+        axum::http::header::ORIGIN,
+        axum::http::header::REFERER,
+        axum::http::HeaderName::from_static("sec-fetch-site"),
+    ]
+    .iter()
+    .any(|name| headers.contains_key(name))
+}
+
+fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let raw = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    let (scheme, token) = raw.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+async fn handle_harness_activity(
+    server: MemoryServer,
+    seats: Arc<tokio::sync::Semaphore>,
+    headers: axum::http::HeaderMap,
+    query: Result<
+        axum::extract::Query<HarnessActivityHttpQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+    home_override: Option<std::path::PathBuf>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    use axum::http::StatusCode;
+    let err = |code: StatusCode, msg: &str| (code, axum::Json(serde_json::json!({ "error": msg })));
+    if has_browser_csrf_header(&headers) {
+        return err(StatusCode::FORBIDDEN, "browser requests are not permitted");
+    }
+    let axum::extract::Query(params) = match query {
+        Ok(q) => q,
+        Err(_) => return err(StatusCode::BAD_REQUEST, "invalid query parameters"),
+    };
+    let raw_harnesses: Vec<String> = match params.harness {
+        Some(raw) => {
+            let parts: Vec<String> = raw.split(',').map(str::to_owned).collect();
+            if parts.is_empty() {
+                return err(StatusCode::BAD_REQUEST, "harness filter must not be empty");
+            }
+            parts
+        }
+        None => Vec::new(),
+    };
+    let harnesses = match crate::history::parse_harness_list(&raw_harnesses) {
+        Ok(h) => h,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, &msg),
+    };
+    let limit = match params.limit {
+        Some(n) if (1..=crate::history::MAX_LIMIT as u8).contains(&n) => usize::from(n),
+        Some(_) => return err(StatusCode::BAD_REQUEST, "limit must be in 1..=100"),
+        None => crate::history::DEFAULT_LIMIT,
+    };
+    let active_window_secs = match params.active_window_secs {
+        Some(n)
+            if (crate::history::MIN_ACTIVE_WINDOW_SECS
+                ..=crate::history::MAX_ACTIVE_WINDOW_SECS)
+                .contains(&n) =>
+        {
+            n
+        }
+        Some(_) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "active_window_secs must be in 30..=3600",
+            )
+        }
+        None => crate::history::DEFAULT_ACTIVE_WINDOW_SECS,
+    };
+
+    let internal_token = headers
+        .get(crate::session_identity::HEADER_INTERNAL_PROXY_TOKEN)
+        .and_then(|v| v.to_str().ok());
+    let is_internal_proxy = server.admits_internal_proxy_token(internal_token);
+    let bearer = extract_bearer_token(&headers).map(str::to_owned);
+    if !is_internal_proxy && bearer.is_none() {
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "harness activity authentication required",
+        );
+    }
+    let tachi_home = server.tachi_home_dir();
+    let outcome = crate::executor_offload::run_bounded_blocking(seats, move || {
+        let config = crate::history::load_activity_config(&tachi_home)
+            .map_err(|msg| (StatusCode::SERVICE_UNAVAILABLE, msg))?;
+        if !is_internal_proxy {
+            let admitted = bearer
+                .as_deref()
+                .and_then(|tok| config.admits_bearer_token(tok))
+                .is_some();
+            if !admitted {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    "harness activity authentication required".to_owned(),
+                ));
+            }
+        }
+        let user_home = match home_override {
+            Some(path) => path,
+            None => dirs::home_dir()
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "no local home directory".to_owned(),
+                    )
+                })?,
+        };
+        let report = crate::history::query_activity_with_config(
+            &config,
+            &user_home,
+            &crate::history::ActivityQuery {
+                harnesses,
+                limit,
+                active_window_secs,
+            },
+            jiff::Timestamp::now(),
+        );
+        serde_json::to_value(report).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(value)) => (StatusCode::OK, axum::Json(value)),
+        Ok(Err((code, msg))) => err(code, &msg),
+        Err(_) => err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "harness activity reader unavailable",
+        ),
+    }
 }
 
 fn is_valid_host_port(port: &str) -> bool {
@@ -2046,5 +2211,131 @@ mod tests {
         );
 
         drop(blocker);
+    }
+
+    #[tokio::test]
+    async fn harness_activity_http_enforces_token_csrf_and_revocation() {
+        use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+        use tachi_bootstrap::cli::HarnessActivityArgs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("user-home");
+        let tachi_home = tmp.path().join("tachi-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&tachi_home).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tachi_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let global = tachi_home.join("global").join(memcore::MEMORY_DB_FILENAME);
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        let server =
+            MemoryServer::new_with_home_for_test(global, None, tachi_home.clone()).unwrap();
+        let seats = Arc::new(tokio::sync::Semaphore::new(1));
+
+        let args = HarnessActivityArgs {
+            home: Some(home.clone()),
+            tachi_home: Some(tachi_home.clone()),
+            enable: vec!["codex".into()],
+            ..Default::default()
+        };
+        crate::history::run_activity(&args).unwrap();
+
+        let (code, _) = handle_harness_activity(
+            server.clone(),
+            seats.clone(),
+            HeaderMap::new(),
+            Ok(axum::extract::Query(HarnessActivityHttpQuery {
+                harness: None,
+                limit: None,
+                active_window_secs: None,
+            })),
+            Some(home.clone()),
+        )
+        .await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+
+        let config_path = tachi_home.join("harness_activity.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        let token = format!("tha_{}", "a".repeat(64));
+        let digest = {
+            use sha2::Digest;
+            let bytes = sha2::Sha256::digest(token.as_bytes());
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        raw["client_tokens"]["reiclaw"] = serde_json::json!({
+            "sha256": digest,
+            "enrolled_at": "2026-12-23T12:00:00Z",
+        });
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        let mut csrf_headers = HeaderMap::new();
+        csrf_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        csrf_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        let (code, _) = handle_harness_activity(
+            server.clone(),
+            seats.clone(),
+            csrf_headers,
+            Ok(axum::extract::Query(HarnessActivityHttpQuery {
+                harness: None,
+                limit: None,
+                active_window_secs: None,
+            })),
+            Some(home.clone()),
+        )
+        .await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+
+        let mut auth_headers = HeaderMap::new();
+        auth_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        let (code, body) = handle_harness_activity(
+            server.clone(),
+            seats.clone(),
+            auth_headers.clone(),
+            Ok(axum::extract::Query(HarnessActivityHttpQuery {
+                harness: None,
+                limit: None,
+                active_window_secs: None,
+            })),
+            Some(home.clone()),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body.0["contract"], "tachi.harness_activity.v1");
+        assert_eq!(body.0["harnesses"]["codex"]["enabled"], true);
+        assert_eq!(body.0["harnesses"]["claude"]["enabled"], false);
+
+        // Revoke client token and confirm immediate 401.
+        let revoke = HarnessActivityArgs {
+            home: Some(home.clone()),
+            tachi_home: Some(tachi_home),
+            revoke_client: Some("reiclaw".into()),
+            ..Default::default()
+        };
+        crate::history::run_activity(&revoke).unwrap();
+        let (code, _) = handle_harness_activity(
+            server,
+            seats,
+            auth_headers,
+            Ok(axum::extract::Query(HarnessActivityHttpQuery {
+                harness: None,
+                limit: None,
+                active_window_secs: None,
+            })),
+            Some(home),
+        )
+        .await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
     }
 }
