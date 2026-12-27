@@ -342,7 +342,9 @@ impl IdentifierEvidence {
             };
         }
         let mut identifiers: Vec<IdentifierConstraint> = Vec::new();
-        let mut add = |identifier: &str, swap_hyphen_underscore: bool| {
+        let add = |identifiers: &mut Vec<IdentifierConstraint>,
+                   identifier: &str,
+                   swap_hyphen_underscore: bool| {
             let text = identifier.to_ascii_lowercase();
             if let Some(existing) = identifiers.iter_mut().find(|item| item.text == text) {
                 existing.swap_hyphen_underscore |= swap_hyphen_underscore;
@@ -359,7 +361,7 @@ impl IdentifierEvidence {
                 let swap = !token.contains("::")
                     && uuid::Uuid::parse_str(token).is_err()
                     && token.contains('_');
-                add(token, swap);
+                add(&mut identifiers, token, swap);
             }
         }
         // Single backticks can make a short symbol explicit. Unmatched or
@@ -380,7 +382,23 @@ impl IdentifierEvidence {
                 let swap = !symbol.contains("::")
                     && uuid::Uuid::parse_str(symbol).is_err()
                     && (symbol.contains('_') || symbol.contains('-'));
-                add(symbol, swap);
+                add(&mut identifiers, symbol, swap);
+            }
+        }
+        // Quoted references are weaker than explicit code. Adding one as
+        // an alternative must never let a missing explicit symbol through.
+        if identifiers.is_empty() {
+            for (open, close) in [('“', '”'), ('"', '"')] {
+                let mut rest = query;
+                while let Some((_, after)) = rest.split_once(open) {
+                    let Some((body, tail)) = after.split_once(close) else {
+                        break;
+                    };
+                    if let Some(reference) = quoted_tracking_reference(body) {
+                        add(&mut identifiers, reference, false);
+                    }
+                    rest = tail;
+                }
             }
         }
         Self {
@@ -427,6 +445,23 @@ impl IdentifierEvidence {
             object_found && version_found
         })
     }
+}
+
+// Accept a whole reference, optionally preceded by one CJK label.
+// Both components must be long enough to survive symbolic tokenization.
+fn quoted_tracking_reference(body: &str) -> Option<&str> {
+    let body = body.trim_matches([' ', '\t']);
+    let reference = match body.split_once([' ', '\t']) {
+        Some((label, rest)) if label.chars().all(is_cjk) => rest.trim_start_matches([' ', '\t']),
+        Some(_) => return None,
+        None => body,
+    };
+    let (prefix, number) = reference.split_once('-')?;
+    (prefix.len() >= 2
+        && number.len() >= 2
+        && prefix.bytes().all(|b| b.is_ascii_uppercase())
+        && number.bytes().all(|b| b.is_ascii_digit()))
+    .then_some(reference)
 }
 
 fn is_identifier_char(ch: char) -> bool {
