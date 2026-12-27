@@ -57,6 +57,7 @@ pub(super) struct SymbolicEvidenceQuery {
     expanded_text: String,
     /// The same expanded query, tokenized for the shared scorer.
     expanded: SymbolicQuery,
+    pub(super) translated: Option<super::expansion::TranslatedPair>,
     lexical: CjkLexicalEvidence,
     identifiers: IdentifierEvidence,
     requires_pair_evidence: bool,
@@ -181,6 +182,7 @@ impl SymbolicEvidenceQuery {
         Self {
             expanded_text,
             expanded,
+            translated: None,
             lexical,
             identifiers,
             requires_pair_evidence,
@@ -202,7 +204,11 @@ impl SymbolicEvidenceQuery {
     }
 
     fn score(&self, entry: &MemoryEntry) -> f64 {
-        self.expanded.score_entry(entry)
+        let original = self.expanded.score_entry(entry);
+        match &self.translated {
+            Some(pair) if pair.id == entry.id => original.max(pair.query.score_entry(entry)),
+            _ => original,
+        }
     }
 
     fn scores(&self, entries: &HashMap<String, MemoryEntry>) -> HashMap<String, f64> {
@@ -897,7 +903,10 @@ pub(super) fn normal_candidates_have_final_retrieval_evidence(
     ))
 }
 
-fn query_requires_pair_evidence(query: &str, recall_config: &crate::RecallConfig) -> bool {
+pub(super) fn query_requires_pair_evidence(
+    query: &str,
+    recall_config: &crate::RecallConfig,
+) -> bool {
     let query_term_count = crate::scorer::tokenize(query)
         .into_iter()
         .collect::<std::collections::HashSet<_>>()

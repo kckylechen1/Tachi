@@ -90,7 +90,7 @@ pub(super) fn collect_candidates(
     collect_candidates_for_search(
         conn,
         query,
-        &SymbolicEvidenceQuery::new(query, opts),
+        &mut SymbolicEvidenceQuery::new(query, opts),
         opts,
         include_superseded,
         as_of_utc,
@@ -110,7 +110,7 @@ pub(super) fn collect_candidates(
 pub(super) fn collect_candidates_for_search(
     conn: &Connection,
     query: &str,
-    symbolic: &SymbolicEvidenceQuery,
+    symbolic: &mut SymbolicEvidenceQuery,
     opts: &SearchOptions,
     include_superseded: bool,
     as_of_utc: Option<&str>,
@@ -174,7 +174,7 @@ pub(super) fn collect_candidates_for_search(
     let (fts_scores, fts_groups) = if symbolic.is_number_reference() {
         (HashMap::new(), sample.then(Vec::new))
     } else {
-        search_fts_with_expansion_normalized_and_domain(
+        let fts = search_fts_with_expansion_normalized_and_domain(
             conn,
             query,
             n,
@@ -188,7 +188,9 @@ pub(super) fn collect_candidates_for_search(
             opts.wiki_corpus_store,
             opts.domain_names(),
             !vec_scores.is_empty(),
-        )?
+        )?;
+        symbolic.translated = fts.translated;
+        (fts.scores, fts.groups)
     };
     let fts_candidate_count = fts_scores.len();
 
