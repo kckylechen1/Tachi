@@ -111,6 +111,60 @@ fn search_store(
     Ok(results)
 }
 
+fn search_store_prepare(
+    store: &mut MemoryStore,
+    params: &SearchMemoryParams,
+    record_access: bool,
+    recall_config: Option<&RecallConfig>,
+    bypass_wiki_lifecycle_gate: bool,
+) -> Result<
+    (
+        Vec<memcore::SearchResult>,
+        Option<memcore::search::SearchAccessPlan>,
+    ),
+    String,
+> {
+    if !record_access {
+        let results = search_store(
+            store,
+            params,
+            false,
+            recall_config,
+            bypass_wiki_lifecycle_gate,
+        )?;
+        return Ok((results, None));
+    }
+    let mut opts =
+        params.to_search_options_with_recall_config(store.vec_available, recall_config.cloned());
+    opts.record_access = true;
+    opts.bypass_wiki_lifecycle_gate = bypass_wiki_lifecycle_gate;
+    let (mut results, plan) = store
+        .search_prepare_access(&params.query, Some(opts))
+        .map_err(|e| e.to_string())?;
+    crate::memory_search_ops::checkpoint_freshness::annotate_search_results(
+        store,
+        params,
+        &mut results,
+    )?;
+    Ok((results, Some(plan)))
+}
+
+fn finalize_store_search_access(
+    store: &mut MemoryStore,
+    params: &SearchMemoryParams,
+    results: &mut [memcore::SearchResult],
+    plan: memcore::search::SearchAccessPlan,
+) -> Result<(), String> {
+    store
+        .finalize_search_access(plan, results.iter_mut())
+        .map_err(|e| e.to_string())?;
+    // Strong access signal: results were recalled and access was recorded
+    // ("recalled and used"). Opt-in personal /eval corpus capture lives here so
+    // it cannot break the search path (log + skip on any capture error).
+    crate::memory_search_ops::eval_capture::maybe_capture_after_access(store, params, results);
+    Ok(())
+}
+
 pub(super) fn with_recall_store_search(
     server: &MemoryServer,
     source: &StoreRef,
@@ -130,8 +184,8 @@ pub(super) fn with_recall_store_search(
             format!("Search failed in project '{project}'"),
         );
     }
-    let action = |store: &mut MemoryStore| {
-        search_store(
+    let read_action = |store: &mut MemoryStore| {
+        search_store_prepare(
             store,
             params,
             record_access,
@@ -140,13 +194,23 @@ pub(super) fn with_recall_store_search(
         )
         .map_err(|error| format!("Search failed in {source:?}: {error}"))
     };
-    match (source, record_access) {
-        (StoreRef::BoundProject, true) => server.with_project_store_identity_checked(action),
-        (StoreRef::BoundProject, false) => server.with_project_store_read_identity_checked(action),
-        (StoreRef::LegacyGlobal, true) => server.with_global_store_identity_checked(action),
-        (StoreRef::LegacyGlobal, false) => server.with_global_store_read_identity_checked(action),
-        (StoreRef::NamedProject { .. }, _) => unreachable!(),
+    let (mut results, plan) = match source {
+        StoreRef::BoundProject => server.with_project_store_read_identity_checked(read_action)?,
+        StoreRef::LegacyGlobal => server.with_global_store_read_identity_checked(read_action)?,
+        StoreRef::NamedProject { .. } => unreachable!(),
+    };
+    if let Some(plan) = plan {
+        let write_action = |store: &mut MemoryStore| {
+            finalize_store_search_access(store, params, &mut results, plan)
+                .map_err(|error| format!("Search failed in {source:?}: {error}"))
+        };
+        match source {
+            StoreRef::BoundProject => server.with_project_store_identity_checked(write_action)?,
+            StoreRef::LegacyGlobal => server.with_global_store_identity_checked(write_action)?,
+            StoreRef::NamedProject { .. } => unreachable!(),
+        }
     }
+    Ok(results)
 }
 
 /// Test-proven, production-dormant (#1125): the consumer that flips search
@@ -202,8 +266,8 @@ pub(super) fn with_named_project_search(
     let context = context.into();
     let effective_record_access =
         record_access && named_project_is_bound_project(server, project_name);
-    let action = |store: &mut MemoryStore| {
-        search_store(
+    let read_action = |store: &mut MemoryStore| {
+        search_store_prepare(
             store,
             params,
             effective_record_access,
@@ -212,21 +276,26 @@ pub(super) fn with_named_project_search(
         )
         .map_err(|e| format!("{context}: {e}"))
     };
-    if effective_record_access {
-        server.with_named_project_store(project_name, action)
-    } else if let Some(result) =
-        named_project_reads.and_then(|reads| reads.with_store(project_name, action))
+    let (mut results, plan) = if let Some(result) =
+        named_project_reads.and_then(|reads| reads.with_store(project_name, read_action))
     {
-        result
+        result?
     } else {
-        server.with_named_project_store_read(project_name, action)
+        server.with_named_project_store_read(project_name, read_action)?
+    };
+    if let Some(plan) = plan {
+        server.with_named_project_store_identity_checked(project_name, |store| {
+            finalize_store_search_access(store, params, &mut results, plan)
+                .map_err(|e| format!("{context}: {e}"))
+        })?;
     }
+    Ok(results)
 }
 
 /// Search a named project while retaining ResourceLinks only for rows proven
 /// to have come from this exact project store. The sidecar is populated inside
-/// the same store callback as `search_store`; it is never reconstructed from a
-/// slim JSON row or looked up by ID in another store.
+/// the same store callback as `search_store_prepare`; it is never reconstructed
+/// from a slim JSON row or looked up by ID in another store.
 pub(super) fn with_named_project_search_with_resources(
     server: &MemoryServer,
     project_name: &str,
@@ -244,11 +313,12 @@ pub(super) fn with_named_project_search_with_resources(
     let context = context.into();
     let effective_record_access =
         record_access && named_project_is_bound_project(server, project_name);
-    let action = |store: &mut MemoryStore| {
+    let read_action = |store: &mut MemoryStore| {
         let source_fingerprint =
             crate::memory_resources::verified_project_source(server, project_name, store);
-        let results = search_store(store, params, effective_record_access, recall_config, false)
-            .map_err(|error| format!("{context}: {error}"))?;
+        let (results, plan) =
+            search_store_prepare(store, params, effective_record_access, recall_config, false)
+                .map_err(|error| format!("{context}: {error}"))?;
         let mut links = HashMap::new();
         if let Some(source_fingerprint) = source_fingerprint.filter(|before| {
             crate::memory_resources::verified_project_source(server, project_name, store).as_ref()
@@ -265,18 +335,18 @@ pub(super) fn with_named_project_search_with_resources(
                 }
             }
         }
-        Ok((results, links))
+        Ok((results, links, plan))
     };
 
-    if effective_record_access {
-        server.with_named_project_store(project_name, action)
-    } else {
-        // Resource issuance is only requested for explicitly bound project
-        // searches, which use the ordinary named-project store route here.
-        // Keep the same read-only pool path as the non-resource search when
-        // access recording is not needed.
-        server.with_named_project_store_read(project_name, action)
+    let (mut results, links, plan) =
+        server.with_named_project_store_read(project_name, read_action)?;
+    if let Some(plan) = plan {
+        server.with_named_project_store_identity_checked(project_name, |store| {
+            finalize_store_search_access(store, params, &mut results, plan)
+                .map_err(|error| format!("{context}: {error}"))
+        })?;
     }
+    Ok((results, links))
 }
 
 fn named_project_is_bound_project(server: &MemoryServer, project_name: &str) -> bool {
@@ -309,8 +379,8 @@ pub(super) fn with_project_search(
     context: impl Into<String>,
 ) -> Result<Vec<memcore::SearchResult>, String> {
     let context = context.into();
-    let action = |store: &mut MemoryStore| {
-        search_store(
+    let (mut results, plan) = server.with_project_store_read(|store| {
+        search_store_prepare(
             store,
             params,
             record_access,
@@ -318,12 +388,14 @@ pub(super) fn with_project_search(
             bypass_wiki_lifecycle_gate,
         )
         .map_err(|e| format!("{context}: {e}"))
-    };
-    if record_access {
-        server.with_project_store(action)
-    } else {
-        server.with_project_store_read(action)
+    })?;
+    if let Some(plan) = plan {
+        server.with_project_store(|store| {
+            finalize_store_search_access(store, params, &mut results, plan)
+                .map_err(|e| format!("{context}: {e}"))
+        })?;
     }
+    Ok(results)
 }
 
 pub(super) fn with_global_search(
@@ -335,8 +407,8 @@ pub(super) fn with_global_search(
     context: impl Into<String>,
 ) -> Result<Vec<memcore::SearchResult>, String> {
     let context = context.into();
-    let action = |store: &mut MemoryStore| {
-        search_store(
+    let (mut results, plan) = server.with_global_store_read(|store| {
+        search_store_prepare(
             store,
             params,
             record_access,
@@ -344,12 +416,14 @@ pub(super) fn with_global_search(
             bypass_wiki_lifecycle_gate,
         )
         .map_err(|e| format!("{context}: {e}"))
-    };
-    if record_access {
-        server.with_global_store(action)
-    } else {
-        server.with_global_store_read(action)
+    })?;
+    if let Some(plan) = plan {
+        server.with_global_store(|store| {
+            finalize_store_search_access(store, params, &mut results, plan)
+                .map_err(|e| format!("{context}: {e}"))
+        })?;
     }
+    Ok(results)
 }
 
 /// Test-proven, production-dormant (#1125): the consumer that flips search
@@ -451,5 +525,88 @@ mod project_store_identity_tests {
             memcore::db::store_identity::store_role_stamp(&conn).unwrap(),
             Some(old)
         );
+    }
+
+    #[test]
+    fn access_recording_search_splits_into_pooled_read_and_short_write() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let global_db = tmp.path().join("global.db");
+        let project_db = tmp.path().join("project.db");
+        let server = crate::MemoryServer::new(global_db, Some(project_db)).expect("server");
+        let mut global_entry = crate::tests::make_entry("pooled-global-hit");
+        global_entry.path = "/scratch/tachi/pooled-global-hit".to_string();
+        global_entry.text = "PooledGlobalRecallNeedle unique global memory".to_string();
+        global_entry.keywords = vec!["PooledGlobalRecallNeedle".to_string()];
+        server
+            .with_global_store(|store| store.upsert(&global_entry).map_err(|e| e.to_string()))
+            .expect("seed global");
+
+        let mut project_entry = crate::tests::make_entry("pooled-project-hit");
+        project_entry.path = "/scratch/tachi/pooled-project-hit".to_string();
+        project_entry.text = "PooledProjectRecallNeedle unique project memory".to_string();
+        project_entry.keywords = vec!["PooledProjectRecallNeedle".to_string()];
+        server
+            .with_project_store(|store| store.upsert(&project_entry).map_err(|e| e.to_string()))
+            .expect("seed project");
+
+        let recorder = server.db.enable_global_contention_receipts();
+        let global_params: SearchMemoryParams =
+            serde_json::from_value(serde_json::json!({ "query": "PooledGlobalRecallNeedle" }))
+                .expect("global params");
+        let global_results = with_recall_store_search(
+            &server,
+            &StoreRef::LegacyGlobal,
+            &global_params,
+            true,
+            false,
+        )
+        .expect("global recall search");
+        assert_eq!(global_results.len(), 1);
+        assert_eq!(global_results[0].entry.access_count, 1);
+        assert_eq!(global_results[0].entry.scored_count, 1);
+        let batch = recorder.drain();
+        assert!(
+            batch.receipts.iter().any(|sample| {
+                sample.action == "read"
+                    && sample.resource == "global_read_pool"
+                    && sample.mode == "shared"
+                    && sample.completed
+            }),
+            "global access-recording search must execute search on global_read_pool: {:?}",
+            batch.receipts
+        );
+        assert!(
+            batch.receipts.iter().any(|sample| {
+                sample.action == "write"
+                    && sample.resource == "global_store"
+                    && sample.mode == "exclusive"
+                    && sample.completed
+            }),
+            "global access-recording search must finalize access via global_store: {:?}",
+            batch.receipts
+        );
+
+        let project_params: SearchMemoryParams =
+            serde_json::from_value(serde_json::json!({ "query": "PooledProjectRecallNeedle" }))
+                .expect("project params");
+        let project_results = with_recall_store_search(
+            &server,
+            &StoreRef::BoundProject,
+            &project_params,
+            true,
+            false,
+        )
+        .expect("project recall search");
+        assert_eq!(project_results.len(), 1);
+        assert_eq!(project_results[0].entry.access_count, 1);
+        assert_eq!(project_results[0].entry.scored_count, 1);
+        let persisted = server
+            .with_project_store_read(|store| {
+                store.get("pooled-project-hit").map_err(|e| e.to_string())
+            })
+            .expect("read back project hit")
+            .expect("project hit exists");
+        assert_eq!(persisted.access_count, 1);
+        assert_eq!(persisted.scored_count, 1);
     }
 }

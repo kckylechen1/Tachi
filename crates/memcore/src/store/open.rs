@@ -1638,20 +1638,22 @@ impl MemoryStore {
         self.profile
     }
 
+    pub(crate) fn stable_physical_db_identity(&self) -> Option<&str> {
+        self.opened_physical_db_identity
+            .as_deref()
+            .filter(|id| physical_db_identity_is_stable(id))
+    }
+
     /// Return whether two opened handles address the same physical database.
     /// In-memory or otherwise identity-less handles never compare equal here.
     pub fn shares_physical_database(&self, other: &Self) -> bool {
-        match (
-            self.opened_physical_db_identity.as_deref(),
-            other.opened_physical_db_identity.as_deref(),
-        ) {
-            (Some(left), Some(right)) => {
-                physical_db_identity_is_stable(left)
-                    && physical_db_identity_is_stable(right)
-                    && left == right
-            }
-            _ => false,
-        }
+        matches!(
+            (
+                self.stable_physical_db_identity(),
+                other.stable_physical_db_identity(),
+            ),
+            (Some(left), Some(right)) if left == right
+        )
     }
 
     /// Verify that this already-open connection still addresses the physical

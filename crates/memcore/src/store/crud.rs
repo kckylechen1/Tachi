@@ -85,7 +85,8 @@ impl MemoryStore {
 
     /// Prepare one store's contribution to a merged search without writing
     /// access evidence. The returned plan can be finalized only against the
-    /// same store and IDs returned by this search.
+    /// same store instance or another handle opened on the same stable
+    /// physical database file, and only for IDs returned by this search.
     pub fn search_prepare_access(
         &self,
         query: &str,
@@ -95,13 +96,13 @@ impl MemoryStore {
         options.vec_available = self.vec_available;
         options.wiki_corpus_store = self.is_wiki_corpus_store();
         self.apply_kernel_policy_defaults(&mut options);
-        self.withhold_access_recording_on_read_only(&mut options);
         let _authorization =
             db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
         let (results, mut plan) = retry_search_locked(&self.db_label, || {
             hybrid_search_prepare_access(&self.conn, query, &options)
         })?;
         plan.store_instance_id = self.instance_id;
+        plan.physical_db_identity = self.stable_physical_db_identity().map(str::to_owned);
         Ok((results, plan))
     }
 
@@ -113,7 +114,10 @@ impl MemoryStore {
         mut plan: SearchAccessPlan,
         results: impl IntoIterator<Item = &'a mut SearchResult>,
     ) -> Result<(), MemoryError> {
-        if plan.store_instance_id != self.instance_id {
+        let same_store = plan.store_instance_id == self.instance_id
+            || (plan.physical_db_identity.is_some()
+                && plan.physical_db_identity.as_deref() == self.stable_physical_db_identity());
+        if !same_store {
             return Err(MemoryError::InvalidArg(format!(
                 "search access plan belongs to store instance {}, not {}",
                 plan.store_instance_id, self.instance_id
@@ -133,7 +137,7 @@ impl MemoryStore {
                 "merged display contains an ID absent from this store's prepared results".into(),
             ));
         }
-        if !plan.writable {
+        if !plan.writable || self.conn.is_readonly("main").unwrap_or(false) {
             return Ok(());
         }
         let displayed_ids = results
@@ -1003,6 +1007,95 @@ mod tests {
         let b_entry = b.get("shared-id").unwrap().unwrap();
         assert_eq!(b_entry.access_count, 0);
         assert_eq!(b_entry.scored_count, 0);
+    }
+
+    #[test]
+    fn access_plan_prepared_on_read_only_handle_finalizes_on_same_physical_writer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("project.db");
+        let mut writer =
+            MemoryStore::open_with_label(db_path.to_str().unwrap(), "proj").expect("writer");
+        writer
+            .upsert(&store_identity_entry(
+                "pooled-hit",
+                "/probe",
+                "pooled search needle",
+            ))
+            .unwrap();
+        let reader = MemoryStore::open_read_only_with_label(db_path.to_str().unwrap(), "proj")
+            .expect("reader");
+        assert_ne!(reader.instance_id, writer.instance_id);
+        assert!(reader.shares_physical_database(&writer));
+
+        let (mut results, plan) = reader
+            .search_prepare_access("pooled search needle", None)
+            .expect("prepare on read-only handle");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].entry.access_count, 0);
+
+        writer
+            .finalize_search_access(plan, results.iter_mut())
+            .expect("finalize on matching physical writer");
+        assert_eq!(results[0].entry.access_count, 1);
+        assert_eq!(results[0].entry.scored_count, 1);
+        assert!(results[0].entry.last_access.is_some());
+        let persisted = writer.get("pooled-hit").unwrap().unwrap();
+        assert_eq!(persisted.access_count, 1);
+        assert_eq!(persisted.scored_count, 1);
+    }
+
+    #[test]
+    fn access_plan_prepared_on_file_store_refuses_different_physical_file_with_same_label() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path_a = dir.path().join("a.db");
+        let path_b = dir.path().join("b.db");
+        let mut writer_a =
+            MemoryStore::open_with_label(path_a.to_str().unwrap(), "proj").expect("writer A");
+        let mut writer_b =
+            MemoryStore::open_with_label(path_b.to_str().unwrap(), "proj").expect("writer B");
+        for store in [&mut writer_a, &mut writer_b] {
+            store
+                .upsert(&store_identity_entry(
+                    "same-id",
+                    "/probe",
+                    "distinct file needle",
+                ))
+                .unwrap();
+        }
+        let reader_a = MemoryStore::open_read_only_with_label(path_a.to_str().unwrap(), "proj")
+            .expect("reader A");
+        let (mut results, plan) = reader_a
+            .search_prepare_access("distinct file needle", None)
+            .expect("prepare A");
+        let error = writer_b
+            .finalize_search_access(plan, results.iter_mut())
+            .expect_err("different physical DB must refuse");
+        assert!(error.to_string().contains("store instance"), "{error}");
+        let entry_b = writer_b.get("same-id").unwrap().unwrap();
+        assert_eq!(entry_b.access_count, 0);
+        assert_eq!(entry_b.scored_count, 0);
+    }
+
+    #[test]
+    fn access_plan_finalize_on_read_only_handle_is_a_safe_noop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("ro.db");
+        {
+            let mut writer =
+                MemoryStore::open_with_label(db_path.to_str().unwrap(), "proj").expect("writer");
+            writer
+                .upsert(&store_identity_entry("ro-hit", "/probe", "readonly needle"))
+                .unwrap();
+        }
+        let reader = MemoryStore::open_read_only_with_label(db_path.to_str().unwrap(), "proj")
+            .expect("reader");
+        let (mut results, plan) = reader
+            .search_prepare_access("readonly needle", None)
+            .expect("prepare on ro");
+        reader
+            .finalize_search_access(plan, results.iter_mut())
+            .expect("finalize on read-only store must stay a safe noop");
+        assert_eq!(results[0].entry.access_count, 0);
     }
 
     #[test]
