@@ -2883,6 +2883,7 @@ dependencies = [
  "serde_json",
  "tachi-model-api",
  "tachi-model-http",
+ "tachi-runtime-core",
  "tempfile",
  "tokio",
  "tracing",

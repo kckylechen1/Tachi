@@ -307,53 +307,7 @@ fn persist_prepared_receipt(
     Ok(file)
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
-fn atomic_exchange_paths(left: &Path, right: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let left = CString::new(left.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "receipt path contains NUL",
-        )
-    })?;
-    let right = CString::new(right.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "receipt path contains NUL",
-        )
-    })?;
-    let rc = unsafe {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        {
-            libc::renamex_np(left.as_ptr(), right.as_ptr(), libc::RENAME_SWAP)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                left.as_ptr(),
-                libc::AT_FDCWD,
-                right.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            ) as i32
-        }
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
-fn atomic_exchange_paths(_left: &Path, _right: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "atomic receipt exchange is unavailable on this platform",
-    ))
-}
+use tachi_runtime_core::fs_util::atomic_exchange_paths;
 
 #[cfg(unix)]
 fn path_names_open_file(path: &Path, file: &File) -> std::io::Result<bool> {

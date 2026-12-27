@@ -74,6 +74,53 @@ pub fn atomic_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Atomically swap two directory entries on macOS/iOS (`renamex_np` with
+/// `RENAME_SWAP`) and Linux (`renameat2` with `RENAME_EXCHANGE`).
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+pub fn atomic_exchange_paths(left: &Path, right: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let left = CString::new(left.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in left swap path")
+    })?;
+    let right = CString::new(right.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in right swap path")
+    })?;
+    // SAFETY: both C strings are live and NUL-terminated for the duration of
+    // the syscall; neither pointer is retained after the call returns.
+    let rc = unsafe {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            libc::renamex_np(left.as_ptr(), right.as_ptr(), libc::RENAME_SWAP)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                left.as_ptr(),
+                libc::AT_FDCWD,
+                right.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        }
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Atomically swap two directory entries (unsupported outside macOS/iOS/Linux).
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+pub fn atomic_exchange_paths(_left: &Path, _right: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic path exchange is unavailable on this platform",
+    ))
+}
+
 /// Atomically replace a file by writing a synced `0o600` same-directory temp
 /// file first, running `after_rename` on the target path, and syncing the
 /// parent directory.
@@ -253,4 +300,36 @@ pub fn normalize_supported_values<'a>(
         }
     }
     Ok(out)
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+mod tests {
+    use super::atomic_exchange_paths;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[test]
+    fn atomic_exchange_paths_swaps_contents_and_rejects_nul() {
+        let dir = std::env::temp_dir().join(format!(
+            "tachi-fs-util-exchange-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().as_simple()
+        ));
+        std::fs::create_dir(&dir).expect("temp dir");
+        let left = dir.join("left.txt");
+        let right = dir.join("right.txt");
+        std::fs::write(&left, b"alpha").expect("write left");
+        std::fs::write(&right, b"beta").expect("write right");
+
+        atomic_exchange_paths(&left, &right).expect("exchange paths");
+        assert_eq!(std::fs::read(&left).expect("read left"), b"beta");
+        assert_eq!(std::fs::read(&right).expect("read right"), b"alpha");
+
+        let nul_path = Path::new(OsStr::from_bytes(b"bad\0path"));
+        let err = atomic_exchange_paths(nul_path, &right).expect_err("NUL path must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

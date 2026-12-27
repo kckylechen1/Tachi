@@ -400,47 +400,7 @@ pub(crate) fn canonical_parent_open_path(path: &Path) -> Result<PathBuf, String>
         .join(file_name))
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
-pub(crate) fn atomic_exchange_paths(left: &Path, right: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let left = CString::new(left.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in left swap path")
-    })?;
-    let right = CString::new(right.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in right swap path")
-    })?;
-    let rc = unsafe {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        {
-            libc::renamex_np(left.as_ptr(), right.as_ptr(), libc::RENAME_SWAP)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                left.as_ptr(),
-                libc::AT_FDCWD,
-                right.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            )
-        }
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
-pub(crate) fn atomic_exchange_paths(_left: &Path, _right: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "atomic path exchange is unavailable on this platform",
-    ))
-}
+pub(crate) use tachi_runtime_core::fs_util::atomic_exchange_paths;
 
 pub(crate) fn verify_retained_artifact_bytes(
     retained: &RetainedPathFile,
