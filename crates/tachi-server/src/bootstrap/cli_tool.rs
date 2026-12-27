@@ -222,7 +222,7 @@ pub(super) async fn run_cli_command(
                 #[cfg(not(unix))]
                 crate::wiki_ops::ensure_wiki_export_supported()?;
 
-                let output = if output == PathBuf::from("~") {
+                let output = if output == std::path::Path::new("~") {
                     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
                 } else if let Some(rest) = output.to_string_lossy().strip_prefix("~/") {
                     dirs::home_dir()

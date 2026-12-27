@@ -454,7 +454,7 @@ pub(crate) fn assert_manifest_scheduler_scope(
         paths.sort();
         paths
     };
-    assert_eq!(paths(), [global.clone()]);
+    assert_eq!(paths().as_slice(), std::slice::from_ref(&global));
     let mut manifest = Manifest::empty();
     manifest
         .dbs
@@ -468,13 +468,13 @@ pub(crate) fn assert_manifest_scheduler_scope(
         .dbs
         .push(background_manifest_entry(&global, DbRole::Global, true));
     manifest.save(&file).unwrap();
-    assert_eq!(paths(), [project.clone()]);
+    assert_eq!(paths().as_slice(), std::slice::from_ref(&project));
 
     manifest.dbs.pop();
     manifest.dbs[1].allow_write = true;
     manifest.dbs[1].schema_kind = "unknown".into();
     manifest.save(&file).unwrap();
-    assert_eq!(paths(), [project.clone()]);
+    assert_eq!(paths().as_slice(), std::slice::from_ref(&project));
     manifest.dbs[1].schema_kind = "tachi".into();
     manifest
         .dbs

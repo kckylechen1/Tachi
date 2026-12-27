@@ -468,7 +468,7 @@ fn quarantine_placeholder_authorized(
             path: src.to_string(),
             action: "quarantine_placeholder".to_string(),
             outcome: "ok".to_string(),
-            note: format!("moved 0-byte placeholder to quarantine"),
+            note: "moved 0-byte placeholder to quarantine".to_string(),
             destination: Some(dest.display().to_string()),
         },
         Err(e) => {
@@ -869,7 +869,7 @@ fn gc_old_checkpoint_copies(src_path: &Path, keep: usize) -> Option<String> {
         return None;
     }
     // Newest first; drop the tail.
-    copies.sort_by(|a, b| b.0.cmp(&a.0));
+    copies.sort_by_key(|b| std::cmp::Reverse(b.0));
     let to_remove = &copies[keep..];
     let mut errs = Vec::new();
     for (_ts, path) in to_remove {

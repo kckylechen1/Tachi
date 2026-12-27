@@ -474,51 +474,36 @@ fn model_call_key(file: &str, owner: &str, api: ModelApi, occurrence: usize) -> 
     format!("{}|{}|{}|{}", file, owner, api.as_str(), occurrence)
 }
 
-fn record(
-    slot: &'static str,
-    file: &'static str,
-    owner: &'static str,
-    api: ModelApi,
-    occurrence: usize,
-    note: &'static str,
-    disposition: ModelCallDisposition,
-    classification: ModelCallClassification,
-) -> ModelCallRecord {
-    ModelCallRecord {
-        slot,
-        file,
-        owner,
-        api,
-        successor_api: None,
-        occurrence,
-        note,
-        disposition,
-        classification,
-    }
+macro_rules! record {
+    ($slot:expr, $file:expr, $owner:expr, $api:expr, $occurrence:expr, $note:expr, $disposition:expr, $classification:expr $(,)?) => {
+        ModelCallRecord {
+            slot: $slot,
+            file: $file,
+            owner: $owner,
+            api: $api,
+            successor_api: None,
+            occurrence: $occurrence,
+            note: $note,
+            disposition: $disposition,
+            classification: $classification,
+        }
+    };
 }
 
-fn record_with_successor(
-    slot: &'static str,
-    file: &'static str,
-    owner: &'static str,
-    api: ModelApi,
-    successor_api: ModelApi,
-    occurrence: usize,
-    note: &'static str,
-    disposition: ModelCallDisposition,
-    classification: ModelCallClassification,
-) -> ModelCallRecord {
-    ModelCallRecord {
-        slot,
-        file,
-        owner,
-        api,
-        successor_api: Some(successor_api),
-        occurrence,
-        note,
-        disposition,
-        classification,
-    }
+macro_rules! record_with_successor {
+    ($slot:expr, $file:expr, $owner:expr, $api:expr, $successor_api:expr, $occurrence:expr, $note:expr, $disposition:expr, $classification:expr $(,)?) => {
+        ModelCallRecord {
+            slot: $slot,
+            file: $file,
+            owner: $owner,
+            api: $api,
+            successor_api: Some($successor_api),
+            occurrence: $occurrence,
+            note: $note,
+            disposition: $disposition,
+            classification: $classification,
+        }
+    };
 }
 
 fn model_call_registry() -> Vec<ModelCallRecord> {
@@ -526,7 +511,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
     use ModelCallClassification::*;
     use ModelCallDisposition::*;
     vec![
-        record_with_successor(
+        record_with_successor!(
             "bootstrap_backfill_generate_summary",
             "bootstrap/backfill.rs",
             "generate_summary_with_retry",
@@ -537,7 +522,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             BackgroundEnrichment,
             Owned1523,
         ),
-        record_with_successor(
+        record_with_successor!(
             "bootstrap_backfill_extract_metadata",
             "bootstrap/backfill.rs",
             "extract_metadata_with_retry",
@@ -548,7 +533,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             BackgroundEnrichment,
             Owned1523,
         ),
-        record_with_successor(
+        record_with_successor!(
             "enrichment_flush_generate_summary",
             "enrichment.rs",
             "flush_enrichment_batch",
@@ -559,7 +544,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             BackgroundEnrichment,
             Owned1523,
         ),
-        record_with_successor(
+        record_with_successor!(
             "enrichment_flush_extract_metadata",
             "enrichment.rs",
             "flush_enrichment_batch",
@@ -570,7 +555,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             BackgroundEnrichment,
             Owned1523,
         ),
-        record_with_successor(
+        record_with_successor!(
             "enrichment_flush_expand_keywords",
             "enrichment.rs",
             "flush_enrichment_batch",
@@ -581,7 +566,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             BackgroundEnrichment,
             Owned1523,
         ),
-        record(
+        record!(
             "daily_distill_claude_batch_recorder_receipt",
             "foundry_runtime_ops/daily_distill/runner.rs",
             "call_claude_batch",
@@ -591,7 +576,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             RecorderRunDirectoryWithTypedReceipt,
             Covered1522,
         ),
-        record(
+        record!(
             "daily_distill_claude_batch_model_receipt",
             "foundry_runtime_ops/daily_distill/runner.rs",
             "call_claude_batch",
@@ -601,7 +586,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             PersistedModelInvocation,
             Covered1522,
         ),
-        record(
+        record!(
             "daily_distill_api_batch_model_receipt",
             "foundry_runtime_ops/daily_distill/runner.rs",
             "call_api_batch_distill",
@@ -611,7 +596,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             PersistedModelInvocation,
             Covered1522,
         ),
-        record(
+        record!(
             "daily_distill_fallback_model_receipt",
             "foundry_runtime_ops/daily_distill/runner.rs",
             "fallback_distill_with_receipt",
@@ -621,7 +606,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             PersistedModelInvocation,
             Covered1522,
         ),
-        record(
+        record!(
             "capture_session_extract_receipt",
             "foundry_runtime_ops/handlers/capture_session.rs",
             "handle_capture_session",
@@ -631,7 +616,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             PersistedModelInvocation,
             Covered1522,
         ),
-        record_with_successor(
+        record_with_successor!(
             "hub_security_scan_extract",
             "hub_ops/security_scan/llm_scan.rs",
             "scan_skill_definition_with_llm",
@@ -642,7 +627,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             StaffingTelemetry,
             Owned1535,
         ),
-        record_with_successor(
+        record_with_successor!(
             "hub_security_vote_recorder",
             "hub_ops/security_scan/llm_scan.rs",
             "one_vote",
@@ -653,7 +638,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             RecorderRunDirectory,
             Owned1535,
         ),
-        record_with_successor(
+        record_with_successor!(
             "hub_security_vote_provider_call",
             "hub_ops/security_scan/llm_scan.rs",
             "one_vote",
@@ -664,7 +649,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             RecorderRunDirectory,
             Owned1535,
         ),
-        record_with_successor(
+        record_with_successor!(
             "contradiction_verify_extract",
             "memory_search_ops/contradiction.rs",
             "verify_contradiction_candidate",
@@ -675,7 +660,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             ContradictionSupersedeFollowup,
             Owned1524,
         ),
-        record(
+        record!(
             "ingest_event_extract_facts_receipt",
             "pipeline_ops/ingest/event.rs",
             "handle_ingest_event",
@@ -685,7 +670,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             PersistedModelInvocation,
             Covered1522,
         ),
-        record(
+        record!(
             "ingest_extract_facts_receipt",
             "pipeline_ops/ingest/extract.rs",
             "handle_extract_facts_with_scope",
@@ -695,7 +680,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             PersistedModelInvocation,
             Covered1522,
         ),
-        record(
+        record!(
             "provider_probe_report_extract",
             "status_ops/status_health/probes.rs",
             "run_provider_probe_report_with_migration_authority",
@@ -705,7 +690,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             ProviderProbeOnly,
             OperationalProbe,
         ),
-        record(
+        record!(
             "provider_probe_report_distill",
             "status_ops/status_health/probes.rs",
             "run_provider_probe_report_with_migration_authority",
@@ -715,7 +700,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             ProviderProbeOnly,
             OperationalProbe,
         ),
-        record(
+        record!(
             "provider_rotation_probe_extract",
             "status_ops/status_health/probes.rs",
             "probe_rotation_member",
@@ -725,7 +710,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             ProviderProbeOnly,
             OperationalProbe,
         ),
-        record(
+        record!(
             "provider_rotation_probe_distill",
             "status_ops/status_health/probes.rs",
             "probe_rotation_member",
@@ -735,7 +720,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
             ProviderProbeOnly,
             OperationalProbe,
         ),
-        record(
+        record!(
             "wiki_ingest_extract_receipt",
             "wiki_ops/ingest.rs",
             "extract_ingest_metadata",
@@ -749,7 +734,7 @@ fn model_call_registry() -> Vec<ModelCallRecord> {
 }
 
 fn discover_production_model_calls() -> Vec<ActualModelCall> {
-    let source_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let source_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tachi-server/src");
     let mut files = Vec::new();
     collect_rust_sources(&source_root, &mut files);
     files.sort();
@@ -1138,7 +1123,7 @@ fn unregistered_model_calls(
 }
 
 fn synthetic_successor_slot_registry() -> Vec<ModelCallRecord> {
-    vec![record_with_successor(
+    vec![record_with_successor!(
         "synthetic_summary_slot",
         "synthetic.rs",
         "production",
@@ -1447,7 +1432,7 @@ async fn production(llm: LlmClient) {
 
 #[test]
 fn covered_1522_rejects_record_call_as_receipt_dropping_wrapper() {
-    let record = record(
+    let record = record!(
         "synthetic_covered_record_call",
         "synthetic.rs",
         "durable_owner",

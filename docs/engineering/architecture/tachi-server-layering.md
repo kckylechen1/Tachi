@@ -40,6 +40,5 @@ Existing dependencies across layers are described below.
   unchanged there. `db_ownership` stays in `tachi-server` because `repair`
   and `doctor` tests use its `cfg(test)` injection API, which a dependency
   crate cannot provide.
-- Test-only top-level modules (`tests`, `test_support`,
-  `model_call_census_tests`, `bootstrap_test_api`, `delivery_test_api`,
-  `vault_test_api`) are outside the map.
+- Test-only top-level modules (`tests`, `test_support`, `bootstrap_test_api`,
+  `delivery_test_api`, `vault_test_api`) are outside the map.

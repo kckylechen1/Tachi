@@ -584,7 +584,7 @@ mod tests {
         );
         let missing = compile_current_work_anchor(&target("o/r", 2), Err("not found"), "t0");
         assert_eq!(
-            overall_grounding_status(&[grounded.clone()]),
+            overall_grounding_status(std::slice::from_ref(&grounded)),
             GroundingStatusV1::Grounded
         );
         assert_eq!(

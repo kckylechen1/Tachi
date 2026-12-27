@@ -113,7 +113,7 @@ pub(crate) fn collect_top_consumers(global_db_path: &Path, limit: usize) -> Vec<
             })
         })
         .collect();
-    consumers.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    consumers.sort_by_key(|b| std::cmp::Reverse(b.bytes));
     consumers.truncate(limit);
     consumers
 }

@@ -251,7 +251,7 @@ fn item_for(source: &RawRow) -> PlanItem {
     }
 }
 
-fn row(store: LogicalStore, id: &str, path: &str, metadata: Value) -> RawRow {
+fn row(_store: LogicalStore, id: &str, path: &str, metadata: Value) -> RawRow {
     RawRow {
         id: id.to_string(),
         path: path.to_string(),
@@ -266,12 +266,7 @@ fn row(store: LogicalStore, id: &str, path: &str, metadata: Value) -> RawRow {
         keywords: Vec::new(),
         entities: Vec::new(),
         source: "wiki".to_string(),
-        scope: if store == LogicalStore::BoundProject {
-            "general"
-        } else {
-            "general"
-        }
-        .to_string(),
+        scope: "general".to_string(),
         archived: false,
         revision: 1,
         access_count: 0,
@@ -756,7 +751,7 @@ fn partial_target_phase_replays_without_delete_or_revision_churn() {
     let source_path = directory.path().join("legacy.db");
     let target_path = directory.path().join("shared.db");
     let source_entry = fixture_entry("source", "/wiki/replay", shared_metadata());
-    create_current_fixture(&source_path, &[source_entry.clone()]);
+    create_current_fixture(&source_path, std::slice::from_ref(&source_entry));
     create_current_fixture(&target_path, &[]);
 
     let mut initial_scans = vec![

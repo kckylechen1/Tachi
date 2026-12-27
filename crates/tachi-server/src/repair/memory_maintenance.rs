@@ -731,7 +731,7 @@ fn apply_common(
         return Err("maintenance plan operation does not match CLI command".into());
     }
     let receipt_out = receipt_path(plan_path);
-    if receipt_out == PathBuf::from(&plan.target_path) {
+    if receipt_out == std::path::Path::new(&plan.target_path) {
         return Err("maintenance receipt output must not be the target DB".into());
     }
 

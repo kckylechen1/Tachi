@@ -17,25 +17,7 @@
 // New lints must not be added here quietly — scripts/check_clippy_allow_metadata.py
 // pins this list. Prefer item-level allows with reason/expiry/owner, or fix the lint.
 // `too_many_arguments` stays until call sites grow context/options structs.
-#![allow(
-    clippy::cloned_ref_to_slice_refs,
-    clippy::cmp_owned,
-    clippy::collapsible_if,
-    clippy::derivable_impls,
-    clippy::doc_overindented_list_items,
-    clippy::field_reassign_with_default,
-    clippy::if_same_then_else,
-    clippy::io_other_error,
-    clippy::manual_async_fn,
-    clippy::manual_clamp,
-    clippy::ptr_arg,
-    clippy::redundant_closure,
-    clippy::too_many_arguments,
-    clippy::unnecessary_cast,
-    clippy::unnecessary_sort_by,
-    clippy::useless_conversion,
-    clippy::useless_format
-)]
+#![allow(clippy::ptr_arg, clippy::redundant_closure, clippy::too_many_arguments)]
 
 mod a2a_ops;
 mod action_effect;
@@ -183,7 +165,5 @@ pub fn ensure_tls_provider() {
     tachi_llm::install_tls_provider();
 }
 
-#[cfg(test)]
-mod model_call_census_tests;
 #[cfg(test)]
 mod tests;

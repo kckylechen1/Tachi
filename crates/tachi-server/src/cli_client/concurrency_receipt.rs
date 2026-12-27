@@ -184,20 +184,17 @@ impl ServerHandler for ObservedServer {
         self.inner.list_tools(request, context)
     }
 
-    fn call_tool(
+    async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<rmcp::model::CallToolResponse, rmcp::ErrorData>> + Send + '_
-    {
-        async move {
-            let marker = extract_receipt_marker(&request);
-            let _guard = self.observer.enter(marker);
-            if self.observer.hold_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(self.observer.hold_ms)).await;
-            }
-            self.inner.call_tool(request, context).await
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let marker = extract_receipt_marker(&request);
+        let _guard = self.observer.enter(marker);
+        if self.observer.hold_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.observer.hold_ms)).await;
         }
+        self.inner.call_tool(request, context).await
     }
 }
 

@@ -200,16 +200,15 @@ fn merge_attached_alias(ctx: &mut DbContext) -> Result<PlanCMergeStats, RepairEr
         "DROP TABLE IF EXISTS temp.plan_c_imported_ids;
          CREATE TEMP TABLE plan_c_imported_ids(id TEXT PRIMARY KEY);",
     )?;
-    let stats = {
-        let mut stats = PlanCMergeStats::default();
-        stats.memories = seed_and_copy_missing_memories(&tx)?;
-        stats.memory_vectors = copy_common_rows(
+    let stats = PlanCMergeStats {
+        memories: seed_and_copy_missing_memories(&tx)?,
+        memory_vectors: copy_common_rows(
             &tx,
             "memories_vec",
             &["id"],
             "EXISTS (SELECT 1 FROM temp.plan_c_imported_ids i WHERE i.id = a.id)",
-        )?;
-        stats.memory_edges = copy_common_rows(
+        )?,
+        memory_edges: copy_common_rows(
             &tx,
             "memory_edges",
             &["source_id", "target_id", "relation"],
@@ -217,20 +216,20 @@ fn merge_attached_alias(ctx: &mut DbContext) -> Result<PlanCMergeStats, RepairEr
                 OR a.target_id IN (SELECT id FROM temp.plan_c_imported_ids))
              AND EXISTS (SELECT 1 FROM main.memories m WHERE m.id = a.source_id)
              AND EXISTS (SELECT 1 FROM main.memories m WHERE m.id = a.target_id)",
-        )?;
-        stats.access_history = copy_common_rows(
+        )?,
+        access_history: copy_common_rows(
             &tx,
             "access_history",
             &["memory_id"],
             "EXISTS (SELECT 1 FROM temp.plan_c_imported_ids i WHERE i.id = a.memory_id)",
-        )?;
-        stats.agent_known_state = copy_common_rows(
+        )?,
+        agent_known_state: copy_common_rows(
             &tx,
             "agent_known_state",
             &["agent_id", "memory_id"],
             "EXISTS (SELECT 1 FROM temp.plan_c_imported_ids i WHERE i.id = a.memory_id)",
-        )?;
-        stats.processed_events = copy_common_rows(
+        )?,
+        processed_events: copy_common_rows(
             &tx,
             "processed_events",
             &["event_hash", "worker"],
@@ -238,14 +237,14 @@ fn merge_attached_alias(ctx: &mut DbContext) -> Result<PlanCMergeStats, RepairEr
                 SELECT 1 FROM main.processed_events m
                 WHERE m.event_hash = a.event_hash AND m.worker = a.worker
             )",
-        )?;
-        stats.derived_items = copy_common_rows(
+        )?,
+        derived_items: copy_common_rows(
             &tx,
             "derived_items",
             &["id"],
             "NOT EXISTS (SELECT 1 FROM main.derived_items m WHERE m.id = a.id)",
-        )?;
-        stats
+        )?,
+        ..PlanCMergeStats::default()
     };
     tx.execute_batch("DROP TABLE IF EXISTS temp.plan_c_imported_ids;")?;
     tx.commit()?;

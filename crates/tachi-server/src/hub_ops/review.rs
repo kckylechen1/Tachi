@@ -175,19 +175,17 @@ pub(crate) async fn handle_hub_set_enabled(
         }
     }
 
-    if updated {
-        if params.id.starts_with("skill:") {
-            if params.enabled {
-                if let Ok(cap) = server.get_capability(&params.id) {
-                    if should_expose_skill_tool(&cap) {
-                        let _ = server.register_skill_tool(&cap);
-                    } else {
-                        let _ = server.unregister_skill_tool(&cap.id);
-                    }
+    if updated && params.id.starts_with("skill:") {
+        if params.enabled {
+            if let Ok(cap) = server.get_capability(&params.id) {
+                if should_expose_skill_tool(&cap) {
+                    let _ = server.register_skill_tool(&cap);
+                } else {
+                    let _ = server.unregister_skill_tool(&cap.id);
                 }
-            } else {
-                let _ = server.unregister_skill_tool(&params.id);
             }
+        } else {
+            let _ = server.unregister_skill_tool(&params.id);
         }
     }
 

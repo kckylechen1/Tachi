@@ -53,10 +53,10 @@ pub fn gc_manifest(manifest_path: &Path) -> std::io::Result<GcReport> {
     };
     let orig_bytes = std::fs::read(manifest_path)?;
     crate::utils::write_owner_only_file_atomic(&backup_path, &orig_bytes).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("manifest backup write {}: {e}", backup_path.display()),
-        )
+        std::io::Error::other(format!(
+            "manifest backup write {}: {e}",
+            backup_path.display()
+        ))
     })?;
 
     // 3. Per-entry pass.

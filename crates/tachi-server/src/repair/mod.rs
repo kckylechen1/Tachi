@@ -434,7 +434,7 @@ pub fn backup_db(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 fn sqlite_io_error(e: rusqlite::Error) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, e)
+    std::io::Error::other(e)
 }
 
 fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {

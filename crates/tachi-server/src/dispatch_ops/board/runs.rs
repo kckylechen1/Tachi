@@ -936,7 +936,7 @@ mod tests {
         std::fs::create_dir_all(&run_dir).expect("create run dir");
         std::fs::write(
             run_dir.join("status.json"),
-            vec![b' '; BOARD_RUN_STATUS_JSON_MAX_BYTES as usize + 1],
+            vec![b' '; BOARD_RUN_STATUS_JSON_MAX_BYTES + 1],
         )
         .expect("write oversized status");
 

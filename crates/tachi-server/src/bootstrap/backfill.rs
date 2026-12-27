@@ -38,11 +38,12 @@ fn ensure_no_skipped_aliases(
     if report.skipped_aliases.is_empty() {
         return Ok(());
     }
-    Err(IoError::new(
-        ErrorKind::Other,
-        crate::provider_config::describe_skipped_aliases(&report.skipped_aliases),
+    Err(
+        IoError::other(crate::provider_config::describe_skipped_aliases(
+            &report.skipped_aliases,
+        ))
+        .into(),
     )
-    .into())
 }
 
 /// #1181: build the write-open [`DbOpenContext`] every `backfill-*` in-process
@@ -128,14 +129,13 @@ pub(super) async fn run_backfill_vectors(
     }
 
     let llm = LlmClient::new().map_err(|e| format!("LLM client init failed: {e}"))?;
-    let materialize_report = materialize_standalone(&llm, vault_db_path)
-        .map_err(|e| IoError::new(ErrorKind::Other, e))?;
+    let materialize_report = materialize_standalone(&llm, vault_db_path).map_err(IoError::other)?;
     // #1279: backfill stays strict — batch jobs fail-fast on skipped aliases.
     ensure_no_skipped_aliases(&materialize_report)?;
-    let entries = list_missing_vector_entries(&store, skip_recall_cache, None)
-        .map_err(|e| IoError::new(ErrorKind::Other, e))?;
+    let entries =
+        list_missing_vector_entries(&store, skip_recall_cache, None).map_err(IoError::other)?;
 
-    let batch_size = batch_size.min(128).max(1);
+    let batch_size = batch_size.clamp(1, 128);
     let total_missing = entries.len();
     let mut processed = 0usize;
     let mut skipped = 0usize;
@@ -906,8 +906,7 @@ pub(super) async fn run_backfill_summaries(
 
     let llm = LlmClient::new_with_vault_db(Some(vault_db_path))
         .map_err(|e| format!("LLM client init failed: {e}"))?;
-    let materialize_report = materialize_standalone(&llm, vault_db_path)
-        .map_err(|e| IoError::new(ErrorKind::Other, e))?;
+    let materialize_report = materialize_standalone(&llm, vault_db_path).map_err(IoError::other)?;
     // #1279: backfill stays strict — batch jobs fail-fast on skipped aliases.
     ensure_no_skipped_aliases(&materialize_report)?;
     let concurrency = backfill_llm_concurrency();
@@ -1070,8 +1069,7 @@ pub(super) async fn run_backfill_metadata(
 
     let llm = LlmClient::new_with_vault_db(Some(vault_db_path))
         .map_err(|e| format!("LLM client init failed: {e}"))?;
-    let materialize_report = materialize_standalone(&llm, vault_db_path)
-        .map_err(|e| IoError::new(ErrorKind::Other, e))?;
+    let materialize_report = materialize_standalone(&llm, vault_db_path).map_err(IoError::other)?;
     // #1279: backfill stays strict — batch jobs fail-fast on skipped aliases.
     ensure_no_skipped_aliases(&materialize_report)?;
     let concurrency = backfill_llm_concurrency();

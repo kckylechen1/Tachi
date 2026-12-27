@@ -10,12 +10,12 @@
 //!   * LegacySchema        — has old OpenClaw `chunks` table, no `memories`
 //!   * Placeholder         — 0-byte file or obviously empty
 //!   * Backup              — filename matches .bak.* / .broken / .corrupted /
-//!                            .old.sqlite / pre-split / .checkpointed.db pattern
+//!     .old.sqlite / pre-split / .checkpointed.db pattern
 //!
 //! Auto-fix on first run handles two safe categories:
 //!   * Placeholder → quarantine to ~/.tachi/quarantine/placeholders/<ts>/
 //!   * WalOrphan   → copy aside, wal_checkpoint(TRUNCATE) on the COPY,
-//!                   write to <orig>.checkpointed.db. Original untouched.
+//!     write to <orig>.checkpointed.db. Original untouched.
 
 mod autofix;
 mod classify;

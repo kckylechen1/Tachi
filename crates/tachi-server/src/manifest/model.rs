@@ -79,18 +79,10 @@ impl Manifest {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("manifest serialize: {e}"),
-            )
-        })?;
-        crate::utils::write_owner_only_file_atomic(path, json.as_bytes()).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("manifest atomic write: {e}"),
-            )
-        })
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::other(format!("manifest serialize: {e}")))?;
+        crate::utils::write_owner_only_file_atomic(path, json.as_bytes())
+            .map_err(|e| std::io::Error::other(format!("manifest atomic write: {e}")))
     }
 
     /// Populate from a doctor scan. Healthy + WalOrphan + LegacySchema get

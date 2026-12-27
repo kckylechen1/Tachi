@@ -62,17 +62,13 @@ pub(super) fn init_tracing(app_home: &std::path::Path) {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             self.0
                 .lock()
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::Other, "log writer mutex poisoned")
-                })?
+                .map_err(|_| std::io::Error::other("log writer mutex poisoned"))?
                 .write(buf)
         }
         fn flush(&mut self) -> std::io::Result<()> {
             self.0
                 .lock()
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::Other, "log writer mutex poisoned")
-                })?
+                .map_err(|_| std::io::Error::other("log writer mutex poisoned"))?
                 .flush()
         }
     }

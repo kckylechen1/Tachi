@@ -12,7 +12,7 @@ pub(super) async fn run_db_worker(
     // Stagger startup by a small jitter derived from the path so 30+
     // workers don't all tick at the same wall-clock instant. The jitter
     // is bounded to half the poll interval.
-    let jitter_secs = (path_hash(&target.binding.db.path) % POLL_INTERVAL.as_secs()) as u64;
+    let jitter_secs = path_hash(&target.binding.db.path) % POLL_INTERVAL.as_secs();
     tokio::time::sleep(Duration::from_secs(jitter_secs)).await;
 
     let mut tick = interval_at(Instant::now(), POLL_INTERVAL);

@@ -361,12 +361,14 @@ fn scan_with_open_mode(
     }
     findings.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let mut summary = SummaryByClass::default();
-    summary.total_databases = physical_stores.len();
-    summary.total_aliases = resolved_aliases;
-    summary.resolved_aliases = resolved_aliases;
-    summary.unresolved_paths = unresolved_path_count;
-    summary.path_appearances = resolved_aliases + unresolved_path_count;
+    let mut summary = SummaryByClass {
+        total_databases: physical_stores.len(),
+        total_aliases: resolved_aliases,
+        resolved_aliases,
+        unresolved_paths: unresolved_path_count,
+        path_appearances: resolved_aliases + unresolved_path_count,
+        ..SummaryByClass::default()
+    };
     for f in &read_representative_findings {
         match f.classification {
             DbClassification::Healthy => summary.healthy += 1,

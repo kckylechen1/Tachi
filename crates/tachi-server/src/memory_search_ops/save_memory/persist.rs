@@ -279,13 +279,13 @@ pub(in crate::memory_search_ops::save_memory) fn upsert_wiki_projection_entry(
         let (result, metadata, duplicates_superseded, previous_revision) = store
             .with_immutable_supersession_transaction(|projection| {
                 let active = projection.find_active_wiki_entry_by_path(&entry.path)?;
-                if idless_identity.is_none() {
-                    if active.as_ref().map(|winner| winner.id.as_str()) != Some(entry.id.as_str()) {
-                        return Err(memcore::MemoryError::InvalidArg(format!(
-                            "wiki projection canonical changed before commit: expected {}",
-                            entry.id
-                        )));
-                    }
+                if idless_identity.is_none()
+                    && active.as_ref().map(|winner| winner.id.as_str()) != Some(entry.id.as_str())
+                {
+                    return Err(memcore::MemoryError::InvalidArg(format!(
+                        "wiki projection canonical changed before commit: expected {}",
+                        entry.id
+                    )));
                 }
                 // Update lineage belongs to the same writer snapshot as the
                 // mutation. A facade pre-read can be stale by the time this

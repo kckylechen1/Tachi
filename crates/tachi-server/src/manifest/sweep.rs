@@ -28,9 +28,9 @@ pub struct SweepAction {
 ///   1. The file must be classified Placeholder or Backup.
 ///   2. The file must NOT be in the manifest (owned files are sacred).
 ///   3. The file must live under a "Tachi-owned root" — either:
-///        a. its parent directory contains a manifest-recorded Tachi DB, OR
-///        b. its path matches one of the well-known Tachi roots
-///           (`~/.tachi`, `~/.openclaw/extensions/tachi`, `~/.gemini/antigravity`).
+///      a. its parent directory contains a manifest-recorded Tachi DB, OR
+///      b. its path matches one of the well-known Tachi roots
+///      (`~/.tachi`, `~/.openclaw/extensions/tachi`, `~/.gemini/antigravity`).
 ///      This prevents sweeping unrelated sqlite files like `5min.db`,
 ///      `rust_gateway.db`, `cursor_mcp.db` which belong to other tools.
 ///   4. Quarantine target names are made unique with a numeric suffix to avoid

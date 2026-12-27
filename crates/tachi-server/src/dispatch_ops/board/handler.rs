@@ -39,10 +39,10 @@ pub(super) fn bounded_run_scan_limit(limit: usize) -> usize {
     if limit == 0 {
         return 0;
     }
-    limit
-        .saturating_mul(BOARD_RUN_SCAN_PER_RETURNED_ROW)
-        .max(BOARD_RUN_SCAN_MINIMUM)
-        .min(BOARD_RUN_DIRECTORY_CANDIDATE_HARD_MAX)
+    limit.saturating_mul(BOARD_RUN_SCAN_PER_RETURNED_ROW).clamp(
+        BOARD_RUN_SCAN_MINIMUM,
+        BOARD_RUN_DIRECTORY_CANDIDATE_HARD_MAX,
+    )
 }
 
 pub(super) fn bounded_kanban_fetch_limit(limit: usize) -> usize {
@@ -51,8 +51,10 @@ pub(super) fn bounded_kanban_fetch_limit(limit: usize) -> usize {
     }
     limit
         .saturating_mul(BOARD_KANBAN_FETCH_PER_RETURNED_ROW)
-        .max(BOARD_KANBAN_FETCH_MINIMUM)
-        .min(BOARD_KANBAN_FETCH_CANDIDATE_HARD_MAX)
+        .clamp(
+            BOARD_KANBAN_FETCH_MINIMUM,
+            BOARD_KANBAN_FETCH_CANDIDATE_HARD_MAX,
+        )
 }
 
 fn recent_kanban_entries(
