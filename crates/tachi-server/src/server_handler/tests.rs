@@ -1296,9 +1296,11 @@ fn emit_mcp_tool_audit_logs_structured_fields_without_arguments() {
 
 #[test]
 fn session_identity_debug_never_shows_the_proxy_token() {
-    let mut identity = HttpSessionIdentity::default();
-    identity.internal_proxy_token = Some("owner-proxy-capability".to_string());
-    identity.project = Some("tachi".to_string());
+    let identity = HttpSessionIdentity {
+        internal_proxy_token: Some("owner-proxy-capability".to_string()),
+        project: Some("tachi".to_string()),
+        ..HttpSessionIdentity::default()
+    };
     let rendered = format!("{identity:?}");
     assert!(!rendered.contains("owner-proxy-capability"), "{rendered}");
     assert!(

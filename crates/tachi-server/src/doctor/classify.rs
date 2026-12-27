@@ -228,8 +228,6 @@ fn classify_one_with_provider_mode(
         // Distinguish "vec extension issue" from real corruption.
         let class = if has_memories_vec && msg.to_ascii_lowercase().contains("no such module") {
             DbClassification::VecExtensionMissing
-        } else if msg.contains("malformed") || msg.contains("not a database") {
-            DbClassification::Corrupt
         } else {
             DbClassification::Corrupt
         };

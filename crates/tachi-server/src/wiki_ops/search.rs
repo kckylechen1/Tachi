@@ -146,7 +146,7 @@ pub(crate) async fn collect_wiki_search_value(
     let search_params = SearchMemoryParams {
         query: query.clone(),
         query_vec: None,
-        top_k: params.top_k.max(1).min(50),
+        top_k: params.top_k.clamp(1, 50),
         path_prefix: path_prefix.clone(),
         include_training: false,
         include_archived: params.include_archived,
@@ -272,7 +272,7 @@ async fn search_wiki_rows_for_plan_inner(
             return Err(format!("Wiki project '{project}' not found"));
         }
     }
-    let final_top_k = params.top_k.max(1).min(50);
+    let final_top_k = params.top_k.clamp(1, 50);
     let pack = MultiEvidencePackOpts {
         top_k: final_top_k,
         enabled: params.multi_evidence_pack,
@@ -508,7 +508,7 @@ pub(crate) fn collect_wiki_browse_value(
         }
         Some(category) => {
             let resolved_path = resolve_wiki_category(category);
-            let limit = params.limit.max(1).min(500);
+            let limit = params.limit.clamp(1, 500);
 
             let entries = list_wiki_entries_for_plan(
                 server,

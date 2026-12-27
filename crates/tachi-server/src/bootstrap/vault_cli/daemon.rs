@@ -297,10 +297,10 @@ pub(super) async fn call_daemon_vault_unlock(
         Ok(out) => {
             // Daemon call succeeded but the password write to the FIFO
             // failed — that's a genuine, informative failure.
-            writer_result.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            writer_result?;
             Ok(out)
         }
-        Err(call_err) => Err(call_err.into()),
+        Err(call_err) => Err(call_err),
     }
 }
 

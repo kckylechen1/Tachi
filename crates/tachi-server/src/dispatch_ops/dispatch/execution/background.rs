@@ -1152,11 +1152,10 @@ pub(in crate::dispatch_ops::dispatch) fn spawn_background_dispatch(ctx: Backgrou
                 d_id, error
             );
         }
-        let final_status_state = if native_staff_lifecycle_failed || result_persist_error.is_some()
-        {
-            "TASK_STATE_FAILED"
-        } else if matches!(&result, Err(error) if error == "managed_cancelled")
-            && credential_cleanup_failed
+        let final_status_state = if native_staff_lifecycle_failed
+            || result_persist_error.is_some()
+            || (matches!(&result, Err(error) if error == "managed_cancelled")
+                && credential_cleanup_failed)
         {
             "TASK_STATE_FAILED"
         } else if matches!(&result, Err(error) if error == "managed_cancelled") {

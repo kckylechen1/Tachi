@@ -188,9 +188,7 @@ pub(crate) struct VectorBatchWriteOutcome {
 fn embedding_input(text: &str, summary: &str) -> String {
     let t = text.trim();
     let summary = summary.trim();
-    let s = if t.chars().count() > 500 && !summary.is_empty() {
-        summary
-    } else if t.len() < 10 && !summary.is_empty() {
+    let s = if !summary.is_empty() && (t.chars().count() > 500 || t.len() < 10) {
         summary
     } else {
         t

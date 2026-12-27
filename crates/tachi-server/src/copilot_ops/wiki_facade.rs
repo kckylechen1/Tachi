@@ -311,11 +311,11 @@ pub(super) fn wiki_slug(input: &str) -> String {
         } else if matches!(
             ch,
             '-' | ' ' | '\t' | '\n' | '\r' | ':' | '：' | '/' | '\\' | '|'
-        ) {
-            if !output.is_empty() && !previous_was_sep {
-                output.push('-');
-                previous_was_sep = true;
-            }
+        ) && !output.is_empty()
+            && !previous_was_sep
+        {
+            output.push('-');
+            previous_was_sep = true;
         }
     }
 

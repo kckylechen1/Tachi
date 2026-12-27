@@ -235,7 +235,7 @@ pub(crate) fn list_active_patterns(
 ) -> Result<Vec<MemoryEntry>, String> {
     let target = ContinuityEventTarget::from_default_write(server, project);
     let limit = query_limit(limit);
-    let scan_limit = limit.saturating_mul(4).max(50).min(500);
+    let scan_limit = limit.saturating_mul(4).clamp(50, 500);
     let mut patterns = list_projection_memories(server, &target, "/user/patterns", scan_limit)?
         .into_iter()
         .filter(is_active_pattern_projection)

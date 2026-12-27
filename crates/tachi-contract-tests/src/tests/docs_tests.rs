@@ -3,6 +3,7 @@ mod hypermem_gate;
 mod kernel_surface;
 mod memories_writer_census;
 mod memory_action_contract;
+mod model_call_census;
 mod portable_kernel_split;
 mod store_trigger_ddl_census;
 mod task_action_contract;

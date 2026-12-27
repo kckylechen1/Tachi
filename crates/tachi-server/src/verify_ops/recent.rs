@@ -54,7 +54,7 @@ fn recent_summaries_in(
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         candidates.push((modified, ledger_path));
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|b| std::cmp::Reverse(b.0));
     candidates.truncate(scan_cap);
 
     let mut summaries = Vec::new();

@@ -8,7 +8,7 @@
 //!   - `tachi repair quarantine list`           — full inventory
 //!   - `tachi repair quarantine restore --id …` — same-DB restore to original_path
 //!   - `tachi repair quarantine restore-all --to-db <label>`
-//!         — bulk cross-DB physical move (INSERT into dest → verify → DELETE from src)
+//!     — bulk cross-DB physical move (INSERT into dest → verify → DELETE from src)
 //!   - `tachi repair quarantine purge --older-than <days>`
 
 use std::path::PathBuf;

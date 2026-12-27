@@ -99,7 +99,7 @@ pub(crate) async fn handle_memory_ask(
         multi_evidence_pack: params.multi_evidence_pack,
         query: query.clone(),
         scope: params.scope.clone().unwrap_or_else(|| "all".to_string()),
-        top_k: params.top_k.max(3).min(10),
+        top_k: params.top_k.clamp(3, 10),
         path_prefix: params.path_prefix.clone(),
         project: params.project.clone(),
         read_library: params.read_library,

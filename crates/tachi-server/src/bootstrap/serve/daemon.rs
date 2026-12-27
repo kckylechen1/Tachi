@@ -1851,7 +1851,7 @@ mod tests {
 
     #[test]
     fn serve_exit_err_is_fatal() {
-        let err = std::io::Error::new(std::io::ErrorKind::Other, "listener exploded");
+        let err = std::io::Error::other("listener exploded");
         // An error is fatal regardless of whether a shutdown was in progress.
         for cancelled in [false, true] {
             match serve_exit_decision(&Err(err_like(&err)), cancelled) {

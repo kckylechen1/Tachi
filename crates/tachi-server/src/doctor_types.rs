@@ -47,7 +47,7 @@ impl DbClassification {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct JobBreakdown {
     pub total: usize,
     pub completed: usize,
@@ -55,19 +55,6 @@ pub struct JobBreakdown {
     pub failed: usize,
     pub pending: usize,
     pub other: usize,
-}
-
-impl Default for JobBreakdown {
-    fn default() -> Self {
-        Self {
-            total: 0,
-            completed: 0,
-            skipped: 0,
-            failed: 0,
-            pending: 0,
-            other: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]

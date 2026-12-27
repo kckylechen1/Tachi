@@ -24,7 +24,7 @@ pub(super) fn merge_config_env(existing: &str, updates: &[(String, String)]) -> 
                     let after_key = trimmed.strip_prefix(&prefix).unwrap_or("");
                     // Find # that is preceded by whitespace (inline comment marker)
                     if let Some(pos) = after_key.find(" #") {
-                        format!("{}", &after_key[pos..])
+                        after_key[pos..].to_string()
                     } else {
                         String::new()
                     }

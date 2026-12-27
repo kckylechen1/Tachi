@@ -72,7 +72,7 @@ fn resolve_hub_enable_preflight_db(cli: &Cli, home: &Path, app_home: &Path) -> O
             .ok()
             .and_then(|manifest| manifest.global().cloned())
         {
-            if PathBuf::from(entry.path) != default_global {
+            if std::path::Path::new(&entry.path) != default_global {
                 return None;
             }
         }

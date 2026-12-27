@@ -378,7 +378,7 @@ pub(crate) fn list_recent_checkpoint_entries_for_project(
         let bb = b.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
         bb.cmp(aa)
     });
-    rows.truncate(limit.max(1).min(50));
+    rows.truncate(limit.clamp(1, 50));
     rows
 }
 
@@ -388,7 +388,7 @@ fn list_recent_entries_by_path(
     limit: usize,
     include_test: bool,
 ) -> Vec<serde_json::Value> {
-    let limit = limit.max(1).min(50);
+    let limit = limit.clamp(1, 50);
     let mut rows = Vec::new();
     collect_entries_for_status(
         server.global_db_path_buf().as_path(),

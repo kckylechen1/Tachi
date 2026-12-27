@@ -54,7 +54,7 @@ pub(crate) struct DomainRoute {
     pub domains: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub(crate) struct RoutingConfig {
     /// Additional project libraries to search, in order, only after the workspace
@@ -80,22 +80,6 @@ pub(crate) struct RoutingConfig {
     pub foreign_domains: Vec<String>,
     /// `entry.path` prefixes that mark a memory as foreign to the sigil project.
     pub foreign_path_prefixes: Vec<String>,
-}
-
-impl Default for RoutingConfig {
-    fn default() -> Self {
-        Self {
-            fallback_projects: Vec::new(),
-            fallback_workspaces: Vec::new(),
-            domain_routes: Vec::new(),
-            ticker_route_project: None,
-            project_routes: Vec::new(),
-            foreign_domain_word_terms: Vec::new(),
-            foreign_domain_substring_terms: Vec::new(),
-            foreign_domains: Vec::new(),
-            foreign_path_prefixes: Vec::new(),
-        }
-    }
 }
 
 /// A source is admitted only when reached. Failed identity or store reads are

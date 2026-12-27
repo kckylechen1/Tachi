@@ -26,8 +26,7 @@ pub(crate) fn has_legacy_tachi_block(content: &str) -> bool {
 }
 
 pub(crate) fn agent_memory_rules_body() -> String {
-    format!(
-        "## Tachi Memory Rules\n\n\
+    "## Tachi Memory Rules\n\n\
 ### Project memory with `tachi_memory`\n\
 Check the instance and workspace binding first. Omit project in bound sessions. Never substitute global memory for missing project access. Writes require owner authorization and host permission.\n\
 - `action=\"briefing\"` resumes work after handoff or context loss.\n\
@@ -41,7 +40,7 @@ Check receipts. The legacy OpenClaw `agent_end` auto-capture adapter is retired.
 ### Delegation — native subagent first\n\
 - Use the host harness's native subagent for ordinary local delegation. Tachi remains memory, policy, claims, ledger, receipts, and eval.\n\
 - `tachi_task` no longer owns worker launch (`action=\"dispatch\"`/`wait`/`cancel` were removed): use the host harness's native subagent, or `tachi_staff(action=\"start\", task=..., staffing_reason=\"durable_cross_session\")` for an explicit durable/remote exception. `staffing_reason` is a REQUIRED typed value: explicit_user_request | durable_cross_session | cross_device_remote | native_subagent_unavailable. Tachi availability, parallelism, tracking, or vendor choice alone is not a reason.\n"
-    )
+        .to_string()
 }
 
 pub(crate) fn agent_memory_rules_block() -> String {

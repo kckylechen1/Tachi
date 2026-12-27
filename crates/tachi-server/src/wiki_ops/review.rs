@@ -417,7 +417,7 @@ fn resolve_referenced_file(
             std::fs::canonicalize(reference.trim()).map_err(|error| {
                 format!("referenced file '{reference}' cannot be resolved: {error}")
             })?,
-            format!("a local absolute path"),
+            "a local absolute path".to_string(),
         ),
         ReferenceTarget::RepoRelative { root, relative } => {
             let joined = root.join(relative);
@@ -439,7 +439,7 @@ fn resolve_referenced_file(
             }
             (
                 referenced,
-                format!("a repo-relative path under the source root"),
+                "a repo-relative path under the source root".to_string(),
             )
         }
         ReferenceTarget::OperatorAttested => {

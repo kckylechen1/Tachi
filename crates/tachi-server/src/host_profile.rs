@@ -282,8 +282,7 @@ pub(crate) fn run_cli(
                     "no home to save the host profile in was found, and none was named. Set TACHI_HOME to an absolute path.",
                 )
             })?;
-            persist_profile(profile, home)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
+            persist_profile(profile, home).map_err(std::io::Error::other)?;
             let result = json!({
                 "profile": profile.name(),
                 "max_execution_level": profile.max_execution_level().as_str(),

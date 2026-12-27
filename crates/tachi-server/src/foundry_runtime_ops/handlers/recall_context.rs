@@ -124,7 +124,7 @@ pub(crate) async fn handle_recall_context(
 
     // ── Wiki auto-search: enrich recall with wiki knowledge ─────────────
     let (wiki_rows, wiki_context) = if params.include_wiki && !params.query.trim().is_empty() {
-        let wiki_top_k = params.wiki_top_k.max(1).min(10);
+        let wiki_top_k = params.wiki_top_k.clamp(1, 10);
         let wiki_plan = WikiReadPlan::from_project(params.wiki_project.as_deref())?;
         let result = crate::wiki_ops::search_wiki_rows_for_plan(
             server,

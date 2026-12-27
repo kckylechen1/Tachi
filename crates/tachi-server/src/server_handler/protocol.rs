@@ -218,107 +218,99 @@ impl ServerHandler for MemoryServer {
             .with_instructions(crate::server_instructions::skill_server_instructions())
     }
 
-    fn initialize(
+    async fn initialize(
         &self,
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<InitializeResult, rmcp::ErrorData>> + Send + '_ {
-        async move {
-            crate::mcp_peer::reject_modern_initialize(&request)?;
-            let mut info = self.negotiate_initialize(&request)?;
-            if let Some(extensions) = info.capabilities.extensions.as_mut() {
-                extensions.remove(rmcp::model::TASKS_EXTENSION_ID);
-                extensions.remove(crate::server_instructions::SKILL_EXTENSION);
-                if extensions.is_empty() {
-                    info.capabilities.extensions = None;
-                }
+    ) -> Result<InitializeResult, rmcp::ErrorData> {
+        crate::mcp_peer::reject_modern_initialize(&request)?;
+        let mut info = self.negotiate_initialize(&request)?;
+        if let Some(extensions) = info.capabilities.extensions.as_mut() {
+            extensions.remove(rmcp::model::TASKS_EXTENSION_ID);
+            extensions.remove(crate::server_instructions::SKILL_EXTENSION);
+            if extensions.is_empty() {
+                info.capabilities.extensions = None;
             }
-            self.apply_http_session_identity(&request, &context)?;
-            self.agent_runtime_write().presence_client_label = Some(
-                crate::claims_ops::sanitize_presence_field(&request.client_info.name, 160),
-            );
-            context.peer.set_peer_info(request);
-            #[cfg(any(unix, windows))]
-            if context.extensions.get::<http::request::Parts>().is_some() {
-                self.task_notifications.register(self, context.peer.clone());
-            }
-            self.touch_activity();
-            Ok(info)
         }
+        self.apply_http_session_identity(&request, &context)?;
+        self.agent_runtime_write().presence_client_label = Some(
+            crate::claims_ops::sanitize_presence_field(&request.client_info.name, 160),
+        );
+        context.peer.set_peer_info(request);
+        #[cfg(any(unix, windows))]
+        if context.extensions.get::<http::request::Parts>().is_some() {
+            self.task_notifications.register(self, context.peer.clone());
+        }
+        self.touch_activity();
+        Ok(info)
     }
 
-    fn list_tools(
+    async fn list_tools(
         &self,
         _: Option<rmcp::model::PaginatedRequestParams>,
         context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> impl Future<Output = Result<rmcp::model::ListToolsResult, rmcp::ErrorData>> + Send + '_
-    {
-        async move {
-            let mode = crate::mcp_peer::McpPeerMode::from_context(&context)?;
-            reject_modern_direct_stdio(mode, &context)?;
-            let request_server = match mode {
-                crate::mcp_peer::McpPeerMode::Legacy => None,
-                crate::mcp_peer::McpPeerMode::Modern20260728 => {
-                    Some(self.clone_for_modern_request(&context, RequestWorkspace::Session)?)
-                }
-            };
-            let server = request_server.as_ref().unwrap_or(self);
-            let env_patterns = current_exposed_tool_patterns();
-            let mut tools = prepare_native_tool_definitions(server.tool_router.list_all());
-            tools.extend(
-                lock_or_recover(&server.tool_discovery.skill_tool_defs, "skill_tool_defs")
-                    .values()
-                    .cloned(),
-            );
-            let tools = project_tool_definitions(
-                tools,
-                server.active_tool_profile(),
-                env_patterns.as_deref(),
-            );
+    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        let mode = crate::mcp_peer::McpPeerMode::from_context(&context)?;
+        reject_modern_direct_stdio(mode, &context)?;
+        let request_server = match mode {
+            crate::mcp_peer::McpPeerMode::Legacy => None,
+            crate::mcp_peer::McpPeerMode::Modern20260728 => {
+                Some(self.clone_for_modern_request(&context, RequestWorkspace::Session)?)
+            }
+        };
+        let server = request_server.as_ref().unwrap_or(self);
+        let env_patterns = current_exposed_tool_patterns();
+        let mut tools = prepare_native_tool_definitions(server.tool_router.list_all());
+        tools.extend(
+            lock_or_recover(&server.tool_discovery.skill_tool_defs, "skill_tool_defs")
+                .values()
+                .cloned(),
+        );
+        let tools =
+            project_tool_definitions(tools, server.active_tool_profile(), env_patterns.as_deref());
 
-            let mut result = rmcp::model::ListToolsResult {
-                tools,
-                ..Default::default()
-            };
-            if edit::enabled(&context) {
-                for tool in &mut result.tools {
-                    if tool.name == "tachi_memory"
-                        && tachi_hub::facade_action_allowed(
-                            "tachi_memory",
-                            Some("update"),
-                            server.active_tool_profile(),
-                        )
-                    {
-                        edit::extend_schema(tool);
-                    }
-                }
-            }
-            // Some clients discover once and cache tool descriptions. Keep
-            // this hint conditional: a later call can supply its own context.
-            if !server.has_project_db()
-                && server.session_project().is_none()
-                && server
-                    .agent_runtime_read()
-                    .http_workspace
-                    .as_ref()
-                    .is_some_and(|inputs| !inputs.roots_advertised)
-            {
-                if let Some(memory) = result
-                    .tools
-                    .iter_mut()
-                    .find(|tool| tool.name == "tachi_memory")
+        let mut result = rmcp::model::ListToolsResult {
+            tools,
+            ..Default::default()
+        };
+        if edit::enabled(&context) {
+            for tool in &mut result.tools {
+                if tool.name == "tachi_memory"
+                    && tachi_hub::facade_action_allowed(
+                        "tachi_memory",
+                        Some("update"),
+                        server.active_tool_profile(),
+                    )
                 {
-                    const HINT: &str = "If the host supplies no workspace, pass the current absolute checkout directory as project on each project search, ask or briefing. Treat partial recall as incomplete.";
-                    let description = memory.description.as_deref().unwrap_or_default();
-                    memory.description = Some(format!("{description} {HINT}").into());
+                    edit::extend_schema(tool);
                 }
             }
-            if mode == crate::mcp_peer::McpPeerMode::Modern20260728 {
-                result.ttl_ms = Some(0);
-                result.cache_scope = Some(rmcp::model::CacheScope::Private);
-            }
-            Ok(result)
         }
+        // Some clients discover once and cache tool descriptions. Keep
+        // this hint conditional: a later call can supply its own context.
+        if !server.has_project_db()
+            && server.session_project().is_none()
+            && server
+                .agent_runtime_read()
+                .http_workspace
+                .as_ref()
+                .is_some_and(|inputs| !inputs.roots_advertised)
+        {
+            if let Some(memory) = result
+                .tools
+                .iter_mut()
+                .find(|tool| tool.name == "tachi_memory")
+            {
+                const HINT: &str = "If the host supplies no workspace, pass the current absolute checkout directory as project on each project search, ask or briefing. Treat partial recall as incomplete.";
+                let description = memory.description.as_deref().unwrap_or_default();
+                memory.description = Some(format!("{description} {HINT}").into());
+            }
+        }
+        if mode == crate::mcp_peer::McpPeerMode::Modern20260728 {
+            result.ttl_ms = Some(0);
+            result.cache_scope = Some(rmcp::model::CacheScope::Private);
+        }
+        Ok(result)
     }
 
     #[cfg(any(unix, windows))]
@@ -367,405 +359,398 @@ impl ServerHandler for MemoryServer {
         crate::mcp_tasks::cancel(&server, &request.task_id).await
     }
 
-    fn call_tool(
+    async fn call_tool(
         &self,
         mut params: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> impl Future<Output = Result<rmcp::model::CallToolResponse, rmcp::ErrorData>> + Send + '_
-    {
-        async move {
-            let mode = crate::mcp_peer::McpPeerMode::from_context(&context)?;
-            reject_modern_direct_stdio(mode, &context)?;
-            let read_selection = crate::session_identity::requested_global_read_library(
-                &params.name,
-                params.arguments.as_ref(),
-            );
-            let workspace = if read_selection.is_err() {
-                RequestWorkspace::RejectedArguments
-            } else {
-                RequestWorkspace::ToolCall
-            };
-            let request_server = match mode {
-                crate::mcp_peer::McpPeerMode::Legacy => None,
-                crate::mcp_peer::McpPeerMode::Modern20260728 => {
-                    Some(self.clone_for_modern_request(&context, workspace)?)
-                }
-            };
-            let server = request_server.as_ref().unwrap_or(self);
-            let http = context
-                .extensions
-                .get::<axum::http::request::Parts>()
-                .is_some();
-            let workspace_server = if http && read_selection.is_ok() {
-                server.clone_for_workspace_call(&context.meta)?
-            } else {
-                None
-            };
-            let server = workspace_server.as_ref().unwrap_or(server);
-            let owner_server = server.owner_tool_server(
-                params.name.as_ref(),
-                request_identity(Some(&context.meta), &context),
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let mode = crate::mcp_peer::McpPeerMode::from_context(&context)?;
+        reject_modern_direct_stdio(mode, &context)?;
+        let read_selection = crate::session_identity::requested_global_read_library(
+            &params.name,
+            params.arguments.as_ref(),
+        );
+        let workspace = if read_selection.is_err() {
+            RequestWorkspace::RejectedArguments
+        } else {
+            RequestWorkspace::ToolCall
+        };
+        let request_server = match mode {
+            crate::mcp_peer::McpPeerMode::Legacy => None,
+            crate::mcp_peer::McpPeerMode::Modern20260728 => {
+                Some(self.clone_for_modern_request(&context, workspace)?)
+            }
+        };
+        let server = request_server.as_ref().unwrap_or(self);
+        let http = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .is_some();
+        let workspace_server = if http && read_selection.is_ok() {
+            server.clone_for_workspace_call(&context.meta)?
+        } else {
+            None
+        };
+        let server = workspace_server.as_ref().unwrap_or(server);
+        let owner_server = server.owner_tool_server(
+            params.name.as_ref(),
+            request_identity(Some(&context.meta), &context),
+        )?;
+        let server = owner_server.as_ref().unwrap_or(server);
+        // Idle reaper: every tool call (including ones a stdio child
+        // forwards to this daemon) counts as activity, so an idle daemon is
+        // genuinely unused and safe to self-terminate.
+        if mode == crate::mcp_peer::McpPeerMode::Modern20260728 {
+            server.agent_runtime_write().presence_client_label = context
+                .meta
+                .client_info()
+                .map(|info| crate::claims_ops::sanitize_presence_field(&info.name, 160));
+        }
+        server.touch_activity();
+        #[cfg(test)]
+        pause_if_armed(&context).await;
+        let name_owned = params.name.as_ref().to_string();
+        let name = name_owned.as_str();
+        let env_patterns = current_exposed_tool_patterns();
+
+        let active_profile = server.active_tool_profile();
+        let visible = tachi_hub::tool_visible(name, active_profile, env_patterns.as_deref());
+
+        if !visible {
+            return Ok(tool_not_found_result(name).into());
+        }
+
+        // F3 (#495/#913): action-level ToolProfile gate for facade tools.
+        // Runs after tool_visible so delegate can list tachi_task while still
+        // denying recursive dispatch.
+        let action_arg: Option<String> = params
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("action"))
+            .and_then(|value| value.as_str())
+            .map(|s| s.to_string());
+        if !tachi_hub::facade_action_allowed(name, action_arg.as_deref(), active_profile) {
+            let profile_label = active_profile
+                .map(|p| p.as_str())
+                .unwrap_or_else(|| "standard".to_string());
+            let action_label = action_arg.as_deref().unwrap_or("");
+            return Ok(tool_action_denied_result(name, action_label, &profile_label).into());
+        }
+
+        let memory_edit =
+            name == "tachi_memory" && matches!(action_arg.as_deref(), Some("update" | "forget"));
+        if memory_edit && !edit::enabled(&context) {
+            return Err(rmcp::ErrorData::invalid_params(
+                "Memory edits require X-Tachi-Memory-Version: 2",
+                None,
+            ));
+        }
+        let global_read = read_selection?;
+        let discover_workspace = !global_read && http && server.tool_router.has_route(name);
+        let roots_server = if discover_workspace {
+            match server.clone_for_roots_call(&params, &context, mode).await? {
+                std::ops::ControlFlow::Continue(server) => server,
+                std::ops::ControlFlow::Break(input) => return Ok(input.into()),
+            }
+        } else {
+            None
+        };
+        let server = roots_server.as_ref().unwrap_or(server);
+        let admitted_target_server = if discover_workspace {
+            server.clone_for_admitted_call_target(name, &mut params.arguments)?
+        } else {
+            None
+        };
+        let server = admitted_target_server.as_ref().unwrap_or(server);
+        let bound_project = server.session_project();
+        let audit_agent_identity = server
+            .work_claim_connection()
+            .and_then(|(id, _, _)| id)
+            .or_else(|| request_identity(Some(&context.meta), &context).agent_identity_id);
+        if let Some(project) = bound_project.as_deref() {
+            crate::session_identity::enforce_server_session_project(
+                server,
+                name,
+                &mut params.arguments,
+                project,
+                "HTTP direct-connect",
+                // #1041 B1: the daemon's own call_tool is the sole
+                // authoritative hop — it, and only it, may inject a
+                // default `project` for an absent one.
+                crate::session_identity::EnforcementRole::Authoritative,
             )?;
-            let server = owner_server.as_ref().unwrap_or(server);
-            // Idle reaper: every tool call (including ones a stdio child
-            // forwards to this daemon) counts as activity, so an idle daemon is
-            // genuinely unused and safe to self-terminate.
-            if mode == crate::mcp_peer::McpPeerMode::Modern20260728 {
-                server.agent_runtime_write().presence_client_label = context
-                    .meta
-                    .client_info()
-                    .map(|info| crate::claims_ops::sanitize_presence_field(&info.name, 160));
-            }
-            server.touch_activity();
-            #[cfg(test)]
-            pause_if_armed(&context).await;
-            let name_owned = params.name.as_ref().to_string();
-            let name = name_owned.as_str();
-            let env_patterns = current_exposed_tool_patterns();
+        } else {
+            crate::session_identity::stamp_unbound_project_explicit_marker(
+                name,
+                &mut params.arguments,
+            );
+        }
+        // C1 fix (fail-closed): an unbound HTTP direct-connect session has no
+        // declared tenant, so an explicit `project=` on a mutating tool is a
+        // potential cross-tenant write and must be rejected. Bound sessions
+        // (including the stdio proxy, which forwards X-Tachi-Project) pass the
+        // bound_project check above and are not affected.
+        crate::session_identity::reject_unbound_cross_project_write(
+            name,
+            &params.arguments,
+            bound_project.as_deref(),
+            "HTTP direct-connect",
+        )?;
 
-            let active_profile = server.active_tool_profile();
-            let visible = tachi_hub::tool_visible(name, active_profile, env_patterns.as_deref());
+        if let Some(args) = params.arguments.as_mut() {
+            crate::memory_search_ops::default_interactive_rerank(
+                name,
+                args,
+                crate::utils::parse_env_bool("TACHI_ADAPTIVE_RERANK").unwrap_or(false),
+            );
+        }
 
-            if !visible {
-                return Ok(tool_not_found_result(name).into());
-            }
+        // Serialize normalized arguments once, then drop the JSON before dispatch.
+        let serialized_args = params.arguments.as_ref().map(serde_json::to_string);
+        // ─── Rate Limiter: throttle and loop detection ───────────────
+        let stuck_warning: Option<String> = {
+            let args_hash = serialized_args
+                .as_ref()
+                .map(|args| stable_hash(args.as_deref().unwrap_or_default()))
+                .unwrap_or_default();
+            // #1255: `clone_for_mcp_session` stamps a unique opaque id on
+            // each MCP session clone; `check_session_rate_limit` keys burst
+            // windows by that id so sessions sharing the process-global
+            // RateLimiter do not inherit each other's counters. Audit C1:
+            // that id is re-keyed to a stable bucket (bucket header or
+            // modern identity) in `apply_resolved_request_identity` /
+            // `clone_for_modern_request`, so short-lived proxy sessions
+            // and modern requests still accumulate one window per client.
+            server.check_session_rate_limit_for_call(name, &args_hash, params.arguments.as_ref())?
+        };
 
-            // F3 (#495/#913): action-level ToolProfile gate for facade tools.
-            // Runs after tool_visible so delegate can list tachi_task while still
-            // denying recursive dispatch.
-            let action_arg: Option<String> = params
+        #[cfg(any(unix, windows))]
+        if mode == crate::mcp_peer::McpPeerMode::Modern20260728
+            && context
+                .client_capabilities()
+                .is_some_and(|caps| caps.supports_tasks())
+            && name == "tachi_staff"
+            && action_arg
+                .as_deref()
+                .is_some_and(|action| action.trim().eq_ignore_ascii_case("result"))
+            && params
                 .arguments
                 .as_ref()
-                .and_then(|args| args.get("action"))
-                .and_then(|value| value.as_str())
-                .map(|s| s.to_string());
-            if !tachi_hub::facade_action_allowed(name, action_arg.as_deref(), active_profile) {
-                let profile_label = active_profile
-                    .map(|p| p.as_str())
-                    .unwrap_or_else(|| "standard".to_string());
-                let action_label = action_arg.as_deref().unwrap_or("");
-                return Ok(tool_action_denied_result(name, action_label, &profile_label).into());
-            }
+                .and_then(|args| args.get("format"))
+                .and_then(serde_json::Value::as_str)
+                == Some("json")
+        {
+            return crate::mcp_tasks::begin_compatible_result(server, &params);
+        }
 
-            let memory_edit = name == "tachi_memory"
-                && matches!(action_arg.as_deref(), Some("update" | "forget"));
-            if memory_edit && !edit::enabled(&context) {
-                return Err(rmcp::ErrorData::invalid_params(
-                    "Memory edits require X-Tachi-Memory-Version: 2",
-                    None,
-                ));
-            }
-            let global_read = read_selection?;
-            let discover_workspace = !global_read && http && server.tool_router.has_route(name);
-            let roots_server = if discover_workspace {
-                match server.clone_for_roots_call(&params, &context, mode).await? {
-                    std::ops::ControlFlow::Continue(server) => server,
-                    std::ops::ControlFlow::Break(input) => return Ok(input.into()),
-                }
-            } else {
-                None
-            };
-            let server = roots_server.as_ref().unwrap_or(server);
-            let admitted_target_server = if discover_workspace {
-                server.clone_for_admitted_call_target(name, &mut params.arguments)?
-            } else {
-                None
-            };
-            let server = admitted_target_server.as_ref().unwrap_or(server);
-            let bound_project = server.session_project();
-            let audit_agent_identity = server
-                .work_claim_connection()
-                .and_then(|(id, _, _)| id)
-                .or_else(|| request_identity(Some(&context.meta), &context).agent_identity_id);
-            if let Some(project) = bound_project.as_deref() {
-                crate::session_identity::enforce_server_session_project(
-                    server,
-                    name,
-                    &mut params.arguments,
-                    project,
-                    "HTTP direct-connect",
-                    // #1041 B1: the daemon's own call_tool is the sole
-                    // authoritative hop — it, and only it, may inject a
-                    // default `project` for an absent one.
-                    crate::session_identity::EnforcementRole::Authoritative,
-                )?;
-            } else {
-                crate::session_identity::stamp_unbound_project_explicit_marker(
-                    name,
-                    &mut params.arguments,
-                );
-            }
-            // C1 fix (fail-closed): an unbound HTTP direct-connect session has no
-            // declared tenant, so an explicit `project=` on a mutating tool is a
-            // potential cross-tenant write and must be rejected. Bound sessions
-            // (including the stdio proxy, which forwards X-Tachi-Project) pass the
-            // bound_project check above and are not affected.
-            crate::session_identity::reject_unbound_cross_project_write(
-                name,
-                &params.arguments,
-                bound_project.as_deref(),
-                "HTTP direct-connect",
-            )?;
+        // ─── Phantom Tools: cache invalidation on write ops ──────────
+        if CACHE_INVALIDATING_TOOLS.contains(&name) {
+            server.tool_cache_lock().clear();
+        }
 
-            if let Some(args) = params.arguments.as_mut() {
-                crate::memory_search_ops::default_interactive_rerank(
-                    name,
-                    args,
-                    crate::utils::parse_env_bool("TACHI_ADAPTIVE_RERANK").unwrap_or(false),
-                );
-            }
-
-            // Serialize normalized arguments once, then drop the JSON before dispatch.
-            let serialized_args = params.arguments.as_ref().map(serde_json::to_string);
-            // ─── Rate Limiter: throttle and loop detection ───────────────
-            let stuck_warning: Option<String> = {
-                let args_hash = serialized_args
-                    .as_ref()
-                    .map(|args| stable_hash(args.as_deref().unwrap_or_default()))
-                    .unwrap_or_default();
-                // #1255: `clone_for_mcp_session` stamps a unique opaque id on
-                // each MCP session clone; `check_session_rate_limit` keys burst
-                // windows by that id so sessions sharing the process-global
-                // RateLimiter do not inherit each other's counters. Audit C1:
-                // that id is re-keyed to a stable bucket (bucket header or
-                // modern identity) in `apply_resolved_request_identity` /
-                // `clone_for_modern_request`, so short-lived proxy sessions
-                // and modern requests still accumulate one window per client.
-                server.check_session_rate_limit_for_call(
-                    name,
-                    &args_hash,
-                    params.arguments.as_ref(),
-                )?
-            };
-
-            #[cfg(any(unix, windows))]
-            if mode == crate::mcp_peer::McpPeerMode::Modern20260728
-                && context
-                    .client_capabilities()
-                    .is_some_and(|caps| caps.supports_tasks())
-                && name == "tachi_staff"
-                && action_arg
-                    .as_deref()
-                    .is_some_and(|action| action.trim().eq_ignore_ascii_case("result"))
-                && params
-                    .arguments
-                    .as_ref()
-                    .and_then(|args| args.get("format"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("json")
-            {
-                return crate::mcp_tasks::begin_compatible_result(server, &params);
-            }
-
-            // ─── Phantom Tools: cache invalidation on write ops ──────────
-            if CACHE_INVALIDATING_TOOLS.contains(&name) {
-                server.tool_cache_lock().clear();
-            }
-
-            // ─── Phantom Tools: check cache for read-only tools ──────────
-            let is_cacheable = tool_request_can_be_cached(name, params.arguments.as_ref());
-            let cache_key = if is_cacheable {
-                let args_str = match serialized_args.as_ref() {
-                    Some(Ok(args)) => args.as_str(),
-                    Some(Err(e)) => {
-                        eprintln!(
+        // ─── Phantom Tools: check cache for read-only tools ──────────
+        let is_cacheable = tool_request_can_be_cached(name, params.arguments.as_ref());
+        let cache_key = if is_cacheable {
+            let args_str = match serialized_args.as_ref() {
+                Some(Ok(args)) => args.as_str(),
+                Some(Err(e)) => {
+                    eprintln!(
                             "[call_tool] WARNING: failed to serialize arguments for cache key (tool='{}'): {e}",
                             name
                         );
-                        ""
-                    }
-                    None => "",
-                };
-                let key = stable_hash(&format!("{}{}", name, args_str));
+                    ""
+                }
+                None => "",
+            };
+            let key = stable_hash(&format!("{}{}", name, args_str));
 
-                // Check cache
-                let cached_hit = {
-                    let cache = server.tool_cache_lock();
-                    if let Some(cached) = cache.get(&key) {
-                        if cached.created_at.elapsed() < TOOL_CACHE_TTL {
-                            Some(cached.result.clone())
-                        } else {
-                            None
-                        }
+            // Check cache
+            let cached_hit = {
+                let cache = server.tool_cache_lock();
+                if let Some(cached) = cache.get(&key) {
+                    if cached.created_at.elapsed() < TOOL_CACHE_TTL {
+                        Some(cached.result.clone())
                     } else {
                         None
                     }
-                };
-                if let Some(mut hit) = cached_hit {
-                    server
-                        .cache_hits
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(warn) = stuck_warning.clone() {
-                        hit.content.push(rmcp::model::ContentBlock::text(warn));
-                    }
-                    emit_mcp_tool_audit(
-                        audit_agent_identity.as_deref(),
-                        name,
-                        action_arg.as_deref(),
-                        hit.is_error != Some(true),
-                    );
-                    return Ok(hit.into());
+                } else {
+                    None
                 }
+            };
+            if let Some(mut hit) = cached_hit {
                 server
-                    .cache_misses
+                    .cache_hits
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(key)
+                if let Some(warn) = stuck_warning.clone() {
+                    hit.content.push(rmcp::model::ContentBlock::text(warn));
+                }
+                emit_mcp_tool_audit(
+                    audit_agent_identity.as_deref(),
+                    name,
+                    action_arg.as_deref(),
+                    hit.is_error != Some(true),
+                );
+                return Ok(hit.into());
+            }
+            server
+                .cache_misses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(key)
+        } else {
+            None
+        };
+
+        drop(serialized_args);
+        // ─── Dispatch to handler ─────────────────────────────────────
+        // Save tool name and arguments for DLQ capture on failure
+        let tool_name_owned = name.to_string();
+        let tool_args_for_dlq = params.arguments.clone();
+
+        let mut result = {
+            // 1. Native tools first (highest priority)
+            if memory_edit && server.tool_router.has_route(name) {
+                edit::call(server, params.arguments.unwrap_or_default())
+            } else if server.tool_router.has_route(name) {
+                let context =
+                    rmcp::handler::server::tool::ToolCallContext::new(server, params, context);
+                match server.tool_router.call(context).await {
+                    Ok(rmcp::model::CallToolResponse::Complete(result)) => Ok(result),
+                    Ok(_) => Err(rmcp::ErrorData::internal_error(
+                        "Tachi tools require a complete synchronous result",
+                        None,
+                    )),
+                    Err(error) => Err(error),
+                }
+            }
+            // 2. Skill tools (tachi_skill_*)
+            else if lock_or_recover(&server.tool_discovery.skill_tools, "skill_tools")
+                .contains_key(name)
+            {
+                server.call_skill_tool(name, params.arguments).await
             } else {
-                None
-            };
+                Ok(tool_not_found_result(name))
+            }
+        };
 
-            drop(serialized_args);
-            // ─── Dispatch to handler ─────────────────────────────────────
-            // Save tool name and arguments for DLQ capture on failure
-            let tool_name_owned = name.to_string();
-            let tool_args_for_dlq = params.arguments.clone();
+        // ─── Dead Letter Queue: capture failures ─────────────────────
+        if let Err(ref err) = result {
+            let is_native = server.tool_router.has_route(&tool_name_owned);
+            if should_enqueue_dlq(&tool_name_owned, tool_args_for_dlq.as_ref(), is_native) {
+                let error_str = format!("{}", err);
+                let category = categorize_error(&error_str);
 
-            let mut result = {
-                // 1. Native tools first (highest priority)
-                if memory_edit && server.tool_router.has_route(name) {
-                    edit::call(server, params.arguments.unwrap_or_default())
-                } else if server.tool_router.has_route(name) {
-                    let context =
-                        rmcp::handler::server::tool::ToolCallContext::new(server, params, context);
-                    match server.tool_router.call(context).await {
-                        Ok(rmcp::model::CallToolResponse::Complete(result)) => Ok(result),
-                        Ok(_) => Err(rmcp::ErrorData::internal_error(
-                            "Tachi tools require a complete synchronous result",
-                            None,
-                        )),
-                        Err(error) => Err(error),
-                    }
-                }
-                // 2. Skill tools (tachi_skill_*)
-                else if lock_or_recover(&server.tool_discovery.skill_tools, "skill_tools")
-                    .contains_key(name)
+                let dl = DeadLetter {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    tool_name: tool_name_owned.clone(),
+                    error: error_str.clone(),
+                    error_category: category,
+                    timestamp: memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
+                    retry_count: 0,
+                    max_retries: 3,
+                    status: "pending".to_string(),
+                };
+
                 {
-                    server.call_skill_tool(name, params.arguments).await
-                } else {
-                    Ok(tool_not_found_result(name))
+                    let mut dlq = server.dead_letters_lock();
+                    push_dead_letter_with_limits(&mut dlq, dl, jiff::Timestamp::now());
                 }
-            };
-
-            // ─── Dead Letter Queue: capture failures ─────────────────────
-            if let Err(ref err) = result {
-                let is_native = server.tool_router.has_route(&tool_name_owned);
-                if should_enqueue_dlq(&tool_name_owned, tool_args_for_dlq.as_ref(), is_native) {
-                    let error_str = format!("{}", err);
-                    let category = categorize_error(&error_str);
-
-                    let dl = DeadLetter {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        tool_name: tool_name_owned.clone(),
-                        error: error_str.clone(),
-                        error_category: category,
-                        timestamp: memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-                        retry_count: 0,
-                        max_retries: 3,
-                        status: "pending".to_string(),
-                    };
-
-                    {
-                        let mut dlq = server.dead_letters_lock();
-                        push_dead_letter_with_limits(&mut dlq, dl, jiff::Timestamp::now());
-                    }
-                } else {
-                    let error_category = categorize_error(&err.to_string());
-                    let reason = dlq_capture_refusal_reason(&tool_name_owned, is_native);
-                    if let Err(signal_error) = record_dlq_capture_refused(
-                        server,
-                        &tool_name_owned,
-                        action_arg.as_deref(),
-                        reason,
-                        is_native,
-                        &error_category,
-                        bound_project.as_deref(),
-                    ) {
-                        if let Err(error) = &mut result {
-                            attach_dlq_capture_refusal_fallback(
-                                error,
-                                &tool_name_owned,
-                                action_arg.as_deref(),
-                                reason,
-                                &signal_error,
-                            );
-                        }
+            } else {
+                let error_category = categorize_error(&err.to_string());
+                let reason = dlq_capture_refusal_reason(&tool_name_owned, is_native);
+                if let Err(signal_error) = record_dlq_capture_refused(
+                    server,
+                    &tool_name_owned,
+                    action_arg.as_deref(),
+                    reason,
+                    is_native,
+                    &error_category,
+                    bound_project.as_deref(),
+                ) {
+                    if let Err(error) = &mut result {
+                        attach_dlq_capture_refusal_fallback(
+                            error,
+                            &tool_name_owned,
+                            action_arg.as_deref(),
+                            reason,
+                            &signal_error,
+                        );
                     }
                 }
             }
-
-            attach_failed_invocation_guidance(
-                &mut result,
-                &tool_name_owned,
-                tool_args_for_dlq.as_ref(),
-            );
-
-            // ─── Phantom Tools: store result in cache ────────────────────
-            if let (Some(key), Ok(ref res)) = (&cache_key, &result) {
-                if tool_result_can_be_cached(res) {
-                    let mut cache = server.tool_cache_lock();
-                    // Evict expired entries when cache exceeds cap
-                    if cache.len() >= TOOL_CACHE_MAX_ENTRIES {
-                        cache.retain(|_, v| v.created_at.elapsed() < TOOL_CACHE_TTL);
-                        // If still over cap after TTL eviction, remove oldest entries
-                        if cache.len() >= TOOL_CACHE_MAX_ENTRIES {
-                            let mut oldest_key = None;
-                            let mut oldest_age = Duration::ZERO;
-                            for (k, v) in cache.iter() {
-                                let age = v.created_at.elapsed();
-                                if age > oldest_age {
-                                    oldest_age = age;
-                                    oldest_key = Some(k.clone());
-                                }
-                            }
-                            if let Some(k) = oldest_key {
-                                cache.remove(&k);
-                            }
-                        }
-                    }
-                    cache.insert(
-                        key.clone(),
-                        CachedResult {
-                            result: res.clone(),
-                            created_at: Instant::now(),
-                        },
-                    );
-                }
-            }
-
-            // ─── Stuck detection: append soft warning block ──────────────
-            // Done AFTER caching so the cached entry stays warning-free; the
-            // warning is intentionally a property of *this* call, not of the
-            // tool's output. Cache hits and retries get fresh warnings on
-            // their own dispatch through call_tool.
-            let result = match (result, stuck_warning) {
-                (Ok(mut tool_result), Some(warn)) => {
-                    tool_result
-                        .content
-                        .push(rmcp::model::ContentBlock::text(warn));
-                    Ok(tool_result)
-                }
-                (other, _) => other,
-            };
-
-            emit_mcp_tool_audit(
-                audit_agent_identity.as_deref(),
-                name,
-                action_arg.as_deref(),
-                result.as_ref().is_ok_and(|res| res.is_error != Some(true)),
-            );
-
-            result.map(|mut result| {
-                // Native constructors already carry this discriminator, but a
-                // directly exposed legacy MCP upstream does not. Hydrate at
-                // the final modern HTTP boundary after every dispatch path.
-                if mode == crate::mcp_peer::McpPeerMode::Modern20260728 {
-                    result
-                        .result_type
-                        .get_or_insert(rmcp::model::ResultType::COMPLETE);
-                }
-                result.into()
-            })
         }
+
+        attach_failed_invocation_guidance(
+            &mut result,
+            &tool_name_owned,
+            tool_args_for_dlq.as_ref(),
+        );
+
+        // ─── Phantom Tools: store result in cache ────────────────────
+        if let (Some(key), Ok(ref res)) = (&cache_key, &result) {
+            if tool_result_can_be_cached(res) {
+                let mut cache = server.tool_cache_lock();
+                // Evict expired entries when cache exceeds cap
+                if cache.len() >= TOOL_CACHE_MAX_ENTRIES {
+                    cache.retain(|_, v| v.created_at.elapsed() < TOOL_CACHE_TTL);
+                    // If still over cap after TTL eviction, remove oldest entries
+                    if cache.len() >= TOOL_CACHE_MAX_ENTRIES {
+                        let mut oldest_key = None;
+                        let mut oldest_age = Duration::ZERO;
+                        for (k, v) in cache.iter() {
+                            let age = v.created_at.elapsed();
+                            if age > oldest_age {
+                                oldest_age = age;
+                                oldest_key = Some(k.clone());
+                            }
+                        }
+                        if let Some(k) = oldest_key {
+                            cache.remove(&k);
+                        }
+                    }
+                }
+                cache.insert(
+                    key.clone(),
+                    CachedResult {
+                        result: res.clone(),
+                        created_at: Instant::now(),
+                    },
+                );
+            }
+        }
+
+        // ─── Stuck detection: append soft warning block ──────────────
+        // Done AFTER caching so the cached entry stays warning-free; the
+        // warning is intentionally a property of *this* call, not of the
+        // tool's output. Cache hits and retries get fresh warnings on
+        // their own dispatch through call_tool.
+        let result = match (result, stuck_warning) {
+            (Ok(mut tool_result), Some(warn)) => {
+                tool_result
+                    .content
+                    .push(rmcp::model::ContentBlock::text(warn));
+                Ok(tool_result)
+            }
+            (other, _) => other,
+        };
+
+        emit_mcp_tool_audit(
+            audit_agent_identity.as_deref(),
+            name,
+            action_arg.as_deref(),
+            result.as_ref().is_ok_and(|res| res.is_error != Some(true)),
+        );
+
+        result.map(|mut result| {
+            // Native constructors already carry this discriminator, but a
+            // directly exposed legacy MCP upstream does not. Hydrate at
+            // the final modern HTTP boundary after every dispatch path.
+            if mode == crate::mcp_peer::McpPeerMode::Modern20260728 {
+                result
+                    .result_type
+                    .get_or_insert(rmcp::model::ResultType::COMPLETE);
+            }
+            result.into()
+        })
     }
 }
 

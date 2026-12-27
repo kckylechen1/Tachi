@@ -372,7 +372,7 @@ fn find_flow_by_refs(issue_ref: Option<&str>, pr_ref: Option<&str>) -> Result<St
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         matches.push((modified, entry.file_name().to_string_lossy().to_string()));
     }
-    matches.sort_by(|a, b| b.0.cmp(&a.0));
+    matches.sort_by_key(|b| std::cmp::Reverse(b.0));
     matches
         .into_iter()
         .next()

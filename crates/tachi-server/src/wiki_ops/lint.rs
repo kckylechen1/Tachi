@@ -104,7 +104,7 @@ pub(crate) async fn handle_wiki_lint(
              artifact root (/wiki or /guide)"
         ));
     }
-    let limit = params.limit.max(1).min(500);
+    let limit = params.limit.clamp(1, 500);
     let stale_cutoff = jiff::Timestamp::now()
         .checked_sub(jiff::SignedDuration::from_secs(
             i64::from(params.stale_days) * 86_400,

@@ -819,7 +819,7 @@ fn collect_provider_vault_evidence(
         let present_configured_members = matching
             .iter()
             .filter(|(index, _)| {
-                let index = *index as usize;
+                let index = *index;
                 index > 0 && index <= configured_members
             })
             .count();
