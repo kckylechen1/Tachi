@@ -438,9 +438,10 @@ pub struct ChannelPhaseReceipt {
     pub candidate_count: usize,
 }
 
-/// Per-FTS-query-group timing. `idx == 0` is the original query, `idx > 0` are
-/// expanded variants (expansion.rs:241-265); the OR-fallback group is marked
-/// `is_fallback = true` and runs only when `merged.is_empty()` (expansion.rs:266).
+/// Per-FTS-query-group timing and raw hit count before eligibility checks.
+/// Index zero denotes the original query or its OR fallback (`is_fallback`).
+/// Positive indices denote ordinary expansions, then optional translation
+/// probes. When ordinary queries miss, translation never displaces OR fallback.
 #[derive(Debug, Clone)]
 pub struct FtsExpansionGroupReceipt {
     pub idx: usize,
@@ -772,12 +773,12 @@ fn hybrid_search_inner(
     // History is an explicit opt-in; a deep path_prefix never implies it (#2235).
     let include_superseded = opts.include_superseded || include_superseded_env_override_active();
 
-    let symbolic = ranking::SymbolicEvidenceQuery::new(query, opts);
+    let mut symbolic = ranking::SymbolicEvidenceQuery::new(query, opts);
     let embed_rows = ranking_reads_entry_vectors(opts);
     let (mut candidates, candidates_receipt) = candidates::collect_candidates_for_search(
         conn,
         query,
-        &symbolic,
+        &mut symbolic,
         opts,
         include_superseded,
         as_of_utc.as_deref(),
@@ -1024,11 +1025,11 @@ fn hybrid_search_with_attribution(
     // History is an explicit opt-in; a deep path_prefix never implies it (#2235).
     let include_superseded = opts.include_superseded || include_superseded_env_override_active();
 
-    let symbolic = ranking::SymbolicEvidenceQuery::new(query, opts);
+    let mut symbolic = ranking::SymbolicEvidenceQuery::new(query, opts);
     let (candidates, _receipt) = candidates::collect_candidates_for_search(
         conn,
         query,
-        &symbolic,
+        &mut symbolic,
         opts,
         include_superseded,
         as_of_utc.as_deref(),

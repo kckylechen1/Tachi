@@ -211,7 +211,7 @@ fn hybrid_fts_uses_the_single_technical_subject_in_a_han_question() {
             &conn, query, 10, false, false, None, None, &config, false, None, false, None, true,
         )
         .unwrap()
-        .0
+        .scores
     };
     let single_subject = scores("历史里 Router Matrix 的启动逻辑移到了哪里？");
     assert!(single_subject.contains_key("both"));
@@ -1002,4 +1002,205 @@ fn mixed_multi_span_subject_outranks_ubiquitous_first_noun_cjk_distractors() {
         hits[0].entry.id, "full-two-span-en",
         "two-span English subject match must outrank single-noun CJK distractors: {hits:?}"
     );
+}
+
+#[test]
+fn technical_translation_requires_two_whole_words_in_one_field_and_a_real_expansion() {
+    let mut conn = setup();
+    insert(&mut conn, "target", "Quartz uses a reverse proxy.", &[]);
+    insert(&mut conn, "prefix", "Quartzite proxy", &[]);
+    insert(&mut conn, "longer", "Quartz proxying", &[]);
+    insert(&mut conn, "anchor", "Quartz alone", &[]);
+    insert(&mut conn, "metadata", "Quartz alone", &["proxy"]);
+    let mut split = memory_entry("split", "Quartz alone", &[]);
+    split.summary = "proxy".into();
+    insert_entry(&mut conn, split);
+    let opts = SearchOptions {
+        record_access: false,
+        ..Default::default()
+    };
+    let query = "Quartz的反向代理怎么用？";
+    let (hits, receipt) = hybrid_search_with_receipt(&conn, query, &opts).unwrap();
+    assert_eq!(
+        hits.iter().map(|h| h.entry.id.as_str()).collect::<Vec<_>>(),
+        ["target"]
+    );
+    let groups = receipt.candidates.unwrap().fts_groups;
+    assert_eq!(groups.len(), 4);
+    assert!(groups[..3].iter().all(|group| !group.is_fallback));
+    assert!(groups[3].is_fallback);
+    assert!(groups[1].hit_count > 0);
+    let limited = SearchOptions {
+        recall_config: Some(RecallConfig {
+            max_expanded_fts_queries: 1,
+            ..Default::default()
+        }),
+        ..opts
+    };
+    let (hits, receipt) = hybrid_search_with_receipt(&conn, query, &limited).unwrap();
+    assert!(hits.is_empty());
+    assert!(receipt
+        .candidates
+        .unwrap()
+        .fts_groups
+        .iter()
+        .any(|g| g.is_fallback && g.hit_count > 0));
+}
+
+#[test]
+fn translation_is_bounded_by_concept_subject_and_ordinary_fts_precedence() {
+    use super::super::expansion::search_fts_with_expansion_normalized_and_domain;
+    let mut conn = setup();
+    insert(
+        &mut conn,
+        "hit",
+        "Quartz7 proxy server retrieval cache",
+        &[],
+    );
+    insert(&mut conn, "primary", "Quartz7代理服务器", &[]);
+    insert(&mut conn, "ordinary", "database 反向代理", &[]);
+    let search = |query, vector, config: &RecallConfig| {
+        search_fts_with_expansion_normalized_and_domain(
+            &conn, query, 10, false, false, None, None, config, true, None, false, None, vector,
+        )
+        .unwrap()
+    };
+    let config = RecallConfig::default();
+    let query = "Quartz7的代理服务器和反向代理在哪里？";
+    let result = search(query, false, &config);
+    assert!(result.translated.is_some());
+    assert_eq!(result.groups.unwrap().len(), 4);
+    assert!(result.scores.contains_key("hit"));
+    assert!(
+        result.scores.contains_key("primary"),
+        "OR-only hit must survive"
+    );
+    let hits = hybrid_search(
+        &conn,
+        query,
+        &SearchOptions {
+            record_access: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(hits.iter().any(|hit| hit.entry.id == "primary"));
+    assert!(hits.iter().any(|hit| hit.entry.id == "hit"));
+    assert!(search(query, true, &config).translated.is_none());
+    assert!(search(
+        query,
+        false,
+        &RecallConfig {
+            or_fallback_fts_score_factor: 0.0,
+            ..config.clone()
+        }
+    )
+    .scores
+    .is_empty());
+    for query in [
+        "Quartz7代理服务器",
+        "Quartz7缓存",
+        "db反向代理",
+        "Quartz7的混合检索在哪里",
+        "Quartz7反向代理和服务器在哪里",
+        "Quartz7如何反向代 理",
+        "Quartz7 Alpha反向代理",
+        "Quartz7 3反向代理",
+        "123反向代理",
+        "proxy反向代理在哪里",
+        "auth认证在哪里",
+    ] {
+        let result = search(query, false, &config);
+        let groups = result.groups.unwrap();
+        assert!(result.translated.is_none(), "{query}");
+        assert_eq!(
+            groups.iter().filter(|g| !g.is_fallback).count(),
+            if query.starts_with("db") || query.starts_with("auth") {
+                3
+            } else {
+                1
+            },
+            "{query}"
+        );
+    }
+    let miss = search("Quartz7的快照在哪里", false, &config);
+    assert!(miss.groups.unwrap().last().unwrap().is_fallback);
+    assert!(miss.scores.contains_key("hit"));
+}
+
+#[test]
+fn split_decision_keeps_only_its_ordinary_or_score() {
+    let mut conn = setup();
+    let mut split = memory_entry("decision", "Quartz alone", &[]);
+    split.summary = "proxy".into();
+    split.category = "decision".into();
+    split.importance = 0.9;
+    insert_entry(&mut conn, split);
+    let search = |budget| {
+        hybrid_search(
+            &conn,
+            "Quartz的反向代理怎么用？",
+            &SearchOptions {
+                recall_config: Some(RecallConfig {
+                    max_expanded_fts_queries: budget,
+                    ..Default::default()
+                }),
+                record_access: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let ordinary = search(1);
+    assert_eq!(ordinary.len(), 1);
+    let expanded = search(6);
+    assert_eq!(expanded.len(), 1);
+    assert_eq!(expanded[0].score.fts, ordinary[0].score.fts);
+    assert_eq!(expanded[0].score.symbolic, ordinary[0].score.symbolic);
+}
+
+#[test]
+fn translated_pair_needs_one_distinct_row_across_complete_alias_groups() {
+    use super::super::expansion::search_fts_with_expansion_normalized_and_domain;
+    let mut conn = setup();
+    insert(&mut conn, "one", "Quartz proxy and proxies", &[]);
+    let query = "Quartz的反向代理怎么用？";
+    let search = |conn: &Connection, budget, limit| {
+        search_fts_with_expansion_normalized_and_domain(
+            conn,
+            query,
+            limit,
+            false,
+            false,
+            None,
+            None,
+            &RecallConfig {
+                max_expanded_fts_queries: budget,
+                ..Default::default()
+            },
+            true,
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+    };
+    assert!(search(&conn, 2, 10).translated.is_none());
+    assert!(search(&conn, 3, 10).translated.is_some());
+    let opts = SearchOptions {
+        record_access: false,
+        ..Default::default()
+    };
+    let hits = hybrid_search(&conn, query, &opts).unwrap();
+    assert_eq!(hits[0].score.symbolic, 1.0);
+    insert(&mut conn, "two", "Quartz proxies", &[]);
+    for limit in [1, 10] {
+        let ambiguous = search(&conn, 3, limit);
+        assert!(ambiguous.translated.is_none());
+        assert_eq!(ambiguous.scores, search(&conn, 1, limit).scores);
+    }
+    assert!(hybrid_search(&conn, query, &opts).unwrap().is_empty());
+    insert(&mut conn, "one", "Quartz proxy", &[]);
+    assert!(search(&conn, 3, 10).translated.is_none());
 }
