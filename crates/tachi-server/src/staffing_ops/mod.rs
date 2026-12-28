@@ -436,12 +436,12 @@ pub(crate) mod tests {
         std::fs::write(
             &worker,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf 'opencode test fixture 1.0\\n'\n  exit 0\nfi\ntrap '' TERM\nprintf '%s\\n' \"$$\" > '{}'\nsh -c 'trap \"\" TERM; sleep 60' &\nprintf '%s\\n' \"$!\" > '{}'\nwhile test ! -e '{}'; do sleep 0.01; done\nprintf '%s:%s\\n' \"$$\" '{}' > '{}'\nwhile test ! -e '{}'; do sleep 0.01; done\nwait\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf 'opencode test fixture 1.0\\n'\n  exit 0\nfi\natomic_write() {{\n  tmp=\"$1.tmp.$$\"\n  printf '%s\\n' \"$2\" > \"$tmp\"\n  mv -f \"$tmp\" \"$1\"\n}}\ntrap '' TERM\natomic_write '{}' \"$$\"\nsh -c 'trap \"\" TERM; sleep 60' &\natomic_write '{}' \"$!\"\nwhile test ! -e '{}'; do sleep 0.01; done\natomic_write '{}' \"$$:{}\"\nwhile test ! -e '{}'; do sleep 0.01; done\nwait\n",
                 root_pid.display(),
                 descendant_pid.display(),
                 cancel_trigger.display(),
-                nonce,
                 cancel_ack.display(),
+                nonce,
                 cancel_latch.display(),
             ),
         )
