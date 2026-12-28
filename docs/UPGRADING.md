@@ -4,9 +4,10 @@ This guide explains what changes between versions and what you need to do. Use [
 
 | You are coming from | Read |
 |---|---|
-| 2.1.0 | [Part 3. Upgrade to 2.2.0](#part-3-210-to-220) |
-| 2.0.0 | [Part 2. Upgrade to 2.1.0](#part-2-200-to-210), then Part 3 for 2.2.0 |
-| 1.9.x or earlier | [Part 1. Upgrade to 2.0.0](#part-1-19x-to-200), then Parts 2 and 3 |
+| 2.2.0 | [Part 4. Upgrade to 2.3.0](#part-4-220-to-230) (no schema migration) |
+| 2.1.0 | [Part 3. Upgrade to 2.2.0](#part-3-210-to-220), then [Part 4](#part-4-220-to-230) |
+| 2.0.0 | [Part 2. Upgrade to 2.1.0](#part-2-200-to-210), then Parts 3 and 4 |
+| 1.9.x or earlier | [Part 1. Upgrade to 2.0.0](#part-1-19x-to-200), then Parts 2, 3, and 4 |
 | Any version, with scripts or prompts that name older tools | [Retired and removed surfaces](#retired-and-removed-surfaces) |
 
 ---
@@ -148,6 +149,25 @@ What this does not change: other files a checkout holds keep their own effects. 
 
 ---
 
+## Part 4: 2.2.0 to 2.3.0
+
+### No database schema migration
+
+Product stores stay at schema **48** and Portable stores stay at schema **44**. Upgrade the binary (`brew update && brew upgrade tachi`, or re-run the tagged `install.sh`) and restart the resident daemon. No offline `tachi migrate` step is required from v2.2.0.
+
+### Adaptive reranking defaults on when a rerank provider is configured
+
+Interactive MCP `tachi_search` and `tachi_memory` (`search` and `ask`) now enable score-gap-gated adaptive reranking automatically whenever a usable Voyage rerank secret or local rerank endpoint is configured (covering both Memory and Wiki). Keyless setups stay off without spurious fallback degradation markers.
+
+- Set `TACHI_ADAPTIVE_RERANK=0` in `~/.tachi/config.env` to opt out daemon-wide.
+- Pass `enable_rerank: false` on any search or ask call to skip reranking for that request.
+
+### Opt-in HTTP MCP memory edits
+
+Clients that send `X-Tachi-Memory-Version: 2` on discovery and tool calls gain revision-checked `update` and `forget` actions on `tachi_memory` for ordinary MCP notes, with automatic summary refresh and background re-enrichment. Callers that omit the header keep the frozen nine-action v1 surface unchanged.
+
+---
+
 ## Retired and removed surfaces
 
 If a script, prompt, or host instruction still names one of these, it now gets `tool not found` or a refusal. Every name below is retired; use the replacement column instead.
@@ -202,7 +222,7 @@ If a script, prompt, or host instruction still names one of these, it now gets `
 ## After upgrading: checklist
 
 - [ ] `tachi --version` shows the intended build. The daemon’s `/health` reports the matching Git revision and `db_ready: true`.
-- [ ] With the daemon stopped, a re-run `tachi migrate` plan shows every existing Product store `up_to_date` at the expected schema (48 for v2.2.0).
+- [ ] With the daemon stopped, a re-run `tachi migrate` plan shows every existing Product store `up_to_date` at the expected schema (48 for v2.2.0 and v2.3.0).
 - [ ] Each agent host connects over HTTP and lists the expected tools.
 - [ ] A memory search from inside a project returns that project's memories.
 - [ ] No client configuration still contains a subprocess command, a retired profile selector, or plaintext MCP credentials.

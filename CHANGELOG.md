@@ -10,6 +10,7 @@ Upgrade steps for each version are collected in [docs/UPGRADING.md](docs/UPGRADI
 ## Quick Navigation
 
 - [Unreleased](#unreleased)
+- [2.3.0](#230---2026-12-28): default adaptive reranking and Wiki interleaving, HTTP MCP v2 memory edits, local harness session history, modular portable core, and pooled read concurrency (Product schema 48, Portable schema 44)
 - [2.2.0](#220---2026-11-30) — Product schema 48, Portable schema 44, mixed-language recall, supervised native and remote jobs, Hub proxy retirement
 - [2.1.0](#210---2026-11-08): schema 39→41, HTTP-only first-party MCP, one default agent profile, workspace-first binding, Vault-managed upstream MCP credentials, CJK recall precision
 - [2.0.0](#200---2026-09-25): six-facade Lead surface, CurrentTruth task status, schema 28→39, model broker SSE, dispatch V2 atomic plans
@@ -53,6 +54,28 @@ Earlier releases are archived in the [full historical changelog](https://github.
 ## [Unreleased]
 
 > **Note to maintainers**: Add unreleased changes here during development. Before cutting a release, move the content under a new `## [X.Y.Z] - YYYY-MM-DD` header and update the Quick Navigation above.
+
+## [2.3.0] - 2026-12-28
+
+Tachi 2.3.0 turns on adaptive interactive reranking by default whenever a rerank backend is configured, extends adaptive reranking to Wiki search with score-based `Memory`/`Wiki` interleaving in `ask`, adds opt-in HTTP MCP v2 revision-checked memory edits, adds read-only local session history search across coding harnesses, and ships a modularized portable core with reduced SQLite lock contention.
+
+### Upgrade from 2.2.0
+
+- **No store schema migration.** Product stores stay at schema **48** and Portable stores stay at schema **44**. Upgrading from 2.2.0 is a drop-in binary replacement (`brew update && brew upgrade tachi` or the tagged installer) followed by a daemon restart. Installations coming from 2.1.0 or earlier still follow the offline schema-48 upgrade path in [docs/UPGRADING.md](docs/UPGRADING.md).
+- **Default adaptive reranking.** Interactive MCP `tachi_search` and `tachi_memory` (`search` and `ask`) now enable score-gap-gated adaptive reranking automatically whenever a usable Voyage rerank key or local rerank endpoint is configured (keyless setups remain off without spurious degradation markers). Set `TACHI_ADAPTIVE_RERANK=0` in `~/.tachi/config.env` to opt out globally, or pass `enable_rerank=false` on a single request (#2627).
+- **LaunchAgent settings preserved.** `scripts/install.sh` now preserves an existing `TACHI_DAEMON_SQLITE_MEMSTATUS=0` setting across reinstalls (#2612).
+
+### Added
+
+- **HTTP MCP Memory v2 (`update` and `forget`).** Send `X-Tachi-Memory-Version: 2` on discovery and calls to enable revision-checked body updates and reversible archiving for ordinary MCP notes while keeping the v1 nine-action contract unchanged. Body updates refresh inline summaries for short filed project decisions, clear stale summaries and FTS terms for ordinary/global/long notes, and re-enqueue background summary and vector enrichment at the new revision (#2615, #2626).
+- **Local harness history and activity.** Search and continue local Claude Code, OpenCode, Codex, DSH, and ZCode sessions read-only, inspect opt-in harness activity views, compare agent settings from offline snapshots, and record verified `evidence_refs` memory-use provenance on completion (#2540, #2541, #2548, #2555, #2566, #2567, #2579, #2603).
+- **MCP ergonomics, status visibility, and routing.** Added task and memory action guides, non-consuming `tachi_a2a` mailbox peek, single-call `tachi_agent_eval` recording, `pending_review` Wiki counts and Vault lock status in status surfaces, enrolled `(agent, purpose)` inference scope routing, and Edge controller job declarations/reconciliation with expiring verifier profiles (#2542, #2547, #2551, #2552, #2600, #2601, #2602).
+
+### Changed and fixed
+
+- **Recall precision and Wiki ranking.** Enabled default adaptive reranking when a rerank provider is usable, wired adaptive reranking into Wiki search, interleaved `Memory` and `Wiki` evidence by comparable direct/rerank score in `ask` (preferring `Memory` on ties while preserving `[Memory, Wiki]` section compatibility in `search`), reranked complete candidates before evidence-budget trimming, added bounded bilingual FTS evidence for mixed lexical queries, required named-object evidence for quoted tracking references, tightened cross-encoder abstention floors, and pinned Luna generation with credential screening (#2536, #2538, #2544, #2545, #2565, #2597, #2604, #2617, #2627).
+- **Concurrency, daemon stability, and safety.** Narrowed `global_rw_gate` so project reads bypass global write locks, split access-recording recall searches into pooled reads plus short post-read writes, added opt-in `TACHI_DAEMON_SQLITE_MEMSTATUS=0` to cut SQLite allocation contention, sized the warm project cache from daemon file-descriptor headroom, batched read-only Wiki edge checks in briefings, pre-initialized the write-hold watchdog before stamping holds, isolated foreign SQLite databases in `doctor`, and narrowed `clean orphans` roots (#2575, #2581, #2605, #2612, #2619, #2620).
+- **Modular architecture, build speed, and CI.** Extracted the lightweight modular portable memory core (`tachi-model-api`, `tachi-model-http`, `tachi-retrieval`, `memory-server-runtime`, and shared `tachi-params::portable`), consolidated atomic filesystem primitives in `tachi-runtime-core::fs`, moved the model-call census into `tachi-contract-tests` while retiring 14 crate-level Clippy allows, switched release LTO to `thin`, derived per-run nextest template directories automatically, and streamlined CI workflows (#2587, #2588, #2598, #2608, #2609, #2610, #2611, #2618, #2621, #2622, #2623, #2625).
 
 ## [2.2.0] - 2026-11-30
 
