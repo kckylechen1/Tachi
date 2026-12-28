@@ -1,7 +1,7 @@
 """Regression tests for the daemon service functions of scripts/install.sh.
 
-The functions are lifted out of the script by name and run under bash with
-stubbed tools, so nothing here talks to launchd or to a real daemon.
+The installer and its extracted functions run under bash with stubbed tools,
+so nothing here talks to launchd or to a real daemon.
 """
 
 from __future__ import annotations
@@ -147,13 +147,16 @@ class InstallScriptTests(unittest.TestCase):
             "TACHI_DAEMON_GLOBAL_DB": str(self.db),
         }
         self.base_env.pop("TACHI_DAEMON_SQLITE_MEMSTATUS", None)
+        self.base_env.pop("TACHI_DAEMON_INFERENCE_BROKER", None)
 
     def tearDown(self) -> None:
         self.tempdir.cleanup()
 
-    def run_bash(self, body: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    def run_bash(
+        self, body: str, env: dict[str, str], *args: str
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["/bin/bash", "-c", "set -euo pipefail\n" + body],
+            ["/bin/bash", "-c", "set -euo pipefail\n" + body, str(SCRIPT), *args],
             env=self.base_env | env,
             capture_output=True,
             text=True,
@@ -304,8 +307,8 @@ class InstallScriptTests(unittest.TestCase):
 
     # ── the LaunchAgent plist ─────────────────────────────────────────────
 
-    def service_driver(self, *, fail_the_write: bool = False) -> str:
-        stubs = """
+    def service_stubs(self) -> str:
+        return PROCESS_STUBS + """
 require_cmd() { :; }
 uname() { echo Darwin; }
 dscacheutil() { printf 'dir: %s\n' "$TEST_ROOT/home"; }
@@ -348,13 +351,22 @@ launchctl() {
   esac
 }
 """
+
+    def service_driver(self, *, fail_the_write: bool = False) -> str:
+        stubs = self.service_stubs()
         if fail_the_write:
             stubs += "cat() { printf 'partial'; return 1; }\n"
         return (
             "\n".join(function(name) for name in SERVICE_FUNCTIONS)
-            + PROCESS_STUBS
             + stubs
             + "\nDAEMON_PORT=6919\ninstall_daemon_service\n"
+        )
+
+    def run_installer(self, env: dict[str, str], *flags: str) -> subprocess.CompletedProcess[str]:
+        (self.root / "bootstrapped").unlink(missing_ok=True)
+        return self.run_bash(
+            self.service_stubs() + 'source "$0" "$@"\n',
+            env, "--version", "latest", "--skip-brew", "--daemon-service", *flags,
         )
 
     def launch_agents(self) -> Path:
@@ -655,6 +667,80 @@ launchctl() {
         self.assertTrue(text.startswith("<?xml"), text[:40])
         self.assertTrue(text.rstrip().endswith("</plist>"))
         self.assertIn(f"bootstrap gui/{os.getuid()} {plist}", (self.root / "launchctl").read_text(encoding="utf-8"))
+
+    def test_inference_broker_fresh_install_opt_in(self) -> None:
+        self.status.write_text('{"state":"none"}', encoding="utf-8")
+        plist = self.home / "Library/LaunchAgents" / f"{LABEL}.plist"
+        for flags, setting, enabled in (
+            ((), {}, False),
+            (("--inference-broker",), {}, True),
+            ((), {"TACHI_DAEMON_INFERENCE_BROKER": "1"}, True),
+            ((), {"TACHI_DAEMON_INFERENCE_BROKER": "true"}, True),
+            (("--inference-broker",), {"TACHI_DAEMON_INFERENCE_BROKER": "0"}, True),
+            (("--no-inference-broker",), {"TACHI_DAEMON_INFERENCE_BROKER": "1"}, False),
+        ):
+            with self.subTest(flags=flags, setting=setting):
+                plist.unlink(missing_ok=True)
+                result = self.run_installer(setting, *flags)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                arguments = plistlib.loads(plist.read_bytes())["ProgramArguments"]
+                self.assertEqual(arguments.count("--inference-broker"), int(enabled))
+                if not enabled:
+                    self.assertIn(
+                        "<string>--no-project-db</string>\n  </array>",
+                        plist.read_text(encoding="utf-8"),
+                    )
+
+    def test_inference_broker_upgrade_preserves_or_removes_the_flag(self) -> None:
+        self.status.write_text('{"state":"none"}', encoding="utf-8")
+        plist = self.launch_agents() / f"{LABEL}.plist"
+        previous_args = ("--no-project-db", "--allow-schema-migration", "--inference-broker")
+        self.write_loaded_job(*previous_args)
+        for flags, setting, enabled in (
+            ((), {}, True),
+            ((), {"TACHI_DAEMON_INFERENCE_BROKER": ""}, True),
+            (("--no-inference-broker",), {}, False),
+            ((), {"TACHI_DAEMON_INFERENCE_BROKER": "0"}, False),
+            ((), {"TACHI_DAEMON_INFERENCE_BROKER": "false"}, False),
+        ):
+            with self.subTest(flags=flags, setting=setting):
+                self.write_launch_agent(plist, *previous_args)
+                result = self.run_installer(setting, *flags)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                arguments = plistlib.loads(plist.read_bytes())["ProgramArguments"]
+                self.assertEqual(arguments.count("--inference-broker"), int(enabled))
+                if enabled:
+                    self.assertEqual(arguments[-2:], ["--allow-schema-migration", "--inference-broker"])
+
+    def test_inference_broker_loaded_job_is_used_only_without_a_plist(self) -> None:
+        self.status.write_text('{"state":"none"}', encoding="utf-8")
+        plist = self.launch_agents() / f"{LABEL}.plist"
+        self.write_loaded_job("--no-project-db", "--inference-broker")
+        for has_plist in (False, True):
+            with self.subTest(has_plist=has_plist):
+                if has_plist:
+                    self.write_launch_agent(plist, "--no-project-db")
+                result = self.run_installer({})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                arguments = plistlib.loads(plist.read_bytes())["ProgramArguments"]
+                self.assertEqual("--inference-broker" in arguments, not has_plist)
+
+    def test_invalid_inference_broker_setting_is_refused_before_install(self) -> None:
+        directory = self.launch_agents()
+        plist = directory / f"{LABEL}.plist"
+        before = self.write_launch_agent(plist, "--no-project-db", "--inference-broker")
+        result = self.run_bash(
+            'brew() { touch "$TEST_ROOT/brew-called"; }\n'
+            'launchctl() { touch "$TEST_ROOT/launchctl-called"; }\n'
+            'source "$0" "$@"\n',
+            {"TACHI_DAEMON_INFERENCE_BROKER": "maybe"}, "--version", "latest", "--daemon-service",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Invalid TACHI_DAEMON_INFERENCE_BROKER=maybe", result.stderr)
+        self.assertFalse((self.root / "brew-called").exists())
+        self.assertFalse((self.root / "launchctl-called").exists())
+        self.assertEqual(plist.read_bytes(), before)
+        self.assertEqual(list(directory.iterdir()), [plist])
 
     def test_a_failed_write_leaves_the_previous_plist_in_place(self) -> None:
         directory = self.launch_agents()

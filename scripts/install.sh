@@ -12,6 +12,7 @@ VERSION="${TACHI_VERSION:-latest}"
 SKIP_BREW=0
 DAEMON_SERVICE="${TACHI_DAEMON_SERVICE:-1}"
 DAEMON_PORT="${TACHI_DAEMON_PORT:-6919}"
+INFERENCE_BROKER_OVERRIDE=""
 
 print_help() {
   echo "Usage: install.sh [options]"
@@ -22,6 +23,9 @@ print_help() {
   echo "  --daemon-service    Install/restart the user launchd daemon service (default on macOS)"
   echo "  --skip-daemon-service"
   echo "                       Do not install/restart the daemon service"
+  echo "  --inference-broker  Enable the local inference broker in the daemon service"
+  echo "  --no-inference-broker"
+  echo "                       Disable the local inference broker in the daemon service"
   echo "  -h, --help          Show this help"
 }
 
@@ -39,6 +43,8 @@ while [[ $# -gt 0 ]]; do
     --skip-plugin) shift ;;
     --daemon-service) DAEMON_SERVICE=1; shift ;;
     --skip-daemon-service) DAEMON_SERVICE=0; shift ;;
+    --inference-broker) INFERENCE_BROKER_OVERRIDE=1; shift ;;
+    --no-inference-broker) INFERENCE_BROKER_OVERRIDE=0; shift ;;
     -h|--help)
       print_help
       exit 0
@@ -50,6 +56,17 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+case "${TACHI_DAEMON_INFERENCE_BROKER-}" in
+  1|true) INFERENCE_BROKER_OVERRIDE="${INFERENCE_BROKER_OVERRIDE:-1}" ;;
+  0|false) INFERENCE_BROKER_OVERRIDE="${INFERENCE_BROKER_OVERRIDE:-0}" ;;
+  '') ;;
+  *)
+    printf '❌ Invalid TACHI_DAEMON_INFERENCE_BROKER=%s (use 1/true, 0/false, or empty)\n' \
+      "$TACHI_DAEMON_INFERENCE_BROKER" >&2
+    exit 1
+    ;;
+esac
 
 if [ "$VERSION" != "latest" ]; then
   echo "This Homebrew installer supports only --version latest (the current tap formula)." >&2
@@ -202,6 +219,7 @@ check_launch_agent_db() {
         existing_allow_schema_migration=1
         continue
         ;;
+      --inference-broker) existing_inference_broker=1; continue ;;
       --port)
         if (($#)) && [[ -n "$1" ]]; then shift; else only_serve_flags=0; fi
         continue
@@ -431,6 +449,9 @@ check_loaded_job_scope() {
     case "$loaded_arg" in
       --) break ;;
       --allow-schema-migration) existing_allow_schema_migration=1 ;;
+      --inference-broker)
+        if ((!existing_plist_present)); then existing_inference_broker=1; fi
+        ;;
     esac
   done
 }
@@ -745,6 +766,7 @@ install_locked_daemon_service() {
   local plist="$launch_agents/$label.plist"
   local expected job service_target absolute_db managed_pid="" print_error
   local existing_allow_schema_migration=0 migration_arg=""
+  local existing_inference_broker=0 inference_broker_arg=""
   local sqlite_memstatus="${TACHI_DAEMON_SQLITE_MEMSTATUS-}"
   local sqlite_memstatus_set="${TACHI_DAEMON_SQLITE_MEMSTATUS+1}"
   local existing_sqlite_memstatus_zero=0 existing_plist_present=0
@@ -822,6 +844,9 @@ install_locked_daemon_service() {
   if ((existing_allow_schema_migration)); then
     migration_arg=$'\n    <string>--allow-schema-migration</string>'
   fi
+  if [[ "${INFERENCE_BROKER_OVERRIDE:-$existing_inference_broker}" == 1 ]]; then
+    inference_broker_arg=$'\n    <string>--inference-broker</string>'
+  fi
   if [[ -n "$sqlite_memstatus_set" ]]; then
     if [[ "$sqlite_memstatus" == "0" ]]; then
       sqlite_memstatus_environment=$'\n    <key>TACHI_DAEMON_SQLITE_MEMSTATUS</key>\n    <string>0</string>'
@@ -847,7 +872,7 @@ install_locked_daemon_service() {
     <string>$DAEMON_PORT</string>
     <string>--global-db</string>
     <string>$(xml_escape "$global_db")</string>
-    <string>--no-project-db</string>${migration_arg}
+    <string>--no-project-db</string>${migration_arg}${inference_broker_arg}
   </array>
   <key>WorkingDirectory</key>
   <string>$(xml_escape "$HOME")</string>
