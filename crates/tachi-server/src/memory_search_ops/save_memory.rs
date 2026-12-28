@@ -9,6 +9,7 @@ mod response;
 mod validation;
 pub(crate) mod write_affinity;
 
+pub(crate) use enrichment::enqueue_save_enrichment;
 pub(crate) use handler::handle_save_memory_with_wiki_projection;
 pub(crate) use handler::{
     handle_save_memory, handle_save_memory_with_references, validate_save_references,

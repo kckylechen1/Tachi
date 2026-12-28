@@ -209,6 +209,22 @@ impl MemoryStore {
         expected_revision: i64,
         text: Option<&str>,
     ) -> Result<i64, MemoryError> {
+        self.edit_active_memory_with(id, expected_revision, text, |_, _| Ok(()))
+            .map(|(revision, _)| revision)
+    }
+
+    /// Replace an ordinary memory's body with caller-supplied in-transaction
+    /// field preparation, or soft-archive it when text is absent.
+    pub fn edit_active_memory_with<F>(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+        text: Option<&str>,
+        prepare_update: F,
+    ) -> Result<(i64, Option<MemoryEntry>), MemoryError>
+    where
+        F: FnOnce(&mut MemoryEntry, &str) -> Result<(), MemoryError>,
+    {
         use crate::namespace;
 
         if self.admitted_partition.is_some() {
@@ -292,19 +308,24 @@ impl MemoryStore {
             return Err(conflict());
         }
         let revision = expected_revision.checked_add(1).ok_or_else(conflict)?;
-        if let Some(body) = text {
+        let updated = if let Some(body) = text {
             db::refuse_retired_sticky_row_within_tx(&tx, id, "edited")?;
             if crate::noise::scrub_think_tags(body).trim().is_empty() {
                 return Err(MemoryError::InvalidArg("empty memory body".into()));
             }
+            prepare_update(&mut entry, body)?;
             entry.text = body.to_owned();
             entry.vector = None;
             db::upsert_within_tx(&tx, &entry, self.vec_available, None)?;
-        } else if !db::archive_memory_revision_within_tx(&tx, id, expected_revision)? {
-            return Err(conflict());
-        }
+            db::get_active_resource_entry(&tx, id)?
+        } else {
+            if !db::archive_memory_revision_within_tx(&tx, id, expected_revision)? {
+                return Err(conflict());
+            }
+            None
+        };
         tx.commit()?;
-        Ok(revision)
+        Ok((revision, updated))
     }
 
     /// Fetch a single entry by ID with archive visibility control.
