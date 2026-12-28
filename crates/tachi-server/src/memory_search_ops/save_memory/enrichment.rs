@@ -16,7 +16,7 @@ fn enrichment_work_pending(
         || crate::enrichment::needs_keyword_enrichment(entry)
 }
 
-pub(in crate::memory_search_ops::save_memory) fn enqueue_save_enrichment(
+pub(crate) fn enqueue_save_enrichment(
     server: &MemoryServer,
     entry: &MemoryEntry,
     needs_embedding: bool,

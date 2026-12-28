@@ -99,6 +99,56 @@ fn edit_target(
     }
 }
 
+fn refresh_summary_for_updated_body(
+    entry: &mut memcore::MemoryEntry,
+    body: &str,
+    target_db: crate::DbScope,
+) {
+    if memory_search_ops::scrub_think_tags(&entry.text) == memory_search_ops::scrub_think_tags(body)
+    {
+        return;
+    }
+    let filed_decision = entry.category.trim().eq_ignore_ascii_case("decision")
+        && !entry.path.trim().trim_matches('/').is_empty();
+    let short_project_decision = target_db == crate::DbScope::Project
+        && filed_decision
+        && body.len() <= crate::enrichment::FULL_TEXT_EMBEDDING_BYTES
+        && entry.metadata.get("auto_chunked") != Some(&json!(true));
+    if short_project_decision {
+        entry.summary = body.to_owned();
+        if !entry.metadata.is_object() {
+            entry.metadata = json!({});
+        }
+        let provenance = entry
+            .metadata
+            .as_object_mut()
+            .expect("normalized metadata object")
+            .entry("provenance")
+            .or_insert_with(|| json!({}));
+        if !provenance.is_object() {
+            *provenance = json!({});
+        }
+        let provenance = provenance
+            .as_object_mut()
+            .expect("normalized provenance object");
+        provenance.remove("summary_predates_body");
+        provenance.insert("summary_from_body".to_string(), json!(true));
+        provenance.insert("enrichment_policy".to_string(), json!("embedding_only"));
+    } else {
+        entry.summary.clear();
+        if let Some(provenance) = entry
+            .metadata
+            .as_object_mut()
+            .and_then(|meta| meta.get_mut("provenance"))
+            .and_then(Value::as_object_mut)
+        {
+            provenance.remove("summary_predates_body");
+            provenance.remove("summary_from_body");
+            provenance.remove("enrichment_policy");
+        }
+    }
+}
+
 pub(crate) fn call(
     server: &MemoryServer,
     mut args: rmcp::model::JsonObject,
@@ -127,6 +177,13 @@ pub(crate) fn call(
         (Action::Forget, None) => (None, 0),
         _ => return Err(invalid("Only update requires text")),
     };
+    let target =
+        edit_target(&edit, server.session_project()).map_err(|message| invalid(message))?;
+    let (target_db, named_project) = match &target {
+        EditTarget::Global => (crate::DbScope::Global, None),
+        EditTarget::Project(project) => (crate::DbScope::Project, Some(project.clone())),
+    };
+    let global = target_db == crate::DbScope::Global;
     let write = |store: &mut memcore::MemoryStore| {
         if let Some(body) = text.as_deref() {
             let entry = store
@@ -136,20 +193,49 @@ pub(crate) fn call(
             memory_search_ops::save_memory::validate_edit(body, &entry)?;
         }
         store
-            .edit_active_memory(&edit.id, edit.expected_revision, text.as_deref())
-            .map_err(|e| e.to_string())
+            .edit_active_memory_with(
+                &edit.id,
+                edit.expected_revision,
+                text.as_deref(),
+                |entry, body| {
+                    memory_search_ops::save_memory::validate_edit(body, entry)
+                        .map_err(memcore::MemoryError::InvalidArg)?;
+                    refresh_summary_for_updated_body(entry, body, target_db);
+                    Ok(())
+                },
+            )
+            .map_err(|e| match e {
+                memcore::MemoryError::InvalidArg(msg)
+                    if msg == "update rejected by memory capture policy"
+                        || msg == "invalid memory attributes" =>
+                {
+                    msg
+                }
+                other => other.to_string(),
+            })
     };
-    let target =
-        edit_target(&edit, server.session_project()).map_err(|message| invalid(message))?;
-    let global = matches!(target, EditTarget::Global);
     let result = match target {
         EditTarget::Global => server.with_global_store_identity_checked(write),
         EditTarget::Project(project) => {
             server.with_named_project_store_identity_checked(&project, write)
         }
     };
-    let revision = result.map_err(|e| rmcp::ErrorData::invalid_params(e, None))?;
+    let (revision, updated_entry) = result.map_err(|e| rmcp::ErrorData::invalid_params(e, None))?;
     memory_search_ops::invalidate_recall_cache_after_write(server, "memory edit");
+    if let Some(updated_entry) = updated_entry {
+        let needs_embedding = updated_entry.vector.is_none();
+        let needs_summary = updated_entry.summary.trim().is_empty()
+            && !crate::enrichment::embedding_only(&updated_entry);
+        memory_search_ops::save_memory::enqueue_save_enrichment(
+            server,
+            &updated_entry,
+            needs_embedding,
+            needs_summary,
+            target_db,
+            named_project,
+            revision,
+        );
+    }
     Ok(CallToolResult::success(vec![ContentBlock::text(json!({
         "id":edit.id,"revision":revision,"archived":text.is_none(),"secret_redactions":redactions,
         "db":if global {"global"} else {"project"}
@@ -333,6 +419,212 @@ mod tests {
                 .to_string()
                 .contains("other keys, including the v1 scope, are rejected"),
             "{rejected}"
+        );
+    }
+
+    fn drain_enrichment_queue(server: &MemoryServer) -> Vec<crate::enrichment::EnrichmentItem> {
+        let mut items = Vec::new();
+        let mut retained = server
+            .enrichment_lock()
+            .retained_enrich_rx
+            .lock()
+            .expect("lock retained test enrichment receiver");
+        let receiver = retained.as_mut().expect("test receiver retained");
+        while let Ok(item) = receiver.try_recv() {
+            items.push(item);
+        }
+        items
+    }
+
+    fn fts_hit_count(server: &MemoryServer, id: &str, token: &str) -> i64 {
+        server
+            .with_project_store_read(|store| {
+                store
+                    .connection()
+                    .query_row(
+                        "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH ?1 AND id = ?2",
+                        rusqlite::params![token, id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn update_clears_stale_summary_and_reenqueues_enrichment_at_new_revision() {
+        let (server, _) = crate::tests::make_server_with_project_fixture("repo");
+        server.set_session_identity(None, Some("repo".to_string()), None);
+
+        let save_ordinary = serde_json::from_value(json!({
+            "action": "save",
+            "kind": "memory",
+            "id": "ordinary-cache",
+            "scope": "project",
+            "category": "fact",
+            "path": "/scratch/cache",
+            "text": "QuartzCache retention TTL is configured to 14 days.",
+            "summary": "QuartzCache TTL 14 days",
+            "force": true
+        }))
+        .expect("ordinary save params");
+        crate::facade_memory_ops::handle_tachi_memory(&server, save_ordinary)
+            .await
+            .unwrap();
+        let _ = drain_enrichment_queue(&server);
+
+        let receipt = edit_call(
+            &server,
+            json!({
+                "action": "update",
+                "id": "ordinary-cache",
+                "expected_revision": 1,
+                "text": "QuartzCache retention TTL is configured to 90 days."
+            }),
+        )
+        .unwrap();
+        assert_eq!(receipt["revision"], 2);
+
+        let updated = server
+            .with_project_store_read(|store| {
+                store
+                    .get("ordinary-cache")
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap()
+            .expect("ordinary note remains active");
+        assert_eq!(updated.revision, 2);
+        assert!(updated.summary.is_empty(), "stale summary must be cleared");
+        assert!(updated.vector.is_none(), "stale vector must be cleared");
+        assert_eq!(fts_hit_count(&server, "ordinary-cache", "90"), 1);
+        assert_eq!(fts_hit_count(&server, "ordinary-cache", "14"), 0);
+
+        let queued = drain_enrichment_queue(&server);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, "ordinary-cache");
+        assert_eq!(queued[0].revision, 2);
+        assert!(queued[0].needs_embedding);
+        assert!(queued[0].needs_summary);
+        assert_eq!(queued[0].target_db, crate::DbScope::Project);
+        assert_eq!(queued[0].named_project.as_deref(), Some("repo"));
+        assert_eq!(
+            queued[0].text,
+            "QuartzCache retention TTL is configured to 90 days."
+        );
+
+        let save_decision = serde_json::from_value(json!({
+            "action": "save",
+            "kind": "memory",
+            "id": "decision-cache",
+            "scope": "project",
+            "category": "decision",
+            "retention_policy": "durable",
+            "path": "/decisions/cache",
+            "text": "QuartzCache retention TTL is configured to 14 days.",
+            "summary": "QuartzCache TTL 14 days",
+            "force": true
+        }))
+        .expect("decision save params");
+        crate::facade_memory_ops::handle_tachi_memory(&server, save_decision)
+            .await
+            .unwrap();
+        let _ = drain_enrichment_queue(&server);
+
+        let short_receipt = edit_call(
+            &server,
+            json!({
+                "action": "update",
+                "id": "decision-cache",
+                "expected_revision": 1,
+                "text": "QuartzCache retention TTL is configured to 90 days."
+            }),
+        )
+        .unwrap();
+        assert_eq!(short_receipt["revision"], 2);
+
+        let short_decision = server
+            .with_project_store_read(|store| {
+                store
+                    .get("decision-cache")
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap()
+            .expect("decision note remains active");
+        assert_eq!(
+            short_decision.summary,
+            "QuartzCache retention TTL is configured to 90 days."
+        );
+        assert_eq!(
+            short_decision
+                .metadata
+                .pointer("/provenance/summary_from_body"),
+            Some(&json!(true))
+        );
+        assert!(crate::enrichment::embedding_only(&short_decision));
+        assert_eq!(fts_hit_count(&server, "decision-cache", "14"), 0);
+        assert_eq!(fts_hit_count(&server, "decision-cache", "90"), 1);
+
+        let short_queued = drain_enrichment_queue(&server);
+        assert_eq!(short_queued.len(), 1);
+        assert_eq!(short_queued[0].id, "decision-cache");
+        assert_eq!(short_queued[0].revision, 2);
+        assert!(short_queued[0].needs_embedding);
+        assert!(!short_queued[0].needs_summary);
+
+        let long_body = format!(
+            "QuartzCache retention TTL is configured to 180 days. {}",
+            "Context details for long decision body. ".repeat(15)
+        );
+        assert!(long_body.len() > crate::enrichment::FULL_TEXT_EMBEDDING_BYTES);
+        let long_receipt = edit_call(
+            &server,
+            json!({
+                "action": "update",
+                "id": "decision-cache",
+                "expected_revision": 2,
+                "text": long_body
+            }),
+        )
+        .unwrap();
+        assert_eq!(long_receipt["revision"], 3);
+
+        let long_decision = server
+            .with_project_store_read(|store| {
+                store
+                    .get("decision-cache")
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap()
+            .expect("long decision remains active");
+        assert!(long_decision.summary.is_empty());
+        assert!(!crate::enrichment::embedding_only(&long_decision));
+        assert_eq!(
+            long_decision
+                .metadata
+                .pointer("/provenance/summary_from_body"),
+            None
+        );
+
+        let long_queued = drain_enrichment_queue(&server);
+        assert_eq!(long_queued.len(), 1);
+        assert_eq!(long_queued[0].id, "decision-cache");
+        assert_eq!(long_queued[0].revision, 3);
+        assert!(long_queued[0].needs_embedding);
+        assert!(long_queued[0].needs_summary);
+
+        let forget_receipt = edit_call(
+            &server,
+            json!({
+                "action": "forget",
+                "id": "ordinary-cache",
+                "expected_revision": 2
+            }),
+        )
+        .unwrap();
+        assert_eq!(forget_receipt["archived"], true);
+        assert!(
+            drain_enrichment_queue(&server).is_empty(),
+            "forget must not enqueue enrichment"
         );
     }
 }
