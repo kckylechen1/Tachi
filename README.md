@@ -32,11 +32,11 @@ Named after the Tachikomas from *Ghost in the Shell*: agents that evolve through
 - **One resident Tachi connection**: agents share Tachi's memory and work tools over HTTP. Configure third-party MCP servers directly in each host; Hub manages retained skill and plugin assets.
 - **Zero external database**: one Rust binary and one SQLite file per store.
 
-## Tachi v2.2.0
+## Tachi v2.3.0
 
-- **Recall across libraries.** Searches handle mixed Chinese and English terms. When a workspace result leaves a question open, an agent can run a second search against global notes or the shared Wiki.
-- **Remote review.** Enrolled peers can submit a revision for review and receive authenticated status and result receipts. The destination operator chooses whether the gateway may start a worker. [Remote task modes](docs/engineering/operations/remote-task-receipts.md).
-- **Upgrading from 2.1.0.** The daemon's Product schema advances from 41 to 48 and the portable kernel's schema from 41 to 44. Back up the old binary and databases before offline migration. Configure third-party MCP servers directly in each host. [Upgrade guide](docs/UPGRADING.md) · [Release notes](CHANGELOG.md).
+- **Adaptive recall and Wiki interleaving.** Interactive MCP `search` and `ask` enable score-gap-gated adaptive reranking across both Memory and Wiki whenever a rerank provider is configured, interleave higher-scoring Wiki evidence in `ask`, and add bounded bilingual FTS recall and named-object evidence checks.
+- **Revision-checked edits and local harness history.** Opt into `X-Tachi-Memory-Version: 2` over HTTP MCP for revision-checked `update` and `forget` with automatic summary and vector refresh. Search local Claude Code, Codex, OpenCode, DSH, and ZCode session history and cite verified `evidence_refs` in project memory.
+- **Upgrading from 2.2.0 or 2.1.0.** Product schema remains **48** and Portable schema **44**, so `2.2.0` upgrades in place without an offline migration (`2.1.0` and `2.0.0` stores still follow the offline schema-48 migration). [Upgrade guide](docs/UPGRADING.md) · [Release notes](CHANGELOG.md).
 
 ---
 
@@ -51,7 +51,7 @@ brew tap kckylechen1/tachi && brew install tachi
 To install the current Homebrew formula and configure the macOS LaunchAgent, download the tagged installer, review it, then run it.
 
 ```bash
-curl -fsSLo install-tachi.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.2.0/scripts/install.sh
+curl -fsSLo install-tachi.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.3.0/scripts/install.sh
 bash install-tachi.sh
 ```
 

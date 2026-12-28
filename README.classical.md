@@ -26,7 +26,7 @@
 
 ## 版次
 
-此版 `v2.2.0`，可杂用中西文检索。宗门所藏若不足以释疑，可另查总库或共享 Wiki。亦可托已登籍之同道于异机审阅，凭回执验其始末；启用与否，由受托方自定。[更录](CHANGELOG.md) · [异机审阅之法](docs/engineering/operations/remote-task-receipts.md)
+此版 `v2.3.0`，凡备有重排器者，交互式 `search` 与 `ask` 默认随分差自适应重排，Memory 与 Wiki 皆得其利，`ask` 亦依相关度跨栏并参高分典籍。复添 HTTP MCP 二版修订校验之 `update` 与 `forget`，改文即清旧摘而重算向量；并可只读遍索本地诸宿主（Claude Code、Codex、OpenCode、DSH、ZCode）旧录以引实证。自 `v2.2.0` 升此版，Product 库式仍守四十八，Portable 仍守四十四，换器重启即可，无须停机迁册。[更录](CHANGELOG.md) · [升册之法](docs/UPGRADING.md)
 
 自 `v2.1.0` 升此版，守护所用 Product 库式由四十一进至四十八，Portable 库式由四十一进至四十四。先备旧器与库，停机而迁。外部 MCP 之器，由各宿主自接之。[升册之法](docs/UPGRADING.md)
 
@@ -43,7 +43,7 @@ brew tap kckylechen1/tachi && brew install tachi
 Apple Silicon Mac 亦可取已刊脚本，阅毕而行。其法以 Homebrew 装现版，并立 LaunchAgent 以常驻。
 
 ```bash
-curl -fsSLo install-tachi.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.2.0/scripts/install.sh
+curl -fsSLo install-tachi.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.3.0/scripts/install.sh
 bash install-tachi.sh
 ```
 
