@@ -22,8 +22,8 @@ use super::liveness::DescendantLiveness;
 use super::manifest::{CtimeWitness, DeltaKind, FsTime};
 use super::{
     apply_verdict, manifest, naming, rejection_log_message, BlockReason, ClockBarrierEvidence,
-    FileQuarantineSink, GateOutcome, GateVerdict, PostflightGate, QuarantineSink, RejectReason,
-    WriteContract, PREIMAGE_CUSTODY,
+    GateOutcome, GateVerdict, PostflightGate, QuarantineSink, RejectReason, WriteContract,
+    PREIMAGE_CUSTODY,
 };
 
 // ─── fakes ──────────────────────────────────────────────────────────────────
@@ -122,10 +122,6 @@ impl Fixture {
 
     fn gitdir(&self) -> PathBuf {
         self.parent.path().join("worktrees/lane-a")
-    }
-
-    fn quarantine_dir(&self) -> PathBuf {
-        self.parent.path().join("quarantine")
     }
 
     fn gate(&self, contract: WriteContract) -> PostflightGate {
@@ -889,18 +885,11 @@ fn rejection_quarantines_the_lease_and_writes_a_forensic_receipt() {
         fs::write(ws.join("src/tracked.rs"), b"tampered\n").expect("edit");
     });
 
-    let sink = FileQuarantineSink {
-        dir: fx.quarantine_dir(),
-    };
+    let sink = RecordingSink::default();
     assert!(apply_verdict(&mut outcome, &sink).expect("quarantine"));
+    assert_eq!(sink.count(), 1, "one quarantine call per rejected lease");
 
-    let receipts: Vec<_> = fs::read_dir(fx.quarantine_dir())
-        .expect("quarantine dir")
-        .filter_map(Result::ok)
-        .collect();
-    assert_eq!(receipts.len(), 1, "one forensic receipt per rejected lease");
-    let body = fs::read_to_string(receipts[0].path()).expect("receipt body");
-    let receipt: serde_json::Value = serde_json::from_str(&body).expect("receipt json");
+    let receipt = serde_json::to_value(outcome.receipt()).expect("receipt json");
     assert_eq!(receipt["verdict"], "rejected");
     assert_eq!(receipt["artifacts"], "withheld");
     assert_eq!(receipt["lease_action"], "quarantined");

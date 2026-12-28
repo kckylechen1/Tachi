@@ -1181,37 +1181,6 @@ pub trait QuarantineSink {
     fn quarantine(&self, outcome: &GateOutcome) -> Result<(), String>;
 }
 
-/// Explicit forensic sink for callers that supply an owner-controlled
-/// directory. Production dispatch relies on the canonical DB fence and
-/// terminal receipt instead of this optional file.
-#[derive(Debug, Clone)]
-pub struct FileQuarantineSink {
-    pub dir: PathBuf,
-}
-
-impl QuarantineSink for FileQuarantineSink {
-    fn quarantine(&self, outcome: &GateOutcome) -> Result<(), String> {
-        let file = self.dir.join(format!(
-            "{}-{}.json",
-            crate::utils::sanitize_safe_path_name(&outcome.env_id),
-            crate::utils::sanitize_safe_path_name(&outcome.checked_at)
-        ));
-        let bytes = serde_json::to_vec_pretty(&outcome.receipt())
-            .map_err(|e| format!("serialize quarantine receipt: {e}"))?;
-        crate::utils::write_owner_only_file_atomic(&file, &bytes)
-            .map_err(|e| format!("write quarantine receipt: {e}"))?;
-        tracing::error!(
-            env_id = %outcome.env_id,
-            workspace = %outcome.workspace_root,
-            deltas = outcome.deltas().len(),
-            receipt = %file.display(),
-            "{}",
-            rejection_log_message(outcome)
-        );
-        Ok(())
-    }
-}
-
 /// Server-side quarantine sink: atomically fences the physical lease resources
 /// in the canonical database (`exec_env_resources.state = 'quarantined'`).
 #[derive(Clone)]

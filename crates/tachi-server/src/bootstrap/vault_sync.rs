@@ -134,13 +134,8 @@ pub(super) fn export_vault_bundle(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create sync bundle parent {}: {e}", parent.display()))?;
     }
-    let tmp = output.with_extension("json.tmp");
     let body = serde_json::to_string_pretty(&bundle)?;
-    write_owner_only_file(&tmp, body.as_bytes())?;
-    set_owner_only_permissions(&tmp)?;
-    std::fs::rename(&tmp, output)
-        .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), output.display()))?;
-    set_owner_only_permissions(output)?;
+    tachi_runtime_core::fs_util::write_owner_only_file_atomic(output, body.as_bytes())?;
 
     vault_sync_status(output)
 }
@@ -715,46 +710,6 @@ fn ensure_same_vault(
     } else {
         Err("Local Vault uses a different master-password configuration; refusing to import encrypted entries into an incompatible Vault.".into())
     }
-}
-
-fn set_owner_only_permissions(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = std::fs::Permissions::from_mode(0o600);
-        std::fs::set_permissions(path, permissions)
-            .map_err(|e| format!("set 0600 on {}: {e}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
-}
-
-fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("create {} with 0600: {e}", path.display()))?;
-        file.write_all(bytes)
-            .map_err(|e| format!("write {}: {e}", path.display()))?;
-        file.sync_all()
-            .map_err(|e| format!("sync {}: {e}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
-    }
-    Ok(())
 }
 
 pub(super) fn print_status(status: &VaultSyncStatus) {
