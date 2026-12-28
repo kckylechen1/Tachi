@@ -167,7 +167,7 @@ pub(crate) async fn collect_wiki_search_value(
         domain: params.domain.clone(),
         file_context: params.file_context,
         error_context: params.error_context,
-        enable_rerank: false,
+        enable_rerank: crate::server_handler::effective_adaptive_rerank(server),
         conversation_scope: None,
         auto_conversation_scope: true,
         multi_evidence_pack: true,
@@ -273,13 +273,20 @@ async fn search_wiki_rows_for_plan_inner(
         }
     }
     let final_top_k = params.top_k.clamp(1, 50);
+    let enable_rerank =
+        params.enable_rerank && !crate::memory_search_ops::literal_reference(&params);
+    let pack_top_k = if enable_rerank {
+        final_top_k.saturating_mul(3).min(50)
+    } else {
+        final_top_k
+    };
     let pack = MultiEvidencePackOpts {
-        top_k: final_top_k,
+        top_k: pack_top_k,
         enabled: params.multi_evidence_pack,
         auto_conversation_scope: params.auto_conversation_scope,
         explicit_scope: params.conversation_scope.clone(),
     };
-    let per_store_candidate_budget = final_top_k.max(20);
+    let per_store_candidate_budget = pack_top_k.max(20);
     params.top_k = per_store_candidate_budget;
     params.candidates_per_channel = params
         .candidates_per_channel
@@ -362,9 +369,35 @@ async fn search_wiki_rows_for_plan_inner(
             row
         })
         .collect::<Vec<_>>();
-    apply_multi_evidence_pack(&mut rows, &pack);
-    apply_aggregate_evidence_budget(&mut rows);
     annotate_wiki_exact_token_matches(&mut rows, &query);
+    apply_multi_evidence_pack(&mut rows, &pack);
+    if enable_rerank {
+        let mut diagnostics = include_metadata
+            .then(|| crate::memory_search_ops::search_rerank_diagnostics(&rows, final_top_k));
+        let (reranked, policy) = crate::memory_search_ops::apply_search_rerank_policy(
+            server,
+            &query,
+            rows,
+            final_top_k,
+            true,
+        )
+        .await;
+        rows = reranked;
+        if let Some(diagnostics) = diagnostics.as_mut() {
+            diagnostics["policy"] = json!(policy.as_str());
+            for row in &mut rows {
+                row["rerank_diagnostics"] = diagnostics.clone();
+            }
+        }
+        if matches!(
+            policy,
+            crate::memory_search_ops::SearchRerankPolicy::Applied
+        ) {
+            crate::memory_search_ops::normalize_json_relevance(&mut rows);
+        }
+    } else {
+        apply_aggregate_evidence_budget(&mut rows);
+    }
 
     Ok(WikiSearchRowsResult {
         rows,

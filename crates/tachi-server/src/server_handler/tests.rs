@@ -572,6 +572,68 @@ fn rerank_requests_bypass_the_outer_tool_cache_even_with_implicit_opt_in() {
 }
 
 #[test]
+fn effective_adaptive_rerank_defaults_on_when_provider_is_usable_and_honors_env_override() {
+    let _lock = crate::utils::global_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _flag = crate::test_support::EnvRestore::remove("TACHI_ADAPTIVE_RERANK");
+    let _voyage = crate::test_support::EnvRestore::remove("VOYAGE_API_KEY");
+    let _voyage_rerank = crate::test_support::EnvRestore::remove("VOYAGE_RERANK_API_KEY");
+
+    let keyless = crate::tests::make_server();
+    assert!(
+        !effective_adaptive_rerank(&keyless),
+        "keyless server must stay off by default to avoid spurious rerank_fallback noise"
+    );
+
+    {
+        let _set_key = crate::test_support::EnvRestore::set("VOYAGE_API_KEY", "fixture-voyage-key");
+        assert!(
+            effective_adaptive_rerank(&keyless),
+            "usable Voyage secret must enable adaptive rerank by default when env flag is unset"
+        );
+        let _opt_out = crate::test_support::EnvRestore::set("TACHI_ADAPTIVE_RERANK", "0");
+        assert!(
+            !effective_adaptive_rerank(&keyless),
+            "TACHI_ADAPTIVE_RERANK=0 must disable adaptive rerank even with a usable provider"
+        );
+    }
+
+    let mut local_server = crate::tests::make_server();
+    let unused = tachi_llm::llm::ChatLaneConfig {
+        base_url: "https://unused.test/v1/chat/completions".into(),
+        model: "unused".into(),
+        api_key_envs: vec![],
+    };
+    local_server.replace_llm(
+        tachi_llm::LlmClient::new_with_config(
+            tachi_llm::llm::ProviderRuntimeConfig {
+                extract: unused.clone(),
+                summary: unused.clone(),
+                reasoning: unused.clone(),
+                distill: unused,
+                rerank: tachi_llm::RerankConfig {
+                    provider: tachi_llm::RerankProviderKind::Local,
+                    local_endpoint: Some("http://127.0.0.1:9999/rerank".into()),
+                },
+            },
+            None,
+        )
+        .unwrap(),
+    );
+    assert!(
+        effective_adaptive_rerank(&local_server),
+        "configured local rerank endpoint must enable adaptive rerank by default"
+    );
+
+    let _force_on = crate::test_support::EnvRestore::set("TACHI_ADAPTIVE_RERANK", "1");
+    assert!(
+        effective_adaptive_rerank(&keyless),
+        "TACHI_ADAPTIVE_RERANK=1 must force adaptive rerank on even without keys"
+    );
+}
+
+#[test]
 fn tool_error_results_are_not_cacheable() {
     let error = rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text("boom")]);
     assert!(!tool_result_can_be_cached(&error));
