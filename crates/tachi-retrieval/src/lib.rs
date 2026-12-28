@@ -1,8 +1,8 @@
 //! Portable retrieval. Hosts own credentials, provider deadlines and execution of
 //! blocking store work. No store guard crosses a provider await.
 use memcore::{
-    DomainFilter, MemoryEntry, MemoryError, MemoryStore, SearchOptions, SearchResult,
-    VectorBackfillScope,
+    DomainFilter, MemoryEntry, MemoryError, MemoryStore, ReadOnlyStorePool, SearchOptions,
+    SearchResult, VectorBackfillScope,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -19,10 +19,14 @@ pub enum RetrievalMode {
     Required,
 }
 
+pub type EgressFilter = dyn Fn(&str) -> bool + Send + Sync;
+
 #[derive(Clone, Default)]
 pub struct RetrievalProviders {
     pub embedder: Option<Arc<dyn Embedder>>,
     pub reranker: Option<Arc<dyn Reranker>>,
+    /// Additional host policy. Return true to allow this exact provider input.
+    pub egress_filter: Option<Arc<EgressFilter>>,
 }
 
 #[derive(Clone, Debug)]
@@ -30,6 +34,8 @@ pub struct RetrievalPolicy {
     pub mode: RetrievalMode,
     pub embed_on_save: bool,
     pub rerank_enabled: bool,
+    pub adaptive_rerank: bool,
+    pub screen_secrets_before_egress: bool,
     pub rerank_candidates: usize,
     pub max_batch_size: usize,
     /// Applied by the host when constructing its transport.
@@ -42,6 +48,8 @@ impl Default for RetrievalPolicy {
             mode: RetrievalMode::Auto,
             embed_on_save: true,
             rerank_enabled: true,
+            adaptive_rerank: false,
+            screen_secrets_before_egress: true,
             rerank_candidates: 40,
             max_batch_size: 128,
             remote_timeout_ms: 10000,
@@ -123,6 +131,8 @@ pub enum RetrievalError {
     Store(#[from] MemoryError),
     #[error("store lock poisoned")]
     Poisoned,
+    #[error("remote retrieval blocked by egress policy")]
+    EgressBlocked,
     #[error("retrieval offline")]
     Offline,
     #[error("batch size must be positive")]
@@ -189,6 +199,26 @@ impl VectorWrite {
 }
 
 impl RetrievalService {
+    fn allows_egress(&self, text: &str) -> bool {
+        !(self.policy.screen_secrets_before_egress
+            && memcore::secret_scan::contains_secret_like(text))
+            && self
+                .providers
+                .egress_filter
+                .as_ref()
+                .is_none_or(|allow| allow(text))
+    }
+
+    fn check_saved_egress(&self, document: &str) -> Result<(), EmbeddingOutcome> {
+        if self.allows_egress(document) {
+            Ok(())
+        } else {
+            Err(EmbeddingOutcome::Skipped {
+                reason: "excluded by egress policy".into(),
+            })
+        }
+    }
+
     fn embedder(&self) -> Result<&dyn Embedder, RetrievalError> {
         if self.policy.mode == RetrievalMode::Offline {
             return Err(RetrievalError::Offline);
@@ -276,6 +306,7 @@ impl RetrievalService {
                 reason: "excluded by input policy".into(),
             });
         }
+        self.check_saved_egress(&document)?;
         Ok(SavedDocument {
             domain: entry.domain,
             id: entry.id,
@@ -293,6 +324,8 @@ impl RetrievalService {
         &self,
         snapshot: SavedDocument,
     ) -> Result<VectorWrite, EmbeddingOutcome> {
+        // A host may pass a snapshot prepared under a different service's policy.
+        self.check_saved_egress(&snapshot.document)?;
         let (spec, mut vectors) = self
             .embed(
                 std::slice::from_ref(&snapshot.document),
@@ -335,7 +368,17 @@ impl RetrievalService {
         query: &str,
         options: &mut SearchOptions,
     ) -> Result<(), RetrievalError> {
-        if options.query_vec.is_none() && self.policy.mode != RetrievalMode::Offline {
+        if self.policy.mode == RetrievalMode::Offline {
+            return Ok(());
+        }
+        if !self.allows_egress(query) {
+            return if self.policy.mode == RetrievalMode::Required {
+                Err(RetrievalError::EgressBlocked)
+            } else {
+                Ok(())
+            };
+        }
+        if options.query_vec.is_none() {
             match self.embed(&[query.to_owned()], InputKind::Query).await {
                 Ok((_, mut vectors)) => options.query_vec = vectors.pop(),
                 Err(error) if self.policy.mode == RetrievalMode::Required => return Err(error),
@@ -359,14 +402,29 @@ impl RetrievalService {
         let Some(provider) = self.reranker() else {
             return;
         };
-        results.truncate(top_k.max(self.policy.rerank_candidates));
-        if results.is_empty() {
+        if results.is_empty()
+            || (self.policy.adaptive_rerank && confident_local_ranking(results, top_k))
+        {
             return;
         }
-        let documents: Vec<_> = results
-            .iter()
-            .map(|(_, r)| self.document(&r.entry))
-            .collect();
+        if !self.allows_egress(query) {
+            return;
+        }
+        let limit = top_k.max(self.policy.rerank_candidates);
+        let mut documents = Vec::with_capacity(results.len().min(limit));
+        for (_, result) in results.iter() {
+            let document = self.document(&result.entry);
+            if !self.allows_egress(&document) {
+                return;
+            }
+            if documents.len() < limit {
+                documents.push(document);
+            }
+        }
+        if documents.is_empty() {
+            return;
+        }
+        results.truncate(documents.len());
         let Ok(ranked) = provider.rerank(query, &documents, documents.len()).await else {
             return;
         };
@@ -405,6 +463,33 @@ impl RetrievalService {
         let top_k = options.top_k;
         self.prepare_query(query, &mut options).await?;
         let (results, plan) = lock(store)?.search_prepare_access(query, Some(options))?;
+        self.finish_search(store, query, top_k, results, plan).await
+    }
+
+    pub async fn search_with_read_pool(
+        &self,
+        readers: &ReadOnlyStorePool,
+        writer: &Mutex<MemoryStore>,
+        query: &str,
+        mut options: SearchOptions,
+    ) -> Result<Vec<SearchResult>, RetrievalError> {
+        let top_k = options.top_k;
+        self.prepare_query(query, &mut options).await?;
+        let (results, plan) = readers
+            .checkout()?
+            .search_prepare_access(query, Some(options))?;
+        self.finish_search(writer, query, top_k, results, plan)
+            .await
+    }
+
+    async fn finish_search(
+        &self,
+        store: &Mutex<MemoryStore>,
+        query: &str,
+        top_k: usize,
+        results: Vec<SearchResult>,
+        plan: memcore::search::SearchAccessPlan,
+    ) -> Result<Vec<SearchResult>, RetrievalError> {
         let mut candidates = results.into_iter().map(|r| (0, r)).collect();
         self.rerank(query, &mut candidates, top_k).await;
         let mut winners: Vec<_> = candidates.into_iter().take(top_k).map(|(_, r)| r).collect();
@@ -467,7 +552,7 @@ impl RetrievalService {
             let mut texts = Vec::new();
             for row in batch {
                 let text = prepare_document(&row.text, &row.summary, self.input);
-                if text.is_empty() {
+                if text.is_empty() || !self.allows_egress(&text) {
                     report.skipped_policy += 1;
                     continue;
                 }
@@ -499,6 +584,27 @@ impl RetrievalService {
         }
         Ok(report)
     }
+}
+
+fn confident_local_ranking(results: &[(usize, SearchResult)], top_k: usize) -> bool {
+    if results.len() < 2 {
+        return true;
+    }
+    if results.len() > top_k {
+        return false;
+    }
+    // Graph expansion may append rows out of score order. Keep the original order intact.
+    let mut leader = &results[0].1.score;
+    let mut runner_up = f64::NEG_INFINITY;
+    for (_, row) in &results[1..] {
+        if row.score.final_score > leader.final_score {
+            runner_up = leader.final_score;
+            leader = &row.score;
+        } else {
+            runner_up = runner_up.max(row.score.final_score);
+        }
+    }
+    leader.final_score - runner_up >= 0.15 && leader.symbolic >= 0.50
 }
 
 #[cfg(test)]

@@ -249,6 +249,70 @@ impl Default for SearchOptions {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreparedRowIdentity {
+    pub revision: i64,
+    pub content_sha256: [u8; 32],
+}
+
+pub(crate) struct PreparedRowFields<'a> {
+    pub revision: i64,
+    pub domain: Option<&'a str>,
+    pub path: &'a str,
+    pub category: &'a str,
+    pub timestamp: &'a str,
+    pub importance: f64,
+    pub text: &'a str,
+    pub summary: &'a str,
+}
+
+impl PreparedRowIdentity {
+    pub(crate) fn from_fields(fields: PreparedRowFields<'_>) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let importance_bits = if fields.importance == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            fields.importance.to_bits()
+        };
+        hash.update(importance_bits.to_be_bytes());
+        for part in [
+            fields.domain.unwrap_or_default(),
+            fields.path,
+            fields.category,
+            fields.timestamp,
+            fields.text,
+            fields.summary,
+        ] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        Self {
+            revision: fields.revision,
+            content_sha256: hash.finalize().into(),
+        }
+    }
+
+    fn from_entry(entry: &crate::MemoryEntry) -> Self {
+        Self::from_fields(PreparedRowFields {
+            revision: entry.revision,
+            domain: entry.domain.as_deref(),
+            path: &entry.path,
+            category: &entry.category,
+            timestamp: &entry.timestamp,
+            importance: entry.importance,
+            text: &entry.text,
+            summary: &entry.summary,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct AccessConstraints<'a> {
+    pub domains: Option<&'a [String]>,
+    pub expected_identities: Option<&'a HashMap<String, PreparedRowIdentity>>,
+}
+
 /// Prepared evidence for a merged search. Constructed only by the store's
 /// prepare method and consumed once by that same store's finalize method.
 #[derive(Debug)]
@@ -258,6 +322,7 @@ pub struct SearchAccessPlan {
     pub(crate) writable: bool,
     pub(crate) query: String,
     pub(crate) local_display_ids: Vec<String>,
+    pub(crate) prepared_identities: Option<HashMap<String, PreparedRowIdentity>>,
     pub(crate) domains: Option<Vec<String>>,
     pub(crate) scored_ids: Vec<String>,
     pub(crate) fts_hit_ids: Vec<String>,
@@ -273,6 +338,7 @@ impl SearchAccessPlan {
             writable,
             query: query.to_string(),
             local_display_ids: Vec::new(),
+            prepared_identities: None,
             domains: None,
             scored_ids: Vec::new(),
             fts_hit_ids: Vec::new(),
@@ -836,6 +902,13 @@ fn hybrid_search_inner(
             query,
             recall_config(opts).impression_sample_rate_bps,
         );
+    // Ranking consumes the fetched rows, including scored candidates outside top_k.
+    let mut prepared_identities = defer_access.then(|| {
+        entries_map
+            .iter()
+            .map(|(id, entry)| (id.clone(), PreparedRowIdentity::from_entry(entry)))
+            .collect::<HashMap<_, _>>()
+    });
     let mut excluded_test_ids = sample.then(HashSet::new);
     let (mut results, scored_ids, rank_receipt, mut impression_payload) =
         ranking::rank_candidate_entries(
@@ -920,7 +993,10 @@ fn hybrid_search_inner(
             Some(query),
             recall_config(opts),
             impression_payload.as_ref(),
-            opts.domain_names(),
+            Some(AccessConstraints {
+                domains: opts.domain_names(),
+                expected_identities: None,
+            }),
         )?;
         for r in &mut results {
             if let Some(update) = access_updates.get(&r.entry.id) {
@@ -943,7 +1019,17 @@ fn hybrid_search_inner(
         None
     };
 
+    if let Some(identities) = &mut prepared_identities {
+        // Graph neighbors can enter the display after the initial candidate fetch.
+        for result in results.iter().filter(|r| r.graph_injected) {
+            identities.insert(
+                result.entry.id.clone(),
+                PreparedRowIdentity::from_entry(&result.entry),
+            );
+        }
+    }
     let access_plan = defer_access.then(|| SearchAccessPlan {
+        prepared_identities,
         store_instance_id: 0,
         physical_db_identity: None,
         writable: opts.record_access,

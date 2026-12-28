@@ -122,6 +122,7 @@ fn setup(behavior: Behavior) -> (Mutex<MemoryStore>, RetrievalService, Arc<Mock>
         providers: RetrievalProviders {
             embedder: Some(mock.clone()),
             reranker: Some(mock.clone()),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -418,5 +419,176 @@ async fn scoped_providers_only_receive_authorized_documents() {
         let displayed = if hits[0].entry.id == id { 1 } else { 0 };
         assert_eq!((row.access_count, row.recall_count), (displayed, displayed));
         assert_eq!(row.vector.is_some(), matches!(id, "ani" | "global"));
+    }
+}
+
+#[test]
+fn prepared_access_excludes_overwrites_and_same_revision_replacements() {
+    for mode in [
+        "overwrite",
+        "recreate_new_text",
+        "recreate_same_text_new_path",
+    ] {
+        let mut store = MemoryStore::open_in_memory().unwrap();
+        let mut entry = note("apple");
+        entry.domain = Some("garden".into());
+        store.upsert(&entry).unwrap();
+        let (mut hits, plan) = store.search_prepare_access("orchard", None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.revision, 1);
+        match mode {
+            "overwrite" => {
+                entry.importance = 0.95;
+            }
+            "recreate_new_text" => {
+                assert!(store.delete("apple").unwrap());
+                entry.text = "new apple tree".into();
+            }
+            "recreate_same_text_new_path" => {
+                assert!(store.delete("apple").unwrap());
+                entry.path = "/recreated/apple".into();
+                entry.importance = 0.95;
+            }
+            _ => unreachable!(),
+        }
+        store.upsert(&entry).unwrap();
+        store.finalize_search_access(plan, &mut hits).unwrap();
+        let row = store.get("apple").unwrap().unwrap();
+        assert_eq!(row.revision, if mode == "overwrite" { 2 } else { 1 });
+        assert_eq!(
+            (row.access_count, row.scored_count, row.recall_count),
+            (0, 0, 0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn secret_inputs_stay_local_across_save_query_rerank_and_backfill() {
+    let (store, mut service, mock) = setup(Behavior::Normal);
+    for (i, secret) in [
+        "sk-abcdefghijklmnopqrstuvwxyz123456",
+        "voy-abcdefghijklmnopqrstuvwxyz123456",
+        "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij",
+        "AKIAIOSFODNN7EXAMPLE",
+        "Authorization: Bearer synthetic-token",
+        "password: 123456",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut entry = note(&format!("apple{i}"));
+        entry.text = format!("orchard {secret}");
+        assert_eq!(
+            service.save(&store, &entry).await.unwrap(),
+            EmbeddingOutcome::Skipped {
+                reason: "excluded by egress policy".into()
+            }
+        );
+        let hits = service
+            .search(&store, &entry.text, Default::default())
+            .await
+            .unwrap();
+        assert!(hits.iter().any(|hit| hit.entry.id == entry.id));
+        service.policy.mode = RetrievalMode::Required;
+        assert!(matches!(
+            service.search(&store, secret, Default::default()).await,
+            Err(RetrievalError::EgressBlocked)
+        ));
+        service.policy.mode = RetrievalMode::Auto;
+    }
+    assert!(mock.calls.lock().unwrap().is_empty());
+    let hits = service
+        .search(&store, "orchard", Default::default())
+        .await
+        .unwrap();
+    assert!(!hits.is_empty());
+    store.lock().unwrap().upsert(&note("safe")).unwrap();
+    let report = service.backfill(&store, Default::default()).await.unwrap();
+    assert_eq!(
+        (report.skipped_policy, report.attempted, report.written),
+        (6, 1, 1)
+    );
+    assert_eq!(
+        *mock.calls.lock().unwrap(),
+        [
+            (InputKind::Query, vec!["orchard".to_owned()]),
+            (InputKind::Document, vec!["orchard safe".to_owned()]),
+        ]
+    );
+    assert!(mock.ranks.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn host_filter_also_applies_with_builtin_screening_disabled() {
+    let (store, mut service, mock) = setup(Behavior::Normal);
+    service.policy.screen_secrets_before_egress = false;
+    service.providers.egress_filter = Some(Arc::new(|s| !s.contains("private")));
+    let entry = note("private");
+    assert!(matches!(
+        service.save(&store, &entry).await.unwrap(),
+        EmbeddingOutcome::Skipped { .. }
+    ));
+    let mut permissive = service.clone();
+    permissive.providers.egress_filter = None;
+    let snapshot = permissive
+        .saved_document(&store.lock().unwrap(), "private")
+        .unwrap();
+    assert!(matches!(
+        service.embed_saved(snapshot).await,
+        Err(EmbeddingOutcome::Skipped { .. })
+    ));
+    let report = service.backfill(&store, Default::default()).await.unwrap();
+    assert_eq!(report.skipped_policy, 1);
+    let mut options = SearchOptions::default();
+    service
+        .prepare_query("private", &mut options)
+        .await
+        .unwrap();
+    assert!(options.query_vec.is_none());
+    let (hits, _) = store
+        .lock()
+        .unwrap()
+        .search_prepare_access("orchard", None)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    let mut candidates = vec![(0, hits[0].clone())];
+    service.rerank("orchard", &mut candidates, 1).await;
+    candidates[0].1.entry = note("safe");
+    service.rerank("private", &mut candidates, 1).await;
+    assert!(mock.calls.lock().unwrap().is_empty());
+    assert!(mock.ranks.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn adaptive_rerank_skips_only_unambiguous_complete_results() {
+    let (store, mut service, mock) = setup(Behavior::Normal);
+    let mut rows = {
+        let mut db = store.lock().unwrap();
+        for id in ["apple", "banana"] {
+            db.upsert(&note(id)).unwrap();
+        }
+        db.search_prepare_access("orchard", None).unwrap().0
+    };
+    assert_eq!(rows.len(), 2);
+    // Put the leader second to exercise unsorted candidates.
+    rows[0].score.final_score = 0.4;
+    rows[0].score.symbolic = 0.9;
+    for (adaptive, count, top_k, score, symbolic, expected) in [
+        (false, 1, 1, 0.9, 0.5, 1),
+        (true, 1, 1, 0.9, 0.5, 0),
+        (true, 2, 2, 0.9, 0.5, 0),
+        (true, 2, 2, 0.5, 0.9, 1),
+        (true, 2, 2, 0.9, 0.49, 1),
+        (true, 2, 1, 0.9, 0.9, 1),
+    ] {
+        service.policy.adaptive_rerank = adaptive;
+        rows[1].score.final_score = score;
+        rows[1].score.symbolic = symbolic;
+        let mut candidates = rows.iter().take(count).cloned().enumerate().collect();
+        service.rerank("orchard", &mut candidates, top_k).await;
+        assert_eq!(
+            std::mem::take(&mut *mock.ranks.lock().unwrap()).len(),
+            expected
+        );
     }
 }

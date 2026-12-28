@@ -63,6 +63,7 @@ pub mod outbox_protocol;
 pub mod policy;
 #[cfg(test)]
 mod profile_identity_tests;
+pub mod read_pool;
 pub mod recall_cache;
 pub mod rem;
 #[cfg(feature = "admin")]

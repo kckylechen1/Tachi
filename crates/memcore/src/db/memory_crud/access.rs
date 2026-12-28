@@ -4,6 +4,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::MemoryError;
+use crate::search::{AccessConstraints, PreparedRowIdentity};
 
 use super::{now_utc_iso, IN_BATCH_SIZE};
 
@@ -216,13 +217,18 @@ fn existing_ids_refusing_retired_sticky<'a>(
     candidate_ids: Vec<&'a str>,
     operation: &str,
     domains: Option<&[String]>,
+    expected_identities: Option<&HashMap<String, PreparedRowIdentity>>,
 ) -> Result<Vec<&'a str>, MemoryError> {
     type StickyColumns = (rusqlite::Result<String>, rusqlite::Result<String>);
     let mut existing: HashMap<String, StickyColumns> = HashMap::with_capacity(candidate_ids.len());
     for batch in candidate_ids.chunks(IN_BATCH_SIZE) {
         let placeholders = numbered_placeholders(1, batch.len());
-        let mut sql =
-            format!("SELECT id, path, category FROM memories WHERE id IN ({placeholders})");
+        let identity_columns = if expected_identities.is_some() {
+            ", revision, domain, text, summary, timestamp, importance"
+        } else {
+            ""
+        };
+        let mut sql = format!("SELECT id, path, category{identity_columns} FROM memories WHERE id IN ({placeholders})");
         let mut values = batch
             .iter()
             .map(|id| Value::Text((*id).to_string()))
@@ -232,15 +238,37 @@ fn existing_ids_refusing_retired_sticky<'a>(
             values.push(Value::Text(crate::search::domain_json(names)));
         }
         let mut stmt = tx.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                (row.get::<_, String>(1), row.get::<_, String>(2)),
-            ))
-        })?;
-        for row in rows {
-            let (id, columns) = row?;
-            existing.insert(id, columns);
+        let mut rows = stmt.query(params_from_iter(values.iter()))?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let path_col: rusqlite::Result<String> = row.get(1);
+            let category_col: rusqlite::Result<String> = row.get(2);
+            if let Some(expected) = expected_identities {
+                let Some(identity) = expected.get(&id) else {
+                    continue;
+                };
+                let (Ok(path_val), Ok(category_val)) = (&path_col, &category_col) else {
+                    existing.insert(id, (path_col, category_col));
+                    continue;
+                };
+                let revision = row.get(3)?;
+                if revision != identity.revision
+                    || *identity
+                        != PreparedRowIdentity::from_fields(crate::search::PreparedRowFields {
+                            revision,
+                            domain: row.get::<_, Option<String>>(4)?.as_deref(),
+                            path: path_val,
+                            category: category_val,
+                            timestamp: &row.get::<_, String>(7)?,
+                            importance: row.get::<_, f64>(8)?,
+                            text: &row.get::<_, String>(5)?,
+                            summary: &row.get::<_, String>(6)?,
+                        })
+                {
+                    continue;
+                }
+            }
+            existing.insert(id, (path_col, category_col));
         }
     }
     let mut existing_ids = Vec::with_capacity(existing.len());
@@ -292,7 +320,7 @@ pub(crate) fn record_access_with_updates(
     query: Option<&str>,
     recall_config: &crate::RecallConfig,
     impression: Option<&crate::recall_impressions::RecallImpressionPayload>,
-    domains: Option<&[String]>,
+    constraints: Option<AccessConstraints<'_>>,
 ) -> Result<HashMap<String, AccessUpdate>, MemoryError> {
     if displayed_ids.is_empty() && scored_ids.is_empty() {
         return Ok(HashMap::new());
@@ -312,8 +340,14 @@ pub(crate) fn record_access_with_updates(
             .into_iter()
             .filter(|id| !displayed_set.contains(id)),
     );
-    let existing_ids =
-        existing_ids_refusing_retired_sticky(&tx, candidate_ids, "recorded as recalled", domains)?;
+    let constraints = constraints.unwrap_or_default();
+    let existing_ids = existing_ids_refusing_retired_sticky(
+        &tx,
+        candidate_ids,
+        "recorded as recalled",
+        constraints.domains,
+        constraints.expected_identities,
+    )?;
     if existing_ids.is_empty() {
         tx.commit()?;
         return Ok(HashMap::new());
@@ -578,8 +612,13 @@ pub fn record_memory_use(
     }
 
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let existing_ids =
-        existing_ids_refusing_retired_sticky(&tx, unique_id_order(ids), "recorded as used", None)?;
+    let existing_ids = existing_ids_refusing_retired_sticky(
+        &tx,
+        unique_id_order(ids),
+        "recorded as used",
+        None,
+        None,
+    )?;
     if existing_ids.is_empty() {
         tx.commit()?;
         return Ok(0);

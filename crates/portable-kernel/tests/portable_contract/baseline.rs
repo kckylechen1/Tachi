@@ -70,3 +70,63 @@ fn only_finalized_hits_record_display_but_both_candidates_are_scored() {
     assert_eq!(counters("amber"), (1, true, 1, 1));
     assert_eq!(counters("jade"), (0, false, 0, 1));
 }
+
+#[test]
+fn portable_read_pool_prepares_concurrently_while_writer_is_locked() {
+    use portable_kernel::{DbOpenContext, ReadOnlyStorePool, StoreProfile};
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    const { assert!(!portable_kernel::ADMIN_SURFACE_ENABLED) };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.db");
+    let path = path.to_str().unwrap();
+    let context = DbOpenContext::create_fresh().with_exact_profile(StoreProfile::PortableKernel);
+    let mut writer = MemoryStore::open_with_context(path, &context).unwrap();
+    assert_eq!(writer.store_profile(), StoreProfile::PortableKernel);
+    writer.upsert(&smoke_entry("cedar")).unwrap();
+    let readers = ReadOnlyStorePool::from_writer(&writer, path, 2).unwrap();
+    let other = MemoryStore::open_in_memory().unwrap();
+    assert!(ReadOnlyStorePool::from_writer(&other, path, 2).is_err());
+
+    let writer = Mutex::new(writer);
+    let locked = writer.lock().unwrap();
+    let plans = std::thread::scope(|scope| {
+        let (ready, acquired) = mpsc::channel();
+        let mut starts = Vec::new();
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let (start, go) = mpsc::channel();
+            starts.push(start);
+            let readers = readers.clone();
+            let ready = ready.clone();
+            workers.push(scope.spawn(move || {
+                let reader = readers.checkout().unwrap();
+                ready.send(reader.instance_id()).unwrap();
+                go.recv_timeout(Duration::from_secs(5)).unwrap();
+                reader.probe_readable().unwrap();
+                reader.search_prepare_access("kernel", None).unwrap()
+            }));
+        }
+        let next = || acquired.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(next(), next());
+        for start in starts {
+            start.send(()).unwrap();
+        }
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(locked.get("cedar").unwrap().unwrap().access_count, 0);
+    for (mut hits, plan) in plans {
+        assert_eq!(hits.len(), 1);
+        locked.finalize_search_access(plan, &mut hits).unwrap();
+    }
+    drop(locked);
+    let row = readers.checkout().unwrap().get("cedar").unwrap().unwrap();
+    assert_eq!(
+        (row.access_count, row.scored_count, row.recall_count),
+        (2, 2, 2)
+    );
+}

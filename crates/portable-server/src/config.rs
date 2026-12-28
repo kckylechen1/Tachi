@@ -20,6 +20,8 @@
 //! and reranking in the default `auto` mode. `PORTABLE_RETRIEVAL_MODE=offline`
 //! disables all provider calls. `required` propagates query embedding failures.
 //! Set `PORTABLE_EMBED_ON_SAVE` or `PORTABLE_RERANK` to false to opt out.
+//! `--adaptive-rerank` or `PORTABLE_ADAPTIVE_RERANK=true` skips reranking
+//! for single hits and confident lexical leaders when all results fit.
 //! `--backfill-embeddings` processes the global database and exits. Use
 //! `--backfill-dry-run` for counts only, `--backfill-limit N` for the worklist
 //! and `--backfill-batch-size N` for the maximum documents per request.
@@ -37,7 +39,10 @@ use portable_kernel::{
 use serde::Deserialize;
 
 #[cfg(feature = "remote-retrieval")]
-fn retrieval(env: impl Fn(&str) -> Option<String>) -> Result<RetrievalService, String> {
+fn retrieval(
+    env: impl Fn(&str) -> Option<String>,
+    adaptive_rerank: bool,
+) -> Result<RetrievalService, String> {
     use tachi_model_http::{SecretString, VoyageClient, VoyageConfig};
     let value = |key: &str| {
         env(key)
@@ -53,6 +58,8 @@ fn retrieval(env: impl Fn(&str) -> Option<String>) -> Result<RetrievalService, S
     let mut policy = RetrievalPolicy {
         mode,
         embed_on_save: value("PORTABLE_EMBED_ON_SAVE").is_none_or(|s| is_truthy(&s)),
+        adaptive_rerank: adaptive_rerank
+            || value("PORTABLE_ADAPTIVE_RERANK").is_some_and(|s| is_truthy(&s)),
         rerank_enabled: value("PORTABLE_RERANK").is_none_or(|s| is_truthy(&s)),
         ..Default::default()
     };
@@ -234,6 +241,8 @@ impl Config {
         let mut allow_delete = env("PORTABLE_ALLOW_DELETE").is_some_and(|s| is_truthy(&s));
 
         #[cfg(feature = "remote-retrieval")]
+        let mut adaptive_rerank = false;
+        #[cfg(feature = "remote-retrieval")]
         let mut backfill = false;
         #[cfg(feature = "remote-retrieval")]
         let mut request = BackfillRequest::default();
@@ -258,6 +267,8 @@ impl Config {
                 other if other.starts_with("--agent-domain=") => {
                     agent_domain = Some(other["--agent-domain=".len()..].into())
                 }
+                #[cfg(feature = "remote-retrieval")]
+                "--adaptive-rerank" => adaptive_rerank = true,
                 #[cfg(feature = "remote-retrieval")]
                 "--backfill-embeddings" | "--backfill-dry-run" => {
                     request.dry_run |= arg == "--backfill-dry-run";
@@ -415,7 +426,7 @@ impl Config {
                 allow_delete,
             },
             #[cfg(feature = "remote-retrieval")]
-            retrieval: retrieval(env)?,
+            retrieval: retrieval(env, adaptive_rerank)?,
             #[cfg(feature = "remote-retrieval")]
             backfill: backfill.then_some(request),
             db_path,
@@ -474,6 +485,23 @@ pub(crate) fn typed_fixture_value() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "remote-retrieval")]
+    #[test]
+    fn adaptive_rerank_is_opt_in_via_flag_or_env() {
+        for (args, value, expected) in [
+            (vec![], None, false),
+            (vec![], Some("YeS"), true),
+            (vec!["--adaptive-rerank".into()], Some("off"), true),
+        ] {
+            let config = Config::parse(args, |key| match key {
+                "PORTABLE_ADAPTIVE_RERANK" => value.map(str::to_owned),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(config.retrieval.policy.adaptive_rerank, expected);
+        }
+    }
 
     fn no_env(_: &str) -> Option<String> {
         None
