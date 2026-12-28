@@ -2,7 +2,10 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::net::{TcpListener, UnixStream};
 
-struct TestCredentials(AtomicBool);
+struct TestCredentials {
+    allow_lease: AtomicBool,
+    on_routes: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
 impl Credentials for TestCredentials {
     fn resolve(
         &self,
@@ -23,13 +26,16 @@ impl Credentials for TestCredentials {
         }
     }
     fn routes(&self) -> Vec<Value> {
+        if let Some(hook) = self.on_routes.lock().unwrap().take() {
+            hook();
+        }
         vec![
             json!({"alias": catalog::ALIAS, "agent": "default", "purpose": "chat"}),
             json!({"alias": "openai.coder", "agent": "coder", "purpose": "review"}),
         ]
     }
     fn lease(&self, _: &InferenceProfile, _: Uuid) -> Result<ZeroizingString, String> {
-        self.0
+        self.allow_lease
             .load(Ordering::SeqCst)
             .then(|| ZeroizingString::new("local-test-only".into()))
             .ok_or_else(|| "denied".into())
@@ -48,7 +54,10 @@ impl Fixture {
     async fn new() -> Self {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let creds = Arc::new(TestCredentials(AtomicBool::new(true)));
+        let creds = Arc::new(TestCredentials {
+            allow_lease: AtomicBool::new(true),
+            on_routes: std::sync::Mutex::default(),
+        });
         let broker = Arc::new(Broker {
             epoch: Uuid::new_v4(),
             started: Instant::now(),
@@ -145,6 +154,162 @@ async fn line(rd: &mut BufReader<UnixStream>) -> Value {
         .unwrap();
     serde_json::from_str(&text).unwrap()
 }
+
+fn broker_home() -> (tempfile::TempDir, MemoryServer, PathBuf) {
+    // Keep the socket path within sockaddr_un even on macOS.
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = home.path().join("inference");
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let server = MemoryServer::new_with_home_for_test(
+        home.path().join("global.db"),
+        None,
+        home.path().to_owned(),
+    )
+    .unwrap();
+    (home, server, dir.join("v1.sock"))
+}
+
+#[tokio::test]
+async fn start_recovers_orphan_and_holds_home_lock_until_socket_cleanup() {
+    let (home, server, path) = broker_home();
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let orphan = fs::symlink_metadata(&path).unwrap();
+    let lock = path.with_file_name("v1.lock");
+    fs::write(
+        &lock,
+        format!("pid=999999\ndev={}\nino={}\n", orphan.dev(), orphan.ino()),
+    )
+    .unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    let stop = CancellationToken::new();
+    let task = start(home.path(), server.clone(), stop.clone()).unwrap();
+    let live = fs::symlink_metadata(&path).unwrap();
+    let err = start(home.path(), server, CancellationToken::new()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Another Tachi inference broker is already running in this Tachi home."
+    );
+    let lock_body = fs::read_to_string(&lock).unwrap();
+    assert!(lock_body.contains(&format!("pid={}", std::process::id())));
+    assert!(lock_body.contains(&format!("dev={}", live.dev())));
+    assert!(lock_body.contains(&format!("ino={}", live.ino())));
+    assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), live.ino());
+    UnixStream::connect(&path).await.unwrap();
+    stop.cancel();
+    task.await.unwrap();
+    assert!(!path.try_exists().unwrap());
+    assert_eq!(fs::metadata(&lock).unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn start_refuses_unmanaged_orphan_socket_without_matching_lock_record() {
+    let (home, server, path) = broker_home();
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let orphan = fs::symlink_metadata(&path).unwrap();
+    let err = start(home.path(), server, CancellationToken::new()).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("without matching home lock ownership"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), orphan.ino());
+}
+
+#[tokio::test]
+async fn start_refuses_hardlinked_lock_without_truncating_target() {
+    let (home, server, path) = broker_home();
+    let target = home.path().join("important.db");
+    fs::write(&target, b"preserve-me").unwrap();
+    let lock = path.with_file_name("v1.lock");
+    fs::hard_link(&target, &lock).unwrap();
+    let err = start(home.path(), server, CancellationToken::new()).unwrap_err();
+    assert!(
+        err.to_string().contains("single-link regular file"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"preserve-me");
+}
+
+#[tokio::test]
+async fn start_preserves_live_listener_without_home_lock() {
+    let (home, server, path) = broker_home();
+    let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let live = fs::symlink_metadata(&path).unwrap();
+    let err = start(home.path(), server, CancellationToken::new()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Inference socket already has an active listener."
+    );
+    assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), live.ino());
+    UnixStream::connect(&path).await.unwrap();
+}
+
+#[tokio::test]
+async fn start_preserves_regular_file_and_symlink_at_socket_path() {
+    let (home, server, path) = broker_home();
+    fs::write(&path, b"keep").unwrap();
+    assert!(start(home.path(), server.clone(), CancellationToken::new()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"keep");
+    let target = home.path().join("target-file");
+    fs::rename(&path, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert!(start(home.path(), server, CancellationToken::new()).is_err());
+    assert_eq!(fs::read_link(&path).unwrap(), target);
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn hello_samples_drain_after_blocked_routes() {
+    let f = Fixture::new().await;
+    let call = f.call(false);
+    let binding = f.admit(&call).await;
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *f.creds.on_routes.lock().unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        resume.blocking_recv().unwrap();
+    }));
+    let mut hello = f.open(json!({"op":"hello"})).await;
+    timeout(Duration::from_secs(3), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut invoking = f
+        .open(f.request("invoke", Some(&binding), Some(&call)))
+        .await;
+    let (_upstream, _) = f.received().await;
+    assert_eq!(
+        f.get(f.request("receipt", Some(&binding), None)).await["state"],
+        "running"
+    );
+    fs::write(&f.broker.pause, []).unwrap();
+    release.send(()).unwrap();
+    let snapshot = line(&mut hello).await;
+    assert_eq!(snapshot["paused"], true);
+    assert_eq!(snapshot["active"], 1);
+    f.get(f.request("cancel", Some(&binding), None)).await;
+    assert_eq!(line(&mut invoking).await["state"], "cancelled");
+}
+
+#[tokio::test]
+async fn duplicate_admit_binds_alias_without_mutating_or_sending() {
+    let f = Fixture::new().await;
+    let request = f.request("admit", None, Some(&f.call(false)));
+    let receipt = f.get(request.clone()).await;
+    assert_eq!(receipt["state"], "admitted");
+    assert!(receipt["binding"].is_string());
+    assert_eq!(f.get(request.clone()).await, receipt);
+    let mut conflict = request.clone();
+    conflict["alias"] = json!("openai.coder");
+    assert_eq!(f.get(conflict.clone()).await["error"], "id_conflict");
+    conflict["scope"]["agent"] = json!("coder");
+    assert_eq!(f.get(conflict).await["error"], "scope_denied");
+    assert_eq!(f.get(request).await, receipt);
+    assert!(timeout(Duration::from_millis(50), f.upstream.accept())
+        .await
+        .is_err());
+}
+
 #[tokio::test]
 async fn retired_call_budget_refuses_before_admission_or_invoke() {
     let f = Fixture::new().await;
@@ -208,7 +373,7 @@ async fn denied_and_revoked_routes_never_reach_the_fixture() {
         wrong["scope"]["conversation"] = json!(Uuid::new_v4());
         assert_eq!(f.get(wrong).await["error"], "binding_denied");
     }
-    f.creds.0.store(false, Ordering::SeqCst);
+    f.creds.allow_lease.store(false, Ordering::SeqCst);
     let receipt = f
         .get(f.request("invoke", Some(&binding), Some(&call)))
         .await;

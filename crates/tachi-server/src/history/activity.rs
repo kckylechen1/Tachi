@@ -6,8 +6,8 @@
 //! reported as `no_recent_activity`, never `done`.
 
 use super::consent::{
-    enroll_client, load_config, parse_harness_list, revoke_client, save_config, ActivityHarness,
-    HarnessActivityConfig,
+    enroll_client, load_config, parse_harness_list, revoke_client, update_config_locked,
+    ActivityHarness, HarnessActivityConfig,
 };
 use super::{claude, codex, dsh, zcode};
 use regex::Regex;
@@ -416,33 +416,24 @@ pub(crate) fn run_activity(args: &HarnessActivityArgs) -> Result<(), Box<dyn std
         return Ok(());
     }
 
-    let mut mutated = false;
     if !args.enable.is_empty() || !args.disable.is_empty() || args.revoke_client.is_some() {
-        let mut config = load_config(&tachi_home)?;
-        for h in parse_harness_list(&args.enable)? {
-            config.enabled_harnesses.insert(h);
-            mutated = true;
-        }
-        for h in parse_harness_list(&args.disable)? {
-            config.enabled_harnesses.remove(&h);
-            mutated = true;
-        }
-        if mutated {
-            save_config(&tachi_home, &config)?;
-        }
-        if let Some(client_id) = args.revoke_client.as_deref() {
-            let updated = revoke_client(&tachi_home, client_id)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "contract": "tachi.harness_activity_config.v1",
-                    "enabled_harnesses": updated.enabled_harnesses,
-                    "enrolled_clients": updated.client_tokens.keys().collect::<Vec<_>>(),
-                }))?
-            );
-            return Ok(());
-        }
-        let updated = load_config(&tachi_home)?;
+        let updated = match args.revoke_client.as_deref() {
+            Some(id) if args.enable.is_empty() && args.disable.is_empty() => {
+                revoke_client(&tachi_home, id)?
+            }
+            revoke => update_config_locked(&tachi_home, |config| {
+                config
+                    .enabled_harnesses
+                    .extend(parse_harness_list(&args.enable)?);
+                for h in parse_harness_list(&args.disable)? {
+                    config.enabled_harnesses.remove(&h);
+                }
+                if let Some(id) = revoke {
+                    config.revoke(id)?;
+                }
+                Ok(config.clone())
+            })?,
+        };
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -474,6 +465,7 @@ pub(crate) fn run_activity(args: &HarnessActivityArgs) -> Result<(), Box<dyn std
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::consent::save_config;
     use rusqlite::Connection;
     use serde_json::json;
     use std::fs;
@@ -869,6 +861,53 @@ mod tests {
         fs::set_permissions(&symlink_home, fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(&cfg_path, symlink_home.join("harness_activity.json")).unwrap();
         assert!(load_config(&symlink_home).is_err());
+    }
+
+    #[test]
+    fn concurrent_enable_never_restores_revoked_reiclaw_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        for round in 0..32 {
+            let home = tmp.path().join(round.to_string());
+            let receipt = enroll_client(&home, "reiclaw").unwrap();
+            let args = HarnessActivityArgs {
+                home: Some(tmp.path().to_owned()),
+                tachi_home: Some(home.clone()),
+                enable: vec!["codex".into()],
+                ..Default::default()
+            };
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    run_activity(&args).unwrap();
+                });
+                start.wait();
+                revoke_client(&home, "reiclaw").unwrap();
+            });
+            let config = load_config(&home).unwrap();
+            assert!(config.enabled_harnesses.contains(&ActivityHarness::Codex));
+            assert!(!config.client_tokens.contains_key("reiclaw"));
+            assert_eq!(config.admits_bearer_token(&receipt.token), None);
+        }
+    }
+
+    #[test]
+    fn invalid_combined_revoke_leaves_harness_selection_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("tachi");
+        let mut args = HarnessActivityArgs {
+            home: Some(tmp.path().to_owned()),
+            tachi_home: Some(home.clone()),
+            enable: vec!["codex".into()],
+            ..Default::default()
+        };
+        run_activity(&args).unwrap();
+        let before = load_config(&home).unwrap();
+        args.enable = vec!["claude".into()];
+        args.disable = vec!["codex".into()];
+        args.revoke_client = Some("bad id".into());
+        assert!(run_activity(&args).is_err());
+        assert_eq!(load_config(&home).unwrap(), before);
     }
 
     #[test]

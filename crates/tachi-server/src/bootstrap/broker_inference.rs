@@ -6,8 +6,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fs, io,
-    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    fs,
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::unix::ffi::OsStrExt,
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -94,11 +97,17 @@ impl Entry {
             || self.outcome.delivery == Some("pending")
     }
 
-    fn duplicate(&self, id: &str, scope: &Scope, digest: &[u8; 32]) -> Result<Value, &'static str> {
+    fn duplicate(
+        &self,
+        id: &str,
+        scope: &Scope,
+        alias: &str,
+        digest: &[u8; 32],
+    ) -> Result<Value, &'static str> {
         if self.scope != *scope {
             return Err("scope_denied");
         }
-        if self.digest != *digest {
+        if self.profile.alias != alias || self.digest != *digest {
             return Err("id_conflict");
         }
         Ok(self.receipt(id))
@@ -134,18 +143,166 @@ fn uid() -> u32 {
 
 struct SocketFile {
     path: PathBuf,
-    dev: u64,
-    ino: u64,
+    identity: Option<(u64, u64)>,
+    lock_file: fs::File,
 }
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path)
-            .is_ok_and(|m| m.dev() == self.dev && m.ino() == self.ino && m.file_type().is_socket())
-        {
+        if self.identity.is_some_and(|id| {
+            fs::symlink_metadata(&self.path)
+                .is_ok_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == id)
+        }) {
             let _ = fs::remove_file(&self.path);
         }
+        // Closing the file releases flock only after socket and PID cleanup.
+        let _ = self.lock_file.set_len(0);
     }
 }
+
+pub(super) enum UnixSocketProbe {
+    Listening,
+    Busy,
+    Refused,
+    Other(io::Error),
+}
+
+pub(super) fn probe_unix_socket_nonblocking(path: &Path) -> UnixSocketProbe {
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: zero-initialized sockaddr_un is valid for AF_UNIX and populated below.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return UnixSocketProbe::Other(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid unix socket path",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    // SAFETY: creates a fresh local Unix socket descriptor with no memory pointers.
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return UnixSocketProbe::Other(io::Error::last_os_error());
+    }
+    // SAFETY: raw_fd was just returned by socket(2) and is owned exclusively here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: fcntl on an owned fd with integer flags only.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return UnixSocketProbe::Other(io::Error::last_os_error());
+    }
+    // SAFETY: fcntl(F_GETFL) on an owned fd.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return UnixSocketProbe::Other(io::Error::last_os_error());
+    }
+    // SAFETY: fcntl(F_SETFL, O_NONBLOCK) on an owned fd.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return UnixSocketProbe::Other(io::Error::last_os_error());
+    }
+    let addr_len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    // SAFETY: addr is a valid initialized sockaddr_un of length addr_len.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc == 0 {
+        return UnixSocketProbe::Listening;
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ECONNREFUSED) => UnixSocketProbe::Refused,
+        Some(code)
+            if code == libc::EAGAIN || code == libc::EWOULDBLOCK || code == libc::EINPROGRESS =>
+        {
+            UnixSocketProbe::Busy
+        }
+        _ => UnixSocketProbe::Other(err),
+    }
+}
+
+fn read_lock_socket_identity(lock_file: &mut fs::File) -> io::Result<Option<(u64, u64)>> {
+    lock_file.seek(SeekFrom::Start(0))?;
+    let mut contents = String::new();
+    Read::by_ref(lock_file)
+        .take(256)
+        .read_to_string(&mut contents)?;
+    let mut dev = None;
+    let mut ino = None;
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("dev=") {
+            dev = rest.trim().parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("ino=") {
+            ino = rest.trim().parse::<u64>().ok();
+        }
+    }
+    Ok(dev.zip(ino))
+}
+
+fn write_lock_owner(lock_file: &mut fs::File, identity: (u64, u64)) -> io::Result<()> {
+    lock_file.seek(SeekFrom::Start(0))?;
+    lock_file.set_len(0)?;
+    writeln!(
+        lock_file,
+        "pid={}\ndev={}\nino={}",
+        std::process::id(),
+        identity.0,
+        identity.1
+    )?;
+    lock_file.flush()
+}
+
+fn recover_orphan(
+    path: &Path,
+    recorded_socket: Option<(u64, u64)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let original = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if !original.file_type().is_socket() || original.uid() != uid() {
+        return Err("Inference socket path must be a socket owned by the current user.".into());
+    }
+    let live_identity = (original.dev(), original.ino());
+    match probe_unix_socket_nonblocking(path) {
+        UnixSocketProbe::Listening | UnixSocketProbe::Busy => {
+            return Err("Inference socket already has an active listener.".into());
+        }
+        UnixSocketProbe::Refused => {}
+        UnixSocketProbe::Other(e) => return Err(e.into()),
+    }
+    if recorded_socket != Some(live_identity) {
+        return Err(
+            "Inference socket exists without matching home lock ownership; verify any older listener has exited before moving it aside."
+                .into(),
+        );
+    }
+    let current = fs::symlink_metadata(path)?;
+    if !current.file_type().is_socket()
+        || current.uid() != uid()
+        || (current.dev(), current.ino()) != live_identity
+    {
+        return Err("Inference socket changed during recovery.".into());
+    }
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+fn transient_accept_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::WouldBlock
+    ) || matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+}
+
 pub(super) fn start(
     home: &Path,
     server: MemoryServer,
@@ -162,18 +319,49 @@ pub(super) fn start(
         Err(e) => return Err(e.into()),
     }
     let m = fs::symlink_metadata(&dir)?;
-    if !m.is_dir() || m.uid() != uid() || m.mode() & 0o077 != 0 {
+    if !m.is_dir() || m.uid() != uid() || m.mode() & 0o777 != 0o700 {
         return Err("Inference directory requires owner-only access.".into());
     }
-    let path = dir.join("v1.sock");
-    let listener = UnixListener::bind(&path)?;
-    let m = fs::symlink_metadata(&path)?;
-    let file = SocketFile {
-        path: path.clone(),
-        dev: m.dev(),
-        ino: m.ino(),
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir.join("v1.lock"))?;
+    let m = lock_file.metadata()?;
+    if !m.is_file() || m.uid() != uid() || m.nlink() != 1 {
+        return Err(
+            "Inference lock must be a single-link regular file owned by the current user.".into(),
+        );
+    }
+    if m.mode() & 0o077 != 0 {
+        lock_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    // SAFETY: lock_file owns this open descriptor for the lifetime of the broker.
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Err(
+                "Another Tachi inference broker is already running in this Tachi home.".into(),
+            );
+        }
+        return Err(err.into());
+    }
+    let mut file = SocketFile {
+        path: dir.join("v1.sock"),
+        identity: None,
+        lock_file,
     };
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let recorded_socket = read_lock_socket_identity(&mut file.lock_file)?;
+    recover_orphan(&file.path, recorded_socket)?;
+    let listener = UnixListener::bind(&file.path)?;
+    let m = fs::symlink_metadata(&file.path)?;
+    let identity = (m.dev(), m.ino());
+    file.identity = Some(identity);
+    fs::set_permissions(&file.path, fs::Permissions::from_mode(0o600))?;
+    write_lock_owner(&mut file.lock_file, identity)?;
     let broker = Arc::new(Broker {
         epoch: Uuid::new_v4(),
         started: Instant::now(),
@@ -191,14 +379,25 @@ pub(super) fn start(
         loop {
             tokio::select! {
                 biased;
-                ()=stop.cancelled()=>break,
-                Some(_)=jobs.join_next(), if !jobs.is_empty()=>{},
-                accepted=listener.accept()=>match accepted {
-                    Ok((s,_)) if jobs.len()<CONNECTIONS && s.peer_cred().is_ok_and(|c|c.uid()==uid())=>{
-                        let broker=broker.clone();jobs.spawn(async move {broker.connection(s).await;});
-                    },
-                    Ok(_)=>{},
-                    Err(_)=>break,
+                () = stop.cancelled() => break,
+                Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
+                accepted = listener.accept() => match accepted {
+                    Ok((s, _)) if jobs.len() < CONNECTIONS && s.peer_cred().is_ok_and(|c| c.uid() == uid()) => {
+                        let broker = broker.clone();
+                        jobs.spawn(async move { broker.connection(s).await; });
+                    }
+                    Ok(_) => {}
+                    Err(err) if transient_accept_error(&err) => {
+                        eprintln!("[inference-broker] WARN: accept failed: {err}");
+                        tokio::select! {
+                            () = stop.cancelled() => break,
+                            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[inference-broker] ERROR: listener exited: {err}");
+                        break;
+                    }
                 }
             }
         }
@@ -299,16 +498,21 @@ impl Broker {
     ) -> Result<Value, &'static str> {
         match request {
             Request::Hello {} => {
-                let entries = self.entries.lock().await;
-                let active = entries.values().filter(|e| e.active()).count();
-                drop(entries);
                 let creds = self.credentials.clone();
                 let routes = tokio::task::spawn_blocking(move || creds.routes())
                     .await
                     .unwrap_or_default();
+                let (paused, active, tick) = {
+                    let entries = self.entries.lock().await;
+                    (
+                        self.paused(),
+                        entries.values().filter(|e| e.active()).count(),
+                        self.started.elapsed().as_secs(),
+                    )
+                };
                 Ok(json!({
-                    "v":1, "epoch":self.epoch,"tick":self.started.elapsed().as_secs(),
-                    "paused":self.paused(),"active":active,"alias":catalog::ALIAS,"routes":routes,"wire":"responses",
+                    "v":1, "epoch":self.epoch,"tick":tick,
+                    "paused":paused,"active":active,"alias":catalog::ALIAS,"routes":routes,"wire":"responses",
                     "capabilities":["text","function_tools","stream","cancel","uncapped_calls"],
                     "limits":{"frame_bytes":MAX_REQUEST,"output_tokens":8192,"deadline_ms":60000,"inflight":INFLIGHT,"ttl_seconds":TTL}
                 }))
@@ -325,7 +529,7 @@ impl Broker {
                 let expires = self.expires(&id).ok_or("expired_id")?;
                 let hash = digest(&call)?;
                 if let Some(existing) = self.entries.lock().await.get(&id) {
-                    return existing.duplicate(&id, &scope, &hash);
+                    return existing.duplicate(&id, &scope, &alias, &hash);
                 }
                 if self.paused() {
                     return Err("admission_paused");
@@ -333,8 +537,9 @@ impl Broker {
                 let creds = self.credentials.clone();
                 let agent = scope.agent().to_owned();
                 let purpose = scope.purpose().to_owned();
+                let route = alias.clone();
                 let profile =
-                    tokio::task::spawn_blocking(move || creds.resolve(&alias, &agent, &purpose))
+                    tokio::task::spawn_blocking(move || creds.resolve(&route, &agent, &purpose))
                         .await
                         .map_err(|_| "route_unavailable")?
                         .map_err(|err| match err {
@@ -348,7 +553,7 @@ impl Broker {
                 let mut entries = self.entries.lock().await;
                 entries.retain(|_, e| e.expires > self.started.elapsed().as_secs() || e.active());
                 if let Some(existing) = entries.get(&id) {
-                    return existing.duplicate(&id, &scope, &hash);
+                    return existing.duplicate(&id, &scope, &alias, &hash);
                 }
                 if self.paused() {
                     return Err("admission_paused");

@@ -1403,6 +1403,7 @@ async fn start_server_transport(
             .unwrap_or_else(|| tachi_hub::default_tool_profile().as_str())
     );
 
+    let owner = daemon_lock.ok_or("daemon transport requires startup singleton ownership")?;
     #[cfg(unix)]
     let inference = if cli.inference_broker {
         Some(super::broker_inference::start(
@@ -1417,7 +1418,6 @@ async fn start_server_transport(
     if cli.inference_broker {
         return Err("The inference socket requires Unix.".into());
     }
-    let owner = daemon_lock.ok_or("daemon transport requires startup singleton ownership")?;
     let (release, released) = tokio::sync::oneshot::channel();
     let background = daemon::run_daemon_background(
         released,

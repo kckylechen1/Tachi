@@ -72,11 +72,17 @@ impl Registry {
         });
     }
 
-    /// Call only after committing status and releasing its mutex/fence. There
-    /// is no IO or await on the writer; a full peer queue drops that peer.
+    /// Call only after committing status and releasing its mutex/fence.
+    /// Never wait for capacity. A full queue drops this hint, and only a
+    /// closed queue removes the peer.
     pub(crate) fn notify(&self, dispatch: &str) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        peers.retain(|_, sender| sender.try_send(dispatch.to_string()).is_ok());
+        peers.retain(|_, sender| {
+            !matches!(
+                sender.try_send(dispatch.to_string()),
+                Err(mpsc::error::TrySendError::Closed(_))
+            )
+        });
     }
 
     #[cfg(test)]
@@ -107,4 +113,27 @@ impl Drop for NotifyOnDrop<'_> {
             self.server.task_notifications.notify(dispatch);
         }
     }
+}
+
+#[test]
+fn full_queue_drops_hints_and_resumes_on_the_same_session() {
+    let registry = Registry::default();
+    let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
+    registry
+        .peers
+        .lock()
+        .unwrap()
+        .insert("session".into(), sender);
+
+    for _ in 0..QUEUE_CAPACITY * 2 {
+        registry.notify("burst");
+    }
+    for _ in 0..QUEUE_CAPACITY {
+        assert_eq!(receiver.try_recv().unwrap(), "burst");
+    }
+    registry.notify("later");
+    assert_eq!(receiver.try_recv().unwrap(), "later");
+    drop(receiver);
+    registry.notify("closed");
+    assert_eq!(registry.peer_count(), 0);
 }
