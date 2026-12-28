@@ -6,7 +6,7 @@
 //! and cannot be reached from here — this crate does not depend on it.
 
 use crate::config::HostPolicy;
-use portable_kernel::{DomainFilter, LifecycleAction};
+use portable_kernel::{DomainFilter, LifecycleAction, MemoryError, ReadOnlyStorePool};
 use std::sync::{Arc, Mutex};
 
 use rmcp::handler::server::wrapper::Parameters;
@@ -28,6 +28,40 @@ struct StoreHandle {
     name: String,
     path: String,
     store: Arc<Mutex<MemoryStore>>,
+    readers: Option<ReadOnlyStorePool>,
+}
+
+impl StoreHandle {
+    fn new(name: String, path: String, store: MemoryStore) -> Self {
+        let readers = if path != crate::config::IN_MEMORY
+            && !path.is_empty()
+            && std::path::Path::new(&path).exists()
+        {
+            ReadOnlyStorePool::from_writer(&store, &path, 4).ok()
+        } else {
+            None
+        };
+        Self {
+            name,
+            path,
+            store: Arc::new(Mutex::new(store)),
+            readers,
+        }
+    }
+
+    fn read<T>(
+        &self,
+        work: impl FnOnce(&MemoryStore) -> Result<T, MemoryError>,
+    ) -> Result<T, String> {
+        if let Some(readers) = &self.readers {
+            let reader = readers.checkout().map_err(|e| e.to_string())?;
+            work(&reader)
+        } else {
+            let store = self.store.lock().map_err(|_| "store lock poisoned")?;
+            work(&store)
+        }
+        .map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Clone)]
@@ -42,11 +76,7 @@ impl StoreSet {
         global_path: String,
         attached: Vec<(String, String, MemoryStore)>,
     ) -> Self {
-        let global = StoreHandle {
-            name: "global".to_string(),
-            path: global_path,
-            store: Arc::new(Mutex::new(global)),
-        };
+        let global = StoreHandle::new("global".into(), global_path, global);
         let mut unique: Vec<StoreHandle> = Vec::new();
         for (name, path, store) in attached {
             if global
@@ -65,11 +95,7 @@ impl StoreSet {
                 eprintln!("[portable] ignoring duplicate physical database attachment '{name}'");
                 continue;
             }
-            unique.push(StoreHandle {
-                name,
-                path,
-                store: Arc::new(Mutex::new(store)),
-            });
+            unique.push(StoreHandle::new(name, path, store));
         }
         Self {
             global,
@@ -515,21 +541,15 @@ impl PortableServer {
                 .map_err(|e| e.to_string())?;
             query.clone()
         };
-        // Same store order and lock sequence as before (one store locked at a
-        // time). Prepare performs no access writes; only the merged winners
-        // below are finalized as displays.
+        // Release each reader before reranking. Only merged winners count as displays.
         let stores = self.stores.clone();
         let (mut results, plans) = run_store_work(move || {
             let mut results = Vec::new();
             let mut plans = Vec::new();
             for (store_index, handle) in stores.all().enumerate() {
-                let store = handle
-                    .store
-                    .lock()
-                    .map_err(|_| "store lock poisoned".to_string())?;
-                let (store_results, plan) = store
-                    .search_prepare_access(&query, Some(per_store_search_options(&options)))
-                    .map_err(|e| e.to_string())?;
+                let (store_results, plan) = handle.read(|store| {
+                    store.search_prepare_access(&query, Some(per_store_search_options(&options)))
+                })?;
                 results.extend(
                     store_results
                         .into_iter()
@@ -608,25 +628,16 @@ impl PortableServer {
                     "typed records are disabled; require trusted startup configuration".to_string(),
                 );
             }
-            let store = Arc::clone(&self.stores.global.store);
-            let record = run_store_work(move || {
-                store
-                    .lock()
-                    .map_err(|_| "store lock poisoned".to_string())?
-                    .get_typed_record(&params.id)
-                    .map_err(|error| error.to_string())
-            })
-            .await?;
+            let handle = self.stores.global.clone();
+            let record =
+                run_store_work(move || handle.read(|store| store.get_typed_record(&params.id)))
+                    .await?;
             return serde_json::to_string(&record).map_err(|error| error.to_string());
         }
         let stores = self.stores.clone();
         let found = run_store_work(move || {
             for handle in stores.all() {
-                let store = handle
-                    .store
-                    .lock()
-                    .map_err(|_| "store lock poisoned".to_string())?;
-                if let Some(entry) = store.get(&params.id).map_err(|e| e.to_string())? {
+                if let Some(entry) = handle.read(|store| store.get(&params.id))? {
                     if allowed.allows(entry.domain.as_deref()) {
                         return Ok(Some(entry));
                     }
@@ -638,28 +649,14 @@ impl PortableServer {
         serde_json::to_string(&found).map_err(|e| e.to_string())
     }
 
-    /// Cheap DB-reachability probe used by `--daemon` mode's `/health` route
-    /// (`http.rs`): `true` when the store answers a stats query without
-    /// error. Kept transport-agnostic here (returns a plain `bool`, not an
-    /// HTTP response) so this file stays free of any HTTP-framework
-    /// dependency — `http.rs` owns turning this into a status code + JSON.
-    ///
-    /// Blocking: it waits on each store's mutex. Async callers go through
-    /// [`PortableServer::health_ok_off_executor`].
+    /// Blocking reachability probe for every store, using a reader when available.
     pub fn health_ok(&self) -> bool {
-        self.stores.all().all(|handle| {
-            handle
-                .store
-                .lock()
-                .map(|store| store.probe_readable().is_ok())
-                .unwrap_or(false)
-        })
+        self.stores
+            .all()
+            .all(|handle| handle.read(MemoryStore::probe_readable).is_ok())
     }
 
-    /// [`PortableServer::health_ok`] on the blocking pool (audit B6), so a
-    /// `/health` probe that has to wait for an in-flight search's store lock
-    /// waits there instead of pinning an async executor worker. The answer is
-    /// unchanged: the same `stats(false)` probe of every store.
+    /// Keep SQLite work and any checkout wait off the async executor.
     pub async fn health_ok_off_executor(&self) -> bool {
         let server = self.clone();
         run_store_work(move || Ok(server.health_ok()))
@@ -676,19 +673,15 @@ impl PortableServer {
     ) -> Result<String, String> {
         let allowed = self.host.allowed.clone();
         let database_status = move |handle: &StoreHandle| -> Result<serde_json::Value, String> {
-            let store = handle
-                .store
-                .lock()
-                .map_err(|_| "store lock poisoned".to_string())?;
-            let entry_count = store
-                .memory_count_scoped(true, &allowed)
-                .map_err(|e| e.to_string())?;
-            Ok(json!({
-                "name": handle.name,
-                "path": handle.path,
-                "entry_count": entry_count,
-                "vec_available": store.vec_available,
-            }))
+            handle.read(|store| {
+                let entry_count = store.memory_count_scoped(true, &allowed)?;
+                Ok(json!({
+                    "name": handle.name,
+                    "path": handle.path,
+                    "entry_count": entry_count,
+                    "vec_available": store.vec_available,
+                }))
+            })
         };
         let stores = self.stores.clone();
         let (global, project, attached) = run_store_work(move || {

@@ -158,7 +158,10 @@ impl MemoryStore {
                 Some(&plan.query),
                 &plan.recall_config,
                 plan.impression.as_ref(),
-                plan.domains.as_deref(),
+                Some(crate::search::AccessConstraints {
+                    domains: plan.domains.as_deref(),
+                    expected_identities: plan.prepared_identities.as_ref(),
+                }),
             )?;
             for result in &mut results {
                 if let Some(update) = updates.get(&result.entry.id) {

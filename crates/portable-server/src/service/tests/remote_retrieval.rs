@@ -3,8 +3,7 @@ use crate::{build_server, config::Config, run_backfill};
 use axum::{routing::post, Json, Router};
 use serde_json::Value;
 
-#[tokio::test]
-async fn voyage_save_search_and_maintenance_share_native_vectors() {
+async fn voyage_fixture() -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -33,6 +32,71 @@ async fn voyage_save_search_and_maintenance_share_native_vectors() {
         .route("/v1/embeddings", post(embed))
         .route("/v1/rerank", post(rerank));
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, calls, task)
+}
+
+#[tokio::test]
+async fn voyage_secret_inputs_never_reach_http() {
+    let (url, calls, task) = voyage_fixture().await;
+    let config = Config::parse(Vec::new(), |key| match key {
+        "VOYAGE_BASE_URL" => Some(url.clone()),
+        "VOYAGE_API_KEY" => Some("local-test".into()),
+        _ => None,
+    })
+    .unwrap();
+    let server = build_server(config).unwrap();
+    let search = |query: String| {
+        server.search(Parameters(SearchParams {
+            query,
+            ..Default::default()
+        }))
+    };
+    for (i, secret) in [
+        "sk-abcdefghijklmnopqrstuvwxyz123456",
+        "voy-abcdefghijklmnopqrstuvwxyz123456",
+        "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij",
+        "AKIAIOSFODNN7EXAMPLE",
+        "Authorization: Bearer synthetic-token",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = format!("orchard {secret}");
+        let mut note = save_params(&text, "/notes");
+        let id = format!("orchard-{i}");
+        note.id = Some(id.clone());
+        let receipt = server.save(Parameters(note)).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&receipt).unwrap()["persisted"],
+            true
+        );
+        let hits: Value = serde_json::from_str(&search(text).await.unwrap()).unwrap();
+        assert!(hits
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["entry"]["id"] == id));
+    }
+    assert!(calls.lock().unwrap().is_empty());
+    // Only the clean query may be embedded. Its secret candidates block the whole rerank.
+    let hits: Value = serde_json::from_str(&search("orchard".into()).await.unwrap()).unwrap();
+    assert!(!hits.as_array().unwrap().is_empty());
+    let report = server
+        .retrieval
+        .backfill(&server.stores.global.store, Default::default())
+        .await
+        .unwrap();
+    assert_eq!((report.attempted, report.skipped_policy), (0, 5));
+    let log = calls.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["input_type"], "query");
+    assert_eq!(log[0]["input"], json!(["orchard"]));
+    task.abort();
+}
+
+#[tokio::test]
+async fn voyage_save_search_and_maintenance_share_native_vectors() {
+    let (url, calls, task) = voyage_fixture().await;
     let directory = std::env::current_exe()
         .unwrap()
         .parent()
@@ -155,4 +219,40 @@ async fn voyage_timeout_leaves_the_save_pending_for_backfill() {
             .pending,
         1
     );
+}
+
+#[tokio::test]
+async fn pooled_search_preserves_the_callers_access_policy() {
+    let dir = crate::typed_startup_tests::TestDir::new();
+    let path = dir.path().join("pooled.db");
+    let config = Config::parse(
+        vec!["--global-db".into(), path.display().to_string()],
+        |_| None,
+    )
+    .unwrap();
+    let server = build_server(config).unwrap();
+    let mut note = save_params("cedar orchard", "/notes");
+    note.id = Some("cedar".into());
+    server.save(Parameters(note)).await.unwrap();
+    let handle = &server.stores.global;
+    let readers = handle.readers.as_ref().expect("file store has a read pool");
+    for record_access in [false, true] {
+        let hits = server
+            .retrieval
+            .search_with_read_pool(
+                readers,
+                &handle.store,
+                "orchard",
+                SearchOptions {
+                    record_access,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        let row = handle.read(|db| db.get("cedar")).unwrap().unwrap();
+        let expected = i64::from(record_access);
+        assert_eq!((row.access_count, row.scored_count), (expected, expected));
+    }
 }

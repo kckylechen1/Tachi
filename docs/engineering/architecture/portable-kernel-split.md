@@ -212,6 +212,17 @@ Full procedure: HyperTachi
 
 ## Supported dependency surface (owner-ratified 2026-08-03, #1585)
 
+Default builds of `portable-kernel` and `portable-server` resolve no model,
+retrieval or HTTP client dependencies. The server's loopback HTTP transport
+is server-side. Both builds exclude `memcore/admin` and all product crates
+(`tachi-llm`, `tachi-server`, `tachi-hub`, `tachi-foundry`).
+
+With `--features remote-retrieval`, `portable-kernel` adds `tachi-retrieval`
+and `tachi-model-api`. Hosts supply providers, so the kernel still excludes
+`reqwest` and `tachi-model-http`. The same feature on `portable-server` also
+adds `tachi-model-http` for the Voyage client. Neither opt-in build enables
+`admin` or pulls in any product crate.
+
 The one supported dependency surface for Hypermem:
 
 - **`portable-kernel` library only.** No dependency on `tachi-server`,

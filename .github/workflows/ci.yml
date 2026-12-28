@@ -589,8 +589,14 @@ jobs:
         run: |
           if [[ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]] || python3 .github/scripts/ci_affected_crates.py --includes portable-kernel; then
             cargo test -p portable-kernel --features portable-contract-test --locked
+            cargo test -p portable-kernel --features portable-contract-test,remote-retrieval --locked
           else
             echo "Skipping portable-kernel feature boundary: portable-kernel not in affected crate set"
+          fi
+          if [[ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]] || python3 .github/scripts/ci_affected_crates.py --includes portable-server; then
+            cargo test -p portable-server --features remote-retrieval --locked
+          else
+            echo "Skipping portable-server remote-retrieval tests: portable-server not in affected crate set"
           fi
 
       - name: Run doc tests
