@@ -501,7 +501,7 @@ impl ServerHandler for MemoryServer {
             crate::memory_search_ops::default_interactive_rerank(
                 name,
                 args,
-                crate::utils::parse_env_bool("TACHI_ADAPTIVE_RERANK").unwrap_or(false),
+                crate::server_handler::effective_adaptive_rerank(server),
             );
         }
 

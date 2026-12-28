@@ -315,28 +315,117 @@ pub(crate) fn shape_complete_response(bundle: Value, format: Option<&str>) -> Va
     Value::Object(receipt)
 }
 
-pub(crate) fn sections_to_evidence(sections: &[(String, Value)]) -> Result<Value, String> {
-    let mut rows = Vec::new();
-    for (section, value) in sections {
-        match value {
-            Value::Array(items) => {
-                for item in items {
-                    let mut row = item.clone();
-                    if let Some(obj) = row.as_object_mut() {
-                        obj.insert("section".to_string(), json!(section));
-                    }
-                    rows.push(row);
-                }
+fn section_tie_priority(section: &str) -> u8 {
+    if section.eq_ignore_ascii_case("Memory") {
+        0
+    } else if section.eq_ignore_ascii_case("Wiki") {
+        1
+    } else {
+        2
+    }
+}
+
+fn cross_section_evidence_score(row: &Value) -> Option<f64> {
+    let round = |v: f64| (v.clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
+    if let Some(score) = row.get("score").and_then(Value::as_object) {
+        let has_channels = score.contains_key("vector")
+            || score.contains_key("fts")
+            || score.contains_key("symbolic");
+        let direct = ["vector", "fts", "symbolic"]
+            .into_iter()
+            .filter_map(|key| score.get(key).and_then(Value::as_f64))
+            .chain(row.get("rerank_score").and_then(Value::as_f64))
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .reduce(f64::max);
+        if let Some(direct) = direct {
+            if direct > f64::EPSILON
+                || (has_channels && row.get("graph_injected") != Some(&json!(true)))
+            {
+                return Some(round(direct));
             }
+        }
+    }
+    if let Some(rerank) = row
+        .get("rerank_score")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        return Some(round(rerank));
+    }
+    row.get("relevance")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            row.get("score")
+                .and_then(|s| s.get("final"))
+                .and_then(Value::as_f64)
+        })
+        .filter(|v| v.is_finite())
+        .map(round)
+}
+
+pub(crate) fn sections_to_evidence(sections: &[(String, Value)]) -> Result<Value, String> {
+    let mut streams: Vec<(usize, &str, &[Value])> = Vec::new();
+    let mut tail: Vec<Value> = Vec::new();
+    for (sec_idx, (section, value)) in sections.iter().enumerate() {
+        match value {
+            Value::Array(items) if !items.is_empty() => {
+                streams.push((sec_idx, section.as_str(), items.as_slice()));
+            }
+            Value::Array(_) => {}
             Value::String(text) if text.starts_with("Error:") => {
                 return Err(format!("search backend ({section}): {text}"));
             }
-            Value::String(text) => rows.push(json!({ "section": section, "summary": text })),
+            Value::String(text) => tail.push(json!({ "section": section, "summary": text })),
             // A skipped search carries no evidence.
             other if other["status"] == "skipped" => {}
-            other => rows.push(json!({ "section": section, "value": other })),
+            other => tail.push(json!({ "section": section, "value": other })),
         }
     }
+
+    let total_stream_rows: usize = streams.iter().map(|(_, _, items)| items.len()).sum();
+    let mut rows = Vec::with_capacity(total_stream_rows + tail.len());
+    let mut cursors = vec![0usize; streams.len()];
+    while rows.len() < total_stream_rows {
+        let mut best: Option<usize> = None;
+        for (idx, (sec_idx, section, items)) in streams.iter().enumerate() {
+            let cursor = cursors[idx];
+            if cursor >= items.len() {
+                continue;
+            }
+            let Some(best_idx) = best else {
+                best = Some(idx);
+                continue;
+            };
+            let (best_sec_idx, best_section, best_items) = streams[best_idx];
+            let best_cursor = cursors[best_idx];
+            let cand_score = cross_section_evidence_score(&items[cursor]);
+            let best_score = cross_section_evidence_score(&best_items[best_cursor]);
+            let ord = match (cand_score, best_score) {
+                (Some(a), Some(b)) => a.total_cmp(&b),
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (None, None) => best_cursor.cmp(&cursor),
+            }
+            .then_with(|| section_tie_priority(best_section).cmp(&section_tie_priority(section)))
+            .then_with(|| best_sec_idx.cmp(sec_idx));
+            if ord == std::cmp::Ordering::Greater {
+                best = Some(idx);
+            }
+        }
+        let Some(best_idx) = best else {
+            break;
+        };
+        let (_, section, items) = streams[best_idx];
+        let mut row = items[cursors[best_idx]].clone();
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("section".to_string(), json!(section));
+        }
+        rows.push(row);
+        cursors[best_idx] += 1;
+    }
+
+    rows.extend(tail);
     Ok(Value::Array(rows))
 }
 
@@ -1196,6 +1285,94 @@ fn a_skipped_search_parses_as_no_evidence_rows() {
     assert_eq!(
         sections_to_evidence(&[("Memory".to_string(), skipped)]).unwrap(),
         json!([])
+    );
+}
+
+#[test]
+fn sections_to_evidence_interleaves_higher_scoring_wiki_ahead_of_weak_memory_and_preserves_ties() {
+    let sections = vec![
+        (
+            "Memory".to_string(),
+            json!([
+                {"id": "m-weak", "relevance": 0.34, "score": {"vector": 0.34, "fts": 0.0, "symbolic": 0.0, "final": 1.0}}
+            ]),
+        ),
+        (
+            "Wiki".to_string(),
+            json!([
+                {"id": "w-strong", "relevance": 1.0, "score": {"vector": 0.86, "fts": 0.02, "symbolic": 0.75, "final": 1.0}},
+                {"id": "w-tail", "relevance": 0.4, "score": {"vector": 0.25, "fts": 0.005, "symbolic": 0.10, "final": 0.4}}
+            ]),
+        ),
+    ];
+    let interleaved = sections_to_evidence(&sections).unwrap();
+    let ids: Vec<(&str, &str)> = interleaved
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["id"].as_str().unwrap(),
+                row["section"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            ("w-strong", "Wiki"),
+            ("m-weak", "Memory"),
+            ("w-tail", "Wiki"),
+        ]
+    );
+
+    // A single weak Wiki row whose section-relative `relevance` was normalized to 1.0
+    // must NOT outrank a stronger Memory hit based on direct evidence.
+    let weak_wiki_sections = vec![
+        (
+            "Memory".to_string(),
+            json!([
+                {"id": "m-strong", "relevance": 0.84, "score": {"vector": 0.84, "fts": 0.02, "symbolic": 0.75, "final": 1.0}}
+            ]),
+        ),
+        (
+            "Wiki".to_string(),
+            json!([
+                {"id": "w-weak", "relevance": 1.0, "score": {"vector": 0.22, "fts": 0.005, "symbolic": 0.10, "final": 1.0}}
+            ]),
+        ),
+    ];
+    let ranked = sections_to_evidence(&weak_wiki_sections).unwrap();
+    assert_eq!(ranked[0]["id"], json!("m-strong"));
+    assert_eq!(ranked[1]["id"], json!("w-weak"));
+
+    // Exact score ties prefer Memory, and within-section order never inverts.
+    let tie_sections = vec![
+        (
+            "Memory".to_string(),
+            json!([
+                {"id": "m-first", "score": {"vector": 0.80, "fts": 0.0, "symbolic": 0.0, "final": 1.0}},
+                {"id": "m-second-higher-channel", "score": {"vector": 0.90, "fts": 0.0, "symbolic": 0.0, "final": 0.95}}
+            ]),
+        ),
+        (
+            "Wiki".to_string(),
+            json!([
+                {"id": "w-tie", "score": {"vector": 0.80, "fts": 0.0, "symbolic": 0.0, "final": 1.0}},
+                {"id": "w-low", "score": {"vector": 0.50, "fts": 0.0, "symbolic": 0.0, "final": 0.60}}
+            ]),
+        ),
+    ];
+    let tie_evidence = sections_to_evidence(&tie_sections).unwrap();
+    let tie_ranked: Vec<&str> = tie_evidence
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tie_ranked,
+        vec!["m-first", "m-second-higher-channel", "w-tie", "w-low"]
     );
 }
 

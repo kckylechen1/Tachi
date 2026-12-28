@@ -418,10 +418,13 @@ The profile takes precedence over per-lane settings and Vault overlays,
 disables Claude CLI and provider fallback for these calls, and leaves
 embedding and reranking separate. Unset the profile to restore prior routing.
 
-Set `TACHI_ADAPTIVE_RERANK=1` to allow eligible MCP searches to send
-the query and candidate excerpts to the configured reranker. Known credential
-patterns are filtered. Other sensitive content may remain. Pass
-`enable_rerank=false` to opt out on a search.
+Adaptive reranking is enabled by default for eligible MCP searches whenever a
+rerank provider is configured (`VOYAGE_API_KEY` / `VOYAGE_RERANK_API_KEY` or
+`TACHI_RERANK_LOCAL_ENDPOINT`), sending the query and candidate excerpts to the
+configured reranker only when the adaptive gate sees ambiguity. Known credential
+patterns are filtered; other sensitive content may remain. Set
+`TACHI_ADAPTIVE_RERANK=0` to disable daemon-wide, `TACHI_ADAPTIVE_RERANK=1` to
+force on, or pass `enable_rerank=false` to opt out on a single search.
 
 ### Optional Per-Lane Overrides
 

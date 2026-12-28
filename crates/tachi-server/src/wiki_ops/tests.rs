@@ -327,4 +327,152 @@ mod wiki_search_filter_tests {
         assert!(wiki_row_has_direct_match_signal(&fts_hit));
         assert!(wiki_row_has_direct_match_signal(&symbolic_hit));
     }
+
+    #[tokio::test]
+    async fn wiki_search_applies_adaptive_rerank_when_enabled() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tachi_llm::llm::{ChatLaneConfig, ProviderRuntimeConfig};
+        use tachi_llm::{LlmClient, RerankConfig, RerankProviderKind};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app =
+            Router::new()
+                .route(
+                    "/rerank",
+                    post(
+                        |State(calls): State<Arc<AtomicUsize>>,
+                         Json(body): Json<serde_json::Value>| async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            let docs: Vec<String> =
+                                serde_json::from_value(body["documents"].clone()).unwrap();
+                            let mut data: Vec<serde_json::Value> = docs
+                                .iter()
+                                .enumerate()
+                                .map(|(index, doc)| {
+                                    let winner = doc.contains("preferred-wiki-candidate");
+                                    json!({
+                                        "index": index,
+                                        "relevance_score": if winner { 0.94 } else { 0.58 }
+                                    })
+                                })
+                                .collect();
+                            data.sort_by_key(|item| item["relevance_score"] != 0.94);
+                            Json(json!({ "data": data }))
+                        },
+                    ),
+                )
+                .with_state(calls.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/rerank", listener.local_addr().unwrap());
+        let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let unused = ChatLaneConfig {
+            base_url: "https://unused.test/v1/chat/completions".into(),
+            model: "unused".into(),
+            api_key_envs: vec![],
+        };
+        let mut server = crate::tests::make_server();
+        server.replace_llm(
+            LlmClient::new_with_config(
+                ProviderRuntimeConfig {
+                    extract: unused.clone(),
+                    summary: unused.clone(),
+                    reasoning: unused.clone(),
+                    distill: unused,
+                    rerank: RerankConfig {
+                        provider: RerankProviderKind::Local,
+                        local_endpoint: Some(endpoint),
+                    },
+                },
+                None,
+            )
+            .unwrap(),
+        );
+
+        server
+            .with_global_store(|store| {
+                for (id, path, marker) in [
+                    (
+                        "wiki-tie-a",
+                        "/wiki/engineering/cache-alpha",
+                        "baseline-wiki-candidate",
+                    ),
+                    (
+                        "wiki-tie-b",
+                        "/wiki/engineering/cache-beta",
+                        "preferred-wiki-candidate",
+                    ),
+                ] {
+                    let mut entry = crate::tests::make_entry(id);
+                    entry.path = path.to_string();
+                    entry.timestamp = "2026-06-15T00:00:00Z".to_string();
+                    entry.valid_from = entry.timestamp.clone();
+                    entry.summary = format!("Wiki cache architecture {marker}");
+                    entry.text =
+                        format!("Wiki rerank tie guide covers cache eviction policy for {marker}.");
+                    store.upsert(&entry).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let base_params: crate::tool_params::SearchMemoryParams = serde_json::from_value(json!({
+            "query": "Wiki rerank tie guide cache eviction",
+            "path_prefix": "/wiki",
+            "top_k": 2,
+            "auto_conversation_scope": false,
+            "multi_evidence_pack": false,
+            "include_metadata": true,
+            "enable_rerank": false
+        }))
+        .unwrap();
+        let plan = super::super::WikiReadPlan::NamedOnly(crate::StoreRef::LegacyGlobal);
+
+        let without_rerank = super::super::search_wiki_rows_for_plan(
+            &server,
+            base_params.clone(),
+            &plan,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(without_rerank.rows.len(), 2);
+        assert_eq!(without_rerank.rows[0]["id"], json!("wiki-tie-a"));
+
+        let mut with_rerank_params = base_params;
+        with_rerank_params.enable_rerank = true;
+        let with_rerank = super::super::search_wiki_rows_for_plan(
+            &server,
+            with_rerank_params,
+            &plan,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        provider.abort();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(with_rerank.rows.len(), 2);
+        assert_eq!(with_rerank.rows[0]["id"], json!("wiki-tie-b"));
+        assert_eq!(with_rerank.rows[0]["rerank_score"], json!(0.94));
+        assert_eq!(
+            with_rerank.rows[0]["rerank_diagnostics"]["policy"],
+            json!("applied")
+        );
+        assert!(
+            with_rerank.rows[0]["score"]["final"]
+                .as_f64()
+                .is_some_and(|score| score <= 1.0),
+            "normalized final score must remain <= 1.0: {}",
+            with_rerank.rows[0]
+        );
+    }
 }

@@ -133,8 +133,11 @@ Re-examined and **promoted** (previously under-weighted on stale memory):
 
 ### Interactive reranking
 
-Set `TACHI_ADAPTIVE_RERANK=1` in the daemon environment to opt in for MCP
-`tachi_search` and `tachi_memory` search and ask. The default is off.
+Adaptive reranking is enabled by default for MCP `tachi_search` and
+`tachi_memory` search and ask whenever a rerank provider is configured and
+usable (`VOYAGE_API_KEY` / `VOYAGE_RERANK_API_KEY` or
+`TACHI_RERANK_LOCAL_ENDPOINT`). Set `TACHI_ADAPTIVE_RERANK=0` in the daemon
+environment to disable it globally, or `TACHI_ADAPTIVE_RERANK=1` to force it on.
 An explicit `enable_rerank: false` skips reranking for one request. Literal
 references stay local. Other tools, background jobs and evaluation retain
 their own settings.

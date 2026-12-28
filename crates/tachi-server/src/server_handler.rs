@@ -125,6 +125,14 @@ fn attach_dlq_capture_refusal_fallback(
     }));
 }
 
+/// Resolve whether interactive adaptive reranking is active for this server.
+/// Explicit `TACHI_ADAPTIVE_RERANK` (`0`/`1`) always wins; when unset, default
+/// to enabled whenever a rerank backend is configured and currently usable.
+pub(crate) fn effective_adaptive_rerank(server: &crate::MemoryServer) -> bool {
+    crate::utils::parse_env_bool("TACHI_ADAPTIVE_RERANK")
+        .unwrap_or_else(|| server.llm.has_usable_rerank_provider())
+}
+
 // The outer cache cannot distinguish a successful ranking from fallback.
 // Leave these requests to the outcome-aware recall cache.
 fn tool_request_can_be_cached(

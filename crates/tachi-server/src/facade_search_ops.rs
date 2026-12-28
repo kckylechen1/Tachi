@@ -494,7 +494,7 @@ async fn collect_tachi_search_source(
             domain: params.domain.clone(),
             file_context: params.file_context.clone(),
             error_context: params.error_context.clone(),
-            enable_rerank: false,
+            enable_rerank: params.enable_rerank,
             conversation_scope: params.conversation_scope.clone(),
             auto_conversation_scope: params.auto_conversation_scope,
             multi_evidence_pack: params.multi_evidence_pack,

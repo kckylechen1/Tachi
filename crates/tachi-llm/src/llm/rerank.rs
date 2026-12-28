@@ -194,6 +194,21 @@ pub(super) fn parse_rerank_response_items(json: &Value) -> Result<Vec<(usize, f6
 }
 
 impl super::LlmClient {
+    /// Whether adaptive interactive rerank has a configured, currently usable
+    /// rerank backend (local endpoint or usable Voyage rerank secret).
+    pub fn has_usable_rerank_provider(&self) -> bool {
+        match self.rerank_config.provider {
+            RerankProviderKind::Local => self
+                .rerank_config
+                .local_endpoint
+                .as_deref()
+                .is_some_and(|endpoint| !endpoint.trim().is_empty()),
+            RerankProviderKind::Voyage => {
+                self.has_usable_secret_readonly(&["VOYAGE_RERANK_API_KEY", "VOYAGE_API_KEY"])
+            }
+        }
+    }
+
     /// Provider-dispatched rerank using the config resolved at construction.
     /// Default (`TACHI_RERANK_PROVIDER` unset) is voyage. Config errors (unknown
     /// provider / local without endpoint) fail at `LlmClient::new`, never here.
