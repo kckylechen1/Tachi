@@ -113,6 +113,70 @@ fn inspect_antigravity_mcp_binding(home: &Path) -> Option<(bool, String, Option<
     }
 }
 
+fn inspect_reiclaw_surface(app_home: &Path) -> Option<(bool, String, Option<String>)> {
+    use std::fs::symlink_metadata;
+    use std::io::ErrorKind;
+
+    let dir = app_home.join("inference");
+    let enrolled = crate::history::load_activity_config(app_home)
+        .ok()
+        .is_some_and(|config| config.client_tokens.contains_key("reiclaw"));
+    let activity_token = if enrolled { "enrolled" } else { "absent" };
+    match symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(err) if err.kind() == ErrorKind::NotFound && !enrolled => return None,
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        _ => {
+            return Some((
+                true,
+                format!("reiclaw: invalid inference directory, activity_token={activity_token}"),
+                Some(format!(
+                    "Check that {} is a private directory (0700)",
+                    dir.display()
+                )),
+            ));
+        }
+    }
+    let paused = !matches!(
+        symlink_metadata(dir.join("paused")),
+        Err(err) if err.kind() == ErrorKind::NotFound
+    );
+    #[cfg(unix)]
+    let socket = {
+        use super::broker_inference::{probe_unix_socket_nonblocking, UnixSocketProbe};
+        use std::os::unix::fs::FileTypeExt;
+        let path = dir.join("v1.sock");
+        match symlink_metadata(&path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => "missing",
+            Err(_) => "unreadable",
+            Ok(meta) if !meta.file_type().is_socket() => "non-socket",
+            Ok(_) => match probe_unix_socket_nonblocking(&path) {
+                UnixSocketProbe::Listening | UnixSocketProbe::Busy => "listening",
+                UnixSocketProbe::Refused => "stale",
+                UnixSocketProbe::Other(_) => "unreachable",
+            },
+        }
+    };
+    #[cfg(not(unix))]
+    let socket = "unsupported";
+    let next_step = match socket {
+        "listening" => None,
+        "missing" | "stale" => Some(
+            "If ReiClaw inference is intended, start or restart Tachi with `--daemon --inference-broker`".to_owned(),
+        ),
+        "unsupported" => Some("Run the ReiClaw inference broker on a Unix host".to_owned()),
+        _ => Some(format!(
+            "Inspect {} and its ownership before restarting the ReiClaw broker",
+            dir.join("v1.sock").display()
+        )),
+    };
+    Some((
+        next_step.is_some(),
+        format!("reiclaw: v1.sock={socket}, paused={paused}, activity_token={activity_token}"),
+        next_step,
+    ))
+}
+
 fn agent_config_paths(home: &Path) -> Vec<(&'static str, PathBuf)> {
     vec![
         ("amp", home.join(".config/amp/settings.json")),
@@ -304,12 +368,17 @@ pub(crate) fn build_setup_report(
             )
         })
         .collect::<Vec<_>>();
-    let antigravity_binding = inspect_antigravity_mcp_binding(home);
-    let mut antigravity_needs_attention = false;
-    let mut antigravity_next_step = None;
-    if let Some((needs_attention, detail, next_step)) = antigravity_binding {
-        antigravity_needs_attention = needs_attention;
-        antigravity_next_step = next_step;
+    let mut agents_need_attention = false;
+    let mut agent_next_steps = Vec::new();
+    for (needs_attention, detail, next_step) in [
+        inspect_antigravity_mcp_binding(home),
+        inspect_reiclaw_surface(app_home),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        agents_need_attention |= needs_attention;
+        agent_next_steps.extend(next_step);
         agent_details.push(detail);
     }
 
@@ -389,7 +458,7 @@ pub(crate) fn build_setup_report(
         SetupItem {
             id: "agents".to_string(),
             label: "3/5 Agents".to_string(),
-            status: if detected_agents > 0 && !antigravity_needs_attention {
+            status: if detected_agents > 0 && !agents_need_attention {
                 "ready".to_string()
             } else {
                 "needs_attention".to_string()
@@ -455,9 +524,7 @@ pub(crate) fn build_setup_report(
                 .to_string(),
         );
     }
-    if let Some(step) = antigravity_next_step {
-        next_steps.push(step);
-    }
+    next_steps.extend(agent_next_steps);
     if !pipeline_enabled {
         next_steps.push(format!(
             "Enable the extraction pipeline with ENABLE_PIPELINE=true in {}",
@@ -595,4 +662,34 @@ pub(super) async fn run_setup_command(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inspect_reiclaw_surface;
+
+    #[test]
+    fn reiclaw_unconfigured_is_silent() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(inspect_reiclaw_surface(home.path()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reiclaw_listening_and_orphaned_socket_diagnostics() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = home.path().join("inference");
+        std::fs::create_dir(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("v1.sock")).unwrap();
+        let (attention, detail, step) = inspect_reiclaw_surface(home.path()).unwrap();
+        assert!(!attention && step.is_none());
+        assert!(detail.contains("v1.sock=listening"));
+        assert!(detail.contains("activity_token=absent"));
+        drop(listener);
+        std::fs::write(dir.join("paused"), []).unwrap();
+        let (attention, detail, step) = inspect_reiclaw_surface(home.path()).unwrap();
+        assert!(attention && step.is_some());
+        assert!(detail.contains("v1.sock=stale"));
+        assert!(detail.contains("paused=true"));
+    }
 }

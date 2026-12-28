@@ -104,6 +104,12 @@ impl Default for HarnessActivityConfig {
 }
 
 impl HarnessActivityConfig {
+    pub(super) fn revoke(&mut self, raw_client_id: &str) -> Result<(), String> {
+        self.client_tokens
+            .remove(&validate_client_id(raw_client_id)?);
+        Ok(())
+    }
+
     /// Constant-time check against all enrolled client token SHA-256 digests.
     pub(crate) fn admits_bearer_token(&self, bearer: &str) -> Option<&str> {
         if bearer.len() != TOKEN_TOTAL_LEN {
@@ -511,30 +517,98 @@ fn write_atomic_owner_only(tachi_home: &Path, target: &Path, bytes: &[u8]) -> Re
     Ok(())
 }
 
+// Lock a stable sibling because saving the config replaces its inode.
+fn lock_config(tachi_home: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(windows)]
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    #[cfg(windows)]
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    #[cfg(windows)]
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    #[cfg(windows)]
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options.open(tachi_home.join(".harness_activity.lock"))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("lock must be a regular file"));
+    }
+    #[cfg(windows)]
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other(
+            "lock must not be a symlink or reparse point",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: geteuid has no preconditions and file owns the descriptor.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::other("lock must be owned by the current user"));
+        }
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    file.lock()?;
+    Ok(file)
+}
+
+pub(crate) fn update_config_locked<T>(
+    tachi_home: &Path,
+    mutate: impl FnOnce(&mut HarnessActivityConfig) -> Result<T, String>,
+) -> Result<T, String> {
+    ensure_owner_dir(tachi_home)?;
+    let _lock = lock_config(tachi_home).map_err(|err| {
+        format!(
+            "lock harness activity config in {}: {err}",
+            tachi_home.display()
+        )
+    })?;
+    let mut config = load_config(tachi_home)?;
+    let result = mutate(&mut config)?;
+    save_config(tachi_home, &config)?;
+    Ok(result)
+}
+
 pub(crate) fn enroll_client(
     tachi_home: &Path,
     raw_client_id: &str,
 ) -> Result<EnrollmentReceipt, String> {
     let client = validate_client_id(raw_client_id)?;
-    let mut config = load_config(tachi_home)?;
     let mut secret = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut secret);
     let token = format!("{TOKEN_PREFIX}{}", encode_lower_hex(&secret));
     let sha256 = encode_lower_hex(&Sha256::digest(token.as_bytes()));
-    let enrolled_at = jiff::Timestamp::now().to_string();
-    config.client_tokens.insert(
-        client.clone(),
-        EnrolledClientToken {
-            sha256,
-            enrolled_at: enrolled_at.clone(),
-        },
-    );
-    save_config(tachi_home, &config)?;
-    Ok(EnrollmentReceipt {
-        contract: "tachi.harness_activity_enrollment.v1",
-        client,
-        token,
-        enrolled_at,
+    update_config_locked(tachi_home, |config| {
+        let enrolled_at = jiff::Timestamp::now().to_string();
+        config.client_tokens.insert(
+            client.clone(),
+            EnrolledClientToken {
+                sha256,
+                enrolled_at: enrolled_at.clone(),
+            },
+        );
+        Ok(EnrollmentReceipt {
+            contract: "tachi.harness_activity_enrollment.v1",
+            client,
+            token,
+            enrolled_at,
+        })
     })
 }
 
@@ -542,9 +616,8 @@ pub(crate) fn revoke_client(
     tachi_home: &Path,
     raw_client_id: &str,
 ) -> Result<HarnessActivityConfig, String> {
-    let client = validate_client_id(raw_client_id)?;
-    let mut config = load_config(tachi_home)?;
-    config.client_tokens.remove(&client);
-    save_config(tachi_home, &config)?;
-    Ok(config)
+    update_config_locked(tachi_home, |config| {
+        config.revoke(raw_client_id)?;
+        Ok(config.clone())
+    })
 }
