@@ -1,4 +1,100 @@
 use super::*;
+use crate::{MemoryStore, ReadOnlyStorePool};
+
+#[test]
+fn pooled_search_pins_snapshot_between_vector_candidates_and_hydration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pooled.db");
+    let path = path.to_str().unwrap();
+    let mut writer = MemoryStore::open_with_label(path, "proj").unwrap();
+    let pool = ReadOnlyStorePool::from_writer(&writer, path, 2).unwrap();
+    let vector = vec![1.0; 1024];
+    let mut note = memory_entry("fin-note", "600519 Q2 revenue beat consensus", &[]);
+    note.vector = Some(vector.clone());
+    writer.upsert(&note).unwrap();
+
+    let (selected, wait_selected) = std::sync::mpsc::channel();
+    let (committed, wait_committed) = std::sync::mpsc::channel();
+    std::thread::scope(move |scope| {
+        scope.spawn(move || {
+            let reader = pool.checkout().unwrap();
+            BEFORE_HYDRATION.set(Some(Box::new(move || {
+                selected.send(()).unwrap();
+                wait_committed.recv().unwrap();
+            })));
+            let search = |query_vec| {
+                reader
+                    .search(
+                        "unmatched_lexical_token",
+                        Some(SearchOptions {
+                            query_vec: Some(query_vec),
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap()
+            };
+            let results = search(vector.clone());
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].entry.id, "fin-note");
+            assert!(results[0].score.vector > 0.0);
+            assert_eq!(results[0].entry.text, note.text);
+            assert_eq!(results[0].entry.vector, note.vector);
+            assert!(search(vector).is_empty());
+        });
+
+        wait_selected.recv().unwrap();
+        writer
+            .upsert(&memory_entry(
+                "fin-note",
+                "unrelated macro weather memo",
+                &[],
+            ))
+            .unwrap();
+        committed.send(()).unwrap();
+    });
+}
+
+#[test]
+fn search_with_record_access_commits_after_read_snapshot_and_skips_mutated_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("access.db");
+    let path = path.to_str().unwrap();
+    let mut store = MemoryStore::open_with_label(path, "proj").unwrap();
+    let mut external = MemoryStore::open_with_label(path, "proj").unwrap();
+    let note = memory_entry("note", "SnapshotProbe original text", &[]);
+    store.upsert(&note).unwrap();
+    let search = || {
+        store
+            .search(
+                "SnapshotProbe",
+                Some(SearchOptions {
+                    record_access: true,
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+    };
+
+    let first = search();
+    let returned = &first[0].entry;
+    assert_eq!((returned.access_count, returned.scored_count), (1, 1));
+    let stored = external.get("note").unwrap().unwrap();
+    assert_eq!((stored.access_count, stored.scored_count), (1, 1));
+
+    BEFORE_HYDRATION.set(Some(Box::new(move || {
+        external
+            .upsert(&memory_entry("note", "unrelated replacement", &[]))
+            .unwrap();
+    })));
+    let second = search();
+    let snapshot = &second[0].entry;
+    assert_eq!(snapshot.text, note.text);
+    assert_eq!((snapshot.access_count, snapshot.scored_count), (1, 1));
+    let replacement = store.get("note").unwrap().unwrap();
+    assert_eq!(replacement.text, "unrelated replacement");
+    // Upsert takes the incoming access_count and preserves the stored scored_count.
+    assert_eq!((replacement.access_count, replacement.scored_count), (0, 1));
+}
 
 #[test]
 fn hybrid_search_propagates_access_history_errors() {
