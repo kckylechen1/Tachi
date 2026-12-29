@@ -33,7 +33,7 @@ pub struct SaveParams {
     /// Category: "fact" | "decision" | "experience" | "preference" | "entity" | "other".
     #[serde(default)]
     pub category: Option<String>,
-    /// Scope: "user" | "project" | "general".
+    /// Optional store selector ("global" or "project"); omit for default target store.
     #[serde(default)]
     pub scope: Option<String>,
     /// Domain scoping key (e.g. "domain-pack"); None = unscoped.
@@ -124,6 +124,9 @@ fn default_graph_expand_hops() -> Option<u32> {
 /// Params for the `search` tool.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct SearchParams {
+    /// Optional store selector ("global" or "project"); omit to search all attached stores.
+    #[serde(default)]
+    pub scope: Option<String>,
     /// Query string (hybrid text + FTS + optional vector).
     pub query: String,
     /// Max results to return. Defaults to 6, clamped to at most 100.
@@ -417,6 +420,7 @@ impl MemoryActionParams {
             .filter(|query| !query.trim().is_empty())
             .ok_or_else(|| "hapi_memory action=search requires query".to_string())?;
         Ok(SearchParams {
+            scope: self.scope,
             query,
             top_k: self.top_k,
             path: self.path,

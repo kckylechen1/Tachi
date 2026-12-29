@@ -9,8 +9,9 @@ use crate::{
     db,
     error::MemoryError,
     search::{
-        hybrid_search, hybrid_search_prepare_access, hybrid_search_with_receipt, SearchAccessPlan,
-        SearchOptions, SearchPhaseReceipt, SearchReceiptDatabaseScope, SearchReceiptOperation,
+        hybrid_search_for_store, hybrid_search_prepare_access,
+        hybrid_search_with_receipt_for_store, SearchAccessPlan, SearchOptions, SearchPhaseReceipt,
+        SearchReceiptDatabaseScope, SearchReceiptOperation,
     },
     types::{MemoryEntry, SearchResult, StatsResult},
     DomainFilter, MemoryStore,
@@ -106,6 +107,10 @@ pub enum LifecycleResult {
 const FTS_COMPACT_SEGMENTS: i64 = 4;
 
 impl MemoryStore {
+    fn allow_env_superseded_override(&self) -> bool {
+        self.store_profile() != db::StoreProfile::PortableKernel
+    }
+
     /// Fill `options.recall_config`/`decay_policy` from this store's
     /// host-injected [`crate::KernelPolicy`] when the caller left them
     /// unset. A caller-supplied per-call override always wins (tachi#1585
@@ -149,8 +154,9 @@ impl MemoryStore {
         self.withhold_access_recording_on_read_only(&mut options);
         let _authorization =
             db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
+        let allow_env_superseded = self.allow_env_superseded_override();
         retry_search_locked(&self.db_label, || {
-            hybrid_search(&self.conn, query, &options)
+            hybrid_search_for_store(&self.conn, query, &options, allow_env_superseded)
         })
     }
 
@@ -169,8 +175,9 @@ impl MemoryStore {
         self.apply_kernel_policy_defaults(&mut options);
         let _authorization =
             db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
+        let allow_env_superseded = self.allow_env_superseded_override();
         let (results, mut plan) = retry_search_locked(&self.db_label, || {
-            hybrid_search_prepare_access(&self.conn, query, &options)
+            hybrid_search_prepare_access(&self.conn, query, &options, allow_env_superseded)
         })?;
         plan.store_instance_id = self.instance_id;
         plan.physical_db_identity = self.stable_physical_db_identity().map(str::to_owned);
@@ -262,8 +269,9 @@ impl MemoryStore {
         self.withhold_access_recording_on_read_only(&mut options);
         let _authorization =
             db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
+        let allow_env_superseded = self.allow_env_superseded_override();
         let (results, mut receipt) = retry_search_locked(&self.db_label, || {
-            hybrid_search_with_receipt(&self.conn, query, &options)
+            hybrid_search_with_receipt_for_store(&self.conn, query, &options, allow_env_superseded)
         })?;
         receipt.operation = SearchReceiptOperation::MemoryStoreSearch;
         receipt.database_scope = SearchReceiptDatabaseScope::Label(self.db_label.clone());
@@ -913,6 +921,41 @@ impl MemoryStore {
         domains: &crate::DomainFilter,
         summary_first: bool,
     ) -> Result<Option<bool>, MemoryError> {
+        self.upsert_scoped_for_embedding_inner(entry, domains, summary_first, false, false, None)
+    }
+
+    /// Portable ordinary-note save: inside one `BEGIN IMMEDIATE` transaction,
+    /// enforces domain admission, optionally refuses absent IDs (for cross-store
+    /// shadow guards), refuses implicit revival of archived rows, carries over
+    /// active `access_count`/`scored_count`/`last_access`, and invalidates stale
+    /// embeddings when the active embedding document changes.
+    pub fn upsert_portable_note_for_embedding(
+        &mut self,
+        entry: &MemoryEntry,
+        domains: &crate::DomainFilter,
+        summary_first: bool,
+        refuse_if_absent_error: Option<&str>,
+    ) -> Result<bool, MemoryError> {
+        self.upsert_scoped_for_embedding_inner(
+            entry,
+            domains,
+            summary_first,
+            true,
+            true,
+            refuse_if_absent_error,
+        )
+        .map(|previous| previous.is_some())
+    }
+
+    fn upsert_scoped_for_embedding_inner(
+        &mut self,
+        entry: &MemoryEntry,
+        domains: &crate::DomainFilter,
+        summary_first: bool,
+        refuse_archived: bool,
+        preserve_active_access: bool,
+        refuse_if_absent_error: Option<&str>,
+    ) -> Result<Option<bool>, MemoryError> {
         fn embedding_doc<'a>(text: &'a str, summary: &'a str, summary_first: bool) -> &'a str {
             let (first, fallback) = if summary_first {
                 (summary, text)
@@ -932,11 +975,31 @@ impl MemoryStore {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let previous: Option<(Option<String>, String, String, bool)> = tx
+        type ExistingRow = (
+            Option<String>,
+            String,
+            String,
+            bool,
+            i64,
+            i64,
+            Option<String>,
+        );
+        let previous: Option<ExistingRow> = tx
             .query_row(
-                "SELECT domain, text, summary, archived FROM memories WHERE id = ?1",
+                "SELECT domain, text, summary, archived, access_count, scored_count, last_access \
+                 FROM memories WHERE id = ?1",
                 [&entry.id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
             )
             .optional()?;
         if !domains.allows(entry.domain.as_deref())
@@ -946,23 +1009,46 @@ impl MemoryStore {
         {
             return Err(MemoryError::InvalidArg("Forbidden domain".into()));
         }
-        db::upsert_within_tx(&tx, entry, self.vec_available, None)?;
-        if entry.vector.is_none() {
-            if let Some((_, old_text, old_summary, _)) = &previous {
+        if previous.is_none() {
+            if let Some(message) = refuse_if_absent_error {
+                return Err(MemoryError::InvalidArg(message.to_string()));
+            }
+        }
+        if refuse_archived
+            && previous
+                .as_ref()
+                .is_some_and(|(_, _, _, archived, ..)| *archived)
+        {
+            return Err(MemoryError::InvalidArg(format!(
+                "memory '{}' is archived; restore it first with memory_restore",
+                entry.id
+            )));
+        }
+        let mut effective = entry.clone();
+        if preserve_active_access {
+            if let Some((_, _, _, false, access_count, scored_count, last_access)) = &previous {
+                effective.access_count = *access_count;
+                effective.scored_count = *scored_count;
+                effective.last_access = last_access.clone();
+            }
+        }
+        db::upsert_within_tx(&tx, &effective, self.vec_available, None)?;
+        if effective.vector.is_none() {
+            if let Some((_, old_text, old_summary, ..)) = &previous {
                 let (new_text, new_summary): (String, String) = tx.query_row(
                     "SELECT text, summary FROM memories WHERE id = ?1",
-                    [&entry.id],
+                    [&effective.id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
                 if embedding_doc(old_text, old_summary, summary_first)
                     != embedding_doc(&new_text, &new_summary, summary_first)
                 {
-                    super::enrichment::clear_embedding(&tx, &entry.id)?;
+                    super::enrichment::clear_embedding(&tx, &effective.id)?;
                 }
             }
         }
         tx.commit()?;
-        Ok(previous.map(|(_, _, _, archived)| archived))
+        Ok(previous.map(|(_, _, _, archived, ..)| archived))
     }
     pub fn delete_if_revision(
         &mut self,
@@ -1226,6 +1312,49 @@ fn retry_search_locked<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "admin")]
+    #[test]
+    fn portable_store_ignores_include_superseded_env() {
+        // Isolate the override from every other test, including concurrent readers.
+        if std::env::var("TACHI_SEARCH_INCLUDE_SUPERSEDED").as_deref() != Ok("1") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "store::crud::tests::portable_store_ignores_include_superseded_env",
+                ])
+                .env("TACHI_SEARCH_INCLUDE_SUPERSEDED", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert!(crate::search::include_superseded_env_override_active());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portable.db");
+        let context =
+            db::DbOpenContext::create_fresh().with_exact_profile(db::StoreProfile::PortableKernel);
+        let mut store = MemoryStore::open_with_context(path.to_str().unwrap(), &context).unwrap();
+        for id in ["old", "new"] {
+            store
+                .upsert(&store_identity_entry(id, "/notes", "citrine"))
+                .unwrap();
+        }
+        assert!(store.supersede_memory("old", "new").unwrap());
+        for hits in [
+            store.search("citrine", None).unwrap(),
+            store.search_with_receipt("citrine", None).unwrap().0,
+            store.search_prepare_access("citrine", None).unwrap().0,
+        ] {
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].entry.id, "new");
+        }
+        let explicit = SearchOptions {
+            include_superseded: true,
+            ..Default::default()
+        };
+        assert_eq!(store.search("citrine", Some(explicit)).unwrap().len(), 2);
+    }
 
     #[test]
     fn update_ordinary_memory_preserves_history_and_refreshes_projections() {
@@ -1940,5 +2069,101 @@ mod tests {
         );
         drop(wiki_store);
         let _ = std::fs::remove_file(wiki_path);
+    }
+
+    #[test]
+    fn upsert_portable_note_enforces_archived_and_counters_atomically_across_handles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("portable-save-race.db");
+        let path_str = path.to_string_lossy().to_string();
+        let ctx =
+            db::DbOpenContext::create_fresh().with_exact_profile(db::StoreProfile::PortableKernel);
+        let mut handle_a = MemoryStore::open_with_context(&path_str, &ctx).expect("open a");
+        let mut handle_b = MemoryStore::open_with_context(
+            &path_str,
+            &db::DbOpenContext::open_existing_deny()
+                .with_exact_profile(db::StoreProfile::PortableKernel),
+        )
+        .expect("open b");
+
+        let mut note = MemoryEntry {
+            id: "cross-handle-note".into(),
+            path: "/notes".into(),
+            summary: String::new(),
+            text: "cobalt beacon".into(),
+            importance: 0.6,
+            timestamp: "2026-12-29T00:00:00Z".into(),
+            valid_from: "2026-12-29T00:00:00Z".into(),
+            valid_until: None,
+            category: "fact".into(),
+            topic: String::new(),
+            keywords: vec![],
+            persons: vec![],
+            entities: vec![],
+            location: String::new(),
+            source: "portable-server".into(),
+            scope: "project".into(),
+            archived: false,
+            access_count: 0,
+            scored_count: 0,
+            last_access: None,
+            last_use_at: None,
+            revision: 1,
+            vector: None,
+            retention_policy: None,
+            domain: None,
+            metadata: serde_json::Value::Null,
+            recall_count: 0,
+            query_diversity: 0,
+            tier: "raw".into(),
+        };
+        assert!(!handle_a
+            .upsert_portable_note_for_embedding(&note, &DomainFilter::AllAuthorized, false, None)
+            .expect("initial save"));
+
+        // Handle B searches and advances access_count/scored_count/last_access.
+        let hits = handle_b.search("cobalt beacon", None).expect("search b");
+        assert_eq!(hits.len(), 1);
+        let after_search = handle_b
+            .get(&note.id)
+            .expect("get b")
+            .expect("present after search");
+        assert_eq!(after_search.access_count, 1);
+        assert!(after_search.last_access.is_some());
+
+        // Handle A overwrites with zeroed access_count in incoming MemoryEntry;
+        // atomic in-tx carry-over preserves Handle B's counters.
+        note.text = "cobalt beacon updated".into();
+        note.access_count = 0;
+        note.scored_count = 0;
+        note.last_access = None;
+        assert!(handle_a
+            .upsert_portable_note_for_embedding(&note, &DomainFilter::AllAuthorized, false, None)
+            .expect("overwrite a"));
+        let after_overwrite = handle_b
+            .get(&note.id)
+            .expect("get after overwrite")
+            .expect("present");
+        assert_eq!(after_overwrite.text, "cobalt beacon updated");
+        assert_eq!(after_overwrite.access_count, 1);
+        assert_eq!(after_overwrite.scored_count, after_search.scored_count);
+        assert_eq!(after_overwrite.last_access, after_search.last_access);
+
+        // Handle B archives the row; Handle A's save must refuse atomically
+        // without reviving the archived row.
+        handle_b
+            .apply_lifecycle(&note.id, crate::LifecycleAction::Archive, None, None)
+            .expect("archive b");
+        note.text = "must not revive".into();
+        let err = handle_a
+            .upsert_portable_note_for_embedding(&note, &DomainFilter::AllAuthorized, false, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("archived"), "got: {err}");
+        let still_archived = handle_b
+            .get_with_options(&note.id, true)
+            .expect("get archived")
+            .expect("row remains");
+        assert!(still_archived.archived);
+        assert_eq!(still_archived.text, "cobalt beacon updated");
     }
 }

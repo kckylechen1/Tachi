@@ -652,3 +652,27 @@ async fn adaptive_rerank_skips_only_unambiguous_complete_results() {
         );
     }
 }
+
+#[tokio::test]
+async fn adaptive_rerank_uses_relative_dominance_at_rrf_scale() {
+    let (store, mut service, mock) = setup(Behavior::Normal);
+    service.policy.adaptive_rerank = true;
+    for (runner_text, expected_calls) in [("orchard banana", 0), ("orchard apple harvest", 1)] {
+        let rows = {
+            let mut db = store.lock().unwrap();
+            db.upsert(&note("apple")).unwrap();
+            let mut runner = note("banana");
+            runner.text = runner_text.into();
+            db.upsert(&runner).unwrap();
+            db.search_prepare_access("orchard apple", None).unwrap().0
+        };
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].score.fts > 0.0 && rows[0].score.symbolic >= 0.5);
+        assert!(rows
+            .iter()
+            .all(|row| (0.01..0.06).contains(&row.score.final_score)));
+        let mut candidates = rows.into_iter().map(|row| (0, row)).collect();
+        service.rerank("orchard apple", &mut candidates, 2).await;
+        assert_eq!(mock.ranks.lock().unwrap().len(), expected_calls);
+    }
+}

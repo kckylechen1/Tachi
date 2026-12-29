@@ -249,6 +249,7 @@ pub struct SupersessionClaimOptions<'a> {
 /// [`MemoryStore::with_immutable_supersession_transaction`].
 pub struct ImmutableSupersessionTransaction<'tx> {
     tx: Transaction<'tx>,
+    wiki_corpus_store: bool,
     vec_available: bool,
     reserved_reference_write: db::ReservedReferenceWriteFlag,
     partition_id: Option<String>,
@@ -1072,6 +1073,27 @@ impl<'tx> ImmutableSupersessionTransaction<'tx> {
         Ok(entries.remove(id))
     }
 
+    /// List memories under `path_prefix` from the same transaction.
+    pub fn list_by_path(
+        &self,
+        path_prefix: &str,
+        limit: usize,
+        include_archived: bool,
+    ) -> Result<Vec<MemoryEntry>, MemoryError> {
+        if self.partition_id.is_some() {
+            return Err(MemoryError::InvalidArg(
+                "list_by_path requires an unpartitioned store transaction".to_string(),
+            ));
+        }
+        db::list_by_path(
+            &self.tx,
+            path_prefix,
+            limit,
+            include_archived,
+            self.wiki_corpus_store,
+        )
+    }
+
     /// Check that a deterministic-id occupant is still an active canonical
     /// row. `get_memory` intentionally includes archived rows and therefore
     /// cannot answer the supersession half of this invariant by itself.
@@ -1822,12 +1844,14 @@ impl MemoryStore {
     ) -> Result<T, MemoryError> {
         let db_label = self.db_label.clone();
         let reserved_reference_write = self.reserved_reference_write.clone();
+        let wiki_corpus_store = self.is_wiki_corpus_store();
         db::retry_memory_locked("immutable_supersession", &db_label, || {
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut replacement = ImmutableSupersessionTransaction {
                 tx,
+                wiki_corpus_store,
                 vec_available: self.vec_available,
                 reserved_reference_write: reserved_reference_write.clone(),
                 partition_id: self

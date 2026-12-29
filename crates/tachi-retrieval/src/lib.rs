@@ -680,7 +680,9 @@ fn confident_local_ranking(results: &[(usize, SearchResult)], top_k: usize) -> b
             runner_up = runner_up.max(row.score.final_score);
         }
     }
-    leader.final_score - runner_up >= 0.15 && leader.symbolic >= 0.50
+    leader.final_score > 0.0
+        && (runner_up <= 0.0 || leader.final_score >= runner_up * 1.35)
+        && leader.symbolic >= 0.50
 }
 
 #[cfg(test)]

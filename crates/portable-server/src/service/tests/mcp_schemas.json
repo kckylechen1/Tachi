@@ -495,7 +495,7 @@
       },
       "scope": {
         "default": null,
-        "description": "Scope: \"user\" | \"project\" | \"general\".",
+        "description": "Optional store selector (\"global\" or \"project\"); omit for default target store.",
         "type": [
           "string",
           "null"
@@ -677,6 +677,14 @@
         },
         "type": [
           "array",
+          "null"
+        ]
+      },
+      "scope": {
+        "default": null,
+        "description": "Optional store selector (\"global\" or \"project\"); omit to search all attached stores.",
+        "type": [
+          "string",
           "null"
         ]
       },
