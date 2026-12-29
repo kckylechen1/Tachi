@@ -15,13 +15,33 @@ use rmcp::{tool, tool_handler, tool_router, ServerHandler};
 use serde_json::json;
 
 use portable_kernel::{DecayPolicy, MemoryEntry, MemoryStore, RecordWriter, SearchOptions};
-use tachi_params::portable::{normalized_candidates_per_channel, normalized_top_k};
+use tachi_params::portable::{
+    normalized_candidates_per_channel, normalized_top_k, GetParams as ScopedGetParams, UpdateParams,
+};
 pub use tachi_params::portable::{
-    BackfillParams, EmbeddingParams, GetParams, LifecycleParams, MemoryActionParams, SaveParams,
-    SearchParams, StatusParams,
+    BackfillParams, EmbeddingParams, LifecycleParams, MemoryActionParams, SaveParams, SearchParams,
+    StatusParams,
 };
 #[cfg(test)]
 use tachi_params::portable::{HybridWeightsParams, DEFAULT_SEARCH_TOP_K, MAX_SEARCH_TOP_K};
+
+// The typed startup and record fixtures still construct the original two-field request.
+#[cfg(test)]
+pub(crate) struct GetParams {
+    pub id: String,
+    pub typed: bool,
+}
+
+#[cfg(test)]
+impl From<GetParams> for ScopedGetParams {
+    fn from(params: GetParams) -> Self {
+        Self {
+            id: params.id,
+            typed: params.typed,
+            scope: None,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct StoreHandle {
@@ -313,7 +333,7 @@ impl PortableServer {
             {
                 let counts = store.lock().map_err(|_| "store lock poisoned")?
                     .vector_backfill_counts_scoped(Default::default(), &domains).map_err(|e| e.to_string())?;
-                Ok(json!({"mode":"offline","spec":null,"eligible":counts.total,"pending":counts.pending}).to_string())
+                Ok(json!({"mode":"offline","spec":null,"eligible":counts.total,"pending":counts.pending,"mismatched_generation":0}).to_string())
             }
         }).await
     }
@@ -347,6 +367,7 @@ impl PortableServer {
                         portable_kernel::retrieval::BackfillRequest {
                             domains,
                             dry_run: dry,
+                            reembed_mismatched: p.reembed_mismatched.unwrap_or_default(),
                             ..Default::default()
                         },
                     ))
@@ -375,6 +396,9 @@ impl PortableServer {
         description = "Save an ordinary note (text required; existing id updates) or an immutable typed_record (trusted private-stdio startup configuration required). Typed writes use only configured global storage, accept no ordinary fields/scope, and corrections supply predecessor. External links validate shape, not external truth."
     )]
     pub async fn save(&self, Parameters(params): Parameters<SaveParams>) -> Result<String, String> {
+        if params.id.as_deref().is_some_and(|raw| raw.trim() != raw) {
+            return Err("id must not have leading or trailing whitespace".into());
+        }
         let allowed = self.host.allowed.clone();
         if !allowed.allows(params.domain.as_deref()) {
             return Err("Forbidden domain".into());
@@ -412,7 +436,7 @@ impl PortableServer {
             .ok_or_else(|| "ordinary save requires text".to_string())?;
         let id = params
             .id
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let now = jiff::Timestamp::now().to_string();
         let scope = validated_scope(params.scope)?;
@@ -452,6 +476,7 @@ impl PortableServer {
         entry.fold_persons_into_entities();
 
         let store = Arc::clone(&target.store);
+        #[cfg(feature = "remote-retrieval")]
         let entry_id = id.clone();
         #[cfg(feature = "remote-retrieval")]
         let retrieval = self.retrieval.clone();
@@ -459,14 +484,17 @@ impl PortableServer {
             let mut store = store
                 .lock()
                 .map_err(|_| "store lock poisoned".to_string())?;
+            #[cfg(feature = "remote-retrieval")]
+            let summary_first = retrieval.input.summary_first;
+            #[cfg(not(feature = "remote-retrieval"))]
+            let summary_first = false;
+            let previous = store
+                .upsert_scoped_for_embedding(&entry, &allowed, summary_first)
+                .map_err(|e| e.to_string())?;
             let existed = if allowed == DomainFilter::AllAuthorized {
-                let existed = store.get(&entry_id).map_err(|e| e.to_string())?.is_some();
-                store.upsert(&entry).map_err(|e| e.to_string())?;
-                existed
+                previous.is_some_and(|archived| !archived)
             } else {
-                store
-                    .upsert_scoped(&entry, &allowed)
-                    .map_err(|e| e.to_string())?
+                previous.is_some()
             };
             Ok((
                 existed,
@@ -477,19 +505,7 @@ impl PortableServer {
         })
         .await?;
         #[cfg(feature = "remote-retrieval")]
-        if let Ok(snapshot) = saved.2 {
-            if let Ok(write) = self.retrieval.embed_saved(snapshot).await {
-                let store = target.store.clone();
-                // Enrichment failure must never turn a committed save into a failed save.
-                let _ = run_store_work(move || {
-                    let mut store = store
-                        .lock()
-                        .map_err(|_| "store lock poisoned".to_string())?;
-                    Ok(write.commit(&mut store))
-                })
-                .await;
-            }
-        }
+        self.embed_after_write(target, saved.2.ok()).await;
         let (existed, entry) = (saved.0, saved.1);
         Ok(json!({
             "id": id,
@@ -500,6 +516,65 @@ impl PortableServer {
             "idempotency_key": entry.metadata.get("idempotency_key").cloned().unwrap_or(serde_json::Value::Null),
         })
         .to_string())
+    }
+
+    #[cfg(feature = "remote-retrieval")]
+    async fn embed_after_write(
+        &self,
+        target: &StoreHandle,
+        snapshot: Option<portable_kernel::retrieval::SavedDocument>,
+    ) {
+        let Some(snapshot) = snapshot else { return };
+        // Enrichment failure must never turn a committed note write into an error.
+        if let Ok(write) = self.retrieval.embed_saved(snapshot).await {
+            let store = target.store.clone();
+            let _ = run_store_work(move || {
+                let mut store = store.lock().map_err(|_| "store lock poisoned")?;
+                Ok(write.commit(&mut store))
+            })
+            .await;
+        }
+    }
+
+    async fn update(&self, params: UpdateParams) -> Result<String, String> {
+        let target = self.single_store(params.scope.as_deref())?;
+        let allowed = self.host.filter(params.domain, params.domains)?;
+        let store = target.store.clone();
+        #[cfg(feature = "remote-retrieval")]
+        let retrieval = self.retrieval.clone();
+        let saved = run_store_work(move || {
+            let mut store = store.lock().map_err(|_| "store lock poisoned")?;
+            #[cfg(feature = "remote-retrieval")]
+            let embed = params.patch.text.is_some() || params.patch.summary.is_some();
+            let updated = store
+                .update_ordinary_memory_scoped(
+                    &params.id,
+                    params.expected_revision,
+                    &allowed,
+                    params.patch,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok((
+                updated,
+                #[cfg(feature = "remote-retrieval")]
+                embed
+                    .then(|| {
+                        retrieval
+                            .saved_document_scoped(&store, &params.id, &allowed)
+                            .ok()
+                    })
+                    .flatten(),
+            ))
+        })
+        .await?;
+        #[cfg(feature = "remote-retrieval")]
+        self.embed_after_write(target, saved.1).await;
+        let updated = saved.0;
+        Ok(
+            json!({"id":updated.id, "path":updated.path, "updated":true, "persisted":true,
+            "operation":"updated", "revision":updated.revision})
+            .to_string(),
+        )
     }
 
     #[tool(
@@ -615,11 +690,33 @@ impl PortableServer {
     }
 
     #[tool(
+        name = "get",
         description = "Fetch an ordinary note by id, or use typed=true for an immutable record in the explicitly configured global typed store. Returns null when not found."
     )]
-    pub async fn get(&self, Parameters(params): Parameters<GetParams>) -> Result<String, String> {
+    async fn get_tool(
+        &self,
+        Parameters(params): Parameters<ScopedGetParams>,
+    ) -> Result<String, String> {
+        self.get(Parameters(params)).await
+    }
+
+    pub async fn get(
+        &self,
+        Parameters(params): Parameters<impl Into<ScopedGetParams>>,
+    ) -> Result<String, String> {
+        let params = params.into();
+        let target = params
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|scope| !scope.is_empty())
+            .map(|scope| self.single_store(Some(scope)))
+            .transpose()?;
         let allowed = self.host.allowed.clone();
         if params.typed {
+            if target.is_some_and(|store| !store.name.eq_ignore_ascii_case("global")) {
+                return Err("typed records are stored only in the global store".into());
+            }
             if !allowed.allows(None) {
                 return Err("Forbidden domain".into());
             }
@@ -628,15 +725,18 @@ impl PortableServer {
                     "typed records are disabled; require trusted startup configuration".to_string(),
                 );
             }
-            let handle = self.stores.global.clone();
+            let handle = target.unwrap_or(&self.stores.global).clone();
             let record =
                 run_store_work(move || handle.read(|store| store.get_typed_record(&params.id)))
                     .await?;
             return serde_json::to_string(&record).map_err(|error| error.to_string());
         }
-        let stores = self.stores.clone();
+        let stores = match target {
+            Some(store) => vec![store.clone()],
+            None => self.stores.all().cloned().collect(),
+        };
         let found = run_store_work(move || {
-            for handle in stores.all() {
+            for handle in stores {
                 if let Some(entry) = handle.read(|store| store.get(&params.id))? {
                     if allowed.allows(entry.domain.as_deref()) {
                         return Ok(Some(entry));
@@ -729,7 +829,7 @@ impl PortableServer {
     }
 
     #[tool(
-        description = "Quant-compatible memory facade. Supports action=save, action=search, and action=recall_context in the portable profile."
+        description = "Quant-compatible memory facade. Supports action=save, action=update (ordinary note, id and expected_revision required), action=search, and action=recall_context in the portable profile."
     )]
     pub async fn hapi_memory(
         &self,
@@ -744,6 +844,7 @@ impl PortableServer {
         }
         match params.action.trim().to_ascii_lowercase().as_str() {
             "save" => self.save(Parameters(params.save_params()?)).await,
+            "update" => self.update(params.update_params()?).await,
             "search" | "recall_context" => self.search(Parameters(params.search_params()?)).await,
             action => Err(format!(
                 "action '{action}' is not available in this profile"
@@ -1053,6 +1154,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn save_rejects_padded_ids_but_get_keeps_historical_raw_ids() {
+        let server = boot(None, "default");
+        let raw: MemoryEntry = serde_json::from_value(json!({
+            "id":" old ", "text":"historical", "timestamp":"2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        server
+            .stores
+            .global
+            .store
+            .lock()
+            .unwrap()
+            .upsert(&raw)
+            .unwrap();
+        for id in [" old", "old ", " old ", " \t"] {
+            let mut params = save_params("replacement", "/notes");
+            params.id = Some(id.into());
+            assert_eq!(
+                server.save(Parameters(params)).await.unwrap_err(),
+                "id must not have leading or trailing whitespace"
+            );
+        }
+        let got = server
+            .get(Parameters(ScopedGetParams {
+                id: raw.id,
+                scope: None,
+                typed: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&got).unwrap()["text"],
+            "historical"
+        );
+        for id in [None, Some(String::new())] {
+            let mut params = save_params("new", "/notes");
+            params.id = id;
+            let receipt = server.save(Parameters(params)).await.unwrap();
+            let saved: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+            assert_eq!(
+                uuid::Uuid::parse_str(saved["id"].as_str().unwrap())
+                    .unwrap()
+                    .get_version_num(),
+                4
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn update_ordinary_memory_is_scoped_revision_checked_and_rejects_typed_payloads() {
+        let mut server = boot(None, "default");
+        let mut note = save_params("original", "/notes");
+        note.id = Some("cas".into());
+        note.domain = Some("blue".into());
+        note.retention_policy = Some("durable".into());
+        server.save(Parameters(note)).await.unwrap();
+        let request = json!({"action":"update","id":"cas","expected_revision":1,"text":"edited","retention_policy":null});
+        for invalid in [
+            json!({"action":"update","id":"cas","expected_revision":1}),
+            json!({"action":"update","id":"cas","text":"invalid"}),
+            json!({"action":"update","id":"cas","expected_revision":1,"text":"invalid","typed_record":{}}),
+            json!({"action":"update","id":"cas","expected_revision":1,"text":"invalid","predecessor":"old"}),
+        ] {
+            assert!(server
+                .hapi_memory(Parameters(serde_json::from_value(invalid).unwrap()))
+                .await
+                .is_err());
+        }
+        server.host.allowed = DomainFilter::One("red".into());
+        let update = |revision| {
+            let mut params = request.clone();
+            params["expected_revision"] = json!(revision);
+            Parameters(serde_json::from_value(params).unwrap())
+        };
+        assert!(server
+            .hapi_memory(update(1))
+            .await
+            .unwrap_err()
+            .contains("Forbidden domain"));
+        server.host.allowed = DomainFilter::One("blue".into());
+        let receipt = server.hapi_memory(update(1)).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&receipt).unwrap(),
+            json!({
+                "id":"cas","path":"/notes","updated":true,"persisted":true,"operation":"updated","revision":2
+            })
+        );
+        assert!(server
+            .tachi_memory(update(1))
+            .await
+            .unwrap_err()
+            .contains("revision conflict"));
+        let saved = server
+            .stores
+            .global
+            .read(|db| db.get("cas"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.text, "edited");
+        assert_eq!(saved.retention_policy, None);
+        server
+            .memory_archive(Parameters(
+                serde_json::from_value(json!({"id":"cas"})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert!(server
+            .hapi_memory(update(3))
+            .await
+            .unwrap_err()
+            .contains("restore before updating"));
+    }
+
+    #[tokio::test]
     async fn duplicate_ids_keep_store_identity_and_require_explicit_mutation_scope() {
         let mut server = PortableServer::new(
             MemoryStore::open_in_memory().unwrap(),
@@ -1071,6 +1286,75 @@ mod tests {
             p.id = Some("shared".into());
             server.save(Parameters(p)).await.unwrap();
         }
+        for (scope, expected) in [
+            (None, "global"),
+            (Some("  "), "global"),
+            (Some("project"), "project"),
+        ] {
+            let row = server
+                .get(Parameters(ScopedGetParams {
+                    id: "shared".into(),
+                    typed: false,
+                    scope: scope.map(str::to_owned),
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&row).unwrap()["text"],
+                format!("quartz {expected}")
+            );
+        }
+        assert_eq!(
+            server
+                .get(Parameters(ScopedGetParams {
+                    id: "shared".into(),
+                    typed: true,
+                    scope: Some(" project ".into()),
+                }))
+                .await
+                .unwrap_err(),
+            "typed records are stored only in the global store"
+        );
+        let update = MemoryActionParams {
+            action: "update".into(),
+            id: Some("shared".into()),
+            expected_revision: Some(1),
+            summary: Some("project only".into()),
+            ..Default::default()
+        };
+        assert!(server
+            .hapi_memory(Parameters(update.clone()))
+            .await
+            .unwrap_err()
+            .contains("explicit scope"));
+        server
+            .hapi_memory(Parameters(MemoryActionParams {
+                scope: Some("project".into()),
+                ..update
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            server
+                .stores
+                .project()
+                .unwrap()
+                .read(|db| db.get("shared"))
+                .unwrap()
+                .unwrap()
+                .summary,
+            "project only"
+        );
+        assert_eq!(
+            server
+                .stores
+                .global
+                .read(|db| db.get("shared"))
+                .unwrap()
+                .unwrap()
+                .revision,
+            1
+        );
         let hits = server
             .search(Parameters(SearchParams {
                 query: "quartz".into(),

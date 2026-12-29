@@ -129,6 +129,10 @@ pub(crate) fn delete_memory_within_tx(
         if vec_available {
             tx.execute("DELETE FROM memories_vec WHERE id = ?1", params![trimmed])?;
         }
+        tx.execute(
+            "DELETE FROM hard_state WHERE namespace = 'portable_embedding_gen' AND key = ?1",
+            params![trimmed],
+        )?;
 
         // Clean up graph edges
         tx.execute(

@@ -24,6 +24,13 @@
           "null"
         ]
       },
+      "reembed_mismatched": {
+        "default": null,
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "scope": {
         "type": [
           "string",
@@ -66,6 +73,14 @@
       "id": {
         "description": "Entry id to fetch.",
         "type": "string"
+      },
+      "scope": {
+        "default": null,
+        "description": "Optional store selector (\"global\" or \"project\"); omit to search global then attached stores.",
+        "type": [
+          "string",
+          "null"
+        ]
       },
       "typed": {
         "default": false,
@@ -188,6 +203,14 @@
         },
         "type": [
           "array",
+          "null"
+        ]
+      },
+      "expected_revision": {
+        "default": null,
+        "format": "int64",
+        "type": [
+          "integer",
           "null"
         ]
       },

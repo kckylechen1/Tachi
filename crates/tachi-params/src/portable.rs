@@ -4,7 +4,7 @@
 //! `tachi-params::memory::search` so the portable and full profiles stay on
 //! one definition of search defaults, bounds, and clamping.
 
-use memcore::HybridWeights;
+use memcore::{HybridWeights, PortableMemoryPatch};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Deserializer};
 
@@ -228,6 +228,9 @@ impl SearchParams {
 pub struct GetParams {
     /// Entry id to fetch.
     pub id: String,
+    /// Optional store selector ("global" or "project"); omit to search global then attached stores.
+    #[serde(default)]
+    pub scope: Option<String>,
     /// Read the configured global typed-record table instead of ordinary notes.
     #[serde(default)]
     pub typed: bool,
@@ -237,11 +240,12 @@ pub struct GetParams {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct StatusParams {}
 
-/// Params for the downstream `hapi_memory` / `tachi_memory` aliases. The
-/// portable profile deliberately supports only save and search actions.
+/// Params for the downstream `hapi_memory` / `tachi_memory` aliases.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct MemoryActionParams {
     pub action: String,
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
     #[serde(default)]
     pub typed_record: Option<serde_json::Value>,
     #[serde(default)]
@@ -262,8 +266,8 @@ pub struct MemoryActionParams {
     pub domain: Option<String>,
     #[serde(default)]
     pub domains: Option<Vec<String>>,
-    #[serde(default)]
-    pub retention_policy: Option<String>,
+    #[serde(default, deserialize_with = "present_option")]
+    pub retention_policy: Option<Option<String>>,
     #[serde(default)]
     pub importance: Option<f64>,
     #[serde(default)]
@@ -311,8 +315,57 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+#[derive(Debug, Clone)]
+pub struct UpdateParams {
+    pub id: String,
+    pub expected_revision: i64,
+    pub scope: Option<String>,
+    pub domain: Option<String>,
+    pub domains: Option<Vec<String>>,
+    pub patch: PortableMemoryPatch,
+}
+
 impl MemoryActionParams {
+    pub fn update_params(self) -> Result<UpdateParams, String> {
+        if self.typed_record.is_some() || self.predecessor.is_some() {
+            return Err("typed_record and predecessor are available only with action=save".into());
+        }
+        let id = self
+            .id
+            .filter(|id| !id.is_empty() && id.trim() == id)
+            .ok_or("update requires id without leading or trailing whitespace")?;
+        let expected_revision = self
+            .expected_revision
+            .filter(|rev| *rev >= 1)
+            .ok_or("update requires expected_revision >= 1")?;
+        let patch = PortableMemoryPatch {
+            text: self.text,
+            summary: self.summary,
+            path: self.path,
+            category: self.category,
+            importance: self.importance,
+            keywords: self.keywords,
+            entities: self.entities,
+            retention_policy: self.retention_policy,
+            metadata: self.metadata,
+        };
+        if patch.is_empty() {
+            return Err("update requires at least one patch field".into());
+        }
+        Ok(UpdateParams {
+            id,
+            expected_revision,
+            scope: self.scope,
+            domain: self.domain,
+            domains: self.domains,
+            patch,
+        })
+    }
+
     pub fn save_params(self) -> Result<SaveParams, String> {
+        if self.expected_revision.is_some() {
+            return Err("expected_revision requires action=update".into());
+        }
         if self.typed_record.is_some()
             && (self.domains.is_some()
                 || self.query.is_some()
@@ -350,7 +403,7 @@ impl MemoryActionParams {
             category: self.category,
             scope: self.scope,
             domain: self.domain,
-            retention_policy: self.retention_policy,
+            retention_policy: self.retention_policy.flatten(),
             importance: self.importance,
             keywords: self.keywords,
             entities: self.entities,
@@ -408,4 +461,6 @@ pub struct BackfillParams {
     #[serde(flatten)]
     pub selection: EmbeddingParams,
     pub dry_run: Option<bool>,
+    #[serde(default)]
+    pub reembed_mismatched: Option<bool>,
 }

@@ -27,6 +27,8 @@ RUST_MANIFEST_PATHS = (
     "crates/tachi-model-api/Cargo.toml",
     "crates/tachi-model-http/Cargo.toml",
     "crates/tachi-retrieval/Cargo.toml",
+    "crates/portable-kernel/Cargo.toml",
+    "crates/portable-server/Cargo.toml",
 )
 
 def read(path: str) -> str:

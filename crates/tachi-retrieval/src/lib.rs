@@ -1,8 +1,8 @@
 //! Portable retrieval. Hosts own credentials, provider deadlines and execution of
 //! blocking store work. No store guard crosses a provider await.
 use memcore::{
-    DomainFilter, MemoryEntry, MemoryError, MemoryStore, ReadOnlyStorePool, SearchOptions,
-    SearchResult, VectorBackfillScope,
+    DomainFilter, EmbeddingGeneration, MemoryEntry, MemoryError, MemoryStore, ReadOnlyStorePool,
+    SearchOptions, SearchResult, VectorBackfillEntry, VectorBackfillScope,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -62,6 +62,18 @@ pub struct EmbeddingInputPolicy {
     pub summary_first: bool,
 }
 
+impl EmbeddingInputPolicy {
+    fn generation(self, spec: &EmbeddingSpec) -> EmbeddingGeneration {
+        EmbeddingGeneration {
+            provider: spec.provider.clone(),
+            model: spec.model.clone(),
+            dimensions: spec.dimensions,
+            input_version: spec.input_version,
+            summary_first: self.summary_first,
+        }
+    }
+}
+
 pub fn prepare_document(text: &str, summary: &str, policy: EmbeddingInputPolicy) -> String {
     let (first, fallback) = if policy.summary_first {
         (summary, text)
@@ -89,6 +101,7 @@ pub struct EmbeddingStatus {
     pub spec: Option<EmbeddingSpec>,
     pub eligible: usize,
     pub pending: usize,
+    pub mismatched_generation: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +111,7 @@ pub struct BackfillRequest {
     pub batch_size: usize,
     pub include_cache: bool,
     pub dry_run: bool,
+    pub reembed_mismatched: bool,
 }
 
 impl Default for BackfillRequest {
@@ -108,6 +122,7 @@ impl Default for BackfillRequest {
             batch_size: 32,
             include_cache: false,
             dry_run: false,
+            reembed_mismatched: false,
         }
     }
 }
@@ -152,26 +167,34 @@ pub struct RetrievalService {
 
 /// Snapshot read back under the same lock as the upsert.
 pub struct SavedDocument {
-    domain: Option<String>,
-    id: String,
-    revision: i64,
+    row: VectorBackfillEntry,
     document: String,
     input: EmbeddingInputPolicy,
 }
 
 impl SavedDocument {
-    fn write(&self, store: &mut MemoryStore, vector: &[f32]) -> Result<bool, MemoryError> {
+    fn write(
+        &self,
+        store: &mut MemoryStore,
+        vector: &[f32],
+        spec: &EmbeddingSpec,
+    ) -> Result<bool, MemoryError> {
         // A deleted ID can be reinserted at the same revision during the request.
-        let Some(current) = store.get_with_options(&self.id, true)? else {
+        let Some(current) = store.get_with_options(&self.row.id, true)? else {
             return Ok(false);
         };
-        if current.domain != self.domain
-            || current.revision != self.revision
-            || prepare_document(&current.text, &current.summary, self.input) != self.document
+        if current.domain != self.row.domain
+            || current.revision != self.row.revision
+            || current.text != self.row.text
+            || current.summary != self.row.summary
         {
             return Ok(false);
         }
-        store.update_embedding_if_current(&current, vector)
+        store.update_embedding_with_generation_if_current(
+            &current,
+            vector,
+            &self.input.generation(spec),
+        )
     }
 }
 
@@ -183,7 +206,7 @@ pub struct VectorWrite {
 
 impl VectorWrite {
     pub fn commit(self, store: &mut MemoryStore) -> EmbeddingOutcome {
-        match self.snapshot.write(store, &self.vector) {
+        match self.snapshot.write(store, &self.vector, &self.spec) {
             Ok(true) => EmbeddingOutcome::Stored {
                 model: self.spec.model,
                 dimensions: self.spec.dimensions,
@@ -308,16 +331,39 @@ impl RetrievalService {
         }
         self.check_saved_egress(&document)?;
         Ok(SavedDocument {
-            domain: entry.domain,
-            id: entry.id,
-            revision: entry.revision,
+            row: VectorBackfillEntry {
+                domain: entry.domain,
+                id: entry.id,
+                revision: entry.revision,
+                text: entry.text,
+                summary: entry.summary,
+            },
             document,
             input: self.input,
         })
     }
 
-    fn document(&self, entry: &MemoryEntry) -> String {
+    pub fn document(&self, entry: &MemoryEntry) -> String {
         prepare_document(&entry.text, &entry.summary, self.input)
+    }
+
+    /// Run under the save lock even when provider calls are disabled.
+    pub fn invalidate_stale_embedding_if_document_changed(
+        &self,
+        store: &mut MemoryStore,
+        id: &str,
+        previous_document: Option<&str>,
+    ) -> Result<bool, MemoryError> {
+        let Some(old) = previous_document else {
+            return Ok(false);
+        };
+        let Some(current) = store.get_with_options(id, true)? else {
+            return Ok(false);
+        };
+        if self.document(&current) == old {
+            return Ok(false);
+        }
+        store.clear_embedding_if_revision(&current.id, current.revision)
     }
 
     pub async fn embed_saved(
@@ -349,7 +395,11 @@ impl RetrievalService {
     ) -> Result<EmbeddingOutcome, RetrievalError> {
         let snapshot = {
             let mut db = lock(store)?;
-            db.upsert(entry)?;
+            db.upsert_scoped_for_embedding(
+                entry,
+                &DomainFilter::AllAuthorized,
+                self.input.summary_first,
+            )?;
             self.saved_document(&db, &entry.id)
         };
         let snapshot = match snapshot {
@@ -510,11 +560,23 @@ impl RetrievalService {
         include_cache: bool,
         domains: &DomainFilter,
     ) -> Result<EmbeddingStatus, RetrievalError> {
-        let counts = lock(store)?
-            .vector_backfill_counts_scoped(VectorBackfillScope { include_cache }, domains)?;
+        let scope = VectorBackfillScope { include_cache };
+        let spec = self.providers.embedder.as_ref().map(|p| p.spec());
+        let db = lock(store)?;
+        let counts = db.vector_backfill_counts_scoped(scope, domains)?;
+        let mismatched_generation = match &spec {
+            Some(spec) if self.policy.mode != RetrievalMode::Offline => db
+                .count_mismatched_embedding_generations_scoped(
+                    scope,
+                    domains,
+                    &self.input.generation(spec),
+                )?,
+            _ => 0,
+        };
         Ok(EmbeddingStatus {
             mode: self.policy.mode,
-            spec: self.providers.embedder.as_ref().map(|p| p.spec()),
+            spec,
+            mismatched_generation,
             eligible: counts.total,
             pending: counts.pending,
         })
@@ -537,16 +599,32 @@ impl RetrievalService {
         if request.dry_run {
             return Ok(report);
         }
-        self.embedder()?;
+        let provider = self.embedder()?;
         let size = request.batch_size.min(self.policy.max_batch_size);
         if size == 0 {
             return Err(RetrievalError::InvalidBatch);
         }
-        let entries = lock(store)?.vector_backfill_entries_scoped(
-            scope,
-            Some(request.limit.min(counts.pending)),
-            &request.domains,
-        )?;
+        let expected = request
+            .reembed_mismatched
+            .then(|| self.input.generation(&provider.spec()));
+        let entries = {
+            let db = lock(store)?;
+            let mut entries = db.vector_backfill_entries_scoped(
+                scope,
+                Some(request.limit.min(counts.pending)),
+                &request.domains,
+            )?;
+            let remaining = request.limit.saturating_sub(entries.len());
+            if let Some(expected) = expected.filter(|_| remaining > 0) {
+                entries.extend(db.mismatched_embedding_generation_entries_scoped(
+                    scope,
+                    Some(remaining),
+                    &request.domains,
+                    &expected,
+                )?);
+            }
+            entries
+        };
         for batch in entries.chunks(size) {
             let mut rows = Vec::new();
             let mut texts = Vec::new();
@@ -563,19 +641,17 @@ impl RetrievalService {
                 continue;
             }
             report.attempted += texts.len();
-            let Ok((_, vectors)) = self.embed(&texts, InputKind::Document).await else {
+            let Ok((spec, vectors)) = self.embed(&texts, InputKind::Document).await else {
                 report.failed += texts.len();
                 continue;
             };
             for ((row, document), vector) in rows.into_iter().zip(texts).zip(vectors) {
                 let snapshot = SavedDocument {
-                    domain: row.domain.clone(),
-                    id: row.id.clone(),
-                    revision: row.revision,
+                    row: row.clone(),
                     document,
                     input: self.input,
                 };
-                match snapshot.write(&mut *lock(store)?, &vector) {
+                match snapshot.write(&mut *lock(store)?, &vector, &spec) {
                     Ok(true) => report.written += 1,
                     Ok(false) => report.skipped_revision += 1,
                     Err(_) => report.failed += 1,

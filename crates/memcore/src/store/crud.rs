@@ -2,6 +2,7 @@
 
 #[cfg(any(feature = "admin", test))]
 use rusqlite::Connection;
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use std::time::{Duration, Instant};
 
 use crate::{
@@ -12,8 +13,78 @@ use crate::{
         SearchOptions, SearchPhaseReceipt, SearchReceiptDatabaseScope, SearchReceiptOperation,
     },
     types::{MemoryEntry, SearchResult, StatsResult},
-    MemoryStore,
+    DomainFilter, MemoryStore,
 };
+
+#[derive(Debug, Clone, Default)]
+pub struct PortableMemoryPatch {
+    pub text: Option<String>,
+    pub summary: Option<String>,
+    pub path: Option<String>,
+    pub category: Option<String>,
+    pub importance: Option<f64>,
+    pub keywords: Option<Vec<String>>,
+    pub entities: Option<Vec<String>>,
+    pub retention_policy: Option<Option<String>>,
+    pub metadata: Option<serde_json::Value>,
+}
+
+impl PortableMemoryPatch {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none()
+            && self.summary.is_none()
+            && self.path.is_none()
+            && self.category.is_none()
+            && self.importance.is_none()
+            && self.keywords.is_none()
+            && self.entities.is_none()
+            && self.retention_policy.is_none()
+            && self.metadata.is_none()
+    }
+
+    fn apply(self, entry: &mut MemoryEntry) -> Result<bool, MemoryError> {
+        let mut invalidate = false;
+        if let Some(text) = self.text {
+            let text = crate::noise::scrub_think_tags(&text);
+            if text.trim().is_empty() {
+                return Err(MemoryError::InvalidArg("empty memory body".into()));
+            }
+            invalidate = text != entry.text;
+            entry.text = text;
+        }
+        if let Some(summary) = self.summary {
+            let summary = crate::noise::scrub_think_tags(&summary);
+            invalidate |= summary != entry.summary;
+            entry.summary = summary;
+        }
+        if let Some(path) = self.path {
+            entry.path = crate::path_router::normalize_path(&path);
+        }
+        if let Some(category) = self.category {
+            entry.category = category;
+        }
+        if let Some(importance) = self.importance {
+            if !importance.is_finite() {
+                return Err(MemoryError::InvalidArg("importance must be finite".into()));
+            }
+            entry.importance = importance.clamp(0.0, 1.0);
+        }
+        if let Some(keywords) = self.keywords {
+            entry.keywords = keywords;
+        }
+        if let Some(entities) = self.entities {
+            entry.entities = entities;
+            entry.fold_persons_into_entities();
+        }
+        if let Some(retention) = self.retention_policy {
+            entry.retention_policy = retention;
+        }
+        if let Some(metadata) = self.metadata {
+            entry.metadata = metadata;
+        }
+        Ok(invalidate)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LifecycleAction {
@@ -202,6 +273,105 @@ impl MemoryStore {
     /// Fetch a single entry by ID.
     pub fn get(&self, id: &str) -> Result<Option<MemoryEntry>, MemoryError> {
         self.get_with_options(id, false)
+    }
+
+    /// Patch an existing ordinary note without replacing its history or identity.
+    pub fn update_ordinary_memory_scoped(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+        allowed: &DomainFilter,
+        patch: PortableMemoryPatch,
+    ) -> Result<MemoryEntry, MemoryError> {
+        allowed.validate()?;
+        if id.is_empty() || id.trim() != id {
+            return Err(MemoryError::InvalidArg(
+                "expected a nonempty ID without surrounding whitespace".into(),
+            ));
+        }
+        if expected_revision < 1 || patch.is_empty() {
+            return Err(MemoryError::InvalidArg(
+                "update requires a positive revision and a nonempty patch".into(),
+            ));
+        }
+        if self.admitted_partition.is_some() {
+            return Err(MemoryError::PrivatePartitionRefused);
+        }
+        if self.is_wiki_corpus_store() {
+            return Err(MemoryError::InvalidArg("cannot edit Wiki stores".into()));
+        }
+        let _authorization =
+            db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let (mut entry, identity, valid_from) = tx
+            .query_row(
+                &format!(
+                    "SELECT {}, idless_identity FROM memories WHERE id = ?1",
+                    db::MEMORY_SELECT_COLUMNS
+                ),
+                [id],
+                |row| {
+                    Ok((
+                        db::row_to_entry(row)?,
+                        row.get::<_, Option<String>>("idless_identity")?,
+                        row.get::<_, String>("valid_from")?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| MemoryError::NotFound(id.into()))?;
+        if !allowed.allows(entry.domain.as_deref()) {
+            return Err(MemoryError::InvalidArg("Forbidden domain".into()));
+        }
+        db::refuse_retired_sticky_row_within_tx(&tx, id, "updated")?;
+        let ordinary = |row: &MemoryEntry| {
+            if crate::is_anchor_entry(row) || crate::is_recall_cache_entry(row) {
+                return Err(MemoryError::InvalidArg(
+                    "update requires an ordinary memory".into(),
+                ));
+            }
+            db::refuse_reserved_write_identity(id, &row.path, &row.topic, false, false)
+        };
+        ordinary(&entry)?;
+        if entry.archived {
+            return Err(MemoryError::InvalidArg(
+                "memory is archived; restore before updating".into(),
+            ));
+        }
+        if entry.revision != expected_revision {
+            return Err(MemoryError::InvalidArg(format!(
+                "revision conflict: expected {expected_revision}, found {}",
+                entry.revision
+            )));
+        }
+        let revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| MemoryError::InvalidArg("revision overflow".into()))?;
+        let invalidate = patch.apply(&mut entry)?;
+        ordinary(&entry)?;
+        self.validate_write_path(&entry)?;
+        if invalidate {
+            super::enrichment::clear_embedding(&tx, id)?;
+        }
+        // Reuse the ordinary reserved-metadata merge, revision bump and both FTS projections.
+        db::upsert_within_tx(&tx, &entry, self.vec_available, identity.as_deref())?;
+        // Restore exact historical values if the save path normalized them. A patch
+        // also has explicit retention and importance semantics independent of insert defaults.
+        tx.execute(
+            "UPDATE memories SET importance = ?1, retention_policy = ?2, source = ?3,
+                 timestamp = ?4, valid_from = ?5, valid_until = ?6, last_access = ?7
+             WHERE id = ?8 AND revision = ?9
+               AND (importance, retention_policy, source, timestamp, valid_from, valid_until, last_access)
+                   IS NOT (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![entry.importance, entry.retention_policy, entry.source, entry.timestamp,
+                valid_from, entry.valid_until, entry.last_access, id, revision],
+        )?;
+        let updated = self
+            .get(id)?
+            .filter(|row| row.revision == revision)
+            .ok_or_else(|| MemoryError::InvalidArg("memory revision conflict".into()))?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// Replace an ordinary memory's body, or soft-archive it when text is absent.
@@ -726,7 +896,35 @@ impl MemoryStore {
         entry: &MemoryEntry,
         domains: &crate::DomainFilter,
     ) -> Result<bool, MemoryError> {
-        use rusqlite::OptionalExtension;
+        Ok(self
+            .upsert_scoped_for_embedding(entry, domains, false)?
+            .is_some())
+    }
+
+    /// Domain-checked upsert that atomically invalidates any stale embedding
+    /// and generation stamp inside the same `BEGIN IMMEDIATE` transaction
+    /// whenever the active embedding input document (`text` or `summary` under
+    /// `summary_first`) changes and no replacement vector is supplied.
+    /// Returns `Some(was_archived)` when the ID already existed, or `None` for
+    /// a newly created row.
+    pub fn upsert_scoped_for_embedding(
+        &mut self,
+        entry: &MemoryEntry,
+        domains: &crate::DomainFilter,
+        summary_first: bool,
+    ) -> Result<Option<bool>, MemoryError> {
+        fn embedding_doc<'a>(text: &'a str, summary: &'a str, summary_first: bool) -> &'a str {
+            let (first, fallback) = if summary_first {
+                (summary, text)
+            } else {
+                (text, summary)
+            };
+            if first.trim().is_empty() {
+                fallback.trim()
+            } else {
+                first.trim()
+            }
+        }
         domains.validate()?;
         self.validate_write_path(entry)?;
         let _authorization =
@@ -734,21 +932,37 @@ impl MemoryStore {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let previous = tx
-            .query_row("SELECT domain FROM memories WHERE id=?", [&entry.id], |r| {
-                r.get::<_, Option<String>>(0)
-            })
+        let previous: Option<(Option<String>, String, String, bool)> = tx
+            .query_row(
+                "SELECT domain, text, summary, archived FROM memories WHERE id = ?1",
+                [&entry.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
+            )
             .optional()?;
         if !domains.allows(entry.domain.as_deref())
             || previous
                 .as_ref()
-                .is_some_and(|old| !domains.allows(old.as_deref()))
+                .is_some_and(|(old_domain, ..)| !domains.allows(old_domain.as_deref()))
         {
             return Err(MemoryError::InvalidArg("Forbidden domain".into()));
         }
         db::upsert_within_tx(&tx, entry, self.vec_available, None)?;
+        if entry.vector.is_none() {
+            if let Some((_, old_text, old_summary, _)) = &previous {
+                let (new_text, new_summary): (String, String) = tx.query_row(
+                    "SELECT text, summary FROM memories WHERE id = ?1",
+                    [&entry.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if embedding_doc(old_text, old_summary, summary_first)
+                    != embedding_doc(&new_text, &new_summary, summary_first)
+                {
+                    super::enrichment::clear_embedding(&tx, &entry.id)?;
+                }
+            }
+        }
         tx.commit()?;
-        Ok(previous.is_some())
+        Ok(previous.map(|(_, _, _, archived)| archived))
     }
     pub fn delete_if_revision(
         &mut self,
@@ -786,7 +1000,6 @@ impl MemoryStore {
         expected_revision: Option<i64>,
     ) -> Result<LifecycleResult, MemoryError> {
         domains.validate()?;
-        use rusqlite::OptionalExtension;
         // Canonical deletion trims IDs. Never let that redirect a lifecycle request.
         if id.is_empty() || id != id.trim() {
             return Err(MemoryError::InvalidArg(
@@ -842,7 +1055,12 @@ impl MemoryStore {
         let db_label = self.db_label.clone();
         let profile = self.profile;
         db::retry_memory_locked("delete", &db_label, || {
-            db::delete(&mut self.conn, id, self.vec_available, profile)
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let deleted = db::delete_memory_within_tx(&tx, id, self.vec_available, profile)?;
+            tx.commit()?;
+            Ok(deleted)
         })
     }
 
@@ -1008,6 +1226,126 @@ fn retry_search_locked<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_ordinary_memory_preserves_history_and_refreshes_projections() {
+        let mut store = MemoryStore::open_in_memory().unwrap();
+        let mut note = store_identity_entry("cas", "/notes", "quartz");
+        note.domain = Some("blue".into());
+        note.retention_policy = Some("durable".into());
+        note.vector = Some(vec![1.; 1024]);
+        store.upsert(&note).unwrap();
+        assert_eq!(store.search("quartz", None).unwrap().len(), 1);
+        let before = store.get("cas").unwrap().unwrap();
+        assert!(before.access_count > 0 && before.scored_count > 0);
+        let blue = DomainFilter::One("blue".into());
+        let patch = PortableMemoryPatch {
+            path: Some("notes//edited".into()),
+            keywords: Some(vec!["heliotrope".into()]),
+            importance: Some(2.0),
+            retention_policy: Some(None),
+            metadata: Some(serde_json::json!({"source_refs":["forged"], "color":"pink"})),
+            ..Default::default()
+        };
+        let row = store
+            .update_ordinary_memory_scoped("cas", 1, &blue, patch.clone())
+            .unwrap();
+        assert_eq!(row.revision, 2);
+        assert_eq!(row.path, "/notes/edited");
+        assert_eq!(row.retention_policy, None);
+        assert_eq!(row.importance, 1.0);
+        assert_eq!(row.metadata["color"], "pink");
+        assert!(row.metadata.get("source_refs").is_none());
+        assert_eq!(row.access_count, before.access_count);
+        assert_eq!(row.scored_count, before.scored_count);
+        assert_eq!(row.recall_count, before.recall_count);
+        assert_eq!(row.query_diversity, before.query_diversity);
+        assert_eq!(row.last_access, before.last_access);
+        assert_eq!(row.timestamp, before.timestamp);
+        assert_eq!(row.valid_from, before.valid_from);
+        assert_eq!(row.tier, before.tier);
+        assert_eq!(row.source, before.source);
+        assert_eq!(row.domain, before.domain);
+        assert_eq!(row.vector, before.vector);
+        let stale = store
+            .update_ordinary_memory_scoped("cas", 1, &blue, patch)
+            .unwrap_err();
+        assert!(stale
+            .to_string()
+            .contains("revision conflict: expected 1, found 2"));
+        let row = store
+            .update_ordinary_memory_scoped(
+                "cas",
+                2,
+                &blue,
+                PortableMemoryPatch {
+                    summary: Some("<think>ignore</think>amethyst".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(row.summary, "amethyst");
+        assert!(row.vector.is_none());
+        for table in ["memories_fts", "memories_symbolic_fts"] {
+            let summary: String = store
+                .conn
+                .query_row(
+                    &format!("SELECT summary FROM {table} WHERE id='cas'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(summary, "amethyst");
+        }
+    }
+
+    #[test]
+    fn update_ordinary_memory_rejects_forbidden_archived_and_reserved_rows() {
+        let mut store = MemoryStore::open_in_memory().unwrap();
+        let patch = PortableMemoryPatch {
+            text: Some("edited".into()),
+            ..Default::default()
+        };
+        for (id, path) in [
+            ("ordinary", "/notes"),
+            ("cache", "/recall-cache/v1"),
+            ("endpoint", "/anchors/probe"),
+        ] {
+            store
+                .upsert(&store_identity_entry(id, path, "original"))
+                .unwrap();
+        }
+        let all = DomainFilter::AllAuthorized;
+        let denied = store
+            .update_ordinary_memory_scoped(
+                "ordinary",
+                1,
+                &DomainFilter::One("blue".into()),
+                patch.clone(),
+            )
+            .unwrap_err();
+        assert!(denied.to_string().contains("Forbidden domain"));
+        for id in ["cache", "endpoint"] {
+            assert!(store
+                .update_ordinary_memory_scoped(id, 1, &all, patch.clone())
+                .is_err());
+        }
+        store
+            .apply_lifecycle("ordinary", LifecycleAction::Archive, None, Some(1))
+            .unwrap();
+        let archived = store
+            .update_ordinary_memory_scoped("ordinary", 2, &all, patch)
+            .unwrap_err();
+        assert!(archived.to_string().contains("restore before updating"));
+        assert_eq!(
+            store
+                .get_with_options("ordinary", true)
+                .unwrap()
+                .unwrap()
+                .text,
+            "original"
+        );
+    }
 
     #[test]
     fn access_plan_cannot_finalize_against_another_store_with_the_same_label() {
