@@ -138,6 +138,60 @@ fn project_continuity_events_inner(
     )
 }
 
+/// A shared key can change on every event yet finish exactly where it
+/// started. Fold its ordered inputs once, keeping intermediate receipts
+/// only while the original row still matches. Event ids alone are local
+/// to a source store and only establish counter deduplication.
+#[derive(Default)]
+struct BackgroundReplay<'a> {
+    events: Vec<&'a TachiEventRecord>,
+    unchanged: Option<(MemoryEntry, MemoryEntry)>,
+}
+
+impl BackgroundReplay<'_> {
+    fn project(
+        &mut self,
+        current: &MemoryEntry,
+        event: &TachiEventRecord,
+        projection: ProjectionKind,
+    ) -> Option<MemoryEntry> {
+        if let Some((original, previous)) = self.unchanged.take() {
+            if original != *current {
+                return None;
+            }
+            let (entry, _) = build_projection_entry(Some(previous), event, projection);
+            self.unchanged = Some((original, entry.clone()));
+            return Some(entry);
+        }
+
+        let events = std::mem::take(&mut self.events);
+        let (first, rest) = events.split_first()?;
+        if first.id != event.id {
+            return None;
+        }
+        let (entry, seen) = build_projection_entry(Some(current.clone()), event, projection);
+        if !seen {
+            return None;
+        }
+        if rest.is_empty() {
+            return (entry == *current).then_some(entry);
+        }
+        let mut last = entry.clone();
+        for next in rest {
+            let (row, seen) = build_projection_entry(Some(last), next, projection);
+            if !seen {
+                return None;
+            }
+            last = row;
+        }
+        if last != *current {
+            return None;
+        }
+        self.unchanged = Some((last, entry.clone()));
+        Some(entry)
+    }
+}
+
 fn project_continuity_event_batch(
     server: &MemoryServer,
     target: &ContinuityEventTarget,
@@ -152,7 +206,22 @@ fn project_continuity_event_batch(
     let mut errors = Vec::new();
     let mut promotion_candidates = Vec::new();
 
-    for event in events {
+    let mut replay = std::collections::HashMap::<String, BackgroundReplay>::new();
+    let background = auto_only && !dry_run && target.background_identity().is_some();
+    if background {
+        for event in &events {
+            if event.adapter == NON_PROJECTABLE_PATTERN_EVIDENCE_ADAPTER
+                || !auto_projectable_event(event)
+            {
+                continue;
+            }
+            for kind in event_projections(event) {
+                let id = projection_memory_id(kind, &projection_key(event, kind));
+                replay.entry(id).or_default().events.push(event);
+            }
+        }
+    }
+    for event in &events {
         if event.adapter == NON_PROJECTABLE_PATTERN_EVIDENCE_ADAPTER {
             skipped.push(json!({
                 "event_id": event.id,
@@ -161,7 +230,7 @@ fn project_continuity_event_batch(
             }));
             continue;
         }
-        if auto_only && !auto_projectable_event(&event) {
+        if auto_only && !auto_projectable_event(event) {
             skipped.push(json!({
                 "event_id": event.id,
                 "event_type": event.event_type,
@@ -169,7 +238,7 @@ fn project_continuity_event_batch(
             }));
             continue;
         }
-        let projections = event_projections(&event);
+        let projections = event_projections(event);
         if projections.is_empty() {
             skipped.push(json!({
                 "event_id": event.id,
@@ -181,7 +250,7 @@ fn project_continuity_event_batch(
             if !filters.is_empty() && !filters.contains(&projection) {
                 continue;
             }
-            let key = projection_key(&event, projection);
+            let key = projection_key(event, projection);
             let memory_id = projection_memory_id(projection, &key);
             let retirement_skip = || {
                 json!({
@@ -194,7 +263,9 @@ fn project_continuity_event_batch(
             // A retired row is intentionally absent. Check before affinity
             // routing as well as at its destination so removing a row at the
             // original store cannot turn into permission to route it elsewhere.
-            if is_projection_retired(server, target, &memory_id)? {
+            // A checked background binding cannot be rerouted. Its destination
+            // checks below already cover the original store.
+            if !background && is_projection_retired(server, target, &memory_id)? {
                 skipped.push(retirement_skip());
                 continue;
             }
@@ -212,7 +283,7 @@ fn project_continuity_event_batch(
             // of updating the row that had actually moved — and
             // self-referencing timeline edges got dropped as "endpoint
             // missing" for the same reason.
-            let domain = projection_event_domain(&event, projection, &key);
+            let domain = projection_event_domain(event, projection, &key);
             // #1114 (codex round-2 item 4 fix): does this row already exist
             // at the PRE-gate target? If a prior run placed it there (e.g.
             // before this domain had a registered route), a LATER route
@@ -239,7 +310,7 @@ fn project_continuity_event_batch(
             // already scoped to address — deliberately not solved with an
             // ad-hoc migration in this leaf.
             let id_resolves_at_pretarget =
-                get_projection_memory(server, target, &memory_id)?.is_some();
+                !background && get_projection_memory(server, target, &memory_id)?.is_some();
             let routed_target = match resolve_projection_write_target(
                 server,
                 target,
@@ -305,10 +376,19 @@ fn project_continuity_event_batch(
                 continue;
             }
             let existing = get_projection_memory(server, &routed_target, &memory_id)?;
-            let (entry, already_projected) = build_projection_entry(existing, &event, projection);
+            let unchanged = replay
+                .get_mut(&memory_id)
+                .and_then(|plan| plan.project(existing.as_ref()?, event, projection));
+            let (entry, already_projected, expected) = match unchanged {
+                Some(entry) => (entry, true, existing),
+                None => {
+                    let (entry, seen) = build_projection_entry(existing, event, projection);
+                    (entry, seen, None)
+                }
+            };
             if !dry_run {
-                match upsert_projection_memory(server, &routed_target, &entry) {
-                    Ok(ProjectionWriteOutcome::Written) => {}
+                match upsert_projection_memory(server, &routed_target, &entry, expected.as_ref()) {
+                    Ok(ProjectionWriteOutcome::Applied) => {}
                     Ok(ProjectionWriteOutcome::Retired) => {
                         skipped.push(retirement_skip());
                         continue;
@@ -325,7 +405,7 @@ fn project_continuity_event_batch(
                 }
             }
             let graph_edges = if projection == ProjectionKind::Timeline {
-                persist_timeline_graph_edges(server, &routed_target, &entry, &event, dry_run)
+                persist_timeline_graph_edges(server, &routed_target, &entry, event, dry_run)
             } else {
                 json!({
                     "saved_count": 0,
@@ -480,7 +560,7 @@ fn persist_timeline_graph_edges(
     };
     let mut saved = Vec::new();
     let mut skipped = Vec::new();
-    for raw in edges {
+    for (ordinal, raw) in edges.iter().enumerate() {
         let Some(source_id) =
             edge_endpoint(raw, &["source_id", "from_memory_id", "from_id"], &entry.id)
         else {
@@ -557,7 +637,13 @@ fn persist_timeline_graph_edges(
                 .map(str::to_string),
         };
         if !dry_run {
-            if let Err(error) = add_memory_edge(server, target, &edge) {
+            let reason = match add_memory_edge(server, target, &edge, &event.id, &entry.id, ordinal)
+            {
+                Ok(true) => None,
+                Ok(false) => Some("already_observed".to_string()),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = reason {
                 skipped.push(json!({
                     "edge": raw,
                     "source_id": source_id,
