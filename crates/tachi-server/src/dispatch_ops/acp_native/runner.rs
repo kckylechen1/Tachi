@@ -651,6 +651,11 @@ async fn run_native_acp_dispatch_inner(
     >,
     cancelled: &mut Option<crate::managed_run_control::ManagedCancelCommand>,
 ) -> DispatchRunOutcome {
+    // The single research turn shares its grant with setup and teardown. Leave
+    // room for stdin close, TERM/KILL escalation, reaping and postflight.
+    const RESEARCH_SHUTDOWN_RESERVE: Duration = Duration::from_secs(10);
+    let research_deadline = (spec.metadata["requested_profile"] == "codex_sol_research")
+        .then(|| tokio::time::Instant::now() + timeout.saturating_sub(RESEARCH_SHUTDOWN_RESERVE));
     let (cmd, mut auth_cleanup) = match native_command(&spec, run_dir) {
         Ok(command) => command,
         Err(error) => {
@@ -669,6 +674,7 @@ async fn run_native_acp_dispatch_inner(
         dispatch_id,
         agent,
         timeout,
+        research_deadline,
         defer_artifacts,
         control,
         cancels,
@@ -714,6 +720,7 @@ async fn run_native_acp_command_inner(
     dispatch_id: &str,
     agent: &str,
     timeout: Duration,
+    research_deadline: Option<tokio::time::Instant>,
     defer_artifacts: bool,
     mut control: Option<crate::managed_run_control::native_session::NativeSessionControl>,
     mut cancels: Option<
@@ -768,6 +775,14 @@ async fn run_native_acp_command_inner(
             }
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
         }
+    }
+    const RESEARCH_TIMEOUT: &str =
+        "Native ACP research timed out; remaining budget reserved for shutdown";
+    if research_deadline.is_some_and(|end| end <= tokio::time::Instant::now()) {
+        return DispatchRunOutcome::failure(
+            RESEARCH_TIMEOUT,
+            crate::exec_env_postflight::RunnerLivenessEvidence::NoWorkerSpawned,
+        );
     }
     let mut child = match crate::dispatch_ops::credential_handoff::admit(|| cmd.spawn()) {
         Ok(child) => child,
@@ -856,7 +871,13 @@ async fn run_native_acp_command_inner(
         defer_artifacts,
     );
     let outcome = {
+        let work_budget = research_deadline.map_or(timeout, |end| {
+            end.saturating_duration_since(tokio::time::Instant::now())
+        });
         let work = async {
+            if research_deadline.is_some() && work_budget.is_zero() {
+                return Err(RESEARCH_TIMEOUT.into());
+            }
             if let Some(control) = control.as_mut() {
                 super::supervised::run_supervised(&mut connection, &spec, control, run_dir).await
             } else {
@@ -872,7 +893,13 @@ async fn run_native_acp_command_inner(
                 *cancelled = command;
                 Err(if cancelled.is_some() {"managed_cancelled"} else {"native controller lost; no automatic retry"}.to_string())
             },
-            result = tokio::time::timeout(timeout, work) => result.unwrap_or_else(|_| Err(format!("Native ACP dispatch timed out after {}s", timeout.as_secs()))),
+            result = tokio::time::timeout(work_budget, work) => result.unwrap_or_else(|_| {
+                if research_deadline.is_some() {
+                    Err(RESEARCH_TIMEOUT.into())
+                } else {
+                    Err(format!("Native ACP dispatch timed out after {}s", timeout.as_secs()))
+                }
+            }),
         }
     };
     if let (Err(error), Some(control)) = (&outcome, control.as_ref()) {

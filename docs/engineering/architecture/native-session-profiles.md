@@ -25,7 +25,9 @@ separately admitted `dsh_executor` headless path remains distinct.
 `codex_sol_research` gathers sources, extracts and caveats under the read-only
 review stage. Tachi injects no MCP servers or facades into this profile.
 Its single turn writes the report and finishes immediately without
-an instruction or mailbox follow-up. The native session lifetime is 900 seconds.
+an instruction or mailbox follow-up. The 900-second lifetime includes setup.
+The runner reserves the last 10 seconds for stopping the adapter and cleanup.
+The terminal receipt follows cleanup and can arrive later.
 Remote review destinations cannot select this research role.
 
 All nine profiles share Tachi's native session supervisor. Codex uses its local
