@@ -1,6 +1,6 @@
 # ReiClaw inference pilot
 
-Tachi can serve one enrolled text and function-tool profile to ReiClaw over an owner-local Unix socket. The daemon creates the socket only when launched with `--daemon --inference-broker`. The production endpoint is fixed at `https://api.openai.com/v1/responses`. A local fixture exercises the protocol without paid traffic.
+Tachi can serve enrolled text and function-tool profiles to ReiClaw over an owner-local Unix socket. The daemon creates the socket only when launched with `--daemon --inference-broker`. The production endpoint is fixed at `https://api.openai.com/v1/responses`. A local fixture exercises the protocol without paid traffic.
 
 ## Operator setup
 
@@ -11,6 +11,8 @@ tachi broker enroll-responses --account-id "$account_id" --model "$served_model"
   --context-tokens "$maximum_context" --prompt-micros-per-mtok "$input_rate" \
   --completion-micros-per-mtok "$output_rate"
 ```
+
+For a discounted cached-input price, add `--cached-prompt-micros-per-mtok "$cached_rate"` at enrollment. It accepts zero through the regular prompt rate. Omitting it preserves the regular price for all input, including on older snapshots. The broker discounts at most the reported input count, adds output cost and rounds up once. Usage includes `cached_input_tokens` and `reasoning_tokens` only when the provider reports those details. Both are subsets of the respective input and output totals.
 
 Enrollment creates the initial `openai.default` binding in the existing catalog. Repeating identical enrollment is safe. Conflicting bindings are refused. The daemon checks the catalog revision, current account, recipient, Vault lock, pool health and ACL before each send. The caller has no Vault-admin verb. The owner can use `tachi vault lock` to refuse new leases. Calls that already hold a credential may finish.
 
@@ -34,9 +36,40 @@ Connect to `$TACHI_HOME/inference/v1.sock`. Its directory has mode 0700, the soc
 
 Calls can include `instructions`, `temperature`, user and assistant text, `function_call` and `function_call_output` history and function tools with `name`, `description`, `parameters` and `strict`. Tachi supplies the model, authentication and `store:false`. Tool definitions enable automatic tool choice and parallel calls. Vision, reasoning-history items, hosted tools, OAuth and caller-selected providers require separate acceptance.
 
-The request cap is 256 KiB, with 128 history items, 64 tools, 64 KiB of tool schemas and 8,192 output tokens. The cap per SSE data event is 64 KiB. The cap on the whole upstream response is 1 MiB. The broker admits four active invocations, 32 socket handlers and 256 unexpired receipts. Saturation applies backpressure without an invocation queue. Connect timeout is 5 seconds, provider idle timeout 15 seconds, consumer write timeout 3 seconds and the invocation deadline at most 60 seconds. Receipts expire five minutes from the ID tick. A daemon restart rotates the epoch. Production uses one POST with proxying, redirects and retries disabled.
+### Per-call reasoning
+
+Check for `reasoning` in `hello.capabilities` and use an enrolled model that supports the effort. Add `"reasoning":{"effort":"medium"}` to both copies of the call. Valid efforts are `low`, `medium` and `high`. Omit `temperature`. The broker passes the effort upstream with `store:false` and discards opaque reasoning items. It never returns them as conversation history. Without the opt-in, a reasoning output item still produces `protocol_error` with `unsupported_output`.
+
+| Call | Maximum output tokens | Maximum deadline | Upstream idle timeout |
+| --- | ---: | ---: | ---: |
+| Default | 8,192 | 60,000 ms | 15 s |
+| With reasoning (`hello.reasoning_limits`) | 32,768 | 300,000 ms | 120 s |
+
+The enrolled context limit also applies. The request cap is 256 KiB, with 128 history items, 64 tools and 64 KiB of tool schemas. The cap per SSE data event is 64 KiB. The cap on the whole upstream response is 1 MiB. The broker admits four active invocations and 32 socket handlers. When all 256 reservation slots are occupied, the oldest settled call makes room for a new admission. Active calls and unused reservations retain their slots. Connect timeout is 5 seconds and consumer write timeout is 3 seconds. The same scope and binding still retrieve an evicted receipt until five minutes from the ID tick. A restart rotates the epoch. Old bindings get `binding_denied` and old IDs get `expired_id` on admission. Production uses one POST with proxying, redirects and retries disabled.
 
 A client that sends the retired `call.budget_micros` field receives `call_budget_retired` before admission or upstream transmission. Upgrade the client to use this protocol. The terminal receipt records cost using the returned token counts and the enrolled rates, rounded up to the next microdollar. Unknown usage or cost is JSON null. A decoded terminal response retains its provider state, model and usage even when output validation or local delivery fails. The delivery field distinguishes a pending, written or interrupted final output frame. Count a receipt once using its invocation and attempt ID. A 401/403, 429 or 5xx is identified by `detail`. Transport loss, a missing terminal event, a deadline after transmission, and incomplete delivery may leave the outcome unknown. Keep any permitted partial output. Never automatically replay an uncertain invocation or switch to a direct provider. A cancellation after transmission does not establish upstream billing.
+
+## Local settlements and activity
+
+The daemon appends terminal receipts and delivery updates to the private, single-link `$TACHI_HOME/inference/settlements.jsonl` (0600 on Unix). The sibling `.settlements.lock` serializes writers. The ledger includes correlation IDs, scope, alias, model, timestamps, a call digest and public receipt data. It excludes prompts, instructions, tool schemas, arguments and results, completions, raw provider errors and Vault identifiers. Keep the ledger private. A disk write failure is logged and the current daemon retains its live receipt.
+
+Inspect retained history across daemon restarts with the read-only command below. It uses the latest complete line for each ID and ignores a torn final line. Above 4 MiB the broker atomically compacts to the latest 5,000 distinct IDs. Disk history cannot authorize another invocation.
+
+```sh
+tachi broker settlements --agent default --purpose chat --alias openai.default --limit 50 --json
+```
+
+Filters are optional and match exactly. Totals cover all retained matches before the newest-first display limit (default 50). Use `--limit 0` for totals alone. Counts include all settlements and the subset in state `completed`. Token and cost totals sum known values only. Omit `--json` for text.
+
+ReiClaw activity is disabled by default. Enable it locally to expose conversation metadata to authorized harness activity readers.
+
+```sh
+tachi harness activity --enable reiclaw
+tachi harness activity --harness reiclaw
+tachi harness activity --disable reiclaw
+```
+
+The view groups settlements by conversation UUID, keeps the 512 most recently active conversations and shows a sanitized `agent/purpose (alias)` title, first admission, latest settlement and `reiclaw://conversation/<uuid>`. A missing or unreadable ledger reports `reiclaw_unavailable`.
 
 ## Owner rollback
 

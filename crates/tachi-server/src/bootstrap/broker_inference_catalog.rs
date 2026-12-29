@@ -73,7 +73,7 @@ pub(super) enum ResolveError {
     Unavailable(String),
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct InferenceProfile {
     pub(super) alias: String,
     pub(super) model: String,
@@ -82,9 +82,12 @@ pub(super) struct InferenceProfile {
     pub(super) alias_revision: i64,
     pub(super) deployment_revision: i64,
     pub(super) prompt_micros_per_mtok: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cached_prompt_micros_per_mtok: Option<u64>,
     pub(super) completion_micros_per_mtok: u64,
     account_revision: i64,
     custody_revision: i64,
+    #[serde(skip_serializing)]
     grant: Grant,
 }
 
@@ -112,6 +115,8 @@ impl Grant {
 #[serde(deny_unknown_fields)]
 struct UnitPrices {
     prompt_micros_per_mtok: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_prompt_micros_per_mtok: Option<u64>,
     completion_micros_per_mtok: u64,
 }
 
@@ -119,6 +124,12 @@ impl UnitPrices {
     fn validate(&self) -> ResultBox<()> {
         if self.prompt_micros_per_mtok == 0 || self.completion_micros_per_mtok == 0 {
             return Err("Both OpenAI unit prices must be positive".into());
+        }
+        if self
+            .cached_prompt_micros_per_mtok
+            .is_some_and(|rate| rate > self.prompt_micros_per_mtok)
+        {
+            return Err("Cached input price exceeds the prompt price".into());
         }
         Ok(())
     }
@@ -280,6 +291,7 @@ fn read_profile_for_alias(
             alias_revision: alias.revision,
             deployment_revision: deployment.revision,
             prompt_micros_per_mtok: prices.prompt_micros_per_mtok,
+            cached_prompt_micros_per_mtok: prices.cached_prompt_micros_per_mtok,
             completion_micros_per_mtok: prices.completion_micros_per_mtok,
             account_revision: account.revision,
             custody_revision: custody.revision,
@@ -400,6 +412,7 @@ pub(super) struct ProvisionRequest<'a> {
     pub(super) model: &'a str,
     pub(super) context_tokens: u32,
     pub(super) prompt_micros_per_mtok: u64,
+    pub(super) cached_prompt_micros_per_mtok: Option<u64>,
     pub(super) completion_micros_per_mtok: u64,
     pub(super) alias: Option<&'a str>,
     pub(super) agent: Option<&'a str>,
@@ -424,6 +437,7 @@ pub(super) fn provision(
             model,
             context_tokens,
             prompt_micros_per_mtok,
+            cached_prompt_micros_per_mtok: None,
             completion_micros_per_mtok,
             alias: None,
             agent: None,
@@ -441,6 +455,7 @@ pub(super) fn provision_scoped(
         model,
         context_tokens,
         prompt_micros_per_mtok,
+        cached_prompt_micros_per_mtok,
         completion_micros_per_mtok,
         alias,
         agent,
@@ -459,6 +474,7 @@ pub(super) fn provision_scoped(
         }
         let prices = UnitPrices {
             prompt_micros_per_mtok,
+            cached_prompt_micros_per_mtok,
             completion_micros_per_mtok,
         };
         prices.validate()?;
@@ -479,6 +495,7 @@ pub(super) fn provision_scoped(
                 && current.grant.agent == agent_scope
                 && current.grant.purpose == purpose_scope
                 && current.prompt_micros_per_mtok == prompt_micros_per_mtok
+                && current.cached_prompt_micros_per_mtok == cached_prompt_micros_per_mtok
                 && current.completion_micros_per_mtok == completion_micros_per_mtok
             {
                 return Ok(());
@@ -569,6 +586,7 @@ pub(super) fn fixture_profile_for(alias: &str, agent: &str, purpose: &str) -> In
         alias_revision: 1,
         deployment_revision: 1,
         prompt_micros_per_mtok: 1_000_000,
+        cached_prompt_micros_per_mtok: None,
         completion_micros_per_mtok: 1_000_000,
         account_revision: 1,
         custody_revision: 1,
@@ -759,6 +777,7 @@ mod tests {
                 model: "coder-model",
                 context_tokens: 65536,
                 prompt_micros_per_mtok: 1,
+                cached_prompt_micros_per_mtok: Some(0),
                 completion_micros_per_mtok: 2,
                 alias: Some("openai.coder"),
                 agent: Some("coder"),
@@ -779,6 +798,8 @@ mod tests {
         let resolved = resolve_scoped(&store, "openai.coder", "coder", "review").unwrap();
         assert_eq!(resolved.alias, "openai.coder");
         assert_eq!(resolved.model, "coder-model");
+        assert_eq!(resolved.cached_prompt_micros_per_mtok, Some(0));
+        assert_eq!(default_profile.cached_prompt_micros_per_mtok, None);
         assert_eq!(
             resolve_scoped(&store, "openai.coder", "default", "chat").err(),
             Some(ResolveError::Denied)

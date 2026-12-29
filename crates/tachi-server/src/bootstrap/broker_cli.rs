@@ -60,6 +60,7 @@ use tachi_bootstrap::cli::BrokerAction;
 use tachi_llm::{env_deployment_id, ENV_CHAT_LANES, ENV_EMBEDDING_LANE};
 
 use super::{open_cli_store, open_cli_store_read_only};
+use crate::history::settlements::{load_deduplicated_settlements, SettlementRecord};
 
 /// Schema tag of the on-disk plan artifact. Checked as an exact literal at
 /// apply: a plan from a build that meant something else by these fields is
@@ -233,6 +234,72 @@ fn apply_stdout(report: &AliasApplyReport, mode: OutputMode) -> Result<String, s
     })
 }
 
+#[derive(Default, Serialize)]
+struct SettlementReport {
+    total_calls: usize,
+    completed_calls: usize,
+    total_input_tokens: u128,
+    total_output_tokens: u128,
+    total_cached_input_tokens: u128,
+    total_reasoning_tokens: u128,
+    total_cost_micros: u128,
+    settlements: Vec<SettlementRecord>,
+}
+
+fn settlement_report(
+    home: &std::path::Path,
+    agent: Option<&str>,
+    purpose: Option<&str>,
+    alias: Option<&str>,
+    limit: usize,
+) -> Result<SettlementReport, String> {
+    let mut report = SettlementReport::default();
+    for record in load_deduplicated_settlements(home)?.into_iter().rev() {
+        if agent.is_some_and(|a| a != record.agent)
+            || purpose.is_some_and(|p| p != record.purpose)
+            || alias.is_some_and(|a| a != record.alias)
+        {
+            continue;
+        }
+        report.total_calls += 1;
+        report.completed_calls += usize::from(record.receipt["state"] == "completed");
+        let count = |field: &str| u128::from(record.receipt["usage"][field].as_u64().unwrap_or(0));
+        report.total_input_tokens += count("input_tokens");
+        report.total_output_tokens += count("output_tokens");
+        report.total_cached_input_tokens += count("cached_input_tokens");
+        report.total_reasoning_tokens += count("reasoning_tokens");
+        report.total_cost_micros += count("cost_micros");
+        if report.settlements.len() < limit {
+            report.settlements.push(record);
+        }
+    }
+    Ok(report)
+}
+
+fn render_settlements(report: &SettlementReport, json: bool) -> Result<String, serde_json::Error> {
+    if json {
+        return serde_json::to_string_pretty(report);
+    }
+    let mut lines = vec![format!(
+        "total_calls={} completed_calls={} total_input_tokens={} total_output_tokens={} total_cached_input_tokens={} total_reasoning_tokens={} total_cost_micros={}",
+        report.total_calls, report.completed_calls, report.total_input_tokens, report.total_output_tokens,
+        report.total_cached_input_tokens, report.total_reasoning_tokens, report.total_cost_micros
+    )];
+    for r in &report.settlements {
+        lines.push(format!(
+            "{} {} {}/{} {} {} usage={}",
+            r.settled_at,
+            r.id,
+            r.agent,
+            r.purpose,
+            r.alias,
+            r.receipt["state"].as_str().unwrap_or("unknown"),
+            r.receipt["usage"]
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
 // ─── CLI entry ──────────────────────────────────────────────────────────────
 
 pub(super) fn run_broker_command(
@@ -246,6 +313,7 @@ pub(super) fn run_broker_command(
             model,
             context_tokens,
             prompt_micros_per_mtok,
+            cached_prompt_micros_per_mtok,
             completion_micros_per_mtok,
             alias,
             agent,
@@ -259,6 +327,7 @@ pub(super) fn run_broker_command(
                     model: &model,
                     context_tokens,
                     prompt_micros_per_mtok,
+                    cached_prompt_micros_per_mtok,
                     completion_micros_per_mtok,
                     alias: alias.as_deref(),
                     agent: agent.as_deref(),
@@ -266,6 +335,22 @@ pub(super) fn run_broker_command(
                 },
             )?;
             println!("OpenAI Responses profile enrolled.");
+        }
+        BrokerAction::Settlements {
+            agent,
+            purpose,
+            alias,
+            limit,
+            json,
+        } => {
+            let report = settlement_report(
+                &crate::path_utils::tachi_home(),
+                agent.as_deref(),
+                purpose.as_deref(),
+                alias.as_deref(),
+                limit,
+            )?;
+            println!("{}", render_settlements(&report, json)?);
         }
         BrokerAction::Aliases { json } => {
             let store = open_cli_store_read_only(global_db_path)?;
@@ -671,6 +756,61 @@ fn render_apply(report: &AliasApplyReport) -> String {
         ));
     }
     out
+}
+
+#[test]
+fn settlements_filters_deduplicate_before_totals_and_limit() {
+    use crate::history::settlements::{append, fixture_record};
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    assert_eq!(
+        settlement_report(home, None, None, None, 1)
+            .unwrap()
+            .total_calls,
+        0
+    );
+    let dir = home.join("inference");
+    std::fs::create_dir(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut record = fixture_record();
+    append(&dir, &record).unwrap();
+    record.receipt = json!({"state":"completed","usage":{"input_tokens":9,"output_tokens":3,"cached_input_tokens":4,"reasoning_tokens":2,"cost_micros":11}});
+    append(&dir, &record).unwrap();
+    record.id = "b".into();
+    record.receipt = json!({"state":"credential_denied"});
+    append(&dir, &record).unwrap();
+    for (id, agent, purpose, alias) in [
+        ("c", "other", "chat", "openai.default"),
+        ("d", "bot", "other", "openai.default"),
+        ("e", "bot", "chat", "openai.other"),
+    ] {
+        record.id = id.into();
+        record.agent = agent.into();
+        record.purpose = purpose.into();
+        record.alias = alias.into();
+        append(&dir, &record).unwrap();
+    }
+    let report =
+        settlement_report(home, Some("bot"), Some("chat"), Some("openai.default"), 1).unwrap();
+    let value: serde_json::Value =
+        serde_json::from_str(&render_settlements(&report, true).unwrap()).unwrap();
+    assert_eq!(value["total_calls"], 2);
+    assert_eq!(value["completed_calls"], 1);
+    assert_eq!(value["total_input_tokens"], 9);
+    assert_eq!(value["total_output_tokens"], 3);
+    assert_eq!(value["total_cached_input_tokens"], 4);
+    assert_eq!(value["total_reasoning_tokens"], 2);
+    assert_eq!(value["total_cost_micros"], 11);
+    assert_eq!(value["settlements"].as_array().unwrap().len(), 1);
+    assert_eq!(value["settlements"][0]["id"], "b");
+    assert!(render_settlements(&report, false)
+        .unwrap()
+        .contains("total_cost_micros=11"));
 }
 
 #[cfg(test)]

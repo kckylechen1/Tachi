@@ -27,10 +27,17 @@ pub(crate) enum ActivityHarness {
     Claude,
     Dsh,
     Zcode,
+    Reiclaw,
 }
 
 impl ActivityHarness {
-    pub(crate) const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Dsh, Self::Zcode];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Codex,
+        Self::Claude,
+        Self::Dsh,
+        Self::Zcode,
+        Self::Reiclaw,
+    ];
 
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -38,6 +45,7 @@ impl ActivityHarness {
             Self::Claude => "claude",
             Self::Dsh => "dsh",
             Self::Zcode => "zcode",
+            Self::Reiclaw => "reiclaw",
         }
     }
 }
@@ -57,8 +65,9 @@ impl FromStr for ActivityHarness {
             "claude" => Ok(Self::Claude),
             "dsh" => Ok(Self::Dsh),
             "zcode" => Ok(Self::Zcode),
+            "reiclaw" => Ok(Self::Reiclaw),
             _ => Err(format!(
-                "unsupported harness '{raw}' (expected one of: codex, claude, dsh, zcode)"
+                "unsupported harness '{raw}' (expected one of: codex, claude, dsh, zcode, reiclaw)"
             )),
         }
     }

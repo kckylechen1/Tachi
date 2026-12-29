@@ -1,6 +1,6 @@
 //! Cross-workspace read-only external harness activity view (`ADR-031` §4).
 //!
-//! Off by default, opt-in per named harness (`codex`, `claude`, `dsh`, `zcode`)
+//! Off by default, opt-in per named harness (`codex`, `claude`, `dsh`, `zcode`, `reiclaw`)
 //! via owner-local `$TACHI_HOME/harness_activity.json`. Returns metadata only
 //! (no prompts, transcripts, tool outputs, or credentials). Quiet sessions are
 //! reported as `no_recent_activity`, never `done`.
@@ -9,7 +9,7 @@ use super::consent::{
     enroll_client, load_config, parse_harness_list, revoke_client, update_config_locked,
     ActivityHarness, HarnessActivityConfig,
 };
-use super::{claude, codex, dsh, zcode};
+use super::{claude, codex, dsh, reiclaw, zcode};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -241,6 +241,7 @@ pub(crate) fn query_activity_at(
     let config = load_config(tachi_home)?;
     Ok(query_activity_with_config(
         &config,
+        tachi_home,
         user_home,
         query,
         observed_at,
@@ -257,6 +258,7 @@ pub(crate) fn query_activity(
 
 pub(crate) fn query_activity_with_config(
     config: &HarnessActivityConfig,
+    tachi_home: &Path,
     user_home: &Path,
     query: &ActivityQuery,
     observed_at: jiff::Timestamp,
@@ -279,6 +281,7 @@ pub(crate) fn query_activity_with_config(
                 claude::scan_activity(&user_home.join(".claude/projects"), observed_at)
             }
             ActivityHarness::Dsh => dsh::scan_activity(&user_home.join(".dsh"), observed_at),
+            ActivityHarness::Reiclaw => reiclaw::scan_activity(tachi_home, observed_at),
             ActivityHarness::Zcode => zcode::scan_activity(&user_home.join(".zcode"), observed_at),
         };
         match result {
@@ -654,6 +657,89 @@ mod tests {
                 [],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn reiclaw_opt_in_projects_only_canonical_conversation_metadata() {
+        use crate::history::settlements::{append, fixture_record};
+        use std::io::Write;
+        use uuid::Uuid;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let tachi = home.join("tachi");
+        let query = ActivityQuery {
+            harnesses: vec![ActivityHarness::Reiclaw],
+            limit: 20,
+            active_window_secs: 300,
+        };
+        let now = "2026-12-29T12:00:00Z".parse().unwrap();
+        let read = || query_activity_at(&tachi, &home, &query, now).unwrap();
+        assert_eq!(
+            read().harnesses[&ActivityHarness::Reiclaw].state,
+            "disabled"
+        );
+        run_activity(&HarnessActivityArgs {
+            home: Some(home.clone()),
+            tachi_home: Some(tachi.clone()),
+            enable: vec!["reiclaw".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let missing = read();
+        assert_eq!(
+            missing.harnesses[&ActivityHarness::Reiclaw].state,
+            "unavailable"
+        );
+        assert_eq!(
+            missing.harnesses[&ActivityHarness::Reiclaw]
+                .reason
+                .as_deref(),
+            Some("reiclaw_unavailable")
+        );
+        let dir = tachi.join("inference");
+        fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut record = fixture_record();
+        let conversation = record.conversation.clone();
+        record.model = "private_model".into();
+        record.receipt["unused"] = json!("private_metadata");
+        append(&dir, &record).unwrap();
+        record.admitted_at = "2026-12-29T11:00:00Z".into();
+        append(&dir, &record).unwrap();
+        record.id = "b".into();
+        record.agent = "coder".into();
+        record.admitted_at = "2026-12-29T11:58:00Z".into();
+        record.settled_at = "2026-12-29T11:59:00Z".into();
+        append(&dir, &record).unwrap();
+        record.id = "c".into();
+        record.conversation = Uuid::new_v4().simple().to_string();
+        append(&dir, &record).unwrap();
+        let path = dir.join("settlements.jsonl");
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"bad line\n{").unwrap();
+        drop(file);
+        let bytes = fs::read(&path).unwrap();
+        let report = read();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(report.items.len(), 1);
+        let item = &report.items[0];
+        assert_eq!(item.session_id, conversation);
+        assert_eq!(
+            item.open_ref,
+            format!("reiclaw://conversation/{conversation}")
+        );
+        assert_eq!(item.title.as_deref(), Some("coder/chat (openai.default)"));
+        assert!(item.workspace.is_none() && item.project.is_none());
+        assert_eq!(item.started_at.as_deref(), Some("2026-12-29T11:00:00Z"));
+        assert_eq!(
+            item.last_activity_at.as_deref(),
+            Some("2026-12-29T11:59:00Z")
+        );
+        assert_eq!(item.observed_state, ObservedActivityState::ActiveRecently);
+        let encoded = serde_json::to_string(&report).unwrap();
+        assert!(!encoded.contains("private_"));
+        assert!(!encoded.contains(&record.binding.to_string()));
     }
 
     #[test]

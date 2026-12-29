@@ -7,6 +7,10 @@ mod codex;
 mod consent;
 mod dsh;
 mod opencode;
+mod reiclaw;
+// The socket broker is Unix-only. Both read-only consumers also run on Windows.
+#[path = "../bootstrap/broker_inference/settlements.rs"]
+pub(crate) mod settlements;
 mod zcode;
 
 pub(crate) use activity::{

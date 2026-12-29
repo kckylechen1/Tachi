@@ -20,6 +20,9 @@ pub enum BrokerAction {
         prompt_micros_per_mtok: u64,
         #[arg(long)]
         completion_micros_per_mtok: u64,
+        /// Optional cached input rate, at most the regular prompt rate.
+        #[arg(long)]
+        cached_prompt_micros_per_mtok: Option<u64>,
         /// Model alias name to enroll (defaults to `openai.default`).
         #[arg(long)]
         alias: Option<String>,
@@ -29,6 +32,19 @@ pub enum BrokerAction {
         /// Permitted caller purpose scope (or `*` for any; defaults to `chat`).
         #[arg(long)]
         purpose: Option<String>,
+    },
+    /// Inspect durable ReiClaw inference broker settlements and usage totals. Read-only.
+    Settlements {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        purpose: Option<String>,
+        #[arg(long)]
+        alias: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
     },
     /// Show the recorded alias set and its policy revision. Read-only.
     Aliases {
