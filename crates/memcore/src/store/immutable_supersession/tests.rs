@@ -36,6 +36,28 @@ fn fixture_entry(id: &str) -> MemoryEntry {
     }
 }
 
+#[test]
+fn list_by_path_sees_committed_and_pending_rows() {
+    let mut store = MemoryStore::open_in_memory().unwrap();
+    let mut committed = fixture_entry("committed");
+    committed.path = "/notes".into();
+    store.upsert(&committed).unwrap();
+    store.upsert(&fixture_entry("outside")).unwrap();
+    store
+        .with_immutable_supersession_transaction(|tx| {
+            let mut pending = fixture_entry("pending");
+            pending.path = "/notes/child".into();
+            tx.upsert(&pending)?;
+            let rows = tx.list_by_path("/notes", 10, false)?;
+            assert_eq!(
+                rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+                ["committed", "pending"]
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// Capture every user table as a comparable value snapshot. A retirement
 /// refusal must not merely leave the target row looking unchanged: it
 /// must leave all SQLite bytes represented by the ordinary store tables

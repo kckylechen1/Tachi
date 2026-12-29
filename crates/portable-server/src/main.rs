@@ -77,10 +77,11 @@ async fn run_backfill(
     config: &Config,
     request: portable_kernel::retrieval::BackfillRequest,
 ) -> Result<portable_kernel::retrieval::BackfillReport, String> {
+    let path = config.backfill_path()?;
     let store = if request.dry_run || config.retrieval.providers.embedder.is_none() {
-        MemoryStore::open_read_only(&config.db_path).map_err(|e| e.to_string())?
+        MemoryStore::open_read_only(path).map_err(|e| e.to_string())?
     } else {
-        open_store(&config.db_path, &migration_authority(config))?
+        open_store(path, &migration_authority(config))?
     };
     config
         .retrieval
@@ -160,11 +161,32 @@ fn build_server(config: Config) -> Result<PortableServer, String> {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = Config::from_args_and_env().map_err(|e| {
+async fn main() {
+    if let Err(e) = run().await {
         eprintln!("portable-server: {e}");
-        e
-    })?;
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(info) = std::env::args()
+        .skip(1)
+        .find_map(|arg| config::cli_info(&arg))
+    {
+        println!("{info}");
+        return Ok(());
+    }
+    let config = Config::from_args_and_env()?;
+    #[cfg(not(feature = "remote-retrieval"))]
+    if std::env::var("VOYAGE_API_KEY")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        eprintln!("[portable-server] WARNING: VOYAGE_API_KEY is set, but this binary was built without --features remote-retrieval; running lexical-only");
+    }
+    if config.db_path == IN_MEMORY || config.project_db_paths.iter().any(|path| path == IN_MEMORY) {
+        eprintln!("[portable-server] WARNING: using ephemeral :memory: store; data will not persist across restarts");
+    }
 
     #[cfg(feature = "remote-retrieval")]
     if let Some(request) = config.backfill.clone() {
@@ -187,10 +209,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Fail loud (#936 lesson): any exit from `serve_http` other than a
         // commanded SIGINT/SIGTERM shutdown is a bug, not something to idle
         // through — log it and exit non-zero instead of lingering deaf.
-        if let Err(e) = http::serve_http(server, port).await {
-            eprintln!("[portable-server] ERROR: daemon exited: {e}");
-            std::process::exit(1);
-        }
+        http::serve_http(server, port)
+            .await
+            .map_err(|e| format!("daemon exited: {e}"))?;
         return Ok(());
     }
 
@@ -202,14 +223,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server = build_server(config)?;
 
     let transport = (tokio::io::stdin(), tokio::io::stdout());
-    let running = rmcp::service::serve_server(server, transport).await?;
-
     tokio::select! {
-        reason = running.waiting() => {
-            eprintln!("[portable-server] stopped: {reason:?}");
+        result = async {
+            let running = rmcp::service::serve_server(server, transport).await?;
+            Ok::<_, Box<dyn std::error::Error>>(running.waiting().await)
+        } => {
+            eprintln!("[portable-server] stopped: {:?}", result?);
         }
-        _ = tokio::signal::ctrl_c() => {
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
             eprintln!("[portable-server] SIGINT — shutting down");
+            // Runtime teardown would wait for Tokio's blocking stdin read.
+            std::process::exit(0);
         }
     }
     Ok(())
@@ -220,6 +245,40 @@ mod tests {
     use super::*;
     use crate::service::StatusParams;
     use rmcp::handler::server::wrapper::Parameters;
+
+    #[cfg(feature = "remote-retrieval")]
+    #[tokio::test]
+    async fn backfill_scope_opens_only_the_requested_database() {
+        let dir = crate::typed_startup_tests::TestDir::new();
+        let project = dir.path().join("project.db");
+        let project_arg = format!("--project-db={}", project.display());
+        let global_arg = format!("--global-db={}", dir.path().join("global.db").display());
+        let config = Config::parse([global_arg.clone(), project_arg.clone()], |_| None).unwrap();
+        let server = build_server(config).unwrap();
+        server
+            .save(Parameters(crate::service::SaveParams {
+                text: Some("project note".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        drop(server);
+        for (scope, expected) in [(None, 0), (Some("global"), 0), (Some("project"), 1)] {
+            let mut args = vec![
+                global_arg.clone(),
+                project_arg.clone(),
+                "--backfill-dry-run".into(),
+            ];
+            if let Some(scope) = scope {
+                args.push(format!("--backfill-scope={scope}"));
+            }
+            let config = Config::parse(args, |_| None).unwrap();
+            let report = run_backfill(&config, config.backfill.clone().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(report.eligible, expected);
+        }
+    }
 
     #[tokio::test]
     async fn build_server_attaches_configured_project_store() {
@@ -237,6 +296,8 @@ mod tests {
             retrieval: Default::default(),
             #[cfg(feature = "remote-retrieval")]
             backfill: None,
+            #[cfg(feature = "remote-retrieval")]
+            backfill_scope: Default::default(),
         };
         let server = build_server(config).expect("build server");
         let status = server
@@ -311,6 +372,8 @@ mod tests {
             retrieval: Default::default(),
             #[cfg(feature = "remote-retrieval")]
             backfill: None,
+            #[cfg(feature = "remote-retrieval")]
+            backfill_scope: Default::default(),
         }
     }
 

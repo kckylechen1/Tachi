@@ -81,6 +81,7 @@ impl ReadOnlyStorePool {
         // releases it, so a slot release cannot be missed.
         let mut generation = inner.generation.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            let mut poisoned = 0;
             for slot in &inner.slots {
                 match slot.try_lock() {
                     Ok(guard) => {
@@ -91,9 +92,13 @@ impl ReadOnlyStorePool {
                     }
                     Err(TryLockError::WouldBlock) => continue,
                     Err(TryLockError::Poisoned(_)) => {
-                        return Err(MemoryError::Internal("read pool slot poisoned".into()))
+                        poisoned += 1;
+                        continue;
                     }
                 }
+            }
+            if poisoned == inner.slots.len() {
+                return Err(MemoryError::Internal("all read pool slots poisoned".into()));
             }
             let observed = *generation;
             generation = inner
@@ -123,5 +128,35 @@ impl Drop for ReadOnlyStoreCheckout<'_> {
         *generation = generation.wrapping_add(1);
         drop(generation);
         self.inner.release_cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkout_skips_poisoned_slots_until_none_remain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.db");
+        let path = path.to_str().unwrap();
+        let writer = MemoryStore::open_with_label(path, "proj").unwrap();
+        let pool = ReadOnlyStorePool::from_writer(&writer, path, 2).unwrap();
+        let poison = || {
+            let pool = pool.clone();
+            assert!(std::thread::spawn(move || {
+                let _reader = pool.checkout().unwrap();
+                panic!("poison one reader");
+            })
+            .join()
+            .is_err());
+        };
+        poison();
+        assert!(pool.inner.slots[0].is_poisoned());
+        pool.checkout().unwrap().probe_readable().unwrap();
+        poison();
+        assert!(
+            matches!(pool.checkout(), Err(MemoryError::Internal(message)) if message == "all read pool slots poisoned")
+        );
     }
 }

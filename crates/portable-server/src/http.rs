@@ -213,6 +213,8 @@ fn health_payload(db_ok: bool) -> serde_json::Value {
         "status": if db_ok { "ok" } else { "degraded" },
         "profile": "portable",
         "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": env!("GIT_SHA"),
+        "build_time": env!("BUILD_TIME"),
         "transport": "http",
         "mcp": "streamable-http",
         "bind": "127.0.0.1",
@@ -314,6 +316,8 @@ mod tests {
     fn health_payload_advertises_loopback_trust() {
         let ok = health_payload(true);
         assert_eq!(ok["status"], "ok");
+        assert_eq!(ok["git_sha"], env!("GIT_SHA"));
+        assert_eq!(ok["build_time"], env!("BUILD_TIME"));
         assert_eq!(ok["profile"], "portable");
         assert_eq!(ok["transport"], "http");
         assert_eq!(ok["mcp"], "streamable-http");

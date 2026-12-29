@@ -76,6 +76,7 @@ async fn initialized_service_round_trips_typed_save_get_and_every_save_alias_wit
         false,
     )
     .await;
+    assert_eq!(saved["store"], "global");
     assert_eq!(saved["typed_record"]["writer"], "private-stdio-host");
     assert_eq!(saved["prior_idempotent"], false);
     for name in ["hapi_save", "tachi_save", "hapi_memory", "tachi_memory"] {

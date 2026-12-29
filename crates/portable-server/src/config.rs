@@ -22,7 +22,9 @@
 //! Set `PORTABLE_EMBED_ON_SAVE` or `PORTABLE_RERANK` to false to opt out.
 //! `--adaptive-rerank` or `PORTABLE_ADAPTIVE_RERANK=true` skips reranking
 //! for single hits and confident lexical leaders when all results fit.
-//! `--backfill-embeddings` processes the global database and exits. Use
+//! `--backfill-embeddings` processes the global database by default. Select
+//! the first project database with `--backfill-scope project`. Use
+//! `--reembed-mismatched` to also replace outdated embeddings,
 //! `--backfill-dry-run` for counts only, `--backfill-limit N` for the worklist
 //! and `--backfill-batch-size N` for the maximum documents per request.
 
@@ -152,7 +154,7 @@ pub struct HostPolicy {
     pub allow_delete: bool,
 }
 impl HostPolicy {
-    fn resolve(&self, name: String) -> Result<String, String> {
+    pub(crate) fn resolve(&self, name: String) -> Result<String, String> {
         let name = if name == "agent" {
             self.agent_domain
                 .clone()
@@ -186,12 +188,68 @@ impl HostPolicy {
     }
 }
 
+fn supported_flags(separator: &str) -> String {
+    let flags = [
+        "-h, --help",
+        "-V, --version",
+        "--global-db <path>",
+        "--project-db <path>",
+        "--decay-policy <name>",
+        "--allowed-domains <csv>",
+        "--agent-domain <name>",
+        "--allow-delete",
+        "--daemon",
+        "--port <n>",
+        "--allow-schema-migration",
+        "--typed-records-config <path>",
+    ];
+    #[cfg(feature = "remote-retrieval")]
+    let flags = [
+        &flags[..],
+        &[
+            "--adaptive-rerank",
+            "--backfill-embeddings",
+            "--backfill-dry-run",
+            "--backfill-limit <n>",
+            "--backfill-batch-size <n>",
+            "--reembed-mismatched",
+            "--backfill-scope <global|project>",
+        ],
+    ]
+    .concat();
+    flags.join(separator)
+}
+
+pub fn cli_info(arg: &str) -> Option<String> {
+    match arg {
+        "--help" | "-h" => Some(format!(
+            "Usage: portable-server [OPTIONS]\n\nServe MCP over stdio or loopback HTTP (--daemon).\n\nOptions:\n  {}",
+            supported_flags("\n  ")
+        )),
+        "--version" | "-V" => Some(format!(
+            "portable-server {}+git-{} (built {})",
+            env!("CARGO_PKG_VERSION"), env!("GIT_SHA"), env!("BUILD_TIME")
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "remote-retrieval")]
+#[derive(Clone, Copy, Default)]
+pub enum BackfillScope {
+    #[default]
+    Global,
+    Project,
+}
+
 pub struct Config {
     pub host: HostPolicy,
     #[cfg(feature = "remote-retrieval")]
     pub retrieval: RetrievalService,
     #[cfg(feature = "remote-retrieval")]
     pub backfill: Option<BackfillRequest>,
+    #[cfg(feature = "remote-retrieval")]
+    pub backfill_scope: BackfillScope,
     /// DB path, or [`IN_MEMORY`] for an ephemeral store.
     pub db_path: String,
     /// Project databases attached to the global kernel store. The runtime keeps
@@ -217,6 +275,17 @@ pub struct Config {
 }
 
 impl Config {
+    #[cfg(feature = "remote-retrieval")]
+    pub fn backfill_path(&self) -> Result<&str, String> {
+        let (path, flag) = match self.backfill_scope {
+            BackfillScope::Global => (Some(&self.db_path), "--global-db"),
+            BackfillScope::Project => (self.project_db_paths.first(), "--project-db"),
+        };
+        path.map(String::as_str)
+            .filter(|p| !p.trim().is_empty() && *p != IN_MEMORY && self.typed_records.is_none())
+            .ok_or_else(|| format!("backfill requires a persistent ordinary {flag}"))
+    }
+
     /// Build from process args + environment. Returns a human-readable error
     /// string on malformed flags or an unknown decay policy.
     pub fn from_args_and_env() -> Result<Self, String> {
@@ -246,6 +315,8 @@ impl Config {
         let mut backfill = false;
         #[cfg(feature = "remote-retrieval")]
         let mut request = BackfillRequest::default();
+        #[cfg(feature = "remote-retrieval")]
+        let mut backfill_scope = BackfillScope::Global;
         let mut it = args.into_iter();
         while let Some(arg) = it.next() {
             match arg.as_str() {
@@ -270,9 +341,22 @@ impl Config {
                 #[cfg(feature = "remote-retrieval")]
                 "--adaptive-rerank" => adaptive_rerank = true,
                 #[cfg(feature = "remote-retrieval")]
-                "--backfill-embeddings" | "--backfill-dry-run" => {
+                "--backfill-embeddings" | "--backfill-dry-run" | "--reembed-mismatched" => {
+                    request.reembed_mismatched |= arg == "--reembed-mismatched";
                     request.dry_run |= arg == "--backfill-dry-run";
                     backfill = true;
+                }
+                #[cfg(feature = "remote-retrieval")]
+                other if other == "--backfill-scope" || other.starts_with("--backfill-scope=") => {
+                    let value = other
+                        .strip_prefix("--backfill-scope=")
+                        .map(str::to_owned)
+                        .or_else(|| it.next());
+                    backfill_scope = match value.as_deref() {
+                        Some("global") => BackfillScope::Global,
+                        Some("project") => BackfillScope::Project,
+                        _ => return Err("--backfill-scope requires global or project".into()),
+                    };
                 }
                 #[cfg(feature = "remote-retrieval")]
                 "--backfill-limit" | "--backfill-batch-size" => {
@@ -348,7 +432,8 @@ impl Config {
                 }
                 other => {
                     return Err(format!(
-                        "unknown argument '{other}' (supported: --allowed-domains, --agent-domain, --allow-delete, --global-db, --project-db, --decay-policy, --daemon, --port, --allow-schema-migration, --typed-records-config)"
+                        "unknown argument '{other}' (supported: {})",
+                        supported_flags(", ")
                     ));
                 }
             }
@@ -401,10 +486,6 @@ impl Config {
             .map(TypedRecordsConfig::read)
             .transpose()?;
 
-        #[cfg(feature = "remote-retrieval")]
-        if backfill && (db_path == IN_MEMORY || typed_records.is_some()) {
-            return Err("backfill requires a persistent ordinary --global-db".into());
-        }
         let allowed = match allowed {
             None => DomainFilter::AllAuthorized,
             Some(csv) => DomainFilter::AnyOf(csv.split(',').map(|s| s.trim().to_owned()).collect())
@@ -419,7 +500,7 @@ impl Config {
         {
             request.domains = allowed.clone();
         }
-        Ok(Self {
+        let config = Self {
             host: HostPolicy {
                 allowed,
                 agent_domain,
@@ -429,6 +510,8 @@ impl Config {
             retrieval: retrieval(env, adaptive_rerank)?,
             #[cfg(feature = "remote-retrieval")]
             backfill: backfill.then_some(request),
+            #[cfg(feature = "remote-retrieval")]
+            backfill_scope,
             db_path,
             project_db_paths,
             decay_policy_name,
@@ -437,7 +520,12 @@ impl Config {
             port,
             allow_schema_migration,
             typed_records,
-        })
+        };
+        #[cfg(feature = "remote-retrieval")]
+        if backfill || matches!(backfill_scope, BackfillScope::Project) {
+            config.backfill_path()?;
+        }
+        Ok(config)
     }
 }
 
@@ -634,6 +722,29 @@ mod tests {
     fn unknown_policy_errors() {
         let args = vec!["--decay-policy".to_string(), "bogus".to_string()];
         assert!(Config::parse(args, no_env).is_err());
+    }
+
+    #[cfg(feature = "remote-retrieval")]
+    #[test]
+    fn reembed_mismatched_selects_a_persistent_project() {
+        let parse = |args: &[&str]| Config::parse(args.iter().map(|v| v.to_string()), no_env);
+        let config = parse(&[
+            "--reembed-mismatched",
+            "--backfill-scope",
+            "project",
+            "--project-db=notes.db",
+        ])
+        .unwrap();
+        assert_eq!(config.backfill_path().unwrap(), "notes.db");
+        assert!(config.backfill.unwrap().reembed_mismatched);
+        for value in [
+            "--project-db=:memory:",
+            "--project-db=",
+            "--global-db=global.db",
+        ] {
+            assert!(parse(&["--backfill-embeddings", "--backfill-scope=project", value]).is_err());
+        }
+        assert!(parse(&["--backfill-scope=user", "--global-db=global.db"]).is_err());
     }
 
     #[test]

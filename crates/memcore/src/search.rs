@@ -756,7 +756,25 @@ pub fn hybrid_search(
     query: &str,
     opts: &SearchOptions,
 ) -> Result<Vec<SearchResult>, MemoryError> {
-    hybrid_search_inner(conn, query, opts, false, None, false).map(|(results, _, _, _)| results)
+    hybrid_search_for_store(conn, query, opts, true)
+}
+
+pub(crate) fn hybrid_search_for_store(
+    conn: &Connection,
+    query: &str,
+    opts: &SearchOptions,
+    allow_env_superseded_override: bool,
+) -> Result<Vec<SearchResult>, MemoryError> {
+    hybrid_search_inner(
+        conn,
+        query,
+        opts,
+        false,
+        None,
+        false,
+        allow_env_superseded_override,
+    )
+    .map(|(results, _, _, _)| results)
 }
 
 /// Runs the normal hybrid pipeline and reports content-free candidate-leg
@@ -771,7 +789,7 @@ pub(crate) fn hybrid_search_with_candidate_leg_evidence(
     opts: &SearchOptions,
     observed_ids: &[String],
 ) -> Result<(Vec<SearchResult>, HashMap<String, CandidateLegEvidence>), MemoryError> {
-    hybrid_search_inner(conn, query, opts, false, Some(observed_ids), false)
+    hybrid_search_inner(conn, query, opts, false, Some(observed_ids), false, true)
         .map(|(results, _, evidence, _)| (results, evidence))
 }
 
@@ -789,8 +807,25 @@ pub fn hybrid_search_with_receipt(
     query: &str,
     opts: &SearchOptions,
 ) -> Result<(Vec<SearchResult>, SearchPhaseReceipt), MemoryError> {
-    hybrid_search_inner(conn, query, opts, true, None, false)
-        .map(|(results, receipt, _, _)| (results, receipt))
+    hybrid_search_with_receipt_for_store(conn, query, opts, true)
+}
+
+pub(crate) fn hybrid_search_with_receipt_for_store(
+    conn: &Connection,
+    query: &str,
+    opts: &SearchOptions,
+    allow_env_superseded_override: bool,
+) -> Result<(Vec<SearchResult>, SearchPhaseReceipt), MemoryError> {
+    hybrid_search_inner(
+        conn,
+        query,
+        opts,
+        true,
+        None,
+        false,
+        allow_env_superseded_override,
+    )
+    .map(|(results, receipt, _, _)| (results, receipt))
 }
 
 /// Search without writing access evidence, retaining the plan needed by a
@@ -799,8 +834,18 @@ pub(crate) fn hybrid_search_prepare_access(
     conn: &Connection,
     query: &str,
     opts: &SearchOptions,
+    allow_env_superseded_override: bool,
 ) -> Result<(Vec<SearchResult>, SearchAccessPlan), MemoryError> {
-    hybrid_search_inner(conn, query, opts, false, None, true).map(|(results, _, _, plan)| {
+    hybrid_search_inner(
+        conn,
+        query,
+        opts,
+        false,
+        None,
+        true,
+        allow_env_superseded_override,
+    )
+    .map(|(results, _, _, plan)| {
         (
             results,
             plan.expect("deferred search returns an access plan"),
@@ -822,6 +867,7 @@ fn hybrid_search_inner(
     sample: bool,
     observed_ids: Option<&[String]>,
     defer_access: bool,
+    allow_env_superseded_override: bool,
 ) -> Result<HybridSearchOutcome, MemoryError> {
     if let Some(filter) = &opts.domains {
         filter.validate()?;
@@ -839,7 +885,8 @@ fn hybrid_search_inner(
         .map(|instant| crate::db::normalize_sqlite_as_of(conn, instant))
         .transpose()?;
     // History is an explicit opt-in; a deep path_prefix never implies it (#2235).
-    let include_superseded = opts.include_superseded || include_superseded_env_override_active();
+    let include_superseded = opts.include_superseded
+        || (allow_env_superseded_override && include_superseded_env_override_active());
 
     let mut symbolic = ranking::SymbolicEvidenceQuery::new(query, opts);
     let embed_rows = ranking_reads_entry_vectors(opts);
