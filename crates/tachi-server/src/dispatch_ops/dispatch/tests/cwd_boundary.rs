@@ -55,6 +55,43 @@ fn prepare(
     .unwrap()
 }
 
+#[test]
+fn research_backend_keeps_the_read_only_contract_in_the_managed_run() {
+    let _guard = crate::utils::global_test_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _adapters = crate::test_support::NativeAdapterFixture::new();
+    let root = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvRestore::set_path("TACHI_HOME", root.path());
+    let mut grant = grant(root.path());
+    grant.sandbox = Some("read-only".into());
+    grant.max_turns = Some(1);
+    grant.timeout_secs = 900;
+    let assignment = ResolvedStaffAssignment::new(
+        "research",
+        tachi_params::TachiDispatchReason::ExplicitUserRequest,
+        "codex",
+        "codex",
+    )
+    .with_profile("codex_sol_research")
+    .with_model("gpt-6.1-sol");
+    let backend = prepare(root.path(), &assignment, &grant, &[], "acp_native");
+    let DispatchExecution::NativeAcp(spec) = backend.execution else {
+        panic!("expected a native session")
+    };
+    assert!(spec.managed);
+    assert_eq!(spec.permission_label, "server-read-only");
+    let mut expected =
+        serde_json::to_value(tachi_dispatch::native_session_profile("codex_sol_research").unwrap())
+            .unwrap();
+    expected["permission_policy"] = json!("server_confined_typed_tools");
+    assert_eq!(spec.metadata["profile_contract"], expected);
+    assert_eq!(
+        spec.session_record_path,
+        Some(root.path().join("acp-session.json"))
+    );
+}
+
 #[tokio::test]
 async fn descriptor_bound_backend_cannot_follow_a_replaced_directory() {
     let root = tempfile::tempdir().unwrap();

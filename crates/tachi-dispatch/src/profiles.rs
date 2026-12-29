@@ -291,6 +291,24 @@ pub const DISPATCH_PROFILES: &[DispatchProfileDef] = &[
             turn_timeout_secs: 300,
         },
     ),
+    DispatchProfileDef {
+        role: "explore",
+        common_skills: &[WAZA_READ],
+        evidence_required: &["sources", "extracts", "caveats"],
+        strong_against: &["source_gathering"],
+        ..native_profile(
+            "codex_sol_research",
+            "Codex Sol Researcher",
+            "codex",
+            "gpt-6.1-sol",
+            false,
+            NativeSessionPolicy {
+                effort: Some("high"),
+                max_turns: 1,
+                turn_timeout_secs: 900,
+            },
+        )
+    },
     native_profile(
         "codex_astra_review",
         "Codex Astra Reviewer",

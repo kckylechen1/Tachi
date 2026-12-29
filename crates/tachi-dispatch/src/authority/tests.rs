@@ -1081,6 +1081,7 @@ fn every_shipped_profile_compiles_to_the_expected_ceiling() {
         ("claude_plan", WorkspaceAuthority::ReadOnly),
         ("codex_astra_review", WorkspaceAuthority::ReadOnly),
         ("codex_sol_review", WorkspaceAuthority::ReadOnly),
+        ("codex_sol_research", WorkspaceAuthority::ReadOnly),
         ("codex_terra_write", WorkspaceAuthority::WorkspaceWrite),
         ("opencode_sol_review", WorkspaceAuthority::ReadOnly),
         ("opencode_astra_review", WorkspaceAuthority::ReadOnly),
@@ -1129,6 +1130,7 @@ fn transport_kind_matches_the_server_side_alias_lists() {
 fn native_profiles_require_actual_server_boundary_and_fixed_transport() {
     for name in [
         "codex_sol_review",
+        "codex_sol_research",
         "codex_terra_write",
         "opencode_astra_review",
         "opencode_terra_write",

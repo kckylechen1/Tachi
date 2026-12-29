@@ -608,23 +608,20 @@ fn validate_destinations(
         if jobs.is_empty() || jobs.len() != dest.allowed_jobs.len() {
             return Err("remote destination allowed_jobs must be non-empty and unique".into());
         }
-        if jobs.contains(&JobKind::ReviewRevision) {
-            let Some(profile_name) = dest.review_profile.as_deref() else {
-                return Err("review_revision destination requires review_profile".into());
-            };
+        if let Some(profile_name) = dest.review_profile.as_deref() {
             let Some(profile) = tachi_dispatch::native_session_profile(profile_name) else {
                 return Err("unknown remote review_profile".into());
             };
             if profile.writable {
                 return Err("remote review_profile must be read-only".into());
             }
-        } else if let Some(profile_name) = dest.review_profile.as_deref() {
-            let Some(profile) = tachi_dispatch::native_session_profile(profile_name) else {
-                return Err("unknown remote review_profile".into());
-            };
-            if profile.writable {
-                return Err("remote review_profile must be read-only".into());
+            if !tachi_dispatch::resolve_dispatch_profile(profile_name)
+                .is_some_and(|profile| profile.role == "senior_reviewer")
+            {
+                return Err("remote review_profile must be a reviewer".into());
             }
+        } else if jobs.contains(&JobKind::ReviewRevision) {
+            return Err("review_revision destination requires review_profile".into());
         }
         if jobs.contains(&JobKind::VerifyPr) {
             let Some(verify_policy) = dest.verify_policy.as_deref() else {
@@ -691,6 +688,15 @@ mod tests {
         writable.review_profile = Some("codex_terra_write".into());
         assert!(
             validate_destinations(&mut [writable], DestinationExecutionMode::AdmitOnly).is_err()
+        );
+
+        let mut research = valid.clone();
+        research.review_profile = Some("codex_sol_research".into());
+        assert!(
+            validate_destinations(&mut [research], DestinationExecutionMode::AdmitOnly)
+                .unwrap_err()
+                .to_string()
+                .contains("must be a reviewer")
         );
 
         let mut bad_limit = valid.clone();
