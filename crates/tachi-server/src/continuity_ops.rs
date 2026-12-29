@@ -392,6 +392,11 @@ mod tests {
 
     #[test]
     fn background_replay_settles_shared_rows_and_retries_only_missing_edges() {
+        check_background_replay(false);
+        check_background_replay(true);
+    }
+
+    fn check_background_replay(all_at_once: bool) {
         use crate::server_methods::BackgroundRound;
 
         let dir = tempfile::tempdir().unwrap();
@@ -436,7 +441,9 @@ mod tests {
                     "summary": id, "text": format!("body for {id}"), "projection_key": "shared",
                     "causal_edges": [
                         {"source_id":"src","target_id":"ready","weight":0.2},
-                        {"source_id":"src","target_id":"ready","weight":0.5},
+                        {"source_id":"src","target_id":"ready",
+                         "weight": if id == "c" { 0.1 } else { 0.5 },
+                         "valid_from": if id == "c" { "2026-02-01T00:00:00Z" } else { "2026-01-01T00:00:00Z" }},
                         {"source_id":"src","target_id":"late"},
                         {"source_id":"src","target_id":"ready","relation":"owns"}
                     ]
@@ -478,6 +485,36 @@ mod tests {
         };
         emit("b");
         emit("a");
+        let winner = || {
+            server
+                .with_global_store_read(|store| {
+                    let edge = store
+                        .get_edges("src", "outgoing", None)
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .find(|e| e.target_id == "ready")
+                        .unwrap();
+                    Ok::<_, String>((
+                        edge.metadata["source_event_id"].clone(),
+                        edge.weight,
+                        edge.valid_from,
+                    ))
+                })
+                .unwrap()
+        };
+        // The last claim of a wins in ledger order (c, b, a), even if
+        // the worker already processed b and a before c was inserted.
+        let expected = (json!("a"), 0.5, "2026-01-01T00:00:00.000Z".to_string());
+        if all_at_once {
+            seed("late");
+            emit("c");
+            let first = sweep();
+            assert_eq!(first, (3, "body for a".into(), json!(3), 9));
+            assert_eq!(winner(), expected);
+            assert_eq!(sweep(), first);
+            assert_eq!(winner(), expected);
+            return;
+        }
         let first = sweep();
         assert_eq!(first, (2, "body for a".into(), json!(2), 4));
         assert_eq!(sweep(), first, "each distinct claim should land once");
@@ -524,13 +561,16 @@ mod tests {
             .unwrap();
         assert_eq!(sweep(), (2, first.1.clone(), json!(2), 6));
         assert_eq!(sweep(), (2, first.1.clone(), json!(2), 6));
+        assert_eq!(winner(), expected);
         emit("c");
         let changed = sweep();
+        assert_eq!(winner(), expected);
         assert_eq!(
             (changed.1.as_str(), &changed.2, changed.3),
             ("body for a", &json!(3), 9)
         );
         assert_eq!(sweep(), changed);
+        assert_eq!(winner(), expected);
 
         // A same-id projection from another source cannot settle a local event
         // merely by carrying all its projected_event_ids.

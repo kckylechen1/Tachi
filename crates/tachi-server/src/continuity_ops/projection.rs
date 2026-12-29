@@ -10,8 +10,9 @@ use memory_server_runtime::query_limit;
 
 use super::promotion::{promotion_gate, promotion_slug};
 use super::storage::{
-    add_memory_edge, get_projection_memory, is_projection_retired, read_events,
-    resolve_projection_write_target, upsert_projection_memory, ProjectionWriteOutcome,
+    add_background_edges, add_memory_edge, get_projection_memory, is_projection_retired,
+    read_events, resolve_projection_write_target, upsert_projection_memory, BackgroundClaim,
+    ProjectionWriteOutcome,
 };
 use super::{event_query_from_params, target_from_event_params, ContinuityEventTarget};
 
@@ -202,6 +203,7 @@ fn project_continuity_event_batch(
     project_explicit: bool,
 ) -> Result<Value, String> {
     let mut projected = Vec::new();
+    let mut claims = Vec::new();
     let mut skipped = Vec::new();
     let mut errors = Vec::new();
     let mut promotion_candidates = Vec::new();
@@ -405,7 +407,14 @@ fn project_continuity_event_batch(
                 }
             }
             let graph_edges = if projection == ProjectionKind::Timeline {
-                persist_timeline_graph_edges(server, &routed_target, &entry, event, dry_run)
+                persist_timeline_graph_edges(
+                    server,
+                    &routed_target,
+                    &entry,
+                    event,
+                    dry_run,
+                    background.then_some((&mut claims, projected.len())),
+                )
             } else {
                 json!({
                     "saved_count": 0,
@@ -443,6 +452,26 @@ fn project_continuity_event_batch(
                 "dry_run": dry_run,
             }));
         }
+    }
+
+    let outcomes = add_background_edges(server, target, &claims);
+    for (claim, result) in claims.into_iter().zip(outcomes) {
+        let graph = &mut projected[claim.receipt]["graph_edges"];
+        let edge = claim.edge;
+        let mut item = json!({
+            "source_id": edge.source_id, "target_id": edge.target_id, "relation": edge.relation,
+        });
+        let (list, count) = if matches!(result, Ok(true)) {
+            item["dry_run"] = json!(false);
+            ("edges", "saved_count")
+        } else {
+            item["edge"] = edge.metadata["raw_edge"].clone();
+            item["reason"] = json!(result.err().unwrap_or_else(|| "already_observed".into()));
+            ("skipped", "skipped_count")
+        };
+        let rows = graph[list].as_array_mut().expect("timeline graph receipt");
+        rows.push(item);
+        graph[count] = json!(rows.len());
     }
 
     Ok(json!({
@@ -548,6 +577,7 @@ fn persist_timeline_graph_edges(
     entry: &MemoryEntry,
     event: &TachiEventRecord,
     dry_run: bool,
+    mut background: Option<(&mut Vec<BackgroundClaim>, usize)>,
 ) -> Value {
     let payload = nested_event_payload(event);
     let Some(edges) = payload.get("causal_edges").and_then(Value::as_array) else {
@@ -636,14 +666,18 @@ fn persist_timeline_graph_edges(
                 .and_then(Value::as_str)
                 .map(str::to_string),
         };
+        if let Some((claims, receipt)) = &mut background {
+            claims.push(BackgroundClaim {
+                receipt: *receipt,
+                ordinal,
+                event_id: event.id.clone(),
+                projection_id: entry.id.clone(),
+                edge,
+            });
+            continue;
+        }
         if !dry_run {
-            let reason = match add_memory_edge(server, target, &edge, &event.id, &entry.id, ordinal)
-            {
-                Ok(true) => None,
-                Ok(false) => Some("already_observed".to_string()),
-                Err(error) => Some(error),
-            };
-            if let Some(error) = reason {
+            if let Err(error) = add_memory_edge(server, target, &edge) {
                 skipped.push(json!({
                     "edge": raw,
                     "source_id": source_id,

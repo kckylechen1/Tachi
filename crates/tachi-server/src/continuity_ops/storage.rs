@@ -324,66 +324,117 @@ pub(super) fn add_memory_edge(
     server: &MemoryServer,
     target: &ContinuityEventTarget,
     edge: &MemoryEdge,
-    event_id: &str,
-    projection_id: &str,
-    ordinal: usize,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     if edge.relation == "supersedes" {
         return Err(
             "supersedes is reserved for canonical immutable-supersession claims".to_string(),
         );
     }
-    let mut provenance = continuity_edge_provenance();
-    let Some(identity) = target.background_identity() else {
-        return target.with_store(server, StoreAccess::Write, |store| {
-            store
-                .add_edge_with_provenance(edge, &provenance)
-                .map(|()| true)
-                .map_err(|e| format!("add continuity graph edge: {e}"))
-        });
-    };
-    // A triple can have several claims in one event and several events.
-    // The mutable graph row only remembers the latest writer.
-    let evidence = serde_json::to_vec(&(identity, ordinal, edge)).map_err(|e| e.to_string())?;
-    provenance.capture_event_kind = "tachi.continuity.timeline.v1".into();
-    provenance.capture_event_id = event_id.into();
-    provenance.evidence_hash = Some(crate::tool_params::sha256_hex(&evidence));
+    let provenance = continuity_edge_provenance();
     target.with_store(server, StoreAccess::Write, |store| {
         store
-            .with_state_transaction(|_| {
-                if store.is_projection_retired(projection_id)? {
-                    return Err(memcore::MemoryError::ProjectionRetired {
-                        memory_id: projection_id.into(),
-                    });
-                }
-                // An invalidated observation also consumed its source claim.
-                let seen: bool = store.connection().query_row(
-                    "SELECT EXISTS(SELECT 1 FROM edge_observations
-                      WHERE source_id=?1 AND target_id=?2 AND relation=?3
-                        AND capture_event_kind=?4 AND capture_event_id=?5 AND evidence_hash=?6)",
-                    rusqlite::params![
-                        edge.source_id,
-                        edge.target_id,
-                        edge.relation,
-                        provenance.capture_event_kind,
-                        event_id,
-                        provenance.evidence_hash
-                    ],
-                    |row| row.get(0),
-                )?;
-                if seen {
-                    return Ok(false);
-                }
-                if store.get(&edge.source_id)?.is_none() || store.get(&edge.target_id)?.is_none() {
-                    return Err(memcore::MemoryError::InvalidInput(
-                        "endpoint memory missing".into(),
-                    ));
-                }
-                store.add_edge_with_provenance_within_tx(edge, &provenance)?;
-                Ok(true)
-            })
+            .add_edge_with_provenance(edge, &provenance)
             .map_err(|e| format!("add continuity graph edge: {e}"))
     })
+}
+
+pub(super) struct BackgroundClaim {
+    pub receipt: usize,
+    pub ordinal: usize,
+    pub event_id: String,
+    pub projection_id: String,
+    pub edge: MemoryEdge,
+}
+
+pub(super) fn add_background_edges(
+    server: &MemoryServer,
+    target: &ContinuityEventTarget,
+    claims: &[BackgroundClaim],
+) -> Vec<Result<bool, String>> {
+    // A triple can have several claims in one event and several events.
+    // Group in pass order. An error on one triple must not drop another.
+    let mut groups = std::collections::BTreeMap::new();
+    for (idx, claim) in claims.iter().enumerate() {
+        let edge = &claim.edge;
+        let key = (&edge.source_id, &edge.target_id, &edge.relation);
+        groups.entry(key).or_insert_with(Vec::new).push(idx);
+    }
+    let mut outcomes = vec![Ok(false); claims.len()];
+    for group in groups.values() {
+        let result = target.with_store(server, StoreAccess::Write, |store| {
+            let identity = target
+                .background_identity()
+                .ok_or("missing background binding")?;
+            store
+                .with_state_transaction(|_| {
+                    let mut fresh = Vec::new();
+                    let mut winner = None;
+                    for &idx in group {
+                        let claim = &claims[idx];
+                        let edge = &claim.edge;
+                        if store.is_projection_retired(&claim.projection_id)? {
+                            return Err(memcore::MemoryError::ProjectionRetired {
+                                memory_id: claim.projection_id.clone(),
+                            });
+                        }
+                        let evidence = serde_json::to_vec(&(identity, claim.ordinal, edge))
+                            .map_err(|e| memcore::MemoryError::InvalidInput(e.to_string()))?;
+                        let provenance = memcore::db::EdgeProvenance {
+                            capture_event_kind: "tachi.continuity.timeline.v1".into(),
+                            capture_event_id: claim.event_id.clone(),
+                            evidence_hash: Some(crate::tool_params::sha256_hex(&evidence)),
+                            ..continuity_edge_provenance()
+                        };
+                        let active: Option<bool> = store.connection().query_row(
+                            "SELECT MAX(invalidated_at IS NULL) FROM edge_observations
+                              WHERE source_id=?1 AND target_id=?2 AND relation=?3
+                                AND capture_event_kind=?4 AND capture_event_id=?5 AND evidence_hash=?6",
+                            rusqlite::params![
+                                edge.source_id,
+                                edge.target_id,
+                                edge.relation,
+                                provenance.capture_event_kind,
+                                claim.event_id,
+                                provenance.evidence_hash
+                            ],
+                            |row| row.get(0),
+                        )?;
+                        // Invalidated evidence is consumed but cannot win the graph row.
+                        if active == Some(false) {
+                            continue;
+                        }
+                        winner = Some(edge);
+                        if active.is_none() {
+                            fresh.push((idx, provenance));
+                        }
+                    }
+                    if let Some(edge) = winner.filter(|_| !fresh.is_empty()) {
+                        if store.get(&edge.source_id)?.is_none()
+                            || store.get(&edge.target_id)?.is_none()
+                        {
+                            return Err(memcore::MemoryError::InvalidInput(
+                                "endpoint memory missing".into(),
+                            ));
+                        }
+                        // The ledger records each new claim's original hash against
+                        // this triple. The mutable row always reflects the last
+                        // eligible claim, even if a prior pass already observed it.
+                        for (idx, provenance) in fresh {
+                            store.add_edge_with_provenance_within_tx(edge, &provenance)?;
+                            outcomes[idx] = Ok(true);
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(|e| format!("add continuity graph edge: {e}"))
+        });
+        if let Err(error) = result {
+            for &idx in group {
+                outcomes[idx] = Err(error.clone());
+            }
+        }
+    }
+    outcomes
 }
 
 pub(super) fn list_projection_memories(
