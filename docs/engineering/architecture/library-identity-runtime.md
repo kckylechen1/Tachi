@@ -83,9 +83,9 @@ one library can be selected. The selection belongs to that call, never to the
 shared daemon or a later context-free call. See the
 [HTTP cookbook](http-direct-connect.md#automatic-workspace-selection).
 
-Default ordinary recall searches one layer at a time:
+Ordinary recall starts in the workspace and follows this order.
 
-1. Search the bound workspace and apply relevance, lifecycle, temporal and access filters.
+1. Search the bound workspace and apply relevance, lifecycle, temporal and access filters. Keep workspace results first. When every visible result is a weak lexical match, an unscoped search or ask can add one stronger global note.
 2. If no eligible result remains, search global memory. Wiki uses its existing shared-wiki store for this layer; legacy global Wiki is not reintroduced.
 3. If still empty, search the explicitly configured `routing.json` `fallback_projects` list, followed by `fallback_workspaces` directory paths, in order. Stop at the first eligible result.
 
@@ -93,6 +93,22 @@ For example, `{"fallback_projects":["team-notes"],"fallback_workspaces":["/work/
 adds two fallback sources. Directory entries must be absolute, existing workspace
 directories with registered memory stores. Read fallback never creates a database
 or silently registers a new identity; bind a new directory once before listing it.
+
+The extra lookup applies to `tachi_search` and `tachi_memory` search and ask
+with `memory` or `all` content and at least two memory slots. It needs a
+visible workspace memory and checks the entire visible page, including Wiki.
+Exact matches, strong lexical hits, vector or reranked evidence, explicit
+filters and a pinned project keep the workspace result. A full page with
+graph neighbors stays intact.
+
+The lookup reads only global memory, without recording access, calling
+providers, expanding the graph or visiting shared Wiki or fallback projects.
+The leading visible global note must have strong token coverage exceeding the
+best workspace keyword and full-text scores. The lookup ignores scores
+normalized within a store. It appends the note within the memory limit,
+replacing only the last weak result on a full page. The first project result
+keeps its place. Only retained project rows can carry project ResourceLinks.
+Ask reports `cross_store` when its evidence includes both stores.
 
 When a workspace hit stops default memory recall before layer 2,
 `tachi_memory` search and evidence-based ask include a compact routing receipt.

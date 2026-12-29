@@ -172,26 +172,6 @@ const RERANK_THROTTLE_SYMBOLIC_FLOOR: f64 = 0.50;
 const RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR: f64 = 0.55;
 const RERANK_CROSS_SCRIPT_SUBJECT_ABSTENTION_FLOOR: f64 = 0.45;
 
-fn leader_has_strong_lexical_grounding(rows: &[Value]) -> bool {
-    let Some(leader) = rows.first() else {
-        return true;
-    };
-    if leader.get("match_type").and_then(Value::as_str) == Some("exact_token") {
-        return true;
-    }
-    let Some(score) = leader.get("score").and_then(Value::as_object) else {
-        return true;
-    };
-    if !score.contains_key("symbolic")
-        && !score.contains_key("vector")
-        && !score.contains_key("fts")
-    {
-        return true;
-    }
-    let symbolic = score.get("symbolic").and_then(Value::as_f64).unwrap_or(0.0);
-    symbolic >= RERANK_THROTTLE_SYMBOLIC_FLOOR
-}
-
 pub(crate) fn rerank_gate_decision(
     rows: &[Value],
     exact_hc_indices: &[usize],
@@ -223,7 +203,7 @@ pub(crate) fn rerank_gate_decision(
         }
     }
 
-    if rows.len() > top_k || !leader_has_strong_lexical_grounding(rows) {
+    if rows.len() > top_k || rows.first().is_some_and(weak_lexical_match) {
         return RerankGate::Proceed;
     }
 
@@ -435,7 +415,7 @@ fn cross_script_ascii_subject_covered(query: &str, doc: &str) -> bool {
     query_tokens.iter().all(|t| doc_tokens.contains(t))
 }
 
-fn row_requires_cross_encoder_floor(row: &Value) -> bool {
+pub(crate) fn weak_lexical_match(row: &Value) -> bool {
     if row.get("match_type").and_then(Value::as_str) == Some("exact_token") {
         return false;
     }
@@ -525,7 +505,7 @@ async fn rerank_full_rows(
                 } else {
                     RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR
                 };
-                let abstain = row_requires_cross_encoder_floor(row)
+                let abstain = weak_lexical_match(row)
                     && provider_scores
                         .get(&orig_idx)
                         .is_some_and(|&score| score < floor);

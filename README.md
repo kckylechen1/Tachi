@@ -26,7 +26,7 @@ Named after the Tachikomas from *Ghost in the Shell*: agents that evolve through
 
 - **Structured, persistent memory**: hierarchical `path` namespaces, free-text `domain` tags, and causal graph edges between memories, entities, and decisions.
 - **Hybrid recall**: FTS5 keyword search combines with optional Voyage embeddings, recency and links between entries.
-- **Workspace-first recall** stops at the first library with visible matches. An agent can explicitly consult global memory or the shared Wiki when local notes leave a question open.
+- **Workspace-first recall** keeps project hits first. When only weak matches turn up, search and ask can add one stronger global note. Set `project` to stay in a single library.
 - **Task briefs and a shared work board**: compact briefings, who is working on what, and whether a task has only finished running or has actually been delivered.
 - **Encrypted local Vault**: scoped API and connection credentials stay encrypted and are materialized for admitted commands.
 - **One resident Tachi connection**: agents share Tachi's memory and work tools over HTTP. Configure third-party MCP servers directly in each host; Hub manages retained skill and plugin assets.
@@ -275,7 +275,7 @@ Use the bound workspace for project edits. Add `"storage_scope":"global"` for a 
 
 ### Workspace-first libraries
 
-The global store lives at `~/.tachi/global/tachi-memory.db`; each project has its own store at `<git-root>/.tachi/tachi-memory.db`. A call is routed to its workspace from the connection header, per-call workspace metadata, or MCP Roots. A search returns the first layer with visible matches. It starts with the workspace, then checks global memory and the shared Wiki according to `content_scope`, then any configured fallback libraries. If the workspace results leave the question open, repeat `tachi_memory` `search` or `ask` with `"read_library": "global"` and omit `project`. Use `"content_scope": "memory"` for global notes or `"content_scope": "wiki"` for shared Wiki pages. [Library routing](docs/engineering/architecture/library-identity-runtime.md#workspace-first-recall-and-writes).
+The global store lives at `~/.tachi/global/tachi-memory.db`; each project has its own store at `<git-root>/.tachi/tachi-memory.db`. A call is routed to its workspace from the connection header, per-call workspace metadata, or MCP Roots. Search starts in the workspace. If only weak keyword matches turn up, a default search can add one stronger global note within the result limit. Set `project` to search that library alone. On a miss, Tachi checks global memory and the shared Wiki according to `content_scope`, then any configured fallback libraries. If the workspace results leave the question open, repeat `tachi_memory` `search` or `ask` with `"read_library": "global"` and omit `project`. Use `"content_scope": "memory"` for global notes or `"content_scope": "wiki"` for shared Wiki pages. [Library routing](docs/engineering/architecture/library-identity-runtime.md#workspace-first-recall-and-writes).
 
 ### Briefings, board, and delivery state
 

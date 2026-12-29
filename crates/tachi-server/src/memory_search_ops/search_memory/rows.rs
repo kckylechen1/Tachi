@@ -14,6 +14,7 @@ use super::store::{
 };
 use crate::memory_search_ops::auto_link::is_training_seed;
 use crate::memory_search_ops::multi_evidence::{apply_multi_evidence_pack, MultiEvidencePackOpts};
+use crate::memory_search_ops::routing_config::RecallSource;
 use crate::memory_search_ops::search_helpers::{
     apply_guide_context_boosts, dedup_search_results, infer_search_project,
     named_project_db_exists, normalize_search_relevance,
@@ -466,11 +467,10 @@ pub(super) async fn search_memory_rows_with_resources(
 pub(super) async fn search_memory_rows_from_store(
     server: &MemoryServer,
     mut params: SearchMemoryParams,
-    store: StoreRef,
-    record_access: bool,
+    source: RecallSource,
     resource_project: Option<String>,
 ) -> Result<(Vec<serde_json::Value>, Vec<rmcp::model::Resource>), String> {
-    params.project = match &store {
+    params.project = match &source.store {
         StoreRef::NamedProject { project } => Some(project.clone()),
         _ => None,
     };
@@ -480,11 +480,11 @@ pub(super) async fn search_memory_rows_from_store(
             &server,
             params,
             true,
-            record_access,
+            source.record_access,
             None,
             None,
             resource_project,
-            Some(store),
+            Some(source),
         )
         .await
     })
@@ -499,7 +499,7 @@ async fn search_memory_rows_inner(
     recall_config: Option<&memcore::RecallConfig>,
     mut named_project_reads: Option<&mut RequestScopedNamedProjectReads>,
     resource_project: Option<String>,
-    only_store: Option<StoreRef>,
+    source: Option<RecallSource>,
 ) -> Result<(Vec<serde_json::Value>, Vec<rmcp::model::Resource>), String> {
     let resource_project = resource_project.filter(|project| {
         params.project.as_deref() == Some(project.as_str())
@@ -534,9 +534,12 @@ async fn search_memory_rows_inner(
     // readable `recall_quality.degraded = "lexical_only: <reason>"` marker.
     let mut embed_degraded: Option<String> = None;
 
-    let embed_query = if literal_reference(&params) {
+    let only_store = source.as_ref().map(|source| &source.store);
+    let embed_query = if literal_reference(&params)
+        || source.as_ref().is_some_and(|s| s.lexical_only)
+    {
         false
-    } else if let Some(store) = only_store.as_ref() {
+    } else if let Some(store) = only_store {
         if params.query_vec.is_some()
             || parse_env_bool("TACHI_SEARCH_DISABLE_QUERY_EMBEDDING").unwrap_or(false)
         {
@@ -584,7 +587,7 @@ async fn search_memory_rows_inner(
     let mut source_resource_links: HashMap<String, rmcp::model::Resource> = HashMap::new();
 
     let mut searched_named = false;
-    if let Some(store) = only_store.as_ref() {
+    if let Some(store) = only_store {
         let results = if let (StoreRef::NamedProject { project }, Some(resource)) =
             (store, resource_project.as_deref())
         {
@@ -963,7 +966,7 @@ async fn search_memory_rows_inner(
         .iter()
         .map(|(r, db_scope, _)| {
             let mut row = slim_search_result(r, *db_scope, params.include_metadata);
-            if let Some(store) = &only_store {
+            if let Some(store) = only_store {
                 row["store"] = json!(store);
             }
             let recall_quality = match db_scope {

@@ -10,11 +10,12 @@ use super::rows::{
     search_memory_rows_with_named_project_reads, search_memory_rows_with_resources,
 };
 use crate::agent_markdown::{format_search_memory_markdown, wants_explicit_json};
+use crate::memory_search_ops::routing_config::RecallSource;
 use crate::memory_search_ops::{
     apply_search_rerank_policy, expand_search_params_for_rerank, normalize_json_relevance,
     search_rerank_diagnostics, SearchRerankPolicy,
 };
-use crate::tool_params::{SearchMemoryParams, StoreRef};
+use crate::tool_params::SearchMemoryParams;
 use crate::MemoryServer;
 
 /// Render a canonical serialized-rows JSON string per `params.format`
@@ -371,19 +372,18 @@ fn parse_resource_link_id(uri: &str) -> Option<String> {
 pub(crate) async fn search_memory_in_store(
     server: &MemoryServer,
     params: SearchMemoryParams,
-    source: StoreRef,
-    record_access: bool,
+    source: &RecallSource,
     resource_project: Option<String>,
 ) -> Result<(Vec<serde_json::Value>, Vec<rmcp::model::Resource>), String> {
-    let params = local_reference_policy(params);
+    let mut params = local_reference_policy(params);
+    params.enable_rerank &= !source.lexical_only;
     let top_k = params.normalized_top_k();
     let mut search_params = params.clone();
     expand_search_params_for_rerank(&mut search_params, top_k);
     let (rows, links) = super::rows::search_memory_rows_from_store(
         server,
         search_params,
-        source,
-        record_access,
+        source.clone(),
         resource_project,
     )
     .await?;

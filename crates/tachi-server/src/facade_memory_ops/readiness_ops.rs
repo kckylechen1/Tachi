@@ -119,15 +119,15 @@ pub(crate) async fn handle_memory_ask(
     };
     let result = collect_tachi_search_sections_detailed(server, &search_params, None, false).await;
     let evidence = sections_to_evidence(&result.sections)?;
-    // Tag each evidence row with the store it came from, and surface a warning
-    // when the user did not pin `project` and evidence spans both stores.
+    // Transport-injected workspace defaults can also yield mixed evidence.
     let has_project_db = evidence_rows(&evidence)
         .iter()
         .any(|row| row.get("db").and_then(Value::as_str) == Some("project"));
     let uses_global = evidence_rows(&evidence)
         .iter()
         .any(|row| row.get("db").and_then(Value::as_str) == Some("global"));
-    let cross_store = params.project.is_none() && has_project_db && uses_global;
+    const CROSS_STORE_HINT: &str = "Evidence spans project and global memory. Set `project` for one project or `read_library=global` for the global layer.";
+    let cross_store = has_project_db && uses_global;
     let evidence = inject_project_tags(evidence);
 
     // #1071: `required_anchors`/`grounding_status` were already resolved
@@ -177,11 +177,7 @@ pub(crate) async fn handle_memory_ask(
             "synthesis": null,
             "runtime": runtime_binding,
             "cross_store": cross_store,
-            "cross_store_hint": if cross_store {
-                Some("evidence spans global and project stores; pass `project=...` to pin a library or restrict `scope` to one store".to_string())
-            } else {
-                None
-            },
+            "cross_store_hint": cross_store.then_some(CROSS_STORE_HINT),
             "grounding_status": grounding_status.as_str(),
             "required_anchors": required_anchors,
         });
@@ -246,11 +242,7 @@ pub(crate) async fn handle_memory_ask(
         fields.push(("grounding_status", grounding_status.as_str().to_string()));
     }
     if cross_store {
-        fields.push((
-            "cross_store",
-            "evidence spans global and project stores; pin `project=...` to scope to one library"
-                .to_string(),
-        ));
+        fields.push(("cross_store", CROSS_STORE_HINT.to_string()));
     }
     Ok(format_agent_status(
         "Tachi ask",

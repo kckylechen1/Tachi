@@ -100,11 +100,13 @@ enum RecallFallback {
     Workspace(String),
 }
 
+#[derive(Clone)]
 pub(crate) struct RecallSource {
     pub(crate) store: crate::tool_params::StoreRef,
     pub(crate) memory: bool,
     pub(crate) wiki: bool,
     pub(crate) record_access: bool,
+    pub(crate) lexical_only: bool,
 }
 
 impl WorkspaceRecallPlan {
@@ -144,6 +146,24 @@ impl WorkspaceRecallPlan {
     /// the global layer. Never probe the next store to describe a stop.
     pub(crate) fn global_memory_pending(&self) -> bool {
         self.memory && self.stage == 1 && self.last_stage >= 1
+    }
+
+    /// A weak workspace hit permits one read-only lexical lookup. Even if
+    /// global memory aliases the project, never advance to Wiki or fallbacks.
+    pub(crate) fn take_global_supplement(
+        &mut self,
+        server: &crate::MemoryServer,
+    ) -> Result<Option<RecallSource>, String> {
+        if !self.global_memory_pending() {
+            return Ok(None);
+        }
+        self.last_stage = self.stage;
+        let mut next = self.next_source(server, false)?;
+        if let Some(source) = &mut next {
+            source.record_access = false;
+            source.lexical_only = true;
+        }
+        Ok(next)
     }
 
     /// Select only the read-only global memory/shared Wiki layer, skipping
@@ -291,6 +311,7 @@ impl WorkspaceRecallPlan {
                     memory,
                     wiki,
                     record_access,
+                    lexical_only: false,
                 }));
             }
         }

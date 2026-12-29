@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) const SEARCH_SECTION_LIMIT: usize = 12;
+
 /// #2305 findings 1/6: one legend line on every search markdown response.
 /// The ordinal is the order (the multi-evidence pack may defer a
 /// near-duplicate path past a higher-numbered row); `fused` is the
@@ -19,7 +21,7 @@ pub(crate) fn format_search_sections(query: &str, sections: &[(String, Value)]) 
         } else if let Some(reason) = rows.get("skipped_reason").and_then(Value::as_str) {
             out.push(format!("Retrieval skipped: {reason}."));
         } else {
-            out.push(format_section_rows(rows, 12));
+            out.push(format_section_rows(rows, SEARCH_SECTION_LIMIT));
         }
     }
     out.join("\n")

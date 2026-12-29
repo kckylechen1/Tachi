@@ -402,6 +402,42 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
                   all(row["id"] != saved_ids[1] for row in foreign_matches), foreign_matches)
         ctx.done()
 
+    @scenario("memory", "cross-library-recall")
+    def weak_workspace_match_keeps_a_stronger_global_reference(ctx: Context) -> None:
+        query = "harbor compass calibration magnetic deviation correction"
+        ids = []
+        for library, text in (
+            ("project", "Harbor compass supply inventory and wood plank replacement."),
+            ("global", "Harbor compass calibration and magnetic deviation correction. Turn the brass bezel twice."),
+        ):
+            writer = ctx.session if library == "project" else ctx.connect()
+            ok, saved, raw = writer.call(
+                "tachi_memory", action="save", storage_scope=library,
+                path=f"/scratch/coast/{library}", text=text, format="json",
+            )
+            ctx.require(f"saved {library} compass note", ok and bool(saved.get("id")), raw)
+            ids.append(saved["id"])
+
+        options = dict(query=query, content_scope="memory", format="json", top_k=3, enable_rerank=False)
+        ok, pinned, raw = ctx.session.call(
+            "tachi_memory", action="search", project=ctx.bound_project, **options,
+        )
+        ctx.require("a weak but visible workspace hit stays pinned when explicitly selected",
+                    ok and [r["id"] for r in pinned["sections"][0]["rows"]] == ids[:1], raw)
+        ok, found, raw = ctx.session.call("tachi_memory", action="search", **options)
+        ctx.check("a weak inventory hit keeps the matching global manual in the same response",
+                  ok and "library_coverage" not in found
+                  and [r["id"] for r in found["sections"][0]["rows"]] == ids, raw)
+        ok, _, raw = ctx.session.call("tachi_memory", action="search", **dict(options, format="markdown"))
+        ctx.check("markdown labels the two independently scored stores",
+                  ok and ids[0] in raw and ids[1] in raw and "### Global memory" in raw
+                  and "[store: global]" in raw, raw)
+        ok, answer, raw = ctx.session.call("tachi_memory", action="ask", **options)
+        ctx.check("ask identifies both stores when the workspace came from HTTP",
+                  ok and answer.get("cross_store") is True and "library_coverage" not in answer
+                  and {r["id"] for r in answer["evidence"]} == set(ids), raw)
+        ctx.done()
+
     @scenario("memory", "list")
     def visible_memory_list_keeps_the_same_first_row_at_any_limit(ctx: Context) -> None:
         prefix = f"/notes/list-window-{ctx.tag}"
