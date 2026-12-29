@@ -860,6 +860,11 @@ type HybridSearchOutcome = (
     Option<SearchAccessPlan>,
 );
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_HYDRATION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 fn hybrid_search_inner(
     conn: &Connection,
     query: &str,
@@ -878,6 +883,16 @@ fn hybrid_search_inner(
         }
     }
     let total_start = sample.then(Instant::now);
+
+    // BEGIN DEFERRED alone does not pin a snapshot. Read page 1 before
+    // collecting evidence so hydration and ranking see the same revisions.
+    let read_snapshot = if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        let _: i64 = tx.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+        Some(tx)
+    } else {
+        None
+    };
 
     let as_of_utc = opts
         .as_of
@@ -911,6 +926,11 @@ fn hybrid_search_inner(
         });
         let plan = defer_access.then(|| SearchAccessPlan::empty(query, opts, opts.record_access));
         return Ok((vec![], receipt, candidate_leg_evidence, plan));
+    }
+
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_HYDRATION.take() {
+        hook();
     }
 
     // ── Bulk-fetch entries ─────────────────────────────────────────────────────
@@ -950,7 +970,7 @@ fn hybrid_search_inner(
             recall_config(opts).impression_sample_rate_bps,
         );
     // Ranking consumes the fetched rows, including scored candidates outside top_k.
-    let mut prepared_identities = defer_access.then(|| {
+    let mut prepared_identities = (defer_access || opts.record_access).then(|| {
         entries_map
             .iter()
             .map(|(id, entry)| (id.clone(), PreparedRowIdentity::from_entry(entry)))
@@ -994,6 +1014,15 @@ fn hybrid_search_inner(
         sample,
         excluded_test_ids.as_mut(),
     )?;
+    if let Some(identities) = &mut prepared_identities {
+        // Graph neighbors can enter the display after the initial candidate fetch.
+        for result in results.iter().filter(|r| r.graph_injected) {
+            identities.insert(
+                result.entry.id.clone(),
+                PreparedRowIdentity::from_entry(&result.entry),
+            );
+        }
+    }
     if include_superseded {
         let ids = results
             .iter()
@@ -1028,6 +1057,8 @@ fn hybrid_search_inner(
     // downstream that reads a zero as "never retrieved" is reading this line's
     // absence, not a fact about the memory.
     let access_start = sample.then(Instant::now);
+    // Access recording opens BEGIN IMMEDIATE and rechecks the snapshot identities.
+    drop(read_snapshot);
     let access_receipt = if opts.record_access && !defer_access {
         let accessed_ids: Vec<String> = results.iter().map(|r| r.entry.id.clone()).collect();
         // FTS hits drive recall_count; collect before taking results slice
@@ -1042,7 +1073,7 @@ fn hybrid_search_inner(
             impression_payload.as_ref(),
             Some(AccessConstraints {
                 domains: opts.domain_names(),
-                expected_identities: None,
+                expected_identities: prepared_identities.as_ref(),
             }),
         )?;
         for r in &mut results {
@@ -1066,15 +1097,6 @@ fn hybrid_search_inner(
         None
     };
 
-    if let Some(identities) = &mut prepared_identities {
-        // Graph neighbors can enter the display after the initial candidate fetch.
-        for result in results.iter().filter(|r| r.graph_injected) {
-            identities.insert(
-                result.entry.id.clone(),
-                PreparedRowIdentity::from_entry(&result.entry),
-            );
-        }
-    }
     let access_plan = defer_access.then(|| SearchAccessPlan {
         prepared_identities,
         store_instance_id: 0,
