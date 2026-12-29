@@ -368,6 +368,7 @@ pub(super) fn add_background_edges(
             store
                 .with_state_transaction(|_| {
                     let mut fresh = Vec::new();
+                    let mut pending = std::collections::HashSet::new();
                     let mut winner = None;
                     for &idx in group {
                         let claim = &claims[idx];
@@ -404,7 +405,11 @@ pub(super) fn add_background_edges(
                             continue;
                         }
                         winner = Some(edge);
-                        if active.is_none() {
+                        // Repeated timeline hints can queue one claim more than
+                        // once before any insert is visible. The hash includes the ordinal.
+                        if active.is_none()
+                            && pending.insert((&claim.event_id, provenance.evidence_hash.clone()))
+                        {
                             fresh.push((idx, provenance));
                         }
                     }

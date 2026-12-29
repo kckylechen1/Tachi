@@ -436,7 +436,11 @@ mod tests {
                 event_type: "timeline.hit".into(),
                 authority: AuthorityLevel::CollectOnly,
                 effects: vec![EffectScope::None],
-                projection_hints: vec![ProjectionKind::Timeline],
+                projection_hints: if id == "d" {
+                    vec![ProjectionKind::Timeline, ProjectionKind::Timeline]
+                } else {
+                    vec![ProjectionKind::Timeline]
+                },
                 payload: json!({
                     "summary": id, "text": format!("body for {id}"), "projection_key": "shared",
                     "causal_edges": [
@@ -513,6 +517,12 @@ mod tests {
             assert_eq!(winner(), expected);
             assert_eq!(sweep(), first);
             assert_eq!(winner(), expected);
+            // A repeated timeline hint requests two projections of the same
+            // event. Its three valid edge ordinals are still only three claims.
+            emit("d");
+            let repeated = sweep();
+            assert_eq!(repeated.3, 12);
+            assert_eq!(sweep(), repeated);
             return;
         }
         let first = sweep();
