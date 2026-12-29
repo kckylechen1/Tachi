@@ -1,10 +1,54 @@
 //! Enrichment, FTS, and vector maintenance methods on [`MemoryStore`].
 
 use crate::{
-    db, error::MemoryError, time_compat::millis_z, types::ExpectedMemoryState, MemoryStore,
+    db, error::MemoryError, time_compat::millis_z, types::ExpectedMemoryState, DomainFilter,
+    MemoryStore, VectorBackfillEntry, VectorBackfillScope,
 };
 use jiff::Timestamp;
 use rusqlite::{params, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingGeneration {
+    pub provider: String,
+    pub model: String,
+    pub dimensions: usize,
+    pub input_version: u32,
+    pub summary_first: bool,
+}
+
+pub(super) fn delete_embedding_generation(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+) -> Result<(), MemoryError> {
+    tx.execute(
+        "DELETE FROM hard_state WHERE namespace = 'portable_embedding_gen' AND key = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
+pub(super) fn clear_embedding(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<(), MemoryError> {
+    if db::table_exists(tx, "memories_vec")? {
+        tx.execute("DELETE FROM memories_vec WHERE id = ?1", [id])?;
+    }
+    delete_embedding_generation(tx, id)
+}
+
+// Compare only the input policy and provider spec. A metadata-only edit may
+// advance the note revision without changing the embedded document.
+fn mismatched_generation_from(scope: VectorBackfillScope) -> String {
+    let eligible = crate::vector_backfill::vector_backfill_eligible_where(scope, true);
+    let fields = "'$.provider', '$.model', '$.dimensions', '$.input_version', '$.summary_first'";
+    format!(
+        "FROM memories m
+             JOIN hard_state h ON h.namespace = 'portable_embedding_gen' AND h.key = m.id
+             JOIN memories_vec v ON v.id = m.id
+             WHERE {eligible}
+               AND (?1 IS NULL OR m.domain IN (SELECT value FROM json_each(?1)))
+               AND json_extract(h.value_json, {fields}) != json_extract(?2, {fields})"
+    )
+}
 
 pub const ENRICHMENT_AUTH_RETRY_MAX_ATTEMPTS: i64 = 3;
 
@@ -321,6 +365,141 @@ impl MemoryStore {
             expected_revision,
             EnrichmentInvocationReceipts::default(),
         )
+    }
+
+    pub fn clear_embedding_if_revision(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+    ) -> Result<bool, MemoryError> {
+        let _authorization =
+            db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1 AND revision = ?2)",
+            params![id, expected_revision],
+            |row| row.get(0),
+        )?;
+        if current {
+            clear_embedding(&tx, id)?;
+        }
+        tx.commit()?;
+        Ok(current)
+    }
+
+    pub fn update_embedding_with_generation_if_current(
+        &mut self,
+        entry: &crate::MemoryEntry,
+        vector: &[f32],
+        generation: &EmbeddingGeneration,
+    ) -> Result<bool, MemoryError> {
+        if !self.vec_available {
+            return Ok(false);
+        }
+        if generation.dimensions != vector.len() {
+            return Err(MemoryError::InvalidArg(
+                "embedding dimensions do not match generation".into(),
+            ));
+        }
+        let mut stamp = serde_json::to_value(generation)?;
+        stamp["revision"] = entry.revision.into();
+        let stamp = serde_json::to_string(&stamp)?;
+        let blob = db::serialize_f32(vector);
+        db::retry_memory_locked("update_embedding_with_generation", &self.db_label, || {
+            let _authorization =
+                db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            db::refuse_retired_sticky_row_within_tx(&tx, &entry.id, "enriched")?;
+            // Keep search-cache invalidation on the memories update trigger, including
+            // re-embeddings where no note fields or revision change.
+            let now = db::now_utc_iso();
+            let current = tx.execute(
+                "UPDATE memories SET updated_at = ?6 WHERE id = ?1 AND revision = ?2
+                 AND domain IS ?3 AND text = ?4 AND summary = ?5",
+                params![
+                    entry.id,
+                    entry.revision,
+                    entry.domain,
+                    entry.text,
+                    entry.summary,
+                    now
+                ],
+            )?;
+            if current == 0 {
+                return Ok(false);
+            }
+            // vec0 does not support upsert.
+            tx.execute("DELETE FROM memories_vec WHERE id = ?1", [&entry.id])?;
+            tx.execute(
+                "INSERT INTO memories_vec(id, embedding) VALUES (?1, ?2)",
+                params![entry.id, blob],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO hard_state (namespace, key, value_json, updated_at)
+                 VALUES ('portable_embedding_gen', ?1, ?2, ?3)",
+                params![entry.id, stamp, now],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    pub fn count_mismatched_embedding_generations_scoped(
+        &self,
+        scope: VectorBackfillScope,
+        domains: &DomainFilter,
+        expected: &EmbeddingGeneration,
+    ) -> Result<usize, MemoryError> {
+        domains.validate()?;
+        let count: i64 = self.conn.query_row(
+            &format!("SELECT COUNT(*) {}", mismatched_generation_from(scope)),
+            params![
+                domains.names().map(crate::search::domain_json),
+                serde_json::to_string(expected)?
+            ],
+            |row| row.get(0),
+        )?;
+        usize::try_from(count).map_err(|_| {
+            MemoryError::Internal(format!(
+                "embedding generation mismatch count out of range: {count}"
+            ))
+        })
+    }
+
+    pub fn mismatched_embedding_generation_entries_scoped(
+        &self,
+        scope: VectorBackfillScope,
+        limit: Option<usize>,
+        domains: &DomainFilter,
+        expected: &EmbeddingGeneration,
+    ) -> Result<Vec<VectorBackfillEntry>, MemoryError> {
+        domains.validate()?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT m.id, m.text, m.summary, m.revision, m.domain {} {} LIMIT ?3",
+            mismatched_generation_from(scope),
+            crate::embed_config::embed_selection_order_by("m.")
+        ))?;
+        let rows = stmt.query_map(
+            params![
+                domains.names().map(crate::search::domain_json),
+                serde_json::to_string(expected)?,
+                limit.and_then(|n| i64::try_from(n).ok()).unwrap_or(-1)
+            ],
+            |row| {
+                Ok(VectorBackfillEntry {
+                    id: row.get(0)?,
+                    text: row.get(1)?,
+                    summary: row.get(2)?,
+                    revision: row.get(3)?,
+                    domain: row.get(4)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
     }
 
     /// A replacement row can reuse a revision. Verify the document and domain
@@ -860,6 +1039,87 @@ mod tests {
             query_diversity: 0,
             tier: "raw".to_string(),
         }
+    }
+
+    #[test]
+    fn embedding_gen_is_atomic_scoped_and_removed_on_clear_or_delete() {
+        let mut store = MemoryStore::open_in_memory().unwrap();
+        let generation = EmbeddingGeneration {
+            provider: "mock".into(),
+            model: "a".into(),
+            dimensions: 1024,
+            input_version: 1,
+            summary_first: true,
+        };
+        let vector = vec![1.; 1024];
+        let mut legacy = test_entry("legacy");
+        legacy.vector = Some(vector.clone());
+        store.upsert(&legacy).unwrap();
+        for id in ["clear", "delete", "lifecycle", "patch"] {
+            let mut row = test_entry(id);
+            row.domain = Some(id.into());
+            store.upsert(&row).unwrap();
+            let mut changed = row.clone();
+            changed.summary.clear();
+            assert!(!store
+                .update_embedding_with_generation_if_current(&changed, &vector, &generation)
+                .unwrap());
+            assert!(store
+                .update_embedding_with_generation_if_current(&row, &vector, &generation)
+                .unwrap());
+        }
+        let scope = VectorBackfillScope::default();
+        let all = DomainFilter::AllAuthorized;
+        let stamp_count = |db: &MemoryStore| {
+            count(db, "SELECT count(*) FROM hard_state WHERE namespace='portable_embedding_gen' AND json_extract(value_json,'$.revision')=1")
+        };
+        assert_eq!(stamp_count(&store), 4);
+        assert!(!store.clear_embedding_if_revision("clear", 2).unwrap());
+        assert_eq!(
+            store
+                .count_mismatched_embedding_generations_scoped(scope, &all, &generation)
+                .unwrap(),
+            0
+        );
+        let expected = EmbeddingGeneration {
+            summary_first: false,
+            ..generation
+        };
+        assert_eq!(
+            store
+                .count_mismatched_embedding_generations_scoped(scope, &all, &expected)
+                .unwrap(),
+            4
+        );
+        let selected = store
+            .mismatched_embedding_generation_entries_scoped(
+                scope,
+                Some(2),
+                &DomainFilter::One("clear".into()),
+                &expected,
+            )
+            .unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "clear");
+        assert!(store.clear_embedding_if_revision("clear", 1).unwrap());
+        assert!(store.delete("delete").unwrap());
+        assert_eq!(
+            store.delete_if_revision("lifecycle", 1, None).unwrap(),
+            crate::LifecycleResult::Applied
+        );
+        store
+            .update_ordinary_memory_scoped(
+                "patch",
+                1,
+                &all,
+                crate::PortableMemoryPatch {
+                    summary: Some("changed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(stamp_count(&store), 0);
+        assert_eq!(store.vector_stats().unwrap(), (3, 1));
     }
 
     fn assert_sqlite_authorization_denied(result: Result<usize, rusqlite::Error>, context: &str) {

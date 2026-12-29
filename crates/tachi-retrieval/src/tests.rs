@@ -40,6 +40,7 @@ fn isolated_graph_excludes_transport_product_and_admin() {
 #[derive(Clone, Copy, PartialEq)]
 enum Behavior {
     Normal,
+    NewModel,
     Timeout,
     Short,
     WrongDimension,
@@ -56,7 +57,12 @@ impl Embedder for Mock {
     fn spec(&self) -> EmbeddingSpec {
         EmbeddingSpec {
             provider: "mock".into(),
-            model: "model".into(),
+            model: if self.behavior == Behavior::NewModel {
+                "model-v2"
+            } else {
+                "model"
+            }
+            .into(),
             dimensions: 1024,
             input_version: 1,
         }
@@ -144,6 +150,60 @@ fn pause(future: Pin<&mut impl Future>) {
     assert!(future
         .poll(&mut Context::from_waker(Waker::noop()))
         .is_pending());
+}
+
+#[tokio::test]
+async fn summary_first_timeout_invalidates_previous_vector() {
+    let (store, mut service, mock) = setup(Behavior::Normal);
+    service.input.summary_first = true;
+    let mut entry = note("fruit");
+    entry.summary = "first harvest".into();
+    service.save(&store, &entry).await.unwrap();
+    assert_eq!(store.lock().unwrap().vector_stats().unwrap(), (1, 1));
+    assert_eq!(mock.calls.lock().unwrap()[0].1, ["first harvest"]);
+    let (_, mut timeout, _) = setup(Behavior::Timeout);
+    timeout.input = service.input;
+    entry.summary = "second harvest".into();
+    assert!(matches!(
+        timeout.save(&store, &entry).await.unwrap(),
+        EmbeddingOutcome::Pending { .. }
+    ));
+    assert_eq!(store.lock().unwrap().vector_stats().unwrap(), (1, 0));
+    assert_eq!(timeout.status(&store, false).unwrap().pending, 1);
+}
+
+#[tokio::test]
+async fn embedding_generation_change_requires_opt_in_and_respects_missing_first_limit() {
+    let (store, original, _) = setup(Behavior::Normal);
+    original.save(&store, &note("old")).await.unwrap();
+    let (_, next, mock) = setup(Behavior::NewModel);
+    let status = next.status(&store, false).unwrap();
+    assert_eq!((status.pending, status.mismatched_generation), (0, 1));
+    assert_eq!(
+        next.backfill(&store, Default::default())
+            .await
+            .unwrap()
+            .attempted,
+        0
+    );
+    store.lock().unwrap().upsert(&note("missing")).unwrap();
+    let request = BackfillRequest {
+        limit: 1,
+        reembed_mismatched: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        next.backfill(&store, request.clone())
+            .await
+            .unwrap()
+            .written,
+        1
+    );
+    assert_eq!(mock.calls.lock().unwrap()[0].1, ["orchard missing"]);
+    assert_eq!(next.status(&store, false).unwrap().mismatched_generation, 1);
+    assert_eq!(next.backfill(&store, request).await.unwrap().written, 1);
+    assert_eq!(mock.calls.lock().unwrap()[1].1, ["orchard old"]);
+    assert_eq!(next.status(&store, false).unwrap().mismatched_generation, 0);
 }
 
 #[tokio::test]

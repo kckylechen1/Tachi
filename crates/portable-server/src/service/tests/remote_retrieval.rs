@@ -36,6 +36,86 @@ async fn voyage_fixture() -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinH
 }
 
 #[tokio::test]
+async fn update_ordinary_memory_reembeds_document_and_keeps_committed_failures_pending() {
+    use portable_kernel::model_api::{Embedder, EmbeddingSpec, InputKind, ModelError, ModelFuture};
+
+    struct Documents(Mutex<Vec<String>>);
+    impl Embedder for Documents {
+        fn spec(&self) -> EmbeddingSpec {
+            EmbeddingSpec {
+                provider: "fixture".into(),
+                model: "test".into(),
+                dimensions: 1024,
+                input_version: 1,
+            }
+        }
+        fn embed<'a>(
+            &'a self,
+            texts: &'a [String],
+            kind: InputKind,
+        ) -> ModelFuture<'a, Vec<Vec<f32>>> {
+            Box::pin(async move {
+                assert_eq!(kind, InputKind::Document);
+                self.0.lock().unwrap().extend_from_slice(texts);
+                if texts[0] == "provider down" {
+                    return Err(ModelError::Timeout);
+                }
+                Ok(vec![vec![1.; 1024]; texts.len()])
+            })
+        }
+    }
+    let calls = Arc::new(Documents(Mutex::default()));
+    let mut server = boot(None, "default");
+    server.retrieval.providers.embedder = Some(calls.clone());
+    server.retrieval.input.summary_first = true;
+    let mut note = save_params("original body", "/notes");
+    note.id = Some("cas".into());
+    server.save(Parameters(note.clone())).await.unwrap();
+    for request in [
+        json!({"action":"update","id":"cas","expected_revision":1,"text":"changed body"}),
+        json!({"action":"update","id":"cas","expected_revision":2,"summary":"new summary"}),
+        json!({"action":"update","id":"cas","expected_revision":3,"keywords":["fruit"]}),
+    ] {
+        server
+            .hapi_memory(Parameters(serde_json::from_value(request).unwrap()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        *calls.0.lock().unwrap(),
+        ["original body", "changed body", "new summary"]
+    );
+    let status = |server: &PortableServer| {
+        server
+            .retrieval
+            .status(&server.stores.global.store, false)
+            .unwrap()
+    };
+    assert_eq!(status(&server).pending, 0);
+    server.retrieval.policy.embed_on_save = false;
+    note.text = Some("changed body".into());
+    note.summary = Some("unembedded summary".into());
+    server.save(Parameters(note)).await.unwrap();
+    assert_eq!(status(&server).pending, 1);
+    server.retrieval.policy.embed_on_save = true;
+    let receipt = server
+        .hapi_memory(Parameters(
+            serde_json::from_value(json!({
+                "action":"update", "id":"cas", "summary":"provider down", "expected_revision":5
+            }))
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&receipt).unwrap()["revision"],
+        6
+    );
+    assert_eq!(calls.0.lock().unwrap()[3], "provider down");
+    assert_eq!(status(&server).pending, 1);
+}
+
+#[tokio::test]
 async fn voyage_secret_inputs_never_reach_http() {
     let (url, calls, task) = voyage_fixture().await;
     let config = Config::parse(Vec::new(), |key| match key {

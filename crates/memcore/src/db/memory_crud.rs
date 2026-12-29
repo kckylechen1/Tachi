@@ -2922,11 +2922,21 @@ fn upsert_prepared_within_tx(
                 "INSERT INTO memories_vec(id, embedding) VALUES (?1, ?2)",
                 params![entry.id, blob],
             )?;
+            tx.execute(
+                "DELETE FROM hard_state WHERE namespace = 'portable_embedding_gen' AND key = ?1",
+                params![entry.id],
+            )?;
         }
-    } else if body_changed && vec_available {
+    } else if body_changed {
         // An omitted vector is meaningful on update: the old embedding no
         // longer describes the new body and must not remain KNN evidence.
-        tx.execute("DELETE FROM memories_vec WHERE id = ?1", params![entry.id])?;
+        if vec_available {
+            tx.execute("DELETE FROM memories_vec WHERE id = ?1", params![entry.id])?;
+        }
+        tx.execute(
+            "DELETE FROM hard_state WHERE namespace = 'portable_embedding_gen' AND key = ?1",
+            params![entry.id],
+        )?;
     }
 
     Ok(IdlessUpsertResult::Saved)
