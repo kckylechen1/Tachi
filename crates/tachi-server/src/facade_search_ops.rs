@@ -142,11 +142,8 @@ fn format_tachi_search_output(
     }
     // The Markdown legend describes section-relative scores. Keep the
     // global note visible under the display cap with a separate heading.
-    if let Some((name, Value::Array(rows))) = result.sections.first_mut() {
-        if name == "Memory"
-            && rows.first().is_some_and(|row| row["db"] == "project")
-            && rows.last().is_some_and(|row| row["db"] == "global")
-        {
+    if result.has_global_supplement() {
+        if let Some((_, Value::Array(rows))) = result.sections.first_mut() {
             let global = rows.split_off(rows.len() - 1);
             rows.truncate(agent_markdown::SEARCH_SECTION_LIMIT - 1);
             retain_visible_links(&mut result.links, rows);
@@ -190,6 +187,17 @@ pub(crate) struct SearchSections {
     pub(crate) scope: String,
     pub(crate) links: Vec<rmcp::model::Resource>,
     pub(crate) library_coverage: Option<Value>,
+}
+
+impl SearchSections {
+    // Shared Wiki is physically a named project. Only the Memory section
+    // can contain both a workspace hit and a global supplement.
+    pub(crate) fn has_global_supplement(&self) -> bool {
+        matches!(self.sections.first(), Some((name, Value::Array(rows)))
+            if name == "Memory"
+                && rows.first().is_some_and(|row| row["db"] == "project")
+                && rows.last().is_some_and(|row| row["db"] == "global"))
+    }
 }
 
 pub(crate) async fn collect_tachi_search_sections_detailed(

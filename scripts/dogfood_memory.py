@@ -436,6 +436,13 @@ def register_scenarios(scenario, find_key, make_fixture_repo, Daemon, McpSession
         ctx.check("ask identifies both stores when the workspace came from HTTP",
                   ok and answer.get("cross_store") is True and "library_coverage" not in answer
                   and {r["id"] for r in answer["evidence"]} == set(ids), raw)
+        ok, _, raw = ctx.session.call("tachi_memory", action="ask", **dict(options, format="markdown"))
+        ctx.check("ask shows the global instructions with a source on each note",
+                  ok and raw.count("[store: ") == 2 and "[store: global]" in raw and "brass bezel" in raw, raw)
+        ok, one, raw = ctx.session.call("tachi_memory", action="ask", **dict(options, top_k=1))
+        ctx.check("one slot keeps the local note without widening recall",
+                  ok and [r["id"] for r in one["evidence"]] == ids[:1]
+                  and one.get("library_coverage", {}).get("global_layer") == "not_searched", raw)
         ctx.done()
 
     @scenario("memory", "list")

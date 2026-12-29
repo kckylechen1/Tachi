@@ -20,7 +20,7 @@ pub(crate) fn markup_text(value: &str) -> String {
     md_escape(&compact_text_line(value, 200))
 }
 
-pub(super) fn wiki_store_badge(row: &Value) -> String {
+pub(crate) fn wiki_store_badge(row: &Value) -> String {
     let Some(store) = row.get("store") else {
         return String::new();
     };

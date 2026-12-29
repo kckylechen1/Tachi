@@ -592,6 +592,8 @@ pub(crate) fn checkpoint_saved_payload(raw: &str, already_formatted: bool) -> Va
     }
 }
 
+pub(super) const MARKDOWN_EVIDENCE_LIMIT: usize = 6;
+
 pub(crate) fn format_agent_status(
     title: &str,
     fields: &[(&str, String)],
@@ -606,12 +608,18 @@ pub(crate) fn format_agent_status(
         let evidence = evidence_rows(rows);
         if !evidence.is_empty() {
             out.push("\n### Evidence".to_string());
-            for (idx, row) in evidence.into_iter().take(6).enumerate() {
+            for (idx, row) in evidence
+                .into_iter()
+                .take(MARKDOWN_EVIDENCE_LIMIT)
+                .enumerate()
+            {
                 let topic = row.get("topic").and_then(Value::as_str).unwrap_or("entry");
                 let path = row.get("path").and_then(Value::as_str).unwrap_or("/");
                 let summary = row
                     .get("summary")
                     .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .or_else(|| row.get("excerpt").and_then(Value::as_str))
                     .unwrap_or("(no summary)");
                 let score = evidence_score(row);
                 let observed_at = row
@@ -638,11 +646,12 @@ pub(crate) fn format_agent_status(
                     (None, None) => String::new(),
                 };
                 out.push(format!(
-                    "{}. **{}** {:.3} `{}` [{}{}{}]{} - {}",
+                    "{}. **{}** {:.3} `{}`{} [{}{}{}]{} - {}",
                     idx + 1,
                     topic,
                     score,
                     path,
+                    crate::agent_markdown::wiki_store_badge(row),
                     observed_at,
                     validity,
                     lifecycle,

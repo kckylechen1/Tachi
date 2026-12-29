@@ -175,6 +175,71 @@ async fn workspace_recall_weak_full_page_preserves_local_links_and_global_read_o
 }
 
 #[tokio::test]
+async fn workspace_recall_ask_keeps_the_supplement_inside_the_evidence_limit() {
+    let (server, _project) = make_server_with_project_fixture("weak-ask");
+    let query = "harbor compass calibration magnetic deviation correction";
+    server
+        .with_project_store(|store| {
+            for i in 0..7 {
+                store
+                    .upsert(&entry(
+                        &format!("inventory-{i}"),
+                        &format!("Harbor compass supply inventory on pier {i}."),
+                        &format!("/notes/pier-{i}"),
+                    ))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    server
+        .with_global_store(|store| {
+            store
+                .upsert(&entry("manual", query, "/notes/manual"))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    let mut wiki = entry("chart", "Harbor compass supply chart", "/wiki/inventory");
+    wiki.metadata = json!({"lifecycle": "active"});
+    server
+        .with_project_store(|store| store.upsert(&wiki).map_err(|e| e.to_string()))
+        .unwrap();
+
+    let ask = |scope, top_k, format| {
+        serde_json::from_value(json!({
+            "action":"ask", "query":query, "content_scope":scope, "top_k":top_k,
+            "format":format,"enable_rerank":false,"multi_evidence_pack":false,
+        }))
+        .unwrap()
+    };
+    for (scope, k) in [("memory", 1), ("memory", 2), ("all", 1), ("all", 2)] {
+        let body = crate::facade_memory_ops::handle_tachi_memory(&server, ask(scope, k, "json"))
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_str(&body).unwrap();
+        let evidence = result["evidence"].as_array().unwrap();
+        assert_eq!(evidence.len(), k, "{result}");
+        assert_eq!(evidence[0]["db"], "project");
+        if k == 1 {
+            assert_eq!(result["library_coverage"]["global_layer"], "not_searched");
+        } else {
+            assert_eq!(evidence[0]["section"], "Memory");
+            assert_eq!(evidence[1]["id"], "manual");
+            assert_eq!(result["cross_store"], true);
+        }
+    }
+    let body = crate::facade_memory_ops::handle_tachi_memory(&server, ask("memory", 7, "markdown"))
+        .await
+        .unwrap();
+    assert_eq!(body.matches("[store: bound project]").count(), 5, "{body}");
+    assert!(
+        body.lines()
+            .any(|line| line.contains("/notes/manual") && line.contains("[store: global]")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn workspace_recall_weak_supplement_stops_before_wiki_and_preserves_project_on_error() {
     let (server, _project) = make_server_with_project_fixture("weak-supplement");
     let query = "harbor compass calibration magnetic deviation correction";
@@ -268,6 +333,17 @@ async fn workspace_recall_explicit_global_selects_only_the_global_layer() {
         let result: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(ids(&result), expected, "{result}");
     }
+    let mut ask: crate::tool_params::TachiMemoryParams = search("all", query);
+    ask.action = "ask".into();
+    let body = crate::facade_memory_ops::handle_tachi_memory(&server, ask)
+        .await
+        .unwrap();
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["evidence"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        answer["cross_store"], false,
+        "shared Wiki belongs to the global layer: {answer}"
+    );
     let miss = crate::facade_memory_ops::handle_tachi_memory(
         &server,
         search("memory", "AbsentOpaqueNeedle"),

@@ -108,7 +108,10 @@ best workspace keyword and full-text scores. The lookup ignores scores
 normalized within a store. It appends the note within the memory limit,
 replacing only the last weak result on a full page. The first project result
 keeps its place. Only retained project rows can carry project ResourceLinks.
-Ask reports `cross_store` when its evidence includes both stores.
+Ask limits the merged Memory and Wiki list to the requested size. A mixed
+list keeps the first workspace note and the global note visible, including
+in Markdown after required anchors. Only this workspace and global memory
+combination sets `cross_store`. Shared Wiki belongs to the global layer.
 
 When a workspace hit stops default memory recall before layer 2,
 `tachi_memory` search and evidence-based ask include a compact routing receipt.
