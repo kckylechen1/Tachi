@@ -278,7 +278,6 @@ pub(super) fn scan_activity(
                     .unwrap_or((None, None));
                 let title = meta
                     .custom_title
-                    .or(meta.summary)
                     .and_then(|t| super::activity::sanitize_activity_title(&t));
                 let last_activity_at = [meta.started_at, meta.last_ts, file_mtime]
                     .into_iter()
@@ -322,7 +321,20 @@ struct ClaudeActivityMeta {
     started_at: Option<jiff::Timestamp>,
     last_ts: Option<jiff::Timestamp>,
     custom_title: Option<String>,
-    summary: Option<String>,
+}
+
+// Serde skips unlisted fields (including messages, tool output and summaries)
+// without building a value tree for the conversation.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivityRow {
+    session_id: Option<String>,
+    cwd: Option<String>,
+    is_sidechain: Option<bool>,
+    timestamp: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    custom_title: Option<String>,
 }
 
 fn read_session_metadata_only(
@@ -353,7 +365,6 @@ fn read_session_metadata_only(
     let mut started_at: Option<jiff::Timestamp> = None;
     let mut last_ts: Option<jiff::Timestamp> = None;
     let mut custom_title: Option<String> = None;
-    let mut summary: Option<String> = None;
 
     loop {
         buf.clear();
@@ -375,43 +386,42 @@ fn read_session_metadata_only(
             }
             break;
         }
-        let Ok(row) = serde_json::from_slice::<Value>(&buf) else {
+        // Struct deserialization also accepts positional arrays. Only named keys
+        // in an object can supply activity metadata.
+        let Ok(line) = std::str::from_utf8(&buf) else {
             continue;
         };
+        if !line.trim_start().starts_with('{') {
+            continue;
+        }
+        let row = match serde_json::from_str::<ActivityRow>(line) {
+            Ok(row) => row,
+            Err(err) if err.is_data() => return Err("invalid_session_header"),
+            Err(_) => continue,
+        };
         valid_rows += 1;
-        if !row["sessionId"].is_null() && row["sessionId"].as_str() != Some(id) {
+        if row.session_id.as_deref().is_some_and(|value| value != id) {
             return Err("invalid_session_header");
         }
-        if !row["cwd"].is_null() {
-            let Some(row_cwd) = row["cwd"].as_str().filter(|s| Path::new(s).is_absolute()) else {
+        if let Some(row_cwd) = row.cwd {
+            if !Path::new(&row_cwd).is_absolute() {
                 return Err("invalid_session_header");
-            };
-            cwd = Some(row_cwd.to_owned());
+            }
+            cwd = Some(row_cwd);
         }
-        if row["isSidechain"] == true {
+        if row.is_sidechain == Some(true) {
             continue;
         }
         saw_non_sidechain = true;
-        if let Some(ts) = row["timestamp"]
-            .as_str()
+        if let Some(ts) = row
+            .timestamp
             .and_then(|s| s.parse::<jiff::Timestamp>().ok())
         {
             started_at = Some(started_at.map_or(ts, |old| old.min(ts)));
             last_ts = Some(last_ts.map_or(ts, |old| old.max(ts)));
         }
-        // Only read explicit metadata title rows; never inspect `row["message"]`.
-        match row["type"].as_str() {
-            Some("custom-title") => {
-                if let Some(t) = row["customTitle"].as_str() {
-                    custom_title = Some(t.to_owned());
-                }
-            }
-            Some("summary") => {
-                if let Some(t) = row["summary"].as_str() {
-                    summary = Some(t.to_owned());
-                }
-            }
-            _ => {}
+        if row.kind.as_deref() == Some("custom-title") && row.custom_title.is_some() {
+            custom_title = row.custom_title;
         }
     }
     if valid_rows == 0 {
@@ -425,7 +435,6 @@ fn read_session_metadata_only(
         started_at,
         last_ts,
         custom_title,
-        summary,
     }))
 }
 
@@ -434,6 +443,37 @@ pub(super) mod tests {
     use super::*;
     use serde_json::json;
     pub const ID: &str = "e275ad2e-032d-4a00-b910-776d27ac7b96";
+
+    #[test]
+    fn activity_skips_deep_body_and_never_uses_summary_as_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("project");
+        fs::create_dir(&dir).unwrap();
+        // Beyond serde_json::Value's recursion limit, but skippable as an unknown field.
+        let body = format!("{}0{}", "[".repeat(160), "]".repeat(160));
+        let rows = format!(
+            r#"{{"message":{{"content":{body}}},"cwd":"/tmp/alpha","sessionId":"{ID}"}}
+{{"type":"summary","summary":"Private conversation"}}
+"#
+        );
+        fs::write(dir.join(format!("{ID}.jsonl")), rows).unwrap();
+        let scan = scan_activity(tmp.path(), jiff::Timestamp::now()).unwrap();
+        assert_eq!(scan.sessions, 1);
+        assert_eq!(scan.items[0].project.as_deref(), Some("alpha"));
+        assert_eq!(scan.items[0].title, None);
+    }
+
+    #[test]
+    fn malformed_activity_header_cannot_be_skipped_to_admit_a_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("session.jsonl");
+        let title = json!({"type": "custom-title", "customTitle": "Private"});
+        fs::write(&file, format!("{title}\n{{\"sessionId\":123}}\n")).unwrap();
+        assert!(matches!(
+            read_session_metadata_only(&file, ID),
+            Err("invalid_session_header")
+        ));
+    }
 
     pub fn fixture(root: &Path, workspace: &Path) {
         let dir = root.join("project");

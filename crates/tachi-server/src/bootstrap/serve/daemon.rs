@@ -705,6 +705,9 @@ pub(crate) fn daemon_http_router(
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HarnessActivityHttpQuery {
+    // Older daemons reject unknown fields before scanning. This is a capability
+    // requirement, never a switch to enable access to conversation content.
+    require_metadata_only: Option<bool>,
     harness: Option<String>,
     limit: Option<u8>,
     active_window_secs: Option<u64>,
@@ -752,6 +755,9 @@ async fn handle_harness_activity(
         Ok(q) => q,
         Err(_) => return err(StatusCode::BAD_REQUEST, "invalid query parameters"),
     };
+    if params.require_metadata_only == Some(false) {
+        return err(StatusCode::BAD_REQUEST, "activity is metadata only");
+    }
     let raw_harnesses: Vec<String> = match params.harness {
         Some(raw) => {
             let parts: Vec<String> = raw.split(',').map(str::to_owned).collect();
@@ -2243,15 +2249,27 @@ mod tests {
         };
         crate::history::run_activity(&args).unwrap();
 
+        let query = |uri: &str| axum::extract::Query::try_from_uri(&uri.parse().unwrap());
+        for uri in [
+            "/harness-activity?require_metadata_only=false",
+            "/harness-activity?unknown_requirement=true",
+        ] {
+            let (code, _) = handle_harness_activity(
+                server.clone(),
+                seats.clone(),
+                HeaderMap::new(),
+                query(uri),
+                Some(home.clone()),
+            )
+            .await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+        }
+
         let (code, _) = handle_harness_activity(
             server.clone(),
             seats.clone(),
             HeaderMap::new(),
-            Ok(axum::extract::Query(HarnessActivityHttpQuery {
-                harness: None,
-                limit: None,
-                active_window_secs: None,
-            })),
+            query("/harness-activity"),
             Some(home.clone()),
         )
         .await;
@@ -2285,11 +2303,7 @@ mod tests {
             server.clone(),
             seats.clone(),
             csrf_headers,
-            Ok(axum::extract::Query(HarnessActivityHttpQuery {
-                harness: None,
-                limit: None,
-                active_window_secs: None,
-            })),
+            query("/harness-activity?require_metadata_only=true"),
             Some(home.clone()),
         )
         .await;
@@ -2304,11 +2318,7 @@ mod tests {
             server.clone(),
             seats.clone(),
             auth_headers.clone(),
-            Ok(axum::extract::Query(HarnessActivityHttpQuery {
-                harness: None,
-                limit: None,
-                active_window_secs: None,
-            })),
+            query("/harness-activity?require_metadata_only=true"),
             Some(home.clone()),
         )
         .await;
@@ -2329,11 +2339,7 @@ mod tests {
             server,
             seats,
             auth_headers,
-            Ok(axum::extract::Query(HarnessActivityHttpQuery {
-                harness: None,
-                limit: None,
-                active_window_secs: None,
-            })),
+            query("/harness-activity?require_metadata_only=true"),
             Some(home),
         )
         .await;
