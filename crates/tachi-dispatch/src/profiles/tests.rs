@@ -533,15 +533,25 @@ fn research_cannot_extend_its_budget_or_switch_to_execution() {
     assert_eq!(request.stage.as_deref(), Some("review"));
     assert_eq!(resolved.mcp_access.write_actions, Some(false));
 
+    let reject = |request: &mut TachiDispatchParams| {
+        resolve_and_apply_dispatch_profile(
+            request,
+            |_| Ok(Vec::new()),
+            |_| Ok(Vec::new()),
+            |_| false,
+        )
+        .unwrap_err()
+    };
+    let mut legacy = request.clone();
+    legacy.inject_tachi_mcp = Some(true);
+    assert!(reject(&mut legacy).contains("does not allow MCP access"));
+    legacy.inject_tachi_mcp = None;
+    let access = legacy.mcp_access.as_mut().unwrap();
+    access.allowed_facades.push("tachi_memory".into());
+    assert!(reject(&mut legacy).contains("does not allow MCP access"));
+
     request.max_turns = Some(2);
-    assert!(resolve_and_apply_dispatch_profile(
-        &mut request,
-        |_| Ok(Vec::new()),
-        |_| Ok(Vec::new()),
-        |_| false
-    )
-    .unwrap_err()
-    .contains("turn ceiling"));
+    assert!(reject(&mut request).contains("turn ceiling"));
 
     let mut staff = StaffAssignmentRequest::new(TachiDispatchReason::ExplicitUserRequest, "gather")
         .with_profile("codex_sol_research");

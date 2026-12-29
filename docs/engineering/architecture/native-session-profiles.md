@@ -23,7 +23,8 @@ separately admitted `dsh_executor` headless path remains distinct.
 | `opencode_terra_write` | OpenCode | `openai/gpt-6.1-terra` (default; overridable within `staff.json`) | Unspecified | Managed worktree | 8 | 600 |
 
 `codex_sol_research` gathers sources, extracts and caveats under the read-only
-review stage. Its single turn writes the report and finishes immediately without
+review stage. Tachi injects no MCP servers or facades into this profile.
+Its single turn writes the report and finishes immediately without
 an instruction or mailbox follow-up. The native session lifetime is 900 seconds.
 Remote review destinations cannot select this research role.
 
