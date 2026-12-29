@@ -1,5 +1,6 @@
 //! Opt-in local inference transport. The daemon owns its listener and the Vault session.
 use super::broker_inference_catalog::{self as catalog, InferenceProfile};
+use crate::history::settlements::{SettlementLedger, SettlementRecord};
 use crate::server_state::MemoryServer;
 use crate::vault_crypto::ZeroizingString;
 use serde_json::{json, Value};
@@ -82,7 +83,9 @@ impl Credentials for MemoryServer {
 
 struct Entry {
     scope: Scope,
-    digest: [u8; 32],
+    digest: String,
+    admitted_at: String,
+    settled_at: Option<Instant>,
     binding: Uuid,
     expires: u64,
     profile: Arc<InferenceProfile>,
@@ -97,33 +100,23 @@ impl Entry {
             || self.outcome.delivery == Some("pending")
     }
 
-    fn duplicate(
-        &self,
-        id: &str,
-        scope: &Scope,
-        alias: &str,
-        digest: &[u8; 32],
-    ) -> Result<Value, &'static str> {
-        if self.scope != *scope {
-            return Err("scope_denied");
-        }
-        if self.profile.alias != alias || self.digest != *digest {
-            return Err("id_conflict");
-        }
-        Ok(self.receipt(id))
-    }
     fn receipt(&self, id: &str) -> Value {
-        json!({"v":1,"id":id,"binding":self.binding,"alias":self.profile.alias,"recipient":"api.openai.com","model":self.profile.model,
+        let mut receipt = json!({"v":1,"id":id,"binding":self.binding,"alias":self.profile.alias,"recipient":"api.openai.com","model":self.profile.model,
             "alias_revision":self.profile.alias_revision,"deployment_revision":self.profile.deployment_revision,
             "pricing":{"revision":self.profile.pricing_revision,"context_tokens":self.profile.context_tokens,"prompt_micros_per_mtok":self.profile.prompt_micros_per_mtok,"completion_micros_per_mtok":self.profile.completion_micros_per_mtok},
             "attempt":self.attempt,"state":self.outcome.state,"detail":self.outcome.detail,"retry_after_secs":self.outcome.retry_after_secs,
-            "served_model":self.outcome.served_model,"usage":self.outcome.usage,"provider_state":self.outcome.provider_state,"delivery":self.outcome.delivery})
+            "served_model":self.outcome.served_model,"usage":self.outcome.usage,"provider_state":self.outcome.provider_state,"delivery":self.outcome.delivery});
+        if let Some(rate) = self.profile.cached_prompt_micros_per_mtok {
+            receipt["pricing"]["cached_prompt_micros_per_mtok"] = json!(rate);
+        }
+        receipt
     }
 }
 struct Broker {
     epoch: Uuid,
     started: Instant,
     entries: Mutex<HashMap<String, Entry>>,
+    settlements: SettlementLedger,
     calls: Arc<Semaphore>,
     credentials: Arc<dyn Credentials>,
     client: reqwest::Client,
@@ -131,10 +124,11 @@ struct Broker {
     pause: PathBuf,
     stop: CancellationToken,
 }
-fn digest(call: &Call) -> Result<[u8; 32], &'static str> {
+fn digest(call: &Call) -> Result<String, &'static str> {
     let mut canonical = serde_json::to_value(call).map_err(|_| "invalid_call")?;
     canonical.sort_all_objects();
-    Ok(Sha256::digest(serde_json::to_vec(&canonical).map_err(|_| "invalid_call")?).into())
+    let bytes = serde_json::to_vec(&canonical).map_err(|_| "invalid_call")?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 fn uid() -> u32 {
     // SAFETY: geteuid has no arguments, memory accesses, or preconditions.
@@ -362,10 +356,12 @@ pub(super) fn start(
     file.identity = Some(identity);
     fs::set_permissions(&file.path, fs::Permissions::from_mode(0o600))?;
     write_lock_owner(&mut file.lock_file, identity)?;
+    let settlements = SettlementLedger::open(&dir)?;
     let broker = Arc::new(Broker {
         epoch: Uuid::new_v4(),
         started: Instant::now(),
         entries: Mutex::default(),
+        settlements,
         calls: Arc::new(Semaphore::new(INFLIGHT)),
         credentials: Arc::new(server),
         client: upstream::client()?,
@@ -437,6 +433,15 @@ async fn frame<W: AsyncWrite + Unpin>(w: &mut W, value: &Value) -> io::Result<()
     timeout(Duration::from_secs(3), w.write_all(&bytes)).await?
 }
 
+impl SettlementRecord {
+    fn matches_scope(&self, scope: &Scope) -> bool {
+        self.agent == scope.agent()
+            && self.purpose == scope.purpose()
+            && self.conversation == scope.conversation.to_string()
+            && self.turn == scope.turn
+    }
+}
+
 impl Broker {
     fn paused(&self) -> bool {
         match fs::symlink_metadata(&self.pause) {
@@ -459,6 +464,93 @@ impl Broker {
             && issued <= current)
             .then(|| issued + TTL)
     }
+    fn recovered(&self, id: &str) -> Option<Arc<SettlementRecord>> {
+        self.expires(id)?;
+        self.settlements
+            .get_current_epoch(self.epoch, id)
+            .filter(|r| r.expires_tick > self.started.elapsed().as_secs())
+    }
+
+    fn duplicate(
+        &self,
+        entries: &HashMap<String, Entry>,
+        id: &str,
+        scope: &Scope,
+        alias: &str,
+        hash: &str,
+    ) -> Result<Option<Value>, &'static str> {
+        if let Some(entry) = entries.get(id) {
+            if entry.scope != *scope {
+                return Err("scope_denied");
+            }
+            if entry.profile.alias != alias || entry.digest != hash {
+                return Err("id_conflict");
+            }
+            return Ok(Some(entry.receipt(id)));
+        }
+        let Some(record) = self.recovered(id) else {
+            return Ok(None);
+        };
+        if !record.matches_scope(scope) {
+            return Err("scope_denied");
+        }
+        if record.alias != alias || record.call_digest_hex != hash {
+            return Err("id_conflict");
+        }
+        Ok(Some(record.receipt.clone()))
+    }
+
+    fn recovered_receipt(
+        &self,
+        id: &str,
+        scope: &Scope,
+        binding: Uuid,
+        hash: Option<&str>,
+    ) -> Result<Value, &'static str> {
+        let record = self
+            .recovered(id)
+            .filter(|r| scope.allowed() && r.matches_scope(scope) && r.binding == binding)
+            .ok_or("binding_denied")?;
+        if hash.is_some_and(|hash| hash != record.call_digest_hex) {
+            return Err("id_conflict");
+        }
+        Ok(record.receipt.clone())
+    }
+
+    async fn settle(
+        &self,
+        id: &str,
+        mut entries: tokio::sync::MutexGuard<'_, HashMap<String, Entry>>,
+    ) -> Result<Value, &'static str> {
+        let entry = entries.get_mut(id).ok_or("expired_id")?;
+        let receipt = entry.receipt(id);
+        let record = Arc::new(SettlementRecord {
+            v: 1,
+            id: id.to_owned(),
+            epoch: self.epoch,
+            binding: entry.binding,
+            expires_tick: entry.expires,
+            call_digest_hex: entry.digest.clone(),
+            alias: entry.profile.alias.clone(),
+            model: entry.profile.model.clone(),
+            agent: entry.scope.agent().to_owned(),
+            purpose: entry.scope.purpose().to_owned(),
+            conversation: entry.scope.conversation.to_string(),
+            turn: entry.scope.turn,
+            admitted_at: entry.admitted_at.clone(),
+            settled_at: jiff::Timestamp::now().to_string(),
+            receipt: receipt.clone(),
+        });
+        if !entry.active() {
+            entry.settled_at = Some(Instant::now());
+            self.settlements
+                .remember(record.clone(), self.started.elapsed().as_secs());
+        }
+        drop(entries);
+        self.settlements.persist(record).await;
+        Ok(receipt)
+    }
+
     async fn connection(&self, s: impl AsyncRead + AsyncWrite + Unpin) {
         let (r, writer) = tokio::io::split(s);
         let mut w = FrameWriter {
@@ -496,6 +588,7 @@ impl Broker {
         r: &mut R,
         w: &mut W,
     ) -> Result<Value, &'static str> {
+        let cancelling = matches!(request, Request::Cancel { .. });
         match request {
             Request::Hello {} => {
                 let creds = self.credentials.clone();
@@ -513,7 +606,8 @@ impl Broker {
                 Ok(json!({
                     "v":1, "epoch":self.epoch,"tick":tick,
                     "paused":paused,"active":active,"alias":catalog::ALIAS,"routes":routes,"wire":"responses",
-                    "capabilities":["text","function_tools","stream","cancel","uncapped_calls"],
+                    "capabilities":["text","function_tools","stream","cancel","uncapped_calls","reasoning"],
+                    "reasoning_limits":{"output_tokens":32768,"deadline_ms":300000,"idle_ms":120000},
                     "limits":{"frame_bytes":MAX_REQUEST,"output_tokens":8192,"deadline_ms":60000,"inflight":INFLIGHT,"ttl_seconds":TTL}
                 }))
             }
@@ -528,8 +622,11 @@ impl Broker {
                 }
                 let expires = self.expires(&id).ok_or("expired_id")?;
                 let hash = digest(&call)?;
-                if let Some(existing) = self.entries.lock().await.get(&id) {
-                    return existing.duplicate(&id, &scope, &alias, &hash);
+                {
+                    let entries = self.entries.lock().await;
+                    if let Some(receipt) = self.duplicate(&entries, &id, &scope, &alias, &hash)? {
+                        return Ok(receipt);
+                    }
                 }
                 if self.paused() {
                     return Err("admission_paused");
@@ -552,8 +649,8 @@ impl Broker {
                 }
                 let mut entries = self.entries.lock().await;
                 entries.retain(|_, e| e.expires > self.started.elapsed().as_secs() || e.active());
-                if let Some(existing) = entries.get(&id) {
-                    return existing.duplicate(&id, &scope, &alias, &hash);
+                if let Some(receipt) = self.duplicate(&entries, &id, &scope, &alias, &hash)? {
+                    return Ok(receipt);
                 }
                 if self.paused() {
                     return Err("admission_paused");
@@ -562,10 +659,18 @@ impl Broker {
                     return Err("expired_id");
                 }
                 if entries.len() >= MAX_RECEIPTS {
-                    return Err("saturated");
+                    let oldest = entries
+                        .iter()
+                        .filter_map(|(id, e)| e.settled_at.map(|at| (at, id)))
+                        .min_by_key(|(at, _)| *at)
+                        .map(|(_, id)| id.clone())
+                        .ok_or("saturated")?;
+                    entries.remove(&oldest);
                 }
                 let entry = Entry {
                     scope,
+                    admitted_at: jiff::Timestamp::now().to_string(),
+                    settled_at: None,
                     digest: hash,
                     binding: Uuid::new_v4(),
                     expires,
@@ -578,8 +683,11 @@ impl Broker {
                 entries.insert(id, entry);
                 Ok(result)
             }
-            Request::Cancel { id, scope, binding } => {
+            Request::Cancel { id, scope, binding } | Request::Receipt { id, scope, binding } => {
                 let mut entries = self.entries.lock().await;
+                if !entries.contains_key(&id) {
+                    return self.recovered_receipt(&id, &scope, binding, None);
+                }
                 let entry = lookup(
                     &mut entries,
                     &id,
@@ -587,22 +695,14 @@ impl Broker {
                     binding,
                     self.started.elapsed().as_secs(),
                 )?;
-                entry.cancel.cancel();
-                if entry.outcome.state == "admitted" {
-                    entry.outcome = Outcome::new("cancelled");
+                if cancelling {
+                    entry.cancel.cancel();
+                    if entry.outcome.state == "admitted" {
+                        entry.outcome = Outcome::new("cancelled");
+                        return self.settle(&id, entries).await;
+                    }
                 }
                 Ok(entry.receipt(&id))
-            }
-            Request::Receipt { id, scope, binding } => {
-                let mut entries = self.entries.lock().await;
-                Ok(lookup(
-                    &mut entries,
-                    &id,
-                    &scope,
-                    binding,
-                    self.started.elapsed().as_secs(),
-                )?
-                .receipt(&id))
             }
             Request::Invoke {
                 id,
@@ -612,6 +712,9 @@ impl Broker {
             } => {
                 let hash = digest(&call)?;
                 let mut entries = self.entries.lock().await;
+                if !entries.contains_key(&id) {
+                    return self.recovered_receipt(&id, &scope, binding, Some(&hash));
+                }
                 let entry = lookup(
                     &mut entries,
                     &id,
@@ -627,7 +730,7 @@ impl Broker {
                 }
                 if self.paused() {
                     entry.outcome = Outcome::new("admission_paused");
-                    return Ok(entry.receipt(&id));
+                    return self.settle(&id, entries).await;
                 }
                 let permit = self
                     .calls
@@ -671,11 +774,11 @@ impl Broker {
                         Ok(lease)
                     }
                 });
-                let (key, _permit) = match admitted {
+                let (key, permit) = match admitted {
                     Ok(lease) => lease,
                     Err(state) => {
                         entry.outcome = Outcome::new(state);
-                        return Ok(entry.receipt(&id));
+                        return self.settle(&id, entries).await;
                     }
                 };
                 let request = self
@@ -692,11 +795,17 @@ impl Broker {
                     profile.prompt_micros_per_mtok,
                     profile.completion_micros_per_mtok,
                 );
+                let policy = upstream::ResponsePolicy {
+                    model: &profile.model,
+                    rates,
+                    cached_prompt_rate: profile.cached_prompt_micros_per_mtok,
+                    allow_reasoning: call.reasoning.is_some(),
+                };
                 let mut end = tokio::select! {biased;
                     ()=cancel.cancelled()=>Outcome::new("cancelled"),
                     _=r.read(&mut b)=>Outcome::unknown("consumer_lost"),
                     ()=tokio::time::sleep_until(deadline)=>Outcome::unknown("deadline"),
-                    end=upstream::run(request,call.stream,&profile.model,rates,w)=>end
+                    end=upstream::run(request,call.stream,policy,w)=>end
                 };
                 let mut entries = self.entries.lock().await;
                 let entry = entries.get_mut(&id).ok_or("expired_id")?;
@@ -704,8 +813,13 @@ impl Broker {
                 end.delivery = output.as_ref().map(|_| "pending");
                 entry.outcome = end;
                 let Some(output) = output else {
-                    return Ok(entry.receipt(&id));
+                    // A closed provider socket must free its slot before ledger I/O.
+                    drop(permit);
+                    return self.settle(&id, entries).await;
                 };
+                // Deliver the output frame and release the concurrency slot
+                // before any disk ledger I/O so lock contention can never stall
+                // frame delivery, cancellation, or active-slot drain.
                 drop(entries);
                 let delivered = tokio::select! {biased;
                     ()=cancel.cancelled()=>false,
@@ -716,7 +830,8 @@ impl Broker {
                 let mut entries = self.entries.lock().await;
                 let entry = entries.get_mut(&id).ok_or("expired_id")?;
                 entry.outcome.delivery = Some(if delivered { "written" } else { "interrupted" });
-                Ok(entry.receipt(&id))
+                drop(permit);
+                self.settle(&id, entries).await
             }
         }
     }

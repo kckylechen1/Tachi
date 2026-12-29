@@ -64,8 +64,8 @@ pub(super) enum Request {
 pub(super) struct Scope {
     agent: String,
     purpose: String,
-    conversation: Uuid,
-    turn: Uuid,
+    pub(super) conversation: Uuid,
+    pub(super) turn: Uuid,
 }
 
 impl Scope {
@@ -82,6 +82,20 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Reasoning {
+    pub effort: ReasoningEffort,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Call {
@@ -94,6 +108,8 @@ pub(super) struct Call {
     #[serde(default)]
     tools: Vec<Tool>,
     temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<Reasoning>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -155,8 +171,16 @@ fn identifier(name: &str) -> bool {
 
 impl Call {
     pub fn body(&self, model: &str) -> Result<Value, &'static str> {
-        if !(1..=60_000).contains(&self.deadline_ms)
-            || !(1..=8192).contains(&self.max_output_tokens)
+        let (deadline, tokens) = if self.reasoning.is_some() {
+            if self.temperature.is_some() {
+                return Err("unsupported_request");
+            }
+            (300_000, 32_768)
+        } else {
+            (60_000, 8192)
+        };
+        if !(1..=deadline).contains(&self.deadline_ms)
+            || !(1..=tokens).contains(&self.max_output_tokens)
             || self.input.is_empty()
             || self.input.len() > 128
             || self.tools.len() > 64
@@ -198,6 +222,9 @@ impl Call {
         if !self.instructions.is_empty() {
             body["instructions"] = json!(self.instructions);
         }
+        if let Some(reasoning) = self.reasoning {
+            body["reasoning"] = json!({"effort": reasoning.effort});
+        }
         if let Some(t) = self.temperature {
             body["temperature"] = json!(t);
         }
@@ -218,5 +245,26 @@ pub(super) fn charge(
 ) -> Option<u64> {
     let total = u128::from(input) * u128::from(prompt_rate);
     let total = total.checked_add(u128::from(output) * u128::from(completion_rate))?;
+    total.div_ceil(1_000_000).try_into().ok()
+}
+
+pub(super) fn charge_with_cached(
+    input: u64,
+    cached_input: u64,
+    output: u64,
+    prompt_rate: u64,
+    cached_prompt_rate: Option<u64>,
+    completion_rate: u64,
+) -> Option<u64> {
+    let cached = cached_input.min(input);
+    if cached == 0 {
+        return charge(input, output, prompt_rate, completion_rate);
+    }
+    let uncached = input - cached;
+    let cached_rate = cached_prompt_rate.unwrap_or(prompt_rate);
+    let total = u128::from(uncached)
+        .checked_mul(prompt_rate.into())?
+        .checked_add(u128::from(cached).checked_mul(cached_rate.into())?)?
+        .checked_add(u128::from(output).checked_mul(completion_rate.into())?)?;
     total.div_ceil(1_000_000).try_into().ok()
 }

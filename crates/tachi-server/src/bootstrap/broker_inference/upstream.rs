@@ -1,5 +1,5 @@
 //! One Responses POST, with a shared cap on all bytes consumed from the provider.
-use super::{frame, wire::charge};
+use super::{frame, wire::charge_with_cached};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::io::AsyncWrite;
@@ -15,7 +15,6 @@ pub(super) fn client() -> Result<reqwest::Client, reqwest::Error> {
         .retry(reqwest::retry::never())
         .http1_only()
         .connect_timeout(Duration::from_secs(5))
-        .read_timeout(Duration::from_secs(15))
         .build()
 }
 
@@ -51,11 +50,19 @@ impl Outcome {
     }
 }
 
-fn terminal(response: &Value, model: &str, rates: (u64, u64)) -> Outcome {
+#[derive(Clone, Copy)]
+pub(super) struct ResponsePolicy<'a> {
+    pub model: &'a str,
+    pub rates: (u64, u64),
+    pub cached_prompt_rate: Option<u64>,
+    pub allow_reasoning: bool,
+}
+
+fn terminal(response: &Value, policy: ResponsePolicy<'_>) -> Outcome {
     let Some(served) = response["model"].as_str() else {
         return Outcome::unknown("missing_model");
     };
-    if served != model {
+    if served != policy.model {
         return Outcome::unknown("served_model_mismatch");
     }
     let state = match response["status"].as_str() {
@@ -68,8 +75,29 @@ fn terminal(response: &Value, model: &str, rates: (u64, u64)) -> Outcome {
         _ => return Outcome::unknown("invalid_terminal"),
     };
     let usage = &response["usage"];
-    let usage=usage["input_tokens"].as_u64().zip(usage["output_tokens"].as_u64())
-        .map(|(input,output)|json!({"input_tokens":input,"output_tokens":output,"cost_micros":charge(input,output,rates.0,rates.1)}));
+    let usage = usage["input_tokens"]
+        .as_u64()
+        .zip(usage["output_tokens"].as_u64())
+        .map(|(input, output)| {
+            let cached = usage["input_tokens_details"]["cached_tokens"].as_u64();
+            let reasoning = usage["output_tokens_details"]["reasoning_tokens"].as_u64();
+            let cost = charge_with_cached(
+                input,
+                cached.unwrap_or(0),
+                output,
+                policy.rates.0,
+                policy.cached_prompt_rate,
+                policy.rates.1,
+            );
+            let mut usage = json!({"input_tokens":input,"output_tokens":output,"cost_micros":cost});
+            if let Some(count) = cached {
+                usage["cached_input_tokens"] = json!(count);
+            }
+            if let Some(count) = reasoning {
+                usage["reasoning_tokens"] = json!(count);
+            }
+            usage
+        });
     Outcome {
         provider_state: Some(state),
         served_model: Some(served.to_owned()),
@@ -80,10 +108,23 @@ fn terminal(response: &Value, model: &str, rates: (u64, u64)) -> Outcome {
 
 // Forward only output items consumed by the text/function client. Provider error
 // bodies, echoed instructions, metadata and headers never enter the local stream.
+#[cfg(test)]
 fn output(r: &Value, model: &str, rates: (u64, u64)) -> Outcome {
-    let mut end = terminal(r, model, rates);
+    decode_output(
+        r,
+        ResponsePolicy {
+            model,
+            rates,
+            cached_prompt_rate: None,
+            allow_reasoning: false,
+        },
+    )
+}
+
+fn decode_output(r: &Value, policy: ResponsePolicy<'_>) -> Outcome {
+    let mut end = terminal(r, policy);
     if matches!(end.state, "completed" | "truncated" | "incomplete") {
-        match output_items(r) {
+        match output_items(r, policy.allow_reasoning) {
             Ok(items) => end.output_frame = Some(json!({"output":items})),
             Err(detail) => {
                 end.state = "protocol_error";
@@ -94,7 +135,7 @@ fn output(r: &Value, model: &str, rates: (u64, u64)) -> Outcome {
     end
 }
 
-fn output_items(r: &Value) -> Result<Vec<Value>, &'static str> {
+fn output_items(r: &Value, allow_reasoning: bool) -> Result<Vec<Value>, &'static str> {
     let Some(items) = r["output"].as_array() else {
         return Err("invalid_output");
     };
@@ -124,7 +165,7 @@ fn output_items(r: &Value) -> Result<Vec<Value>, &'static str> {
                     }
                 }
             }
-            // An opaque reasoning item requires a different history contract.
+            Some("reasoning") if allow_reasoning => continue,
             _ => return Err("unsupported_output"),
         }
     }
@@ -134,8 +175,7 @@ fn output_items(r: &Value) -> Result<Vec<Value>, &'static str> {
 async fn event<W: AsyncWrite + Unpin>(
     w: &mut W,
     data: &[u8],
-    model: &str,
-    rates: (u64, u64),
+    policy: ResponsePolicy<'_>,
     identified: &mut bool,
 ) -> Option<Outcome> {
     let Ok(v) = serde_json::from_slice::<Value>(data) else {
@@ -145,7 +185,7 @@ async fn event<W: AsyncWrite + Unpin>(
         return Some(Outcome::unknown("invalid_event"));
     };
     if kind == "response.created" {
-        if *identified || v["response"]["model"].as_str() != Some(model) {
+        if *identified || v["response"]["model"].as_str() != Some(policy.model) {
             return Some(Outcome::unknown("served_model_mismatch"));
         }
         *identified = true;
@@ -159,7 +199,7 @@ async fn event<W: AsyncWrite + Unpin>(
             if kind.strip_prefix("response.") != v["response"]["status"].as_str() {
                 return Some(Outcome::unknown("invalid_terminal"));
             }
-            Some(output(&v["response"], model, rates))
+            Some(decode_output(&v["response"], policy))
         }
         "error" => Some(Outcome::unknown("provider_stream_error")),
         "response.output_text.delta"
@@ -188,13 +228,12 @@ async fn event<W: AsyncWrite + Unpin>(
 pub(super) async fn run<W: AsyncWrite + Unpin>(
     request: reqwest::RequestBuilder,
     stream: bool,
-    model: &str,
-    rates: (u64, u64),
+    policy: ResponsePolicy<'_>,
     w: &mut W,
 ) -> Outcome {
-    let mut response = match request.send().await {
-        Ok(r) => r,
-        Err(_) => return Outcome::unknown("transport"),
+    let idle_timeout = Duration::from_secs(if policy.allow_reasoning { 120 } else { 15 });
+    let Ok(Ok(mut response)) = tokio::time::timeout(idle_timeout, request.send()).await else {
+        return Outcome::unknown("transport");
     };
     if !response.status().is_success() {
         let code = match response.status().as_u16() {
@@ -218,8 +257,8 @@ pub(super) async fn run<W: AsyncWrite + Unpin>(
     let mut total = 0;
     let mut identified = false;
     loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
+        match tokio::time::timeout(idle_timeout, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
                 total += chunk.len();
                 if total > MAX_RESPONSE {
                     return Outcome::unknown("response_limit");
@@ -240,7 +279,7 @@ pub(super) async fn run<W: AsyncWrite + Unpin>(
                         buf.pop();
                     }
                     if buf.is_empty() && !data.is_empty() {
-                        if let Some(end) = event(w, &data, model, rates, &mut identified).await {
+                        if let Some(end) = event(w, &data, policy, &mut identified).await {
                             return end;
                         }
                         data.clear();
@@ -253,14 +292,14 @@ pub(super) async fn run<W: AsyncWrite + Unpin>(
                     buf.clear();
                 }
             }
-            Ok(None) if !stream => {
+            Ok(Ok(None)) if !stream => {
                 return match serde_json::from_slice(&buf) {
-                    Ok(r) => output(&r, model, rates),
+                    Ok(r) => decode_output(&r, policy),
                     Err(_) => Outcome::unknown("invalid_response"),
                 }
             }
-            Ok(None) => return Outcome::unknown("missing_terminal"),
-            Err(_) => return Outcome::unknown("transport"),
+            Ok(Ok(None)) => return Outcome::unknown("missing_terminal"),
+            Ok(Err(_)) | Err(_) => return Outcome::unknown("transport"),
         }
     }
 }

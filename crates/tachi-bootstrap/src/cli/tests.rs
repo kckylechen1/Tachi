@@ -1682,6 +1682,48 @@ fn cli_command_tree_builds_within_a_bounded_stack() {
     );
 }
 
+#[test]
+fn broker_settlements_parses_filters_and_default_limit() {
+    let cli = Cli::try_parse_from([
+        "tachi",
+        "broker",
+        "settlements",
+        "--agent",
+        "bot",
+        "--purpose",
+        "chat",
+        "--alias",
+        "openai.default",
+        "--limit",
+        "3",
+        "--json",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Commands::Broker {
+            action: BrokerAction::Settlements {
+                agent: Some(agent),
+                purpose: Some(purpose),
+                alias: Some(alias),
+                limit: 3,
+                json: true,
+            }
+        }) if agent == "bot" && purpose == "chat" && alias == "openai.default"
+    ));
+    let cli = Cli::try_parse_from(["tachi", "broker", "settlements"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Commands::Broker {
+            action: BrokerAction::Settlements {
+                limit: 50,
+                json: false,
+                ..
+            }
+        })
+    ));
+}
+
 // #1681 D2: alias governance is plan/apply, and the CLI has to make that the
 // only shape available. A `broker bind` convenience verb would land a routing
 // change with no artifact anyone reviewed, so its absence is part of the

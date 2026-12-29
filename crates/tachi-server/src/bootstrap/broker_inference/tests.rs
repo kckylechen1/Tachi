@@ -4,6 +4,7 @@ use tokio::net::{TcpListener, UnixStream};
 
 struct TestCredentials {
     allow_lease: AtomicBool,
+    cached_rate: Option<u64>,
     on_routes: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Credentials for TestCredentials {
@@ -14,7 +15,9 @@ impl Credentials for TestCredentials {
         purpose: &str,
     ) -> Result<InferenceProfile, catalog::ResolveError> {
         if alias == catalog::ALIAS && agent == "default" && purpose == "chat" {
-            Ok(catalog::fixture_profile())
+            let mut profile = catalog::fixture_profile();
+            profile.cached_prompt_micros_per_mtok = self.cached_rate;
+            Ok(profile)
         } else if alias == "openai.coder" && agent == "coder" && purpose == "review" {
             Ok(catalog::fixture_profile_for(
                 "openai.coder",
@@ -52,9 +55,18 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::in_home(tempfile::tempdir().unwrap(), None).await
+    }
+    async fn in_home(home: tempfile::TempDir, cached_rate: Option<u64>) -> Self {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = home.path().join("inference");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
         let creds = Arc::new(TestCredentials {
+            cached_rate,
             allow_lease: AtomicBool::new(true),
             on_routes: std::sync::Mutex::default(),
         });
@@ -62,11 +74,12 @@ impl Fixture {
             epoch: Uuid::new_v4(),
             started: Instant::now(),
             entries: Mutex::default(),
+            settlements: SettlementLedger::open(&dir).unwrap(),
             calls: Arc::new(Semaphore::new(INFLIGHT)),
             credentials: creds.clone(),
             client: upstream::client().unwrap(),
             endpoint: format!("http://{}/v1/responses", upstream.local_addr().unwrap()),
-            pause: dir.path().join("paused"),
+            pause: dir.join("paused"),
             stop: CancellationToken::new(),
         });
         let id = format!("{}.{}.{}", broker.epoch, 0, Uuid::new_v4());
@@ -76,7 +89,7 @@ impl Fixture {
             upstream,
             scope: json!({"agent":"default","purpose":"chat","conversation":Uuid::new_v4(),"turn":Uuid::new_v4()}),
             id,
-            _dir: dir,
+            _dir: home,
         }
     }
     fn call(&self, stream: bool) -> Value {
@@ -459,6 +472,11 @@ async fn responses_tools_usage_and_partial_stream_do_not_replay() {
         if matches!(mode, "stream" | "json") {
             assert_eq!(end["state"], "completed");
             assert_eq!(end["usage"]["cost_micros"], 10);
+            assert!(end["usage"].get("cached_input_tokens").is_none());
+            assert!(end["usage"].get("reasoning_tokens").is_none());
+            assert!(end["pricing"]
+                .get("cached_prompt_micros_per_mtok")
+                .is_none());
         } else {
             assert_eq!(end["state"], "outcome_unknown");
             assert!(end["usage"].is_null());
@@ -467,6 +485,9 @@ async fn responses_tools_usage_and_partial_stream_do_not_replay() {
             assert_eq!(end["retry_after_secs"], 6);
         }
         assert!(!end.to_string().contains("private_"));
+        let ledger = fs::read_to_string(f._dir.path().join("inference/settlements.jsonl")).unwrap();
+        assert!(!ledger.contains("private_"));
+        assert!(!ledger.contains("weather"));
         assert_eq!(
             f.get(f.request("invoke", Some(&binding), Some(&call)))
                 .await,
@@ -629,6 +650,201 @@ async fn interrupted_delivery(expire: bool) {
         .is_err());
     assert_eq!(end["provider_state"], "completed");
     assert_eq!(end["delivery"], "interrupted");
+    let records = crate::history::settlements::read_existing(f._dir.path()).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].receipt, end);
     assert_eq!(end["served_model"], "fixture-model");
     assert_eq!(end["usage"], pending["usage"]);
+}
+
+#[test]
+fn reasoning_limits_are_opt_in_and_cached_charge_rounds_once() {
+    let mut call = json!({"deadline_ms":60000,"max_output_tokens":8192,"stream":false,
+        "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]});
+    let body = |value: &Value| {
+        serde_json::from_value::<Call>(value.clone())
+            .unwrap()
+            .body("fixture")
+    };
+    assert!(body(&call).unwrap().get("reasoning").is_none());
+    for (key, limit) in [("deadline_ms", 60000), ("max_output_tokens", 8192)] {
+        call[key] = json!(limit + 1);
+        assert_eq!(body(&call), Err("unsupported_request"));
+        call[key] = json!(limit);
+    }
+    call["reasoning"] = json!({"effort":"medium"});
+    call["deadline_ms"] = json!(300000);
+    call["max_output_tokens"] = json!(32768);
+    assert_eq!(body(&call).unwrap()["reasoning"], call["reasoning"]);
+    call["temperature"] = json!(0.0);
+    assert_eq!(body(&call), Err("unsupported_request"));
+    assert_eq!(
+        wire::charge_with_cached(2, 1, 1, 400_000, Some(100_000), 500_000),
+        Some(1)
+    );
+    assert_eq!(
+        wire::charge_with_cached(2, 9, 0, 1_000_000, Some(0), 1),
+        Some(0)
+    );
+    assert_eq!(
+        wire::charge_with_cached(2, 1, 0, 1_000_000, None, 1),
+        Some(2)
+    );
+    assert_eq!(
+        wire::charge_with_cached(u64::MAX, 1, u64::MAX, u64::MAX, None, u64::MAX),
+        None
+    );
+}
+
+async fn send_json(upstream: &mut tokio::net::TcpStream, response: &Value) {
+    let body = response.to_string();
+    upstream
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reasoning_only_when_requested_and_cached_tokens_are_discounted() {
+    for (opt_in, stream) in [(false, false), (true, false), (true, true)] {
+        let f = Fixture::in_home(tempfile::tempdir().unwrap(), Some(250_000)).await;
+        let hello = f.get(json!({"op":"hello"})).await;
+        assert!(hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reasoning")));
+        assert_eq!(
+            hello["reasoning_limits"],
+            json!({"output_tokens":32768,"deadline_ms":300000,"idle_ms":120000})
+        );
+        let mut call = f.call(stream);
+        call["instructions"] = json!("private_instructions");
+        if opt_in {
+            call["reasoning"] = json!({"effort":"medium"});
+            call["deadline_ms"] = json!(300000);
+            call["max_output_tokens"] = json!(32768);
+        }
+        let binding = f.admit(&call).await;
+        let mut client = f
+            .open(f.request("invoke", Some(&binding), Some(&call)))
+            .await;
+        let (mut upstream, body) = f.received().await;
+        assert_eq!(body.get("reasoning"), call.get("reasoning"));
+        assert_eq!(body["store"], false);
+        let response = json!({"model":"fixture-model","status":"completed",
+            "usage":{"input_tokens":10,"output_tokens":5,"input_tokens_details":{"cached_tokens":8},"output_tokens_details":{"reasoning_tokens":3}},
+            "output":[{"type":"reasoning","summary":"private_reasoning"},{"type":"message","content":[{"type":"output_text","text":"private_completion"}]}]});
+        if stream {
+            let created = json!({"type":"response.created","response":{"model":"fixture-model"}});
+            let terminal = json!({"type":"response.completed","response":response});
+            let events = format!("data: {created}\n\ndata: {terminal}\n\n");
+            upstream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{events}", events.len()).as_bytes()).await.unwrap();
+        } else {
+            send_json(&mut upstream, &response).await;
+        }
+        if opt_in {
+            assert_eq!(
+                line(&mut client).await,
+                json!({"output":[{"type":"output_text","text":"private_completion"}]})
+            );
+        }
+        let end = line(&mut client).await;
+        assert_eq!(
+            end["state"],
+            if opt_in {
+                "completed"
+            } else {
+                "protocol_error"
+            }
+        );
+        if !opt_in {
+            assert_eq!(end["detail"], "unsupported_output");
+        }
+        assert_eq!(end["pricing"]["cached_prompt_micros_per_mtok"], 250_000);
+        assert_eq!(
+            end["usage"],
+            json!({"input_tokens":10,"output_tokens":5,"cached_input_tokens":8,"reasoning_tokens":3,"cost_micros":9})
+        );
+        let ledger = fs::read_to_string(f._dir.path().join("inference/settlements.jsonl")).unwrap();
+        for secret in [
+            "private_",
+            "fixture-account",
+            "fixture-ref",
+            "local-test-only",
+        ] {
+            assert!(!ledger.contains(secret));
+        }
+    }
+}
+
+#[tokio::test]
+async fn evicted_receipts_remain_scoped_until_restart_and_history_survives() {
+    use crate::history::settlements::load_deduplicated_settlements;
+    let mut f = Fixture::new().await;
+    let call = f.call(false);
+    let first = f.id.clone();
+    let mut receipt = Value::Null;
+    let response = json!({"model":"fixture-model","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}});
+    for n in 0..=MAX_RECEIPTS {
+        if n > 0 {
+            f.id = format!("{}.0.{}", f.broker.epoch, Uuid::new_v4());
+        }
+        let binding = f.admit(&call).await;
+        let mut client = f
+            .open(f.request("invoke", Some(&binding), Some(&call)))
+            .await;
+        let (mut upstream, _) = f.received().await;
+        send_json(&mut upstream, &response).await;
+        assert_eq!(line(&mut client).await["output"], json!([]));
+        let end = line(&mut client).await;
+        assert_eq!(end["state"], "completed");
+        assert_eq!(end["delivery"], "written");
+        if n == 0 {
+            receipt = end;
+        }
+    }
+    f.id = first;
+    assert!(!f.broker.entries.lock().await.contains_key(&f.id));
+    let binding = &receipt["binding"];
+    let admit = f.request("admit", None, Some(&call));
+    let bound = f.request("receipt", Some(binding), None);
+    let invoke = f.request("invoke", Some(binding), Some(&call));
+    for req in [
+        admit.clone(),
+        bound.clone(),
+        invoke.clone(),
+        f.request("cancel", Some(binding), None),
+    ] {
+        assert_eq!(f.get(req).await, receipt);
+    }
+    let mut wrong = admit.clone();
+    wrong["scope"]["turn"] = json!(Uuid::new_v4());
+    assert_eq!(f.get(wrong).await["error"], "scope_denied");
+    let mut wrong = admit.clone();
+    wrong["alias"] = json!("openai.coder");
+    assert_eq!(f.get(wrong).await["error"], "id_conflict");
+    let mut wrong = bound.clone();
+    wrong["binding"] = json!(Uuid::new_v4());
+    assert_eq!(f.get(wrong).await["error"], "binding_denied");
+    let mut wrong = invoke;
+    wrong["call"]["instructions"] = json!("different");
+    assert_eq!(f.get(wrong).await["error"], "id_conflict");
+    let Fixture { _dir: home, .. } = f;
+    let restarted = Fixture::in_home(home, None).await;
+    assert_eq!(restarted.get(bound).await["error"], "binding_denied");
+    assert_eq!(restarted.get(admit).await["error"], "expired_id");
+    let records = load_deduplicated_settlements(restarted._dir.path()).unwrap();
+    assert_eq!(records.len(), MAX_RECEIPTS + 1);
+    assert_eq!(records[0].receipt, receipt);
+    let path = restarted._dir.path().join("inference/settlements.jsonl");
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    assert!(!fs::read_to_string(path)
+        .unwrap()
+        .contains("private_prompt_marker"));
 }

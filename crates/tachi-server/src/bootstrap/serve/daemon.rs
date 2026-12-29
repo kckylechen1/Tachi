@@ -828,6 +828,7 @@ async fn handle_harness_activity(
         };
         let report = crate::history::query_activity_with_config(
             &config,
+            &tachi_home,
             &user_home,
             &crate::history::ActivityQuery {
                 harnesses,
