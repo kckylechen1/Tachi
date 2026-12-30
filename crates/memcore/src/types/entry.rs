@@ -207,7 +207,7 @@ impl Default for GcConfig {
 /// Field mapping from legacy systems:
 ///   OpenClaw: entry_id → id, lossless_restatement → text, timestamp → timestamp
 ///   MCP:      id → id, text → text, created_at → timestamp
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryEntry {
     /// UUID primary key.
     /// Accepts "entry_id" from OpenClaw JSON for backward compat.

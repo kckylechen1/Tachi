@@ -56,6 +56,13 @@ impl ContinuityEventTarget {
         }
     }
 
+    pub(super) fn background_identity(&self) -> Option<&str> {
+        match &self.db_path {
+            Some(ContinuityDbPath::Background(binding)) => Some(&binding.db.identity),
+            _ => None,
+        }
+    }
+
     fn with_store<T>(
         &self,
         server: &MemoryServer,
@@ -248,7 +255,7 @@ pub(super) fn resolve_projection_write_target(
 }
 
 pub(super) enum ProjectionWriteOutcome {
-    Written,
+    Applied,
     Retired,
 }
 
@@ -256,15 +263,23 @@ pub(super) fn upsert_projection_memory(
     server: &MemoryServer,
     target: &ContinuityEventTarget,
     entry: &MemoryEntry,
+    replay: Option<&MemoryEntry>,
 ) -> Result<ProjectionWriteOutcome, String> {
-    let write = |store: &mut memcore::MemoryStore| match store.upsert(entry) {
-        Ok(()) => Ok(ProjectionWriteOutcome::Written),
-        // Canonical deletion can commit after the read-side admission. Only
-        // this typed refusal is a skip; storage/routing failures stay errors.
-        Err(memcore::MemoryError::ProjectionRetired { .. }) => Ok(ProjectionWriteOutcome::Retired),
-        Err(error) => Err(format!("upsert projection memory: {error}")),
-    };
-    target.with_store(server, StoreAccess::Write, write)
+    target.with_store(server, StoreAccess::Write, |store| {
+        let result = match replay {
+            Some(expected) => store.verify_projection_replay(expected),
+            None => store.upsert(entry).map(|()| true),
+        };
+        match result {
+            Ok(true) => Ok(ProjectionWriteOutcome::Applied),
+            Ok(false) => Err("projection changed during background replay".into()),
+            // A concurrent delete can retire the row after read-side admission.
+            Err(memcore::MemoryError::ProjectionRetired { .. }) => {
+                Ok(ProjectionWriteOutcome::Retired)
+            }
+            Err(error) => Err(format!("upsert projection memory: {error}")),
+        }
+    })
 }
 
 pub(super) fn is_projection_retired(
@@ -321,6 +336,110 @@ pub(super) fn add_memory_edge(
             .add_edge_with_provenance(edge, &provenance)
             .map_err(|e| format!("add continuity graph edge: {e}"))
     })
+}
+
+pub(super) struct BackgroundClaim {
+    pub receipt: usize,
+    pub ordinal: usize,
+    pub event_id: String,
+    pub projection_id: String,
+    pub edge: MemoryEdge,
+}
+
+pub(super) fn add_background_edges(
+    server: &MemoryServer,
+    target: &ContinuityEventTarget,
+    claims: &[BackgroundClaim],
+) -> Vec<Result<bool, String>> {
+    // A triple can have several claims in one event and several events.
+    // Group in pass order. An error on one triple must not drop another.
+    let mut groups = std::collections::BTreeMap::new();
+    for (idx, claim) in claims.iter().enumerate() {
+        let edge = &claim.edge;
+        let key = (&edge.source_id, &edge.target_id, &edge.relation);
+        groups.entry(key).or_insert_with(Vec::new).push(idx);
+    }
+    let mut outcomes = vec![Ok(false); claims.len()];
+    for group in groups.values() {
+        let result = target.with_store(server, StoreAccess::Write, |store| {
+            let identity = target
+                .background_identity()
+                .ok_or("missing background binding")?;
+            store
+                .with_state_transaction(|_| {
+                    let mut fresh = Vec::new();
+                    let mut pending = std::collections::HashSet::new();
+                    let mut winner = None;
+                    for &idx in group {
+                        let claim = &claims[idx];
+                        let edge = &claim.edge;
+                        if store.is_projection_retired(&claim.projection_id)? {
+                            return Err(memcore::MemoryError::ProjectionRetired {
+                                memory_id: claim.projection_id.clone(),
+                            });
+                        }
+                        let evidence = serde_json::to_vec(&(identity, claim.ordinal, edge))
+                            .map_err(|e| memcore::MemoryError::InvalidInput(e.to_string()))?;
+                        let provenance = memcore::db::EdgeProvenance {
+                            capture_event_kind: "tachi.continuity.timeline.v1".into(),
+                            capture_event_id: claim.event_id.clone(),
+                            evidence_hash: Some(crate::tool_params::sha256_hex(&evidence)),
+                            ..continuity_edge_provenance()
+                        };
+                        let active: Option<bool> = store.connection().query_row(
+                            "SELECT MAX(invalidated_at IS NULL) FROM edge_observations
+                              WHERE source_id=?1 AND target_id=?2 AND relation=?3
+                                AND capture_event_kind=?4 AND capture_event_id=?5 AND evidence_hash=?6",
+                            rusqlite::params![
+                                edge.source_id,
+                                edge.target_id,
+                                edge.relation,
+                                provenance.capture_event_kind,
+                                claim.event_id,
+                                provenance.evidence_hash
+                            ],
+                            |row| row.get(0),
+                        )?;
+                        // Invalidated evidence is consumed but cannot win the graph row.
+                        if active == Some(false) {
+                            continue;
+                        }
+                        winner = Some(edge);
+                        // Repeated timeline hints can queue one claim more than
+                        // once before any insert is visible. The hash includes the ordinal.
+                        if active.is_none()
+                            && pending.insert((&claim.event_id, provenance.evidence_hash.clone()))
+                        {
+                            fresh.push((idx, provenance));
+                        }
+                    }
+                    if let Some(edge) = winner.filter(|_| !fresh.is_empty()) {
+                        if store.get(&edge.source_id)?.is_none()
+                            || store.get(&edge.target_id)?.is_none()
+                        {
+                            return Err(memcore::MemoryError::InvalidInput(
+                                "endpoint memory missing".into(),
+                            ));
+                        }
+                        // The ledger records each new claim's original hash against
+                        // this triple. The mutable row always reflects the last
+                        // eligible claim, even if a prior pass already observed it.
+                        for (idx, provenance) in fresh {
+                            store.add_edge_with_provenance_within_tx(edge, &provenance)?;
+                            outcomes[idx] = Ok(true);
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(|e| format!("add continuity graph edge: {e}"))
+        });
+        if let Err(error) = result {
+            for &idx in group {
+                outcomes[idx] = Err(error.clone());
+            }
+        }
+    }
+    outcomes
 }
 
 pub(super) fn list_projection_memories(
@@ -456,7 +575,8 @@ mod tests {
                 false,
             )
             .expect("resolve routed target");
-            upsert_projection_memory(&server, &routed, &entry).expect("upsert projection memory");
+            upsert_projection_memory(&server, &routed, &entry, None)
+                .expect("upsert projection memory");
 
             let in_hapi = server
                 .with_named_project_store_read("hapi", |store| {
@@ -526,7 +646,8 @@ mod tests {
                 false,
             )
             .expect("resolve routed target");
-            upsert_projection_memory(&server, &routed, &entry).expect("upsert projection memory");
+            upsert_projection_memory(&server, &routed, &entry, None)
+                .expect("upsert projection memory");
 
             let in_quant = server
                 .with_named_project_store_read("quant", |store| {
@@ -564,7 +685,8 @@ mod tests {
                 false,
             )
             .expect("resolve routed target (db_path skips unchanged)");
-            upsert_projection_memory(&server, &routed, &entry).expect("upsert projection memory");
+            upsert_projection_memory(&server, &routed, &entry, None)
+                .expect("upsert projection memory");
 
             let in_pinned = server
                 .with_path_store_read(&pinned_db, |store| {
@@ -618,7 +740,7 @@ mod tests {
                 existing_1.is_none(),
                 "round 1 is a genuinely fresh row: {existing_1:?}"
             );
-            upsert_projection_memory(&server, &routed_1, &entry).expect("round 1 upsert");
+            upsert_projection_memory(&server, &routed_1, &entry, None).expect("round 1 upsert");
 
             // Round 2: SAME event/projection/key -> same deterministic id.
             // The existing-row lookup must use the SAME routed target as
@@ -662,7 +784,7 @@ mod tests {
             let entry = projection_entry("projection-6", Some("equity_trading"));
             // The row already lives at "quant" — projected back when
             // `equity_trading` had no registered route at all.
-            upsert_projection_memory(&server, &target, &entry)
+            upsert_projection_memory(&server, &target, &entry, None)
                 .expect("seed pre-existing row at the pre-gate target");
 
             // `equity_trading` is now registered to route to "hapi", and

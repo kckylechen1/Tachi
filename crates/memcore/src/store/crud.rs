@@ -1156,6 +1156,19 @@ impl MemoryStore {
         db::is_projection_retired(&self.conn, id)
     }
 
+    /// Confirm a projection fixed point under the same writer exclusion and
+    /// retirement gate as an upsert. Never accept a stale planning read.
+    pub fn verify_projection_replay(&self, expected: &MemoryEntry) -> Result<bool, MemoryError> {
+        self.validate_write_path(expected)?;
+        db::retry_memory_locked("verify projection replay", &self.db_label, || {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            db::refuse_retired_projection_write(&tx, &expected.id)?;
+            let matches = self.get(&expected.id)?.as_ref() == Some(expected);
+            tx.commit()?;
+            Ok(matches)
+        })
+    }
+
     pub fn list_wiki_duplicate_candidates(
         &self,
         path: &str,

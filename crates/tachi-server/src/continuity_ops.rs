@@ -391,6 +391,227 @@ mod tests {
     }
 
     #[test]
+    fn background_replay_settles_shared_rows_and_retries_only_missing_edges() {
+        check_background_replay(false);
+        check_background_replay(true);
+    }
+
+    fn check_background_replay(all_at_once: bool) {
+        use crate::server_methods::BackgroundRound;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let db = home.join("global.db");
+        let server =
+            MemoryServer::new_isolated_with_home_for_test(db.clone(), None, home.clone()).unwrap();
+        crate::manifest::Manifest::empty()
+            .save(&home.join("manifest.json"))
+            .unwrap();
+        let mut binding = BackgroundRound::for_server(&server)
+            .unwrap()
+            .configured(&db)
+            .unwrap();
+        binding.global_pool = true;
+        let target = ContinuityEventTarget::for_background(binding);
+        let seed = |id: &str| {
+            server
+                .with_global_store(|store| {
+                    store
+                        .upsert(&min_memory_entry(id))
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap()
+        };
+        seed("src");
+        seed("ready");
+        let emit = |id: &str| {
+            let event = TachiEventRecord {
+                id: id.into(),
+                source_repo: "tachi".into(),
+                adapter: "test".into(),
+                project: "sigil".into(),
+                domain: "agent_os".into(),
+                session_id: "s1".into(),
+                actor: "codex".into(),
+                event_type: "timeline.hit".into(),
+                authority: AuthorityLevel::CollectOnly,
+                effects: vec![EffectScope::None],
+                projection_hints: if id == "d" {
+                    vec![ProjectionKind::Timeline, ProjectionKind::Timeline]
+                } else {
+                    vec![ProjectionKind::Timeline]
+                },
+                payload: json!({
+                    "summary": id, "text": format!("body for {id}"), "projection_key": "shared",
+                    "causal_edges": [
+                        {"source_id":"src","target_id":"ready","weight":0.2},
+                        {"source_id":"src","target_id":"ready",
+                         "weight": if id == "c" { 0.1 } else { 0.5 },
+                         "valid_from": if id == "c" { "2026-02-01T00:00:00Z" } else { "2026-01-01T00:00:00Z" }},
+                        {"source_id":"src","target_id":"late"},
+                        {"source_id":"src","target_id":"ready","relation":"owns"}
+                    ]
+                }),
+                provenance: json!({}),
+                created_at: "2026-01-01T00:00:00.000Z".into(),
+            };
+            server
+                .with_global_store(|store| {
+                    store.insert_tachi_event(&event).map_err(|e| e.to_string())
+                })
+                .unwrap()
+        };
+        let sweep = || {
+            let report =
+                project_auto_continuity_events_for_target(&server, target.clone(), 20).unwrap();
+            assert_eq!(report["error_count"], 0, "{report}");
+            let rows = list_projection_memories(&server, &target, "/timeline", 10).unwrap();
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            let count: i64 = server
+                .with_global_store_read(|store| {
+                    store
+                        .connection()
+                        .query_row(
+                            "SELECT COUNT(*) FROM edge_observations WHERE source_id='src'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap();
+            (
+                row.revision,
+                row.text.clone(),
+                row.metadata["counters"]["hit"].clone(),
+                count,
+            )
+        };
+        emit("b");
+        emit("a");
+        let winner = || {
+            server
+                .with_global_store_read(|store| {
+                    let edge = store
+                        .get_edges("src", "outgoing", None)
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .find(|e| e.target_id == "ready")
+                        .unwrap();
+                    Ok::<_, String>((
+                        edge.metadata["source_event_id"].clone(),
+                        edge.weight,
+                        edge.valid_from,
+                    ))
+                })
+                .unwrap()
+        };
+        // The last claim of a wins in ledger order (c, b, a), even if
+        // the worker already processed b and a before c was inserted.
+        let expected = (json!("a"), 0.5, "2026-01-01T00:00:00.000Z".to_string());
+        if all_at_once {
+            seed("late");
+            emit("c");
+            let first = sweep();
+            assert_eq!(first, (3, "body for a".into(), json!(3), 9));
+            assert_eq!(winner(), expected);
+            assert_eq!(sweep(), first);
+            assert_eq!(winner(), expected);
+            // A repeated timeline hint requests two projections of the same
+            // event. Its three valid edge ordinals are still only three claims.
+            emit("d");
+            let repeated = sweep();
+            assert_eq!(repeated.3, 12);
+            assert_eq!(sweep(), repeated);
+            return;
+        }
+        let first = sweep();
+        assert_eq!(first, (2, "body for a".into(), json!(2), 4));
+        assert_eq!(sweep(), first, "each distinct claim should land once");
+        seed("late");
+        // Let the eight-parameter edge upsert run, then fail the ten-parameter
+        // observation insert. Neither may commit, and the next pass must retry.
+        let set_limit = |n| {
+            server
+                .with_global_store(|store| {
+                    store
+                        .connection()
+                        .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER, n)
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap()
+        };
+        let previous = set_limit(8);
+        let failed =
+            project_auto_continuity_events_for_target(&server, target.clone(), 20).unwrap();
+        set_limit(previous);
+        assert_eq!(failed["error_count"], 0, "{failed}");
+        for row in failed["projections"].as_array().unwrap() {
+            let graph = &row["graph_edges"];
+            assert_eq!(graph["saved_count"], 0, "{graph}");
+            assert!(
+                graph["skipped"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["target_id"] == "late"
+                        && e["reason"].as_str().unwrap().contains("variable number")),
+                "{graph}"
+            );
+        }
+        server
+            .with_global_store_read(|store| {
+                let edges = store
+                    .get_edges("src", "outgoing", None)
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(edges.len(), 1);
+                assert_eq!(edges[0].target_id, "ready");
+                Ok::<(), String>(())
+            })
+            .unwrap();
+        assert_eq!(sweep(), (2, first.1.clone(), json!(2), 6));
+        assert_eq!(sweep(), (2, first.1.clone(), json!(2), 6));
+        assert_eq!(winner(), expected);
+        emit("c");
+        let changed = sweep();
+        assert_eq!(winner(), expected);
+        assert_eq!(
+            (changed.1.as_str(), &changed.2, changed.3),
+            ("body for a", &json!(3), 9)
+        );
+        assert_eq!(sweep(), changed);
+        assert_eq!(winner(), expected);
+
+        // A same-id projection from another source cannot settle a local event
+        // merely by carrying all its projected_event_ids.
+        let mut foreign = list_projection_memories(&server, &target, "/timeline", 1)
+            .unwrap()
+            .remove(0);
+        foreign.text = "foreign body".into();
+        server
+            .with_global_store(|store| store.upsert(&foreign).map_err(|e| e.to_string()))
+            .unwrap();
+        let repaired = sweep();
+        assert_eq!(repaired.1, first.1);
+        assert_eq!(repaired.2, json!(3));
+        assert_eq!(repaired.3, 9);
+        assert_eq!(sweep(), repaired);
+
+        server
+            .with_global_store(|store| {
+                let current = store.get(&foreign.id).unwrap().unwrap();
+                assert!(!store.verify_projection_replay(&foreign).unwrap());
+                assert!(store.delete(&current.id).unwrap());
+                assert!(matches!(
+                    store.verify_projection_replay(&current),
+                    Err(memcore::MemoryError::ProjectionRetired { .. })
+                ));
+                Ok::<(), String>(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn auto_projection_skips_execution_gate_events() {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = dir.path().join("memory.db");

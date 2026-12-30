@@ -244,7 +244,6 @@ pub(crate) use memory_crud::upsert_with_validated_reference_mutations_within_tx_
 pub(crate) use memory_crud::wiki_corpus_store_sql_splice;
 #[cfg(test)]
 pub(crate) use memory_crud::AccessUpdate;
-pub(crate) use memory_crud::MEMORY_SELECT_COLUMNS;
 pub use memory_crud::{
     access_event_density, archive_memory, archive_memory_if_revision,
     archive_memory_revision_within_tx, delete, delete_memories_symbolic_fts, fetch_by_ids,
@@ -295,6 +294,7 @@ pub(crate) use memory_crud::{
     upsert_idless, upsert_within_tx, upsert_within_tx_allowing_reserved_anchor_ids,
 };
 pub(crate) use memory_crud::{list_by_path_recent_for_recall, list_visible_by_path};
+pub(crate) use memory_crud::{refuse_retired_projection_write, MEMORY_SELECT_COLUMNS};
 #[cfg(any(test, feature = "test-support"))]
 pub use memory_crud::{supersede_memory, supersede_memory_if_revision};
 #[cfg(feature = "admin")]
