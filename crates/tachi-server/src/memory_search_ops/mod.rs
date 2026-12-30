@@ -31,9 +31,10 @@ pub(crate) use recall_degradation::{
     short_reason as recall_short_reason,
 };
 pub(crate) use rerank::{
-    apply_search_rerank_policy, default_interactive_rerank, expand_search_params_for_rerank,
-    low_rerank_score, rerank_rows_with_outcome, search_rerank_diagnostics, weak_lexical_match,
-    RerankOutcome, SearchRerankPolicy,
+    apply_search_rerank_policy, complete_body, contested_vector, default_interactive_rerank,
+    expand_search_params_for_rerank, low_rerank_score, marginal_translation,
+    rerank_rows_with_outcome, search_rerank_diagnostics, translated_body, weak_lexical_match,
+    RerankOutcome, SearchRerankPolicy, CLOSE_VECTOR_RATIO,
 };
 pub(crate) use save_memory::handle_remember;
 pub(crate) use save_memory::handle_save_memory;

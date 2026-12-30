@@ -199,6 +199,9 @@ pub(crate) enum RerankGate {
 const RERANK_AMBIGUITY_GAP: f64 = 0.15;
 const RERANK_THROTTLE_SYMBOLIC_FLOOR: f64 = 0.50;
 const RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR: f64 = 0.55;
+const MARGINAL_SCORE: std::ops::Range<f64> = 0.40..RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR;
+const RUNNER_UP_RATIO: f64 = 0.90;
+pub(crate) const CLOSE_VECTOR_RATIO: f64 = 0.95;
 const RERANK_CROSS_SCRIPT_SUBJECT_ABSTENTION_FLOOR: f64 = 0.45;
 
 /// Below even the more permissive cross-script floor. A missing provider
@@ -460,9 +463,42 @@ pub(super) fn single_script_is_han(query: &str) -> Option<bool> {
     (han != latin && (!han || !query.chars().any(|ch| ch.is_ascii_digit()))).then_some(han)
 }
 
-pub(super) fn translated_body(han: bool, body: &str) -> bool {
+pub(crate) fn translated_body(han: bool, body: &str) -> bool {
     body.chars().any(is_cjk_char) != han
         && (!han || body.chars().any(|ch| ch.is_ascii_alphabetic()))
+}
+
+// Comparing the stores is useful when two semantic hits are close and
+// the reranker narrowly prefers a different hit from the vector search.
+pub(crate) fn contested_vector(rows: &[Value], best_vector: f64) -> bool {
+    let floor = memcore::RecallConfig::get().vector_only_similarity_floor;
+    let mut leader = 0.0_f64;
+    let mut challenger = 0.0_f64;
+    for row in rows {
+        let Some(model) = row["rerank_score"].as_f64() else {
+            continue;
+        };
+        let Some(v) = row["score"]["vector"].as_f64() else {
+            continue;
+        };
+        if v == best_vector {
+            leader = leader.max(model);
+        } else if v >= floor && v > 0.0 {
+            challenger = challenger.max(model);
+        }
+    }
+    challenger >= RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR
+        && leader < challenger
+        && leader > challenger * RUNNER_UP_RATIO
+}
+
+pub(crate) fn marginal_translation(query: &str, row: &Value) -> Option<bool> {
+    let score = row["rerank_score"].as_f64()?;
+    if !MARGINAL_SCORE.contains(&score) {
+        return None;
+    }
+    let han = single_script_is_han(query)?;
+    translated_body(han, complete_body(row)?).then_some(han)
 }
 
 // Require a complete comparison of the screened documents and a 10% model
@@ -487,7 +523,7 @@ fn corroborated_winner(
             .any(|(i, d)| !d.trim().is_empty() && !scores.contains_key(&i))
         || scores
             .iter()
-            .any(|(&i, &s)| !s.is_finite() || (i != index && s > score * 0.90))
+            .any(|(&i, &s)| !s.is_finite() || (i != index && s > score * RUNNER_UP_RATIO))
         || docs[index].trim().is_empty()
         || rows[index]["graph_injected"] == true
     {
@@ -498,7 +534,7 @@ fn corroborated_winner(
         return (translated && score >= RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR).then_some(index);
     }
     let vector = rows[index]["score"]["vector"].as_f64()?;
-    if !(0.40..RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR).contains(&score)
+    if !MARGINAL_SCORE.contains(&score)
         || !weak_lexical_match(&rows[index])
         || vector < memcore::RecallConfig::get().vector_only_similarity_floor
         || vector <= 0.0
@@ -510,7 +546,7 @@ fn corroborated_winner(
             i == index
                 || row["score"]["vector"]
                     .as_f64()
-                    .is_some_and(|v| v <= vector * 0.95)
+                    .is_some_and(|v| v <= vector * CLOSE_VECTOR_RATIO)
         });
     (distinct || translated).then_some(index)
 }
@@ -653,7 +689,7 @@ async fn rerank_full_rows(
     }
 }
 
-fn build_rerank_document(row: &Value) -> String {
+pub(crate) fn complete_body(row: &Value) -> Option<&str> {
     // Derived fields (including capture_session's 100-character summary)
     // can contain fragments that no longer match a credential detector.
     // Never reconstruct missing evidence from them, even for legacy rows.
@@ -666,18 +702,25 @@ fn build_rerank_document(row: &Value) -> String {
     .iter()
     .any(|key| row[*key] == true)
     {
-        return String::new();
+        return None;
     }
-    let Some(body) = row.get("text").and_then(Value::as_str) else {
-        return String::new();
-    };
     // Old cache rows may only retain the remember child path.
     let legacy_child = row["path"]
         .as_str()
         .and_then(|path| path.rsplit('/').next())
         .and_then(|leaf| leaf.strip_prefix('c'))
         .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit()));
-    if legacy_child || tachi_runtime_core::secret_scan::contains_secret_like(body) {
+    if legacy_child {
+        return None;
+    }
+    row["text"].as_str().filter(|s| !s.is_empty())
+}
+
+fn build_rerank_document(row: &Value) -> String {
+    let Some(body) = complete_body(row) else {
+        return String::new();
+    };
+    if tachi_runtime_core::secret_scan::contains_secret_like(body) {
         return String::new();
     }
     body.chars().take(1024).collect()

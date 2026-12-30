@@ -85,7 +85,7 @@ shared daemon or a later context-free call. See the
 
 Ordinary recall starts in the workspace and follows this order.
 
-1. Search the bound workspace and apply relevance, lifecycle, temporal and access filters. Keep workspace results first. When direct evidence is weak, an unscoped search or ask can add one stronger global note.
+1. Search the bound workspace and apply relevance, lifecycle, temporal and access filters. Keep workspace results first. When direct evidence is weak or inconclusive, an unscoped search or ask can add one global note.
 2. If no eligible result remains, search global memory. Wiki uses its existing shared-wiki store for this layer; legacy global Wiki is not reintroduced.
 3. If still empty, search the explicitly configured `routing.json` `fallback_projects` list, followed by `fallback_workspaces` directory paths, in order. Stop at the first eligible result.
 
@@ -111,15 +111,27 @@ with `memory` or `all` content and at least two memory slots. It needs a
 visible workspace memory and checks the entire visible page, including Wiki.
 Explicit filters, a pinned project, exact tokens and strong full-text hits
 keep the workspace result. Broad keyword overlap also stops the lookup unless
-a low rerank score challenges it and vector evidence is weak. A full page
-keeps its graph neighbors, supported vector hits and any final hit backed
-by the reranker.
+a low rerank score challenges it or the name check below fails. A full page
+keeps its graph neighbors and any final hit backed by the reranker.
+
+On a healthy page with weak or rejected keyword matches and no graph
+expansion, the vector and rerank leaders can disagree. If both meet the
+vector floor and the rerank leader scores at least 0.55 with less than a
+10% lead over the vector leader, compare global evidence. A full page
+can then spare only an unjudged last row with lower similarity and no
+full-text hit.
 
 The lookup reads only global memory, without recording access, calling
 providers, expanding the graph or visiting shared Wiki or fallback projects.
 It reuses the request embedding to find the strongest direct vector match
-in the usual candidate window. The similarity must exceed every workspace
-score on that channel and reach both 0.50 and the configured vector floor.
+in the usual candidate window. Normally, similarity must exceed every
+workspace score on that channel and reach both 0.50 and the configured
+vector floor. One exception applies with space left, no keyword or Wiki
+hits, and one direct project match in another script. If its similarity
+reaches the default floor but falls below 0.50 and its rerank score is
+in [0.40, 0.55), a second cross-script match above 95% of that similarity
+can fill the spare slot. Both need complete bodies and healthy results.
+Custom vector floors disable the exception.
 On a purely lexical page, the leading global note can also qualify through
 strong token coverage exceeding the best workspace keyword and full-text
 scores. A store-relative rank never qualifies a note by itself.
@@ -141,11 +153,19 @@ isolated graph neighbor. This requires no supporting rerank score, visible
 Wiki result, degraded memory result or source error. It stops there without
 probing further projects.
 
-A page of weak keyword matches can also finish empty when a low-scoring
-memory matches at least as well on both lexical channels as every visible
-result, including Wiki. This requires a measured vector match below the
-floor and no stronger evidence, degraded row, graph neighbor, source error
-or qualifying global supplement. Explicit library and path requests keep
+A page can also finish empty when each weak keyword hit was rejected
+by the reranker or has no stronger lexical evidence than the first rejected
+memory. This needs at least one measured similarity and all similarities
+below the vector floor. An indirect graph hit whose seed disappeared
+during selection cannot rescue the page by itself.
+
+For a query with a single distinctive capitalized Latin name, generic
+matches may cover the task yet omit its subject. If every visible body
+is complete, no result mentions the name and similarities are below
+0.50, a global supplement must mention the name as well. Otherwise the
+lookup can finish empty. Both checks include Wiki and keep hits on
+strong lexical or rerank support, degraded results, a graph hit with a
+visible seed or a source error. Explicit library and path requests keep
 their hits.
 
 When a workspace hit stops default memory recall before layer 2,
