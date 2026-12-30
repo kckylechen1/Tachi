@@ -107,14 +107,14 @@ assignment. `ToolProfile`, defined in
 [`tool_profiles/types.rs`](../../../crates/tachi-hub/src/tool_profiles/types.rs),
 retains internal action policy and compatibility restrictions.
 
-The public product has one ordinary Agent entry:
+The public product has one ordinary Agent entry.
 
-- Default discovery is `tachi_memory`, `tachi_task`, `tachi_agent_eval`,
-  `tachi_staff`, `tachi_a2a`, and read-only `vault_connections` — six tools.
+- Default discovery is `tachi_memory`, `tachi_task`, `tachi_staff`,
+  `tachi_a2a`, and read-only `vault_connections`.
 - The old `standard` spelling remains compatible; new host configuration does
   not need a profile header.
-- Bounded Worker contracts retain `delegate`: the same list without
-  `tachi_agent_eval`, with narrower action permissions and no recursive staffing.
+- Workers using `delegate` see the same tools with narrower action permissions
+  and no recursive staffing.
 - Legacy `observe` and `coordinate` settings (plus the retired memory-only
   profile and literal `agent` alias) retain their action restrictions.
 - Public Ops/admin selectors are retired and rejected, including CLI/environment

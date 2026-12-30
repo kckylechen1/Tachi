@@ -718,29 +718,28 @@ impl StaffRunReceipt {
 
 #[derive(Debug, Clone, Default, Deserialize, serde::Serialize, JsonSchema)]
 pub struct TachiSubagentEvalParams {
-    /// Subagent role: explore | critic | specialist | executor | verifier | other
+    /// explore, critic, specialist, executor, verifier or other.
     pub role: String,
 
-    /// Agent/provider name, e.g. kimi, deepseek, glm, codex
+    /// Agent or provider.
     pub agent: String,
 
-    /// Concrete model name when known
     #[serde(default)]
     pub model: Option<String>,
 
-    /// Bounded task slice assigned to this subagent
+    /// Assigned work.
     #[serde(default)]
     pub task: Option<String>,
 
-    /// Standard task type, e.g. fix_request, plan_request, research_request
+    /// E.g. fix_request or research_request.
     #[serde(default)]
     pub task_type: Option<String>,
 
-    /// Outcome: useful | partial | failed | not_used
+    /// useful, partial, failed or not_used.
     #[serde(default)]
     pub outcome: Option<String>,
 
-    /// Usefulness score 0.0-1.0 as judged by the leader
+    /// Leader score from 0 to 1.
     #[serde(
         default,
         deserialize_with = "crate::coerce::opt_f64_from_string_or_number"
@@ -748,39 +747,37 @@ pub struct TachiSubagentEvalParams {
     #[schemars(schema_with = "crate::coerce::opt_number_from_string_or_number_schema")]
     pub usefulness_score: Option<f64>,
 
-    /// Failure mode when this subagent was unhelpful or wrong
     #[serde(default)]
     pub failure_mode: Option<String>,
 
-    /// How this subagent affected final verification or plan quality
+    /// Effect on verification or plan quality.
     #[serde(default)]
     pub verification_impact: Option<String>,
 
-    /// Whether the leader verified this subagent output with independent evidence
+    /// Leader checked independent evidence.
     #[serde(default)]
     pub verification_present: bool,
 
-    /// Who assigned the usefulness score: leader | human | self | auto_verifier
+    /// leader, human, self or auto_verifier.
     #[serde(default)]
     pub evaluator: Option<String>,
 
-    /// How the subagent changed the final plan: accepted | modified | rejected | superseded
+    /// accepted, modified, rejected or superseded.
     #[serde(default)]
     pub plan_delta: Option<String>,
 
-    /// Whether the human overrode or materially corrected the subagent output
+    /// Human override or material correction.
     #[serde(default)]
     pub human_override: bool,
 
-    /// Number of retries or re-prompts needed for this subagent slice
+    /// Retries or repeat prompts.
     #[serde(default)]
     pub retry_count: u32,
 
-    /// Short leader-facing summary; do not store raw transcript
+    /// Short summary only. Omit raw transcripts.
     #[serde(default)]
     pub notes: Option<String>,
 
-    /// Execution latency in milliseconds for this subagent if known
     #[serde(
         default,
         deserialize_with = "crate::coerce::opt_u64_from_string_or_number"
@@ -788,7 +785,6 @@ pub struct TachiSubagentEvalParams {
     #[schemars(schema_with = "crate::coerce::opt_integer_from_string_or_number_schema")]
     pub latency_ms: Option<u64>,
 
-    /// Input tokens/context tokens for this subagent if known
     #[serde(
         default,
         deserialize_with = "crate::coerce::opt_u64_from_string_or_number"
@@ -796,7 +792,6 @@ pub struct TachiSubagentEvalParams {
     #[schemars(schema_with = "crate::coerce::opt_integer_from_string_or_number_schema")]
     pub input_tokens: Option<u64>,
 
-    /// Output tokens for this subagent if known
     #[serde(
         default,
         deserialize_with = "crate::coerce::opt_u64_from_string_or_number"
@@ -804,7 +799,6 @@ pub struct TachiSubagentEvalParams {
     #[schemars(schema_with = "crate::coerce::opt_integer_from_string_or_number_schema")]
     pub output_tokens: Option<u64>,
 
-    /// Cost in tokens for this subagent if known
     #[serde(
         default,
         deserialize_with = "crate::coerce::opt_u64_from_string_or_number"
@@ -812,7 +806,6 @@ pub struct TachiSubagentEvalParams {
     #[schemars(schema_with = "crate::coerce::opt_integer_from_string_or_number_schema")]
     pub cost_tokens: Option<u64>,
 
-    /// Cost in USD for this subagent if known
     #[serde(
         default,
         deserialize_with = "crate::coerce::opt_f64_from_string_or_number"
@@ -820,39 +813,39 @@ pub struct TachiSubagentEvalParams {
     #[schemars(schema_with = "crate::coerce::opt_number_from_string_or_number_schema")]
     pub cost_usd: Option<f64>,
 
-    /// Where execution happened: harness_native | tachi_dispatch | manual_external.
+    /// harness_native, tachi_dispatch or manual_external.
     #[serde(default)]
     pub execution_origin: Option<String>,
 
-    /// Runtime that owns wait/cancel/close semantics: codex | claude | opencode | tachi | manual.
+    /// Owns wait/cancel/close. E.g. codex, claude, opencode, tachi or manual.
     #[serde(default)]
     pub lifecycle_owner: Option<String>,
 
-    /// Harness/client name when execution_origin is harness_native.
+    /// Client for harness_native.
     #[serde(default)]
     pub harness: Option<String>,
 
-    /// Native worker/session id from the owning harness, if any.
+    /// Native worker or session ID.
     #[serde(default)]
     pub native_agent_id: Option<String>,
 
-    /// Tachi dispatch id when Tachi owns the worker lifecycle.
+    /// Run ID for Tachi-owned workers.
     #[serde(default)]
     pub tachi_dispatch_id: Option<String>,
 
-    /// Whether an actual worker result was collected, distinct from run metadata.
+    /// Collected actual output beyond run metadata.
     #[serde(default)]
     pub result_collected: Option<bool>,
 
-    /// Whether the collected result was usable evidence for evaluation/routing.
+    /// Usable evidence for evaluation or routing.
     #[serde(default)]
     pub evidence_usable: Option<bool>,
 
-    /// Whether this subagent output was used in the leader's final claim.
+    /// Used in the final claim.
     #[serde(default)]
     pub used_in_final_claim: Option<bool>,
 
-    /// Prompt/agent-contract adjustment learned from this subagent run.
+    /// Suggested prompt or contract change.
     #[serde(default)]
     pub next_prompt_delta: Option<String>,
 }
@@ -1017,37 +1010,25 @@ pub struct TachiCompleteParams {
     pub adjudication: Option<AdjudicationParams>,
 }
 
-/// Leader terminal judgment for a dispatch outcome, captured at `complete`
-/// (#1035). Exactly one of `verdict` / `not_required_reason` must be present
-/// — mirroring the DB CHECK constraint on `dispatch_adjudications`. When
-/// `not_required_reason` is present it MUST be a member of
-/// [`memcore::NOT_REQUIRED_REASONS`] (the closed-set gate lives in the
-/// memcore write primitive). Each signature id in the enclosing
-/// `TachiCompleteParams::signatures` must resolve via
-/// `tachi_dispatch::resolve_signature_id` or the entire adjudication is
-/// rejected loudly.
+/// Supply exactly one of verdict or not_required_reason. Unknown signature IDs invalidate the judgment.
 #[derive(Debug, Clone, Default, Deserialize, serde::Serialize, JsonSchema)]
 pub struct AdjudicationParams {
-    /// Terminal verdict, e.g. "accepted" | "rejected". Mutually exclusive
-    /// with `not_required_reason`.
+    /// Terminal verdict, e.g. accepted or rejected.
     #[serde(default)]
     pub verdict: Option<String>,
 
-    /// Closed-set reason code explaining why adjudication was not required.
-    /// Mutually exclusive with `verdict`; must be a member of
-    /// `NOT_REQUIRED_REASONS` when present.
+    /// One of trivial_change, superseded, duplicate, external_adjudication, expired.
     #[serde(default)]
     pub not_required_reason: Option<String>,
 
-    /// Who adjudicated (the leader/seat identity). Required.
+    /// Leader or reviewer identity.
     pub adjudicator: String,
 
-    /// Evidence reference backing this judgment. Defaults to the outcome id
-    /// when absent (the DB column is NOT NULL).
+    /// Defaults to the outcome ID.
     #[serde(default)]
     pub evidence_ref: Option<String>,
 
-    /// Prior event key corrected by post-hoc `adjudicate` (rejected on `complete`).
+    /// [adjudicate only] Event being corrected.
     #[serde(default)]
     pub prior_event_key: Option<String>,
 }
@@ -1078,181 +1059,127 @@ impl AdjudicationParams {
     }
 }
 
-/// One caller-supplied leader adjudication captured at `complete` (#950). Stored
-/// faithfully under `/precedents/<project>/<shortid>`, where `shortid` is a
-/// deterministic hash of the ruling's case identity and content — project,
-/// `issue_ref`, and every normalized ruling field; never the capture date,
-/// capture provenance (dispatch/flow/pr), or randomness — see
-/// `precedent_ops::precedent_short_id`. Re-capturing the same ruling dedupes
-/// to the first row (which keeps the first capture's provenance), with structured
-/// fields in metadata and a human-readable rendering in the body. `case` and
-/// `ruling` are the two required fields; a ruling missing either is skipped with
-/// a warning and never fails the enclosing `complete` call.
+/// Precedent for this case. Identical rulings retain the first capture and its provenance.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, JsonSchema)]
 pub struct RulingRecordParams {
-    /// The finding + context the ruling adjudicates (required).
+    /// Finding and context.
     pub case: String,
 
-    /// The options the leader weighed before ruling.
     #[serde(default)]
     pub options_considered: Option<String>,
 
-    /// The adjudication itself — the decision the leader made (required).
+    /// Leader decision.
     pub ruling: String,
 
-    /// Constitution clauses / prior precedents cited in support.
+    /// Supporting clauses or precedents.
     #[serde(default)]
     pub principles_cited: Vec<String>,
 
-    /// Truth-maintenance status: "validated" | "overturned" | "pending".
-    /// Defaults to "pending" when omitted.
+    /// pending (default), validated or overturned.
     #[serde(default)]
     pub outcome: Option<String>,
 
-    /// When `outcome` is "overturned", the ruling/precedent that overturned it.
+    /// Superseding precedent if overturned.
     #[serde(default)]
     pub overturned_by: Option<String>,
 
-    /// Who made this specific ruling (the leader/owner seat identity). Feeds
-    /// #1076 principle-candidate decomposition's `authority_complete` gate —
-    /// omitting it never fails capture, but the resulting candidate(s) stay
-    /// unable to claim adjudicator authority (see `precedent_candidate_ops`).
+    /// Name the decision maker to support adjudicator authority.
     #[serde(default)]
     pub adjudicator: Option<String>,
 
-    /// Immutable evidence refs (issue/comment/PR/commit/doc/verification)
-    /// backing this ruling, each pinned to a specific revision (#1076).
-    /// Optional and additive: an empty array leaves `complete` byte-compatible
-    /// with pre-#1076 callers and simply means the resulting candidate(s)
-    /// cannot claim source authority.
+    /// Pin evidence revisions to support source authority.
     #[serde(default)]
     pub source_refs: Vec<RulingSourceRefParams>,
 
-    /// Effective decomposition/adjudication engine identity for this ruling
-    /// (#1076). Absence, an unknown provider/model, a non-empty fallback
-    /// chain, or a degraded run all mark the resulting candidate(s)
-    /// `identity_status = "preview_only"` rather than `"known"`.
+    /// Missing or uncertain engine identity limits reuse to preview.
     #[serde(default)]
     pub engine_receipt: Option<RulingEngineReceiptParams>,
 }
 
-/// One immutable evidence reference backing a [`RulingRecordParams`] (#1076
-/// principle-candidate decomposition). Conceptually mirrors the canon doc's
-/// `EvidenceRefV1` / `ImmutableRevisionV1`
-/// (`docs/engineering/architecture/issue-refinery-memory-lanes.md` §3), but
-/// is deliberately its own flat, always-tagged wire type rather than a reuse
-/// of `tachi_params::refinery::ImmutableRevisionV1` — that type's own doc
-/// comment flags an unresolved `#[serde(untagged)]` deserialize ambiguity
-/// across its six bare-string variants (ok for its current outward-only
-/// serialization use, not safe as an *inbound* wire shape). `target_kind`
-/// plus whichever concrete revision fields are present disambiguate which
-/// immutable-revision shape this ref carries without inheriting that
-/// ambiguity.
+/// Pin the revision with the fields for its source kind.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, JsonSchema)]
 pub struct RulingSourceRefParams {
-    /// How this evidence relates to the ruling: "derived_from" | "supports" |
-    /// "contradicts" | "supersedes" | "applies_to". Defaults to "supports".
+    /// supports (default), derived_from, contradicts, supersedes or applies_to.
     #[serde(default)]
     pub relation: Option<String>,
 
-    /// Source kind: "issue" | "comment" | "pr" | "commit" | "canonical_doc" |
-    /// "verification" (required).
+    /// issue, comment, pr, commit, canonical_doc or verification.
     pub target_kind: String,
 
-    /// The source's own reference, e.g. "kckylechen1/tachi#530" or
-    /// "kckylechen1/tachi#530#issuecomment-123" (required).
+    /// Source reference, e.g. owner/repo#530.
     pub target_ref: String,
 
-    /// Comment id, when `target_kind == "comment"`. Combined with
-    /// `updated_at` + `body_hash`, pins the exact comment revision this
-    /// ruling relied on — an edited comment (same `comment_id`, different
-    /// `updated_at`/`body_hash`) is a different immutable revision and, per
-    /// #1076, must not be treated as an identical replay.
+    /// For comments include comment_id, updated_at and body_hash to distinguish edits.
     #[serde(default)]
     pub comment_id: Option<String>,
 
-    /// The source's `updated_at` at capture time.
+    /// Source timestamp at capture.
     #[serde(default)]
     pub updated_at: Option<String>,
 
-    /// Content hash of the pinned revision (comment body hash, issue body
-    /// hash, PR snapshot hash, blob SHA, ...) depending on `target_kind`.
+    /// Hash of the cited revision.
     #[serde(default)]
     pub body_hash: Option<String>,
 
-    /// Repo-revision anchor, when applicable (commit SHA / PR head SHA).
+    /// Commit or PR head SHA.
     #[serde(default)]
     pub commit_sha: Option<String>,
 
-    /// Optional section/span within the source this evidence covers.
+    /// Cited section or span.
     #[serde(default)]
     pub section_or_span: Option<String>,
 }
 
-/// Effective decomposition/adjudication engine identity for a
-/// [`RulingRecordParams`] (#1076 required behavior: "Record effective
-/// provider/model/version/fallback/degraded receipt. Unknown/fallback
-/// identity is preview-only.").
+/// Missing provider or model, fallback or degradation makes this ruling preview-only.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, JsonSchema)]
 pub struct RulingEngineReceiptParams {
-    /// Role requested for this ruling (e.g. "leader", "adjudicator").
+    /// E.g. leader or adjudicator.
     #[serde(default)]
     pub requested_role: Option<String>,
 
-    /// Provider actually used (e.g. "anthropic"). Absence makes identity
-    /// unknown.
+    /// Provider used.
     #[serde(default)]
     pub effective_provider: Option<String>,
 
-    /// Model actually used (e.g. "claude-sonnet-5"). Absence makes identity
-    /// unknown.
+    /// Model used.
     #[serde(default)]
     pub effective_model: Option<String>,
 
-    /// Model/version string, when known.
     #[serde(default)]
     pub effective_version: Option<String>,
 
-    /// Non-empty when the run fell back from its originally requested
-    /// provider/model.
+    /// Fallbacks in execution order.
     #[serde(default)]
     pub fallback_chain: Vec<String>,
 
-    /// True when the run completed in a degraded state (timeout, partial
-    /// tool access, etc.).
+    /// E.g. timeout or partial tool access.
     #[serde(default)]
     pub degraded: bool,
 }
 
-/// One leader-adjudicated error signature (or resolution) recorded at
-/// `complete`. Keyed onto the `(role, vendor)` lane derived from the dispatch's
-/// profile/agent unless `role`/`vendor` are supplied explicitly.
+/// Error or resolution. Role and vendor default to the run profile and agent.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, JsonSchema)]
 pub struct SignatureRecordParams {
-    /// Stable taxonomy id, e.g. `fake_security_fix`, `assertion_weakening`.
+    /// Taxonomy ID, e.g. assertion_weakening.
     pub signature: String,
 
-    /// Severity override: low | medium | high | critical. Defaults to the
-    /// taxonomy severity for the signature id.
+    /// Override taxonomy severity with low, medium, high or critical.
     #[serde(default)]
     pub severity: Option<String>,
 
-    /// Evidence reference (issue/PR/run id) backing this signature.
+    /// Issue, PR or run ID.
     #[serde(default)]
     pub evidence_ref: Option<String>,
 
-    /// When true, append a resolution row marking the signature resolved as of
-    /// now (evidence is append-only; nothing is deleted).
+    /// Append a resolution, retaining earlier evidence.
     #[serde(default)]
     pub resolved: bool,
 
-    /// Explicit role class override (implementer | reviewer | ...). Defaults to
-    /// the dispatch profile's role class.
+    /// Role override, e.g. reviewer.
     #[serde(default)]
     pub role: Option<String>,
 
-    /// Explicit vendor lane override. Defaults to the vendor derived from the
-    /// dispatch profile/agent.
+    /// Vendor override.
     #[serde(default)]
     pub vendor: Option<String>,
 }

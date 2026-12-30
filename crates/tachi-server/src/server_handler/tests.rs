@@ -132,55 +132,6 @@ fn projected_memory_actions_match_call_admission() {
 }
 
 #[test]
-fn projected_agent_eval_schema_matches_session_spine_action_gate() {
-    let agent_eval_tool = || {
-        native_tools()
-            .into_iter()
-            .find(|tool| tool.name.as_ref() == "tachi_agent_eval")
-            .expect("native tachi_agent_eval tool")
-    };
-
-    let mut observe = vec![agent_eval_tool()];
-    narrow_gated_action_schemas(&mut observe, Some(tachi_hub::ToolProfile::observe()));
-    let observe_actions = observe[0].input_schema["properties"]["action"]["enum"]
-        .as_array()
-        .expect("observe agent-eval action enum");
-    assert!(observe_actions.contains(&json!("get_session_state")));
-    for denied in [
-        "attach_session",
-        "get_attachment",
-        "ingest_session_event",
-        "mark_session_connection",
-        "reconnect_session",
-        "advertise_session_capabilities",
-        "request_intervention",
-        "record_intervention_result",
-    ] {
-        assert!(
-            !observe_actions.contains(&json!(denied)),
-            "observe schema must hide denied action {denied}"
-        );
-    }
-
-    let mut coordinate = vec![agent_eval_tool()];
-    narrow_gated_action_schemas(&mut coordinate, Some(tachi_hub::ToolProfile::coordinate()));
-    let coordinate_actions = coordinate[0].input_schema["properties"]["action"]["enum"]
-        .as_array()
-        .expect("coordinate agent-eval action enum");
-    for allowed in [
-        "attach_session",
-        "ingest_session_event",
-        "request_intervention",
-        "record_intervention_result",
-    ] {
-        assert!(
-            coordinate_actions.contains(&json!(allowed)),
-            "coordinate schema must retain action {allowed}"
-        );
-    }
-}
-
-#[test]
 fn standard_schema_hides_dispatch_only_execution_knobs() {
     fn task_tool() -> rmcp::model::Tool {
         MemoryServer::workflow_tool_router()

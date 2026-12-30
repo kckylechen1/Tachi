@@ -90,9 +90,9 @@ Antigravity users: the installer now writes the native `serverUrl` format to `.a
 
 ### 3. One default agent profile
 
-Ordinary agents connect without a profile and see six tools: `tachi_memory`, `tachi_task`, `tachi_agent_eval`, `tachi_staff`, `tachi_a2a`, and read-only `vault_connections`. Worker (`delegate`) sessions see five.
+In 2.1.0, ordinary agents connected without a profile and saw six tools. Worker (`delegate`) sessions saw five. See [current retirements](#retired-and-removed-surfaces) for later changes.
 
-Public `operate`/`ops` and `admin`/`emergency` selectors and their aliases are retired. A client configuration, environment variable, or HTTP header that still selects one now refuses to start. Remove the selector and run maintenance through supported owner CLI commands such as `tachi status`, `tachi doctor`, `tachi gc`, and `tachi hub ...`. Each owner call authenticates separately and never widens the agent catalog. `standard`, `observe`, and `coordinate` keep working as before.
+Public `operate`/`ops` and `admin`/`emergency` selectors and their aliases are retired. A client configuration, environment variable, or HTTP header that still selects one now refuses to start. Remove the selector and run maintenance through supported owner CLI commands such as `tachi status`, `tachi doctor`, `tachi gc`, and `tachi hub ...`. Each owner call authenticates separately and never widens the agent catalog. `standard`, `observe`, and `coordinate` remain valid selectors.
 
 ### 4. Usage guidance as an MCP Skill
 
@@ -171,6 +171,15 @@ Clients that send `X-Tachi-Memory-Version: 2` on discovery and tool calls gain r
 ## Retired and removed surfaces
 
 If a script, prompt, or host instruction still names one of these, it now gets `tool not found` or a refusal. Every name below is retired; use the replacement column instead.
+
+### Unreleased
+
+The default Agent catalog now has the same five tools as Worker sessions.
+Remove `tachi_agent_eval` calls from host prompts and automation, then refresh
+`tools/list`. The host selects native workers. For task-level evidence, use
+`tachi_task(action="complete")` with `subagents` or existing `eval_run_ids`.
+There is no replacement for candidate advice or direct evaluation intake.
+Stored evaluations and `tachi eval recall` are unchanged.
 
 ### Removed in 2.2.0
 

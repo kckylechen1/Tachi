@@ -32,7 +32,7 @@ fn packaged_shared_daemon_memory_and_binding_http_dogfood() {
         "synthetic_recall_is_opt_in_and_real_lessons_remain_visible,",
         "checkpoint_freshness_respects_agent_and_project,",
         "two_identities_contend_for_a_scope,",
-        "eval_receipts_preserve_requested_identity_and_canonical_replay,",
+        "native_eval_is_absent_from_agent_discovery_and_calls,",
         "repository_short_name_addresses_the_library,",
         "project_mailbox_delivers_at_a_host_turn_boundary,",
         "retired_tools_are_not_listed_or_callable",

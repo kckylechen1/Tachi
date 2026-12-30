@@ -36,7 +36,6 @@ fn legacy_http_initialize_meta_survives_wire_dispatch() {
                 names,
                 std::collections::BTreeSet::from([
                     "tachi_a2a",
-                    "tachi_agent_eval",
                     "tachi_memory",
                     "tachi_staff",
                     "tachi_task",
@@ -88,22 +87,22 @@ fn owner_operations_keep_one_discovery_surface_and_do_not_leak_authority() {
             let (daemon, cancel, task) = spawn_test_http_daemon(server, &global).await;
             let client = reqwest::Client::new();
             let token = daemon.internal_proxy_token.as_deref();
-            for (offset, (capability, profile, owner_tool, count)) in [
-                (None, None, None, Some(6)),
-                (None, Some("ops"), None, None),
-                (None, Some("admin"), None, None),
-                (token, Some("ops"), None, None),
-                (token, Some("admin"), None, None),
-                (token, None, None, Some(6)),
-                (token, None, Some("runtime_info"), Some(6)),
-                (None, None, Some("runtime_info"), None),
-                (Some("invalid-fixture-capability"), None, Some("runtime_info"), None),
-                (token, Some("delegate"), Some("runtime_info"), None),
-                (token, Some("observe"), Some("runtime_info"), None),
-                (token, Some("standard+delegate"), Some("runtime_info"), None),
-                (token, Some("delegate+standard"), Some("runtime_info"), None),
-                (token, Some("worker"), None, Some(5)),
-                (None, None, None, Some(6)),
+            for (offset, (capability, profile, owner_tool, admitted)) in [
+                (None, None, None, true),
+                (None, Some("ops"), None, false),
+                (None, Some("admin"), None, false),
+                (token, Some("ops"), None, false),
+                (token, Some("admin"), None, false),
+                (token, None, None, true),
+                (token, None, Some("runtime_info"), true),
+                (None, None, Some("runtime_info"), false),
+                (Some("invalid-fixture-capability"), None, Some("runtime_info"), false),
+                (token, Some("delegate"), Some("runtime_info"), false),
+                (token, Some("observe"), Some("runtime_info"), false),
+                (token, Some("standard+delegate"), Some("runtime_info"), false),
+                (token, Some("delegate+standard"), Some("runtime_info"), false),
+                (token, Some("worker"), None, true),
+                (None, None, None, true),
             ].into_iter().enumerate() {
                 let id = 200 + offset as i64;
                 let mut identity = json!({});
@@ -123,14 +122,13 @@ fn owner_operations_keep_one_discovery_surface_and_do_not_leak_authority() {
                 assert_eq!(response.status(), reqwest::StatusCode::OK, "case {offset}");
                 assert!(!response.headers().contains_key("mcp-session-id"));
                 let body = parse_http_mcp_payload(&response.text().await.expect("body"), id);
-                if let Some(count) = count {
+                if admitted {
                     let names = body["result"]["tools"].as_array().expect("tools")
                         .iter().filter_map(|tool| tool["name"].as_str())
                         .collect::<std::collections::BTreeSet<_>>();
-                    let mut expected = std::collections::BTreeSet::from([
+                    let expected = std::collections::BTreeSet::from([
                         "tachi_a2a", "tachi_memory", "tachi_staff", "tachi_task", "vault_connections"
                     ]);
-                    if count == 6 { expected.insert("tachi_agent_eval"); }
                     assert_eq!(names, expected, "case {offset} discovery isolation");
                     assert_eq!(body["result"]["resultType"], "complete");
                 } else {
@@ -168,7 +166,7 @@ fn owner_operations_keep_one_discovery_surface_and_do_not_leak_authority() {
             assert!(init.get("error").is_none(), "{init:#}");
             http_mcp_initialized(&legacy, &daemon.url, headers.clone()).await;
             let list = http_mcp_list_tools(&legacy, &daemon.url, headers.clone(), 304).await;
-            assert_eq!(list["result"]["tools"].as_array().expect("legacy tools").len(), 6);
+            assert_eq!(list["result"]["tools"].as_array().expect("legacy tools").len(), 5);
             let allowed = http_mcp_call_tool(&legacy, &daemon.url, headers.clone(), 305,
                 "runtime_info", serde_json::Map::new()).await;
             assert!(serde_json::from_str::<serde_json::Value>(&http_tool_text(&allowed)).is_ok());
@@ -242,7 +240,7 @@ fn http_reconnects_to_stable_endpoint_with_fresh_session_and_rotated_owner_capab
             assert_ne!(headers.get("mcp-session-id"), old_headers.get("mcp-session-id"));
             http_mcp_initialized(&client, &second.url, headers.clone()).await;
             let listed = http_mcp_list_tools(&client, &second.url, headers.clone(), 4).await;
-            assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
+            assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 5);
             let status = http_mcp_call_tool(&client, &second.url, headers, 5, "tachi_a2a", serde_json::from_value(json!({"action":"status"})).unwrap()).await;
             let status: serde_json::Value = serde_json::from_str(&http_tool_text(&status)).unwrap();
             assert_eq!(status["actor_agent_identity_id"], "agent.restart");

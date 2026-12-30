@@ -564,15 +564,6 @@ fn http_direct_connect_ordinary_profiles_have_exact_facades_and_hide_retired_rou
             "tachi_task",
             "vault_connections",
         ]);
-        let expected_standard = std::collections::BTreeSet::from([
-            "tachi_a2a",
-            "tachi_agent_eval",
-            "tachi_memory",
-            "tachi_staff",
-            "tachi_task",
-            "vault_connections",
-        ]);
-
         for profile in [
             None,
             Some("standard"),
@@ -616,20 +607,16 @@ fn http_direct_connect_ordinary_profiles_have_exact_facades_and_hide_retired_rou
                 .iter()
                 .filter_map(|tool| tool["name"].as_str())
                 .collect::<std::collections::BTreeSet<_>>();
-            let expected = if matches!(
-                profile,
-                None | Some("standard" | "lead" | "standard+delegate" | "delegate+standard")
-            ) {
-                &expected_standard
-            } else {
-                &expected_core
-            };
             assert_eq!(
-                &names, expected,
+                names, expected_core,
                 "unexpected HTTP tools for {profile_label}"
             );
 
-            for (id, hidden) in [(3, "runtime_info"), (4, "tachi_briefing")] {
+            for (id, hidden) in [
+                (3, "runtime_info"),
+                (4, "tachi_briefing"),
+                (5, "tachi_agent_eval"),
+            ] {
                 let denied = http_mcp_call_tool(
                     &client,
                     &daemon.url,

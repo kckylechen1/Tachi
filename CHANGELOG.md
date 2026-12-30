@@ -55,6 +55,11 @@ Earlier releases are archived in the [full historical changelog](https://github.
 
 > **Note to maintainers**: Add unreleased changes here during development. Before cutting a release, move the content under a new `## [X.Y.Z] - YYYY-MM-DD` header and update the Quick Navigation above.
 
+- **Breaking MCP change.** Agent sessions now expose five tools. Remove
+  `tachi_agent_eval` calls and refresh cached tool lists. The host selects
+  native workers. Task completion still accepts existing evaluation IDs.
+  Shorter Task, Memory and Staff descriptions preserve their input contracts.
+
 ## [2.3.0] - 2026-12-28
 
 Tachi 2.3.0 turns on adaptive interactive reranking by default whenever a rerank backend is configured, extends adaptive reranking to Wiki search with score-based `Memory`/`Wiki` interleaving in `ask`, adds opt-in HTTP MCP v2 revision-checked memory edits, adds read-only local session history search across coding harnesses, and ships a modularized portable core with reduced SQLite lock contention.

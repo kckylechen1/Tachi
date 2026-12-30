@@ -14,8 +14,8 @@ http://127.0.0.1:6919/mcp
 
 First-party Tachi MCP serves only over Streamable HTTP. Generated configs and ACP attachments require native HTTP support. Bare `tachi`, `tachi serve`, and explicit stdio selections refuse before startup or configuration writes; set `--daemon` to start the service. The former proxy/debug escape hatch does not restore stdio. The third-party Hub MCP proxy is retired. ACP harness subprocess pipes and the standalone portable-server retain their separate stdio paths.
 
-Ordinary clients use one default Agent surface without selecting a profile:
-`tachi_memory`, `tachi_task`, `tachi_agent_eval`, `tachi_staff`, `tachi_a2a`,
+Ordinary clients use one default Agent surface without selecting a profile. The catalog includes
+`tachi_memory`, `tachi_task`, `tachi_staff`, `tachi_a2a`,
 and read-only `vault_connections`. Existing read/worker restrictions remain
 compatible. Public Ops/admin selectors are retired; supported owner CLI
 commands use separate authenticated, per-tool management requests.

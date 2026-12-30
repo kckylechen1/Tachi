@@ -9,14 +9,14 @@
 |---|---|
 | 接入 Tachi 原生 HTTP 的 Agent | 统一默认 MCP 工具集；维护使用受支持的 `tachi` owner CLI |
 
-普通连接无需选择 Profile。默认六个工具见下表；Worker 合同保留 `delegate` 限制，少一项 `tachi_agent_eval`，不能递归派工。旧 `standard` 配置继续兼容；`observe`、`coordinate` 与受限记忆写入策略仍保持兼容并保留各自动作限制，旧 `agent` 别名仍映射到该受限写入策略（例如拒绝 `tachi_task(action="handoff")`）。公开的 Ops/admin 选择器已退役，不能通过修改请求头或环境变量获取维护权限。
+普通连接无需选择 Profile。默认提供下表中的五个工具。Worker（`delegate`）可见相同工具，不能递归派工。旧 `standard` 配置继续兼容。`observe`、`coordinate` 与受限记忆写入策略仍保持兼容并保留各自动作限制，旧 `agent` 别名仍映射到该受限写入策略（例如拒绝 `tachi_task(action="handoff")`）。公开的 Ops/admin 选择器已退役，不能通过修改请求头或环境变量获取维护权限。
 
 ## 四条铁律
 
 1. **先核对绑定**。按当前会话的工具和权限操作。核对实例、工作区和项目，已绑定时省略 `project`。绑定不明就报告缺口，不能自动改用全局库。
 2. **由宿主判断和归纳**。接手时用 `briefing` 恢复进度。需要证据时用 `ask` 提出具体问题，它只返回证据。宿主区分建议、决定和执行回执，核对实时状态，保留分歧。仅在用户授权和宿主许可范围内写入，核对回执后再报告成功。
 3. **Skill 优先**。复杂任务先使用宿主的 Skill 加载器。Tachi 保留文档管理能力，不提供默认 Skill 执行入口。
-4. **原生 subagent 优先**。普通本地派工使用宿主 harness 自带的 subagent；Tachi 默认只负责 memory、policy、claims、ledger、receipt 和 eval。只有用户明确要求、任务必须跨当前会话持久化、跨设备/远程接力，或宿主没有可用 subagent 时，才使用带 typed `staffing_reason` 的 `tachi_staff(action="start")`。
+4. **原生 subagent 优先**。普通本地派工由宿主选择模型并使用原生 subagent。Tachi 记录任务、认领和完成证据。只有用户明确要求、任务必须跨当前会话持久化、跨设备/远程接力，或宿主没有可用 subagent 时，才使用带 typed `staffing_reason` 的 `tachi_staff(action="start")`。
 
 ## 常用工具速查
 
@@ -24,7 +24,6 @@
 |---|---|---|
 | 记忆 | `tachi_memory(action=...)` | `briefing` 接手，`ask` 取证，`save` 保存已确认的决定、更正或可复用的实测结果，`checkpoint` 记录里程碑或交接时的进度、缺口和下一步。 |
 | 任务与回执 | `tachi_task(action=...)` | `intake` / `claim` / `heartbeat` / `handoff` / `release` / `board` / `status` / `complete` / `adjudicate` / `brief` 为 memory/ledger 面；带 `flow_id`/issue/PR 引用的 `status` 返回嵌套 cycle read model。外部 worker 例外见下方 `tachi_staff`，不是默认 subagent。PR 生命周期在 GitHub 上完成（已无 GitHub 写控制 facade）。Operator-only dispatch diagnostics stay outside the model-facing Task surface. |
-| 原生 Worker 经验 | `tachi_agent_eval(action=...)` | 记录、观察、裁定和读取有界执行经验；宿主负责模型选择与执行。 |
 | 外部 staffing | `tachi_staff(action=...)` | `start`（要求 typed `staffing_reason`）派出可跟踪 worker，`status` 读运行状态；普通本地并行仍使用宿主原生 subagent，不因 Tachi 存在而切换执行器。 |
 | Agent 协作 | `tachi_a2a(action=...)` | 经过身份准入的协作，不能从名称推导身份权限。 |
 | 已保存连接 | `vault_connections(action=...)` | `list` / `describe` / `prepare` 返回非秘密元数据和命令准备信息；执行继续遵守宿主权限。 |

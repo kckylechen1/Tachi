@@ -2,54 +2,54 @@
   "schema_version": 1,
   "issue": 1317,
   "observation": {
-    "date": "2026-12-23",
-    "revision": "mcp-action-notes-a2a-peek-eval-record",
-    "scope": "Owner-authorized T4 slice layered onto #2604: keep #2604 tachi_memory action notes, add tachi_task (brief/claim/complete) and tachi_memory (consolidate) guides, non-consuming tachi_a2a(peek), and single-call atomic tachi_agent_eval(record). Visible tool counts are unchanged across all profiles; zero-headroom surface byte and property caps are unchanged."
+    "date": "2026-12-30",
+    "revision": "retire-agent-eval-mcp",
+    "scope": "Agent and Worker catalogs share five tools. Task, Memory and Staff retain their fields and actions with shorter descriptions. The internal eval route loses candidate advice and the record shortcut."
   },
   "provisional_budgets": {
-    "adjudication": "Owner approved exact native-evaluation integration increments on 2026-09-23: standard gains only the five-action tachi_agent_eval facade (six tools total); admin and operate retain their routes with the additive payload schema. Caps equal observed bytes, with no extra headroom. Coordinate and delegate are unchanged. 2026-11-03 (#2206): coordinator adjudication under user-authorized functional scope covers workspace-first/global fallback recall, canonical content/storage selectors with legacy scope compatibility, and native HTTP attachment capability projection. Only the memory surface and operate aggregate byte caps are re-anchored to the measured e63309aa surface; all other caps and tool/action inventories remain unchanged, with zero added headroom. 2026-11-04 (#2207): owner explicitly approved one session_id property and exact measured growth for conversation self-reporting; +401 schema bytes per Task surface, no added headroom.",
+    "adjudication": "2026-12-30. Owner authorized retiring public Agent Eval and reducing schema overhead. Profile limits track the measured catalog. The three existing zero headroom surfaces keep their property counts and use their smaller byte limits.",
     "profiles": {
       "admin": {
-        "max_total_input_schema_bytes": 144049,
-        "max_total_tool_definition_bytes": 175910,
-        "max_visible_tools": 83,
-        "rationale": "Exact live observed #1691 census for admin after profile-specific tools/list narrowing; any regrowth requires explicit adjudication.; #1454 server-run tachi_verify surface (action=run, +check_kind/+timeout_secs props; +1131 schema bytes / +1365 tool-definition bytes per profile) re-pinned after the rebase onto 53939b5b5 (main #1690/#1691 retirements); #1322 declared_file_scope on tachi_staff, including its exact serialized schema bytes; any further regrowth requires explicit adjudication.; #1861 vault_set explicit rebind property re-pinned to the exact live admin surface; #1679 adds the tachi_delivery seam (6 actions, +1771 schema bytes / +2198 tool-def bytes, coordinate+admin visibility only) for the durable delivery spine; #1679 re-measured after the delivery seam action field became a closed wire enum (denominator matches tachi_a2a) #1696/#1949 CurrentTruth integration adds current_truth_refresh: +27 schema bytes and +311 description bytes (+338 definition bytes); exact remeasurement preserves all 83 routes."
+        "max_total_input_schema_bytes": 86506,
+        "max_total_tool_definition_bytes": 102109,
+        "max_visible_tools": 39,
+        "rationale": "Internal registry with host receipts and operator reporting."
       },
       "coordinate": {
-        "max_total_input_schema_bytes": 49256,
-        "max_total_tool_definition_bytes": 53860,
+        "max_total_input_schema_bytes": 30153,
+        "max_total_tool_definition_bytes": 35804,
         "max_visible_tools": 5,
-        "rationale": "Exact live observed #1935 coordinate compatibility census after contraction to the five product facades; any regrowth requires explicit adjudication. #1696/#1949 CurrentTruth integration adds current_truth_refresh to the Lead-compatible action enum: +24 schema bytes and +311 description bytes (+335 definition bytes); exactly five routes remain."
+        "rationale": "Five public tools with existing coordination permissions."
       },
       "delegate": {
-        "max_total_input_schema_bytes": 49024,
-        "max_total_tool_definition_bytes": 53561,
+        "max_total_input_schema_bytes": 30054,
+        "max_total_tool_definition_bytes": 34765,
         "max_visible_tools": 5,
-        "rationale": "Exact live observed #1935 Worker census for the five product facades with Worker-safe action schemas; any regrowth requires explicit adjudication. #1696/#1949 CurrentTruth guidance adds +311 description bytes; the Worker action enum still excludes current_truth_refresh and schema bytes remain unchanged."
+        "rationale": "Five public tools with the worker action policy."
       },
       "standard": {
-        "max_total_input_schema_bytes": 60390,
-        "max_total_tool_definition_bytes": 65521,
-        "max_visible_tools": 6,
-        "rationale": "Exact owner-approved 2026-09-23 native-evaluation integration census: the five product facades plus the five-action tachi_agent_eval loop. No extra headroom; any further regrowth requires explicit adjudication."
+        "max_total_input_schema_bytes": 30278,
+        "max_total_tool_definition_bytes": 36349,
+        "max_visible_tools": 5,
+        "rationale": "Five public tools after retiring native Agent Eval."
       }
     },
     "status": "provisional",
     "surfaces": {
       "admin.tachi_task": {
-        "max_input_schema_bytes": 25431,
+        "max_input_schema_bytes": 17839,
         "max_top_level_properties": 63,
-        "rationale": "Exact live observed #1687 C1c operator tachi_task schema; zero headroom. 2026-10-22: merge_policy and allow_umbrella_close removed with tachi_gh; caps re-anchored to the exact live surface. 2026-11-04 (#2207): owner explicitly approved one session_id property and exact measured growth for conversation self-reporting; +401 schema bytes per Task surface, no added headroom. 2026-11-18 (#2012 \u00a73 amendment): adds nested AdjudicationParams.prior_event_key for S2 correction entries (+153 schema bytes, 0 new top-level properties, no added headroom). The transport-owned project marker is hidden from discovery; both caps track the smaller Task schema."
+        "rationale": "Shorter descriptions with unchanged input fields and zero headroom."
       },
       "standard.tachi_memory": {
-        "max_input_schema_bytes": 9035,
+        "max_input_schema_bytes": 8062,
         "max_top_level_properties": 50,
-        "rationale": "Exact live observed #2126 supersede/invalidate prior facts: adds supersedes (save/remember) + include_superseded (search/get history); property_count 45, input_schema_bytes 8236; caps re-anchored to zero headroom. 2026-10-25: owner approved exactly three retrieval controls (+3 properties, +431 schema bytes per route); composed with the already-merged #2130 baseline, with zero headroom. 2026-11-03 (#2206): coordinator adjudication under user-authorized functional scope adds content_scope/storage_scope while preserving legacy scope (+2 properties, +374 schema bytes including routing help), re-anchoring the measured e63309aa surface to 50 properties / 9041 schema bytes with zero headroom. 2026-11-05: Wiki/Guide receipts reuse briefing metadata; shorter descriptions reduce the schema by 55 bytes. Still 50 properties and zero headroom. 2026-11-10 (#2239): owner-authorized synthetic isolation adds exactly include_test, a default-false boolean (+133 canonical schema bytes; +121 alias schema bytes). The canonical cap is 51 properties / 9119 bytes with zero added headroom; no other budget increases. These #2239 increments are source-derived from the serialized property shape; live tools/list census validation is pending, not claimed as observed. On 2026-11-29 the owner approved read_library for explicit global recall. The measured projection adds one property and 203 schema bytes, keeping zero headroom. 2026-12-29 (#2639): the `project` descriptions were shortened to state the weak-match global supplement; the measured surface drops 15 schema bytes to 50 properties / 9035 bytes, still zero headroom."
+        "rationale": "Shorter descriptions with unchanged input fields and zero headroom."
       },
       "standard.tachi_task": {
-        "max_input_schema_bytes": 24123,
+        "max_input_schema_bytes": 16402,
         "max_top_level_properties": 63,
-        "rationale": "Exact live observed #1687 C1c tachi_task schema; zero headroom. 2026-10-22: merge_policy and allow_umbrella_close removed with tachi_gh; caps re-anchored to the exact live surface. 2026-11-04 (#2207): owner explicitly approved one session_id property and exact measured growth for conversation self-reporting; +401 schema bytes per Task surface, no added headroom. 2026-11-18 (#2012 \u00a73 amendment): adds nested AdjudicationParams.prior_event_key for S2 correction entries (+153 schema bytes, 0 new top-level properties, no added headroom). The transport-owned project marker is hidden from discovery; both caps track the smaller Task schema."
+        "rationale": "Shorter descriptions with unchanged input fields and zero headroom."
       }
     }
   },
@@ -147,8 +147,8 @@
     },
     "profiles": {
       "admin": {
-        "total_input_schema_bytes": 97417,
-        "total_tool_definition_bytes": 113324,
+        "total_input_schema_bytes": 86506,
+        "total_tool_definition_bytes": 102109,
         "visible_tool_count": 39,
         "visible_tools": [
           "archive_memory",
@@ -193,8 +193,8 @@
         ]
       },
       "coordinate": {
-        "total_input_schema_bytes": 40061,
-        "total_tool_definition_bytes": 45712,
+        "total_input_schema_bytes": 30153,
+        "total_tool_definition_bytes": 35804,
         "visible_tool_count": 5,
         "visible_tools": [
           "tachi_a2a",
@@ -205,8 +205,8 @@
         ]
       },
       "delegate": {
-        "total_input_schema_bytes": 39962,
-        "total_tool_definition_bytes": 44673,
+        "total_input_schema_bytes": 30054,
+        "total_tool_definition_bytes": 34765,
         "visible_tool_count": 5,
         "visible_tools": [
           "tachi_a2a",
@@ -217,12 +217,11 @@
         ]
       },
       "standard": {
-        "total_input_schema_bytes": 51383,
-        "total_tool_definition_bytes": 57996,
-        "visible_tool_count": 6,
+        "total_input_schema_bytes": 30278,
+        "total_tool_definition_bytes": 36349,
+        "visible_tool_count": 5,
         "visible_tools": [
           "tachi_a2a",
-          "tachi_agent_eval",
           "tachi_memory",
           "tachi_staff",
           "tachi_task",
@@ -278,8 +277,8 @@
       "comparisons": {
         "admin": {
           "tachi_agent_eval": {
-            "input_schema_bytes": 18706,
-            "property_count": 40,
+            "input_schema_bytes": 17574,
+            "property_count": 39,
             "property_names": [
               "action",
               "adapter_connection_identity",
@@ -288,7 +287,6 @@
               "agent_identity_id",
               "attachment_id",
               "authority_confirmation_ref",
-              "candidate_projection",
               "capability_class",
               "connection_fact",
               "contract_digest",
@@ -324,7 +322,7 @@
             ]
           },
           "tachi_staff": {
-            "input_schema_bytes": 4386,
+            "input_schema_bytes": 3172,
             "property_count": 17,
             "property_names": [
               "action",
@@ -347,7 +345,7 @@
             ]
           },
           "tachi_task": {
-            "input_schema_bytes": 25431,
+            "input_schema_bytes": 17839,
             "property_count": 63,
             "property_names": [
               "action",
@@ -418,7 +416,7 @@
         },
         "coordinate": {
           "tachi_staff": {
-            "input_schema_bytes": 4367,
+            "input_schema_bytes": 3153,
             "property_count": 17,
             "property_names": [
               "action",
@@ -441,7 +439,7 @@
             ]
           },
           "tachi_task": {
-            "input_schema_bytes": 24123,
+            "input_schema_bytes": 16402,
             "property_count": 63,
             "property_names": [
               "action",
@@ -528,21 +526,8 @@
             "ttl_days"
           ]
         },
-        "tachi_agent_eval": {
-          "input_schema_bytes": 11197,
-          "property_count": 7,
-          "property_names": [
-            "action",
-            "adjudicate",
-            "candidate_projection",
-            "get",
-            "limit",
-            "observe",
-            "register"
-          ]
-        },
         "tachi_memory": {
-          "input_schema_bytes": 9035,
+          "input_schema_bytes": 8062,
           "property_count": 50,
           "property_names": [
             "action",
@@ -598,7 +583,7 @@
           ]
         },
         "tachi_staff": {
-          "input_schema_bytes": 4367,
+          "input_schema_bytes": 3153,
           "property_count": 17,
           "property_names": [
             "action",
@@ -621,7 +606,7 @@
           ]
         },
         "tachi_task": {
-          "input_schema_bytes": 24123,
+          "input_schema_bytes": 16402,
           "property_count": 63,
           "property_names": [
             "action",

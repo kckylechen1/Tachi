@@ -334,239 +334,6 @@ pub(crate) fn handle_adjudicate(
     .map_err(|e| format!("serialize adjudicate: {e}"))
 }
 
-/// Atomic single-call shortcut for `register` + `observe` + optional
-/// `adjudicate`. Executes the ledger writes inside one SQLite transaction so a
-/// rejected `observe` or `adjudicate` leaves no orphan registered run.
-pub(crate) fn handle_record(
-    server: &MemoryServer,
-    register: MirrorEvalRegisterParams,
-    observe: MirrorEvalObserveParams,
-    adjudicate: Option<MirrorEvalAdjudicateParams>,
-) -> Result<String, String> {
-    let new_run = memcore::NewMirrorEvalRun {
-        frozen_contract_ref: scrub(register.frozen_contract_ref),
-        execution_origin: scrub(register.execution_origin),
-        lifecycle_owner: scrub(register.lifecycle_owner),
-        harness: scrub_opt(register.harness),
-        native_child_id: scrub_opt(register.native_child_id),
-        requested_profile: scrub_opt(register.requested_profile),
-        requested_model: scrub_opt(register.requested_model),
-        requested_agent: scrub_opt(register.requested_agent),
-        requested_task_type: scrub_opt(register.requested_task_type),
-        requested_role: scrub_opt(register.requested_role),
-    };
-    let obs_eval_id = observe.eval_run_id.filter(|s| !s.trim().is_empty());
-    let obs_native_id = scrub_opt(observe.native_child_id).filter(|s| !s.trim().is_empty());
-    let obs_terminal = scrub(observe.terminal_outcome);
-    let obs_result_ref = scrub_opt(observe.result_ref);
-    let obs_artifacts = scrub_vec(observe.artifacts);
-    let obs_effective_model = scrub_opt(observe.effective_model);
-    let obs_effective_backend = scrub_opt(observe.effective_backend);
-    let obs_effective_harness = scrub_opt(observe.effective_harness);
-    let obs_effective_role = scrub_opt(observe.effective_role);
-    let obs_effective_model_revision = scrub_opt(observe.effective_model_revision);
-
-    let prepared_adj = adjudicate.map(|adj| {
-        let actor = scrub(adj.actor);
-        let usefulness = scrub(adj.usefulness);
-        let verifier_model = scrub_opt(adj.verifier_model).filter(|m| !m.trim().is_empty());
-        let receipt = crate::provenance::server_adjudication_receipt(
-            server,
-            &actor,
-            verifier_model.as_deref(),
-        );
-        (
-            adj.eval_run_id.filter(|s| !s.trim().is_empty()),
-            scrub_opt(adj.native_child_id).filter(|s| !s.trim().is_empty()),
-            actor,
-            usefulness,
-            verifier_model,
-            adj.event_key.map(scrub).filter(|k| !k.trim().is_empty()),
-            scrub_opt(adj.failure_mode),
-            scrub_vec(adj.first_review_findings),
-            scrub_opt(adj.plan_delta),
-            scrub_opt(adj.next_prompt_delta),
-            adj.evidence_usable,
-            adj.used_in_final_claim,
-            adj.human_override,
-            scrub(adj.evidence_ref),
-            adj.rubric,
-            receipt,
-        )
-    });
-
-    let (run, observation, adj_result) = server.with_global_store(|store| {
-        let tx = store
-            .connection_mut()
-            .transaction()
-            .map_err(|e| format!("begin record transaction: {e}"))?;
-        let run = memcore::register_mirror_eval_run(&tx, &new_run).map_err(|e| e.to_string())?;
-        if let Some(ref supplied) = obs_eval_id {
-            if supplied != &run.eval_run_id {
-                return Err(format!(
-                    "observe.eval_run_id '{supplied}' does not match registered '{}'",
-                    run.eval_run_id
-                ));
-            }
-        }
-        if let Some(ref supplied_native) = obs_native_id {
-            if run.native_child_id.as_deref() != Some(supplied_native.as_str()) {
-                return Err(format!(
-                    "observe.native_child_id '{supplied_native}' does not match registered run"
-                ));
-            }
-        }
-        let new_obs = memcore::NewMirrorEvalObservation {
-            eval_run_id: run.eval_run_id.clone(),
-            terminal_outcome: obs_terminal,
-            duration_ms: observe.duration_ms,
-            cost_tokens: observe.cost_tokens,
-            cost_usd: observe.cost_usd,
-            result_ref: obs_result_ref,
-            artifacts: obs_artifacts,
-            effective_model: obs_effective_model,
-            effective_backend: obs_effective_backend,
-            effective_harness: obs_effective_harness,
-            effective_role: obs_effective_role,
-            effective_model_revision: obs_effective_model_revision,
-        };
-        let observation =
-            memcore::record_mirror_eval_observation(&tx, &new_obs).map_err(|e| e.to_string())?;
-        let adj_result = if let Some((
-            adj_eval_id,
-            adj_native_id,
-            actor,
-            usefulness,
-            verifier_model,
-            event_key,
-            failure_mode,
-            first_review_findings,
-            plan_delta,
-            next_prompt_delta,
-            evidence_usable,
-            used_in_final_claim,
-            human_override,
-            evidence_ref,
-            rubric,
-            receipt,
-        )) = prepared_adj
-        {
-            if let Some(ref supplied) = adj_eval_id {
-                if supplied != &run.eval_run_id {
-                    return Err(format!(
-                        "adjudicate.eval_run_id '{supplied}' does not match registered '{}'",
-                        run.eval_run_id
-                    ));
-                }
-            }
-            if let Some(ref supplied_native) = adj_native_id {
-                if run.native_child_id.as_deref() != Some(supplied_native.as_str()) {
-                    return Err(format!(
-                        "adjudicate.native_child_id '{supplied_native}' does not match registered run"
-                    ));
-                }
-            }
-            let event_key = event_key
-                .unwrap_or_else(|| default_adjudication_event_key(&run.eval_run_id, &actor, &usefulness));
-            let new_adj = memcore::NewMirrorEvalAdjudication {
-                adjudication_id: uuid::Uuid::new_v4().to_string(),
-                eval_run_id: run.eval_run_id.clone(),
-                event_key,
-                actor: actor.clone(),
-                verifier_model,
-                usefulness,
-                failure_mode,
-                first_review_findings,
-                plan_delta,
-                next_prompt_delta,
-                evidence_usable,
-                used_in_final_claim,
-                human_override,
-                evidence_ref,
-                adjudication_receipt: receipt,
-            };
-            let adjudication = memcore::append_mirror_eval_adjudication_in_tx(&tx, &new_adj)
-                .map_err(|e| e.to_string())?;
-            Some((adjudication, actor, rubric))
-        } else {
-            None
-        };
-        tx.commit()
-            .map_err(|e| format!("commit record transaction: {e}"))?;
-        Ok((run, observation, adj_result))
-    })?;
-
-    let adjudicate_json = adj_result.map(|(adjudication, adjudicator_actor, rubric_params)| {
-        let producer_lineage = producer_lineage_for_gating(Some(&observation));
-        let verifier_lineage = lineage_of(adjudication.verifier_model.as_deref());
-        let independence_basis = compute_independence_basis(
-            &producer_lineage,
-            &verifier_lineage,
-            &adjudicator_actor,
-            run.requested_agent.as_deref(),
-        );
-        let self_eval = actor_matches_executor(&adjudicator_actor, run.requested_agent.as_deref())
-            || is_self_eval(&producer_lineage, &verifier_lineage);
-        let rubric_row = rubric_params.map(|rubric| {
-            write_rubric_score_best_effort(
-                server,
-                &adjudication.adjudication_id,
-                &adjudicator_actor,
-                &producer_lineage,
-                &verifier_lineage,
-                run.requested_agent.as_deref(),
-                rubric,
-            )
-        });
-        json!({
-            "eval_run_id": adjudication.eval_run_id,
-            "adjudication_id": adjudication.adjudication_id,
-            "event_key": adjudication.event_key,
-            "event_key_display": event_key_display(&adjudication.event_key),
-            "usefulness": adjudication.usefulness,
-            "evidence_usable": adjudication.evidence_usable,
-            "insertion_seq": adjudication.insertion_seq,
-            "created_at": adjudication.created_at,
-            "adjudication_attribution_basis": adjudication.adjudication_attribution_basis,
-            "independence_basis": independence_basis,
-            "cross_model_independent": cross_model_independent(
-                &producer_lineage,
-                &verifier_lineage,
-                &adjudication.adjudication_attribution_basis,
-                adjudication.human_override,
-            ),
-            "self_eval": self_eval,
-            "rubric_written": rubric_row.map(|r| r.is_some()),
-        })
-    });
-
-    serde_json::to_string(&json!({
-        "eval_run_id": run.eval_run_id,
-        "register": {
-            "eval_run_id": run.eval_run_id,
-            "frozen_contract_ref": run.frozen_contract_ref,
-            "execution_origin": run.execution_origin,
-            "lifecycle_owner": run.lifecycle_owner,
-            "harness": run.harness,
-            "native_child_id": run.native_child_id,
-            "requested_profile": run.requested_profile,
-            "requested_model": run.requested_model,
-            "requested_agent": run.requested_agent,
-            "requested_task_type": run.requested_task_type,
-            "requested_role": run.requested_role,
-            "created_at": run.created_at,
-        },
-        "observe": {
-            "eval_run_id": observation.eval_run_id,
-            "observation_id": observation.observation_id,
-            "terminal_outcome": observation.terminal_outcome,
-            "created_at": observation.created_at,
-        },
-        "adjudicate": adjudicate_json,
-    }))
-    .map_err(|e| format!("serialize record: {e}"))
-}
-
 /// tachi#1675 PR1 D3: rubric v1 is a CODE CONSTANT — no runtime-mutable
 /// rubric entity or model-facing mutation surface. `rubric_hash` on every row
 /// pins it to this exact definition so a later rubric revision cannot silently reinterpret
@@ -837,14 +604,17 @@ mod rubric_tests {
     }
 
     fn register(server: &MemoryServer, native_child_id: &str) -> String {
-        register_with_requested_agent(server, native_child_id, None)
+        register_receipt(server, native_child_id, None)["eval_run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
-    fn register_with_requested_agent(
+    fn register_receipt(
         server: &MemoryServer,
         native_child_id: &str,
         requested_agent: Option<&str>,
-    ) -> String {
+    ) -> Value {
         let params = MirrorEvalRegisterParams {
             frozen_contract_ref: "kckylechen1/tachi#1675".to_string(),
             execution_origin: "host_native_subagent".to_string(),
@@ -858,8 +628,7 @@ mod rubric_tests {
             requested_role: None,
         };
         let raw = handle_register(server, params).expect("register succeeds");
-        let value: Value = serde_json::from_str(&raw).unwrap();
-        value["eval_run_id"].as_str().unwrap().to_string()
+        serde_json::from_str(&raw).unwrap()
     }
 
     fn observe(server: &MemoryServer, eval_run_id: &str, effective_model: &str) {
@@ -917,6 +686,79 @@ mod rubric_tests {
             event_key: None,
             rubric,
         }
+    }
+
+    fn mirror_receipt(server: &MemoryServer, id: &str) -> Value {
+        let raw = handle_get(
+            server,
+            MirrorEvalGetParams {
+                eval_run_id: Some(id.to_owned()),
+                native_child_id: None,
+            },
+        )
+        .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[test]
+    fn mirror_receipts_preserve_requested_identity_and_canonical_replay() {
+        let server = test_server();
+        let omitted = register_receipt(&server, "omitted", None);
+        for key in ["requested_profile", "requested_model", "requested_agent"] {
+            assert_eq!(omitted.get(key), Some(&Value::Null), "{key}");
+        }
+
+        let secret = format!("sk-{}", "x".repeat(24));
+        let registered = register_receipt(&server, "receipt", Some(&format!("worker {secret}")));
+        assert_eq!(registered["requested_agent"], "worker [REDACTED]");
+        assert!(!registered.to_string().contains(&secret));
+        let id = registered["eval_run_id"].as_str().unwrap();
+        let mut judgment = adjudicate_params(id, "reviewer", Some("openai/gpt-5"), None);
+        let adjudicate =
+            |p| -> Value { serde_json::from_str(&handle_adjudicate(&server, p).unwrap()).unwrap() };
+        let first = adjudicate(judgment.clone());
+        let canonical = format!("{id}\u{1}reviewer\u{1}useful");
+        assert_eq!(first["event_key"], canonical);
+        assert_eq!(
+            first["event_key_display"],
+            format!(r"{id}\u{{1}}reviewer\u{{1}}useful")
+        );
+        assert_eq!(first["cross_model_independent"], false);
+        judgment.event_key = Some(canonical);
+        assert_eq!(first, adjudicate(judgment.clone()));
+        let err = handle_adjudicate(
+            &server,
+            MirrorEvalAdjudicateParams {
+                evidence_ref: "changed".to_string(),
+                ..judgment.clone()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("event_key replay payload mismatch"), "{err}");
+
+        let literal = "literal\\u{1}评审\t";
+        judgment.event_key = Some(literal.into());
+        let second = adjudicate(judgment);
+        assert_eq!(second["event_key"], literal);
+        assert_eq!(second["event_key_display"], r"literal\\u{1}评审\t");
+        assert_ne!(first["adjudication_id"], second["adjudication_id"]);
+
+        let view = mirror_receipt(&server, id);
+        for key in ["requested_model", "requested_profile"] {
+            assert_eq!(view.get(key), Some(&Value::Null), "{key}");
+        }
+        assert_eq!(view["requested_agent"], registered["requested_agent"]);
+        assert_eq!(view.get("observation"), Some(&Value::Null));
+        assert_eq!(view["cross_model_independent"], false);
+        let events = view["adjudications"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        for (event, receipt) in events.iter().zip([first, second]) {
+            for key in ["adjudication_id", "event_key", "event_key_display"] {
+                assert_eq!(event[key], receipt[key], "{key}");
+            }
+        }
+        assert_eq!(events[0]["insertion_seq"], 1);
+        assert_eq!(events[1]["insertion_seq"], 2);
     }
 
     fn rubric_row_count(server: &MemoryServer) -> i64 {
@@ -1146,14 +988,14 @@ mod rubric_tests {
     #[test]
     fn independence_basis_self_when_actor_matches_executor_identity() {
         let server = test_server();
-        let eval_run_id =
-            register_with_requested_agent(&server, "native-actor-match", Some("Worker-X"));
-        observe(&server, &eval_run_id, "anthropic/claude-sonnet");
+        let registered = register_receipt(&server, "native-actor-match", Some("Worker-X"));
+        let eval_run_id = registered["eval_run_id"].as_str().unwrap();
+        observe(&server, eval_run_id, "anthropic/claude-sonnet");
 
         let raw = handle_adjudicate(
             &server,
             adjudicate_params(
-                &eval_run_id,
+                eval_run_id,
                 "worker-x",
                 Some("openai/gpt-5"),
                 Some(rubric_block()),
@@ -1254,6 +1096,13 @@ mod rubric_tests {
             "planned_unconfirmed"
         );
         assert_eq!(val_local["cross_model_independent"], false);
+        assert_eq!(val_local["independence_basis"], "declared_only");
+        let local = mirror_receipt(&server, &eval_run_id);
+        assert_eq!(
+            local["current_adjudication_attribution_basis"],
+            "planned_unconfirmed"
+        );
+        assert_eq!(local["cross_model_independent"], false);
 
         // Verified admission matching actor -> acknowledged_overlay, but KNOB1
         // still keeps independence_basis = declared_only and cross_model_independent = false

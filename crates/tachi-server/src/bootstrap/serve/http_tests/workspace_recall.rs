@@ -364,7 +364,6 @@ fn http_direct_connect_header_identity_binds_profile_and_project() {
             names,
             std::collections::BTreeSet::from([
                 "tachi_a2a",
-                "tachi_agent_eval",
                 "tachi_memory",
                 "tachi_staff",
                 "tachi_task",
@@ -392,6 +391,15 @@ fn http_direct_connect_header_identity_binds_profile_and_project() {
             (20, "attach_session"),
             (21, "aggregate_live"),
             (22, "future_action"),
+            (23, "register"),
+            (24, "candidate_projection"),
+            (25, "observe"),
+            (26, "adjudicate"),
+            (27, "record"),
+            (28, "get"),
+            (29, "aggregate"),
+            (30, "route_projection"),
+            (31, "get_attachment"),
         ] {
             let denied = http_mcp_call_tool(
                 &client,
@@ -402,8 +410,9 @@ fn http_direct_connect_header_identity_binds_profile_and_project() {
                 serde_json::Map::from_iter([("action".to_string(), serde_json::json!(action))]),
             )
             .await;
+            assert_eq!(denied["result"]["isError"], true, "{action}: {denied:#}");
             assert!(
-                http_tool_text(&denied).contains("not allowed"),
+                http_tool_text(&denied).contains("tool not found"),
                 "standard HTTP eval action {action} must be denied: {denied:#}"
             );
         }

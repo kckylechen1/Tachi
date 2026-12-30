@@ -115,16 +115,11 @@ pub fn facade_action_allowed(
         return profile.allows(ToolBundle::Observe)
             && matches!(action, Some("list" | "describe" | "prepare"));
     }
+    // The native eval loop is retired. Keep direct calls under the same
+    // default/Lead restriction as tools/list and tools/call.
     if tool_name == "tachi_agent_eval" && profile.uses_standard_allow_list() && !profile.is_admin()
     {
-        // This curated surface is evaluation memory, not managed execution or
-        // operator replay. Future actions require explicit admission here.
-        return action.is_some_and(|action| {
-            matches!(
-                action.to_ascii_lowercase().as_str(),
-                "register" | "observe" | "adjudicate" | "record" | "get" | "candidate_projection"
-            )
-        });
+        return false;
     }
     if tool_name == "tachi_agent_eval"
         && action.is_some_and(|action| {
@@ -910,31 +905,21 @@ mod tests {
         }
     }
     #[test]
-    fn native_eval_standard_surface_is_a_closed_memory_loop() {
-        for profile in [None, Some(ToolProfile::standard())] {
-            for action in [
-                "register",
-                "observe",
-                "adjudicate",
-                "record",
-                "get",
-                "candidate_projection",
-            ] {
-                assert!(facade_action_allowed(
-                    "tachi_agent_eval",
-                    Some(action),
-                    profile
-                ));
-                assert!(!facade_action_allowed(
-                    "tachi_agent_eval",
-                    Some(action),
-                    Some(ToolProfile::delegate())
-                ));
-            }
+    fn native_eval_is_unavailable_to_leads_and_workers() {
+        for profile in [
+            None,
+            Some(ToolProfile::standard()),
+            Some(ToolProfile::delegate()),
+        ] {
             for action in [
                 None,
                 Some(""),
-                Some(" "),
+                Some("register"),
+                Some("observe"),
+                Some("adjudicate"),
+                Some("record"),
+                Some("get"),
+                Some(" CANDIDATE_PROJECTION "),
                 Some("attach_session"),
                 Some("get_attachment"),
                 Some("aggregate"),
@@ -942,18 +927,11 @@ mod tests {
                 Some("telemetry"),
                 Some("perf"),
                 Some("route_projection"),
-                Some("start"),
-                Some("cancel"),
                 Some("new_future_action"),
             ] {
                 assert!(!facade_action_allowed("tachi_agent_eval", action, profile));
             }
         }
-        assert!(facade_action_allowed(
-            "tachi_agent_eval",
-            Some(" CANDIDATE_PROJECTION "),
-            Some(ToolProfile::standard())
-        ));
     }
 
     #[test]

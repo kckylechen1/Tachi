@@ -884,29 +884,12 @@ pub fn get_mirror_eval_run_view(
     }))
 }
 
-/// Windowed full-lifecycle views, newest first, capped at `limit` — the
-/// read surface `tachi_agent_eval(action='candidate_projection')` projects
-/// over. Read-only, same store/checkout semantics as every other reader in
-/// this module; `until = None` means an unbounded upper end.
+/// Return up to `limit` full run views, newest first, in `[since, until)`.
+/// Omit `until` for an open upper bound. Equal instants sort by descending run ID.
 ///
-/// ## Instant semantics (offset-safe)
-///
-/// Selection, ordering, and the cap compare `created_at` as an ACTUAL
-/// INSTANT via SQLite `julianday`, never lexically: a run stamped
-/// `2026-12-31T23:30:00-01:00` is the instant `2027-01-01T00:30:00Z`, so a
-/// lexical comparison against a `2027-01-01T00:00:00.000Z` cutoff would
-/// wrongly include it (and the inverse offset would wrongly omit a valid
-/// run). Ties at the same instant break by `eval_run_id DESC`, so the same
-/// data always yields the same row sequence; the bound is
-/// lower-inclusive/upper-exclusive at instant granularity.
-///
-/// `julianday` returns NULL for unparseable timestamps, so malformed rows
-/// fail the filter here; it also ACCEPTS strings RFC3339 does not
-/// (date-only forms, `now`), so callers remain the validity authority:
-/// the projection re-validates each run's `created_at` with RFC3339
-/// parsing before admitting it. The cap applies BEFORE that caller-side
-/// validation — a bounded scan, not a load-all — so a page whose rows the
-/// caller rejects is not backfilled by rescanning past the limit.
+/// SQLite `julianday` compares instants across offsets and drops unparseable
+/// dates. It also accepts non-RFC3339 dates. Callers requiring strict RFC3339
+/// must validate the bounded result and may therefore get fewer rows.
 pub fn list_mirror_eval_run_views(
     conn: &Connection,
     since: &str,

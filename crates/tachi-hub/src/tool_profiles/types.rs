@@ -15,8 +15,7 @@ pub struct ToolProfile {
     /// Standard profile: curated daily allow-list for IDE + CLI agents.
     /// When set, only patterns in STANDARD_MINIMAL_TOOL_PATTERNS pass.
     standard_minimal: bool,
-    /// Delegate profile: curated worker allow-list for Tachi-managed agents.
-    /// When set, only patterns in DELEGATE_MINIMAL_TOOL_PATTERNS pass.
+    /// Delegate uses the worker action allow-list on the shared catalog.
     /// Standard takes precedence over delegate if both are set.
     delegate_minimal: bool,
 }
