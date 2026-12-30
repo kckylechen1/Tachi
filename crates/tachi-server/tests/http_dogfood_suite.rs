@@ -16,9 +16,23 @@ fn packaged_native_staff_http_dogfood() {
     let scenario = if linux_without_bubblewrap() {
         "unavailable_native_staff_refuses_before_launch"
     } else {
-        "native_session_supervision_and_mailbox"
+        "native_session_controller_and_mailbox"
     };
     common::assert_dogfood_scenario(scenario);
+}
+
+#[test]
+fn packaged_native_staff_adapter_http_dogfood() {
+    if !linux_without_bubblewrap() {
+        common::assert_dogfood_scenario("native_session_adapter_conformance");
+    }
+}
+
+#[test]
+fn packaged_native_staff_worker_http_dogfood() {
+    if !linux_without_bubblewrap() {
+        common::assert_dogfood_scenario("native_session_worker_boundaries");
+    }
 }
 
 #[test]

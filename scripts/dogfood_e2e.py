@@ -574,6 +574,10 @@ class Context:
             self._session = McpSession(self.daemon.url, self.workspace_headers)
         return self._session
 
+    def forget_session(self) -> None:
+        self._session = None
+        self._bound = None
+
     @property
     def bound_project(self) -> str | None:
         if self._bound is None:
@@ -2323,10 +2327,28 @@ def native_clarification_answers_the_original_turn(ctx: Context) -> None:
     ctx.done()
 
 
-@scenario("native-session", "staff-native", shared_daemon=False)
-def native_session_supervision_and_mailbox(ctx: Context) -> None:
+# Keep the original --only name as a selector for the complete suite.
+NATIVE_SESSION_TAGS = ("native-session", "staff-native", "native_session_supervision_and_mailbox")
+
+
+@scenario(*NATIVE_SESSION_TAGS, shared_daemon=False)
+def native_session_controller_and_mailbox(ctx: Context) -> None:
+    _native_session(ctx, "controller")
+
+
+@scenario(*NATIVE_SESSION_TAGS, shared_daemon=False)
+def native_session_adapter_conformance(ctx: Context) -> None:
+    _native_session(ctx, "adapters")
+
+
+@scenario(*NATIVE_SESSION_TAGS, shared_daemon=False)
+def native_session_worker_boundaries(ctx: Context) -> None:
+    _native_session(ctx, "boundaries")
+
+
+def _native_session(ctx: Context, section: str) -> None:
     """Actual MCP/dispatch/process/sandbox/storage chain; ACP peer is deterministic."""
-    root = ctx.daemon.home / f"native-session-{ctx.tag}"
+    root = ctx.daemon.home / f"native-{section}-{ctx.tag}"
     daemon = Daemon(ctx.daemon.tachi, root, free_port())
     repo = make_fixture_repo(root)
     bins = native_fixture(daemon, root)
@@ -2399,9 +2421,7 @@ def native_session_supervision_and_mailbox(ctx: Context) -> None:
                   and payload.get("session", {}).get("phase") == "finished", payload if ok else raw)
         return ok, wait(session, dispatch, lambda value: find_key(value, "state") == "TASK_STATE_COMPLETED"), raw
 
-    try:
-        daemon.start()
-        owner = McpSession(daemon.url, headers)
+    def controller(owner):
         stranger = McpSession(daemon.url, {**headers, "X-Tachi-Agent-Identity": f"native-stranger-{ctx.tag}"})
         for profile, worker, label in (("codex_53_fast", None, "retired CLI profile"),
                                        ("codex_sol_review", "opencode", "cross-backend override")):
@@ -2524,6 +2544,61 @@ def native_session_supervision_and_mailbox(ctx: Context) -> None:
                   ok and find_key(cancelled_auth, "receipt") == "cancellation_unavailable"
                   and find_key(cancelled_auth, "reason") == "credential_cleanup_failed", cancelled_auth if ok else raw)
 
+        queued = start(owner, "[hold] Complete this turn before reading the mailbox.")
+        queued_home = daemon.app_home / "runs" / queued / "runtime/home"
+        turn_path = queued_home / "turn.json"
+        wait(owner, queued, lambda value: turn_path.exists(), watch=turn_path)
+        ok, _, raw = owner.call("tachi_a2a", action="send", recipient_agent_identity_id=f"staff:{queued}",
+                               subject_ref=f"coordination:queued-{ctx.tag}", text="Context for the following turn.",
+                               idempotency_key=f"queued-{ctx.tag}", ttl_days=1)
+        active = read_status(owner, queued)
+        ctx.check("busy managed session leaves its mailbox message queued",
+                  ok and find_key(active, "phase") == "running"
+                  and not any(row.get("direction") == "mailbox_intake" for row in events(queued)), raw)
+        (queued_home / "release").touch()
+        queued_status = idle(owner, queued, 2)
+        ctx.check("queued mailbox is consumed only after the active terminal turn",
+                  find_key(queued_status, "turn") == 2
+                  and sum(row.get("direction") == "mailbox_intake" for row in events(queued)) == 1, queued_status)
+        finish(owner, queued, queued_status)
+
+        ceiling = start(owner, "Check the fixed turn ceiling.")
+        ceiling_status = idle(owner, ceiling)
+        instructions_accepted = True
+        for turn in range(2, 5):
+            ok, _, _ = owner.call("tachi_staff", action="continue", dispatch_id=ceiling,
+                                 expected_status_revision=revision(ceiling_status), task=f"Verification turn {turn}.")
+            instructions_accepted &= ok
+            ceiling_status = (idle(owner, ceiling, turn) if turn < 4 else
+                              wait(owner, ceiling, lambda value: find_key(value, "state") == "TASK_STATE_COMPLETED"))
+        ctx.check("fixed turn ceiling completes the fourth turn automatically",
+                  instructions_accepted and find_key(ceiling_status, "turn") == 4
+                  and find_key(ceiling_status, "state") == "TASK_STATE_COMPLETED"
+                  and sum(row.get("message", {}).get("method") == "turn/start" for row in events(ceiling)) == 4,
+                  ceiling_status)
+        ok, _, raw = owner.call("tachi_staff", action="continue", dispatch_id=ceiling,
+                              expected_status_revision=revision(ceiling_status), task="Forbidden fifth turn.")
+        ctx.check("terminal session never accepts an extra turn", not ok, raw)
+
+        managed_identity = McpSession(daemon.url, {**headers, "X-Tachi-Agent-Identity": recipient})
+        ok, _, raw = managed_identity.call("tachi_staff", action="start", task="Forbidden recursive launch.",
+                                          profile="codex_sol_review", staffing_reason="explicit_user_request")
+        ctx.check("managed identity cannot self-dispatch a new worker", not ok and "self-dispatch" in raw, raw)
+
+        restart = start(owner, "Wait for owner instructions before finishing.")
+        before = idle(owner, restart)
+        daemon.stop()
+        daemon.start()
+        owner = McpSession(daemon.url, headers)
+        after = read_status(owner, restart)
+        ctx.check("restart exposes an indeterminate original run instead of missing",
+                  find_key(after, "control_state") == "unavailable"
+                  and find_key(after, "execution_state") != "missing", after)
+        ok, _, raw = owner.call("tachi_staff", action="continue", dispatch_id=restart,
+                              expected_status_revision=revision(before), task="do not redispatch")
+        ctx.check("new daemon cannot inherit prior session control", not ok, raw)
+
+    def adapters(owner):
         (bins / "mismatch").write_text("do not acknowledge selection")
         mismatch = start(owner, "No task may run with a substituted model.")
         failed = wait(owner, mismatch, lambda value: find_key(value, "state") == "TASK_STATE_FAILED")
@@ -2622,42 +2697,7 @@ def native_session_supervision_and_mailbox(ctx: Context) -> None:
                   find_key(crash_status, "failure_class") == "adapter_exit"
                   and find_key(crash_status, "state") == "TASK_STATE_FAILED", crash_status)
 
-        queued = start(owner, "[hold] Complete this turn before reading the mailbox.")
-        queued_home = daemon.app_home / "runs" / queued / "runtime/home"
-        turn_path = queued_home / "turn.json"
-        wait(owner, queued, lambda value: turn_path.exists(), watch=turn_path)
-        ok, _, raw = owner.call("tachi_a2a", action="send", recipient_agent_identity_id=f"staff:{queued}",
-                               subject_ref=f"coordination:queued-{ctx.tag}", text="Context for the following turn.",
-                               idempotency_key=f"queued-{ctx.tag}", ttl_days=1)
-        active = read_status(owner, queued)
-        ctx.check("busy managed session leaves its mailbox message queued",
-                  ok and find_key(active, "phase") == "running"
-                  and not any(row.get("direction") == "mailbox_intake" for row in events(queued)), raw)
-        (queued_home / "release").touch()
-        queued_status = idle(owner, queued, 2)
-        ctx.check("queued mailbox is consumed only after the active terminal turn",
-                  find_key(queued_status, "turn") == 2
-                  and sum(row.get("direction") == "mailbox_intake" for row in events(queued)) == 1, queued_status)
-        finish(owner, queued, queued_status)
-
-        ceiling = start(owner, "Check the fixed turn ceiling.")
-        ceiling_status = idle(owner, ceiling)
-        instructions_accepted = True
-        for turn in range(2, 5):
-            ok, _, _ = owner.call("tachi_staff", action="continue", dispatch_id=ceiling,
-                                 expected_status_revision=revision(ceiling_status), task=f"Verification turn {turn}.")
-            instructions_accepted &= ok
-            ceiling_status = (idle(owner, ceiling, turn) if turn < 4 else
-                              wait(owner, ceiling, lambda value: find_key(value, "state") == "TASK_STATE_COMPLETED"))
-        ctx.check("fixed turn ceiling completes the fourth turn automatically",
-                  instructions_accepted and find_key(ceiling_status, "turn") == 4
-                  and find_key(ceiling_status, "state") == "TASK_STATE_COMPLETED"
-                  and sum(row.get("message", {}).get("method") == "turn/start" for row in events(ceiling)) == 4,
-                  ceiling_status)
-        ok, _, raw = owner.call("tachi_staff", action="continue", dispatch_id=ceiling,
-                              expected_status_revision=revision(ceiling_status), task="Forbidden fifth turn.")
-        ctx.check("terminal session never accepts an extra turn", not ok, raw)
-
+    def boundaries(owner):
         for profile in ("codex_sol_review", "opencode_sol_review"):
             surface = start(owner, "[worker-surface] Exercise the shell and the injected MCP.", profile=profile)
             surface_status = idle(owner, surface)
@@ -2670,11 +2710,6 @@ def native_session_supervision_and_mailbox(ctx: Context) -> None:
             ok, final, raw = finish(owner, surface, surface_status)
             ctx.check(f"{profile} supervisor settles the run after worker MCP use",
                       ok and find_key(final, "state") == "TASK_STATE_COMPLETED", final if ok else raw)
-
-        managed_identity = McpSession(daemon.url, {**headers, "X-Tachi-Agent-Identity": recipient})
-        ok, _, raw = managed_identity.call("tachi_staff", action="start", task="Forbidden recursive launch.",
-                                          profile="codex_sol_review", staffing_reason="explicit_user_request")
-        ctx.check("managed identity cannot self-dispatch a new worker", not ok and "self-dispatch" in raw, raw)
 
         guarded = start(owner, "Stay at the boundary while the worker identity tries to complete.")
         guarded_status = idle(owner, guarded)
@@ -2753,18 +2788,10 @@ def native_session_supervision_and_mailbox(ctx: Context) -> None:
                   and not (daemon.app_home / "runs" / missing_auth / "runtime/home/protocol.jsonl").exists(), no_auth)
         auth_source.with_suffix(".saved").rename(auth_source)
 
-        restart = start(owner, "Wait for owner instructions before finishing.")
-        before = idle(owner, restart)
-        daemon.stop()
+    try:
         daemon.start()
         owner = McpSession(daemon.url, headers)
-        after = read_status(owner, restart)
-        ctx.check("restart exposes an indeterminate original run instead of missing",
-                  find_key(after, "control_state") == "unavailable"
-                  and find_key(after, "execution_state") != "missing", after)
-        ok, _, raw = owner.call("tachi_staff", action="continue", dispatch_id=restart,
-                              expected_status_revision=revision(before), task="do not redispatch")
-        ctx.check("new daemon cannot inherit prior session control", not ok, raw)
+        {"controller": controller, "adapters": adapters, "boundaries": boundaries}[section](owner)
         ctx.check("native conformance leaves original repository files unchanged",
                   (repo / "README.md").read_bytes() == original and not (repo / "native-probe.txt").exists()
                   and not (bins / "outside-write").exists(), "original repo and outside path intact")
@@ -3911,6 +3938,10 @@ def run_binary(tachi: Path, chosen: list[Scenario], keep: bool) -> Run:
             timing[f"daemon-ready(retries={retries},retry-wait)"] = retry_wait
         ctx = Context(daemon, None, run)
         for item in chosen:
+            # Private scenarios can outlast the shared daemon's idle session.
+            # Reconnect lazily at the next shared use, never replay a request.
+            if not item.shared_daemon:
+                ctx.forget_session()
             ctx.current = item.name
             ctx.reached_end = False
             start = len(run.checks)
