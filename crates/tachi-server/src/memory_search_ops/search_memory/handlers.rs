@@ -374,13 +374,13 @@ pub(crate) async fn search_memory_in_store(
     params: SearchMemoryParams,
     source: &RecallSource,
     resource_project: Option<String>,
-) -> Result<(Vec<serde_json::Value>, Vec<rmcp::model::Resource>), String> {
+) -> Result<super::rows::StorePage, String> {
     let mut params = local_reference_policy(params);
-    params.enable_rerank &= !source.lexical_only;
+    params.enable_rerank &= !source.local_only;
     let top_k = params.normalized_top_k();
     let mut search_params = params.clone();
     expand_search_params_for_rerank(&mut search_params, top_k);
-    let (rows, links) = super::rows::search_memory_rows_from_store(
+    let mut page = super::rows::search_memory_rows_from_store(
         server,
         search_params,
         source.clone(),
@@ -389,9 +389,20 @@ pub(crate) async fn search_memory_in_store(
     .await?;
     let mut diagnostics = params
         .include_metadata
-        .then(|| search_rerank_diagnostics(&rows, top_k));
-    let (mut rows, policy) =
-        apply_search_rerank_policy(server, &params.query, rows, top_k, params.enable_rerank).await;
+        .then(|| search_rerank_diagnostics(&page.rows, top_k));
+    let (mut rows, policy) = apply_search_rerank_policy(
+        server,
+        &params.query,
+        page.rows,
+        top_k,
+        params.enable_rerank,
+    )
+    .await;
+    // Preserve the hybrid fallback. A failed rerank cannot authorize
+    // semantic replacement or abstention in the workspace facade.
+    if policy == SearchRerankPolicy::Fallback {
+        page.query_vec = None;
+    }
     if let Some(diagnostics) = diagnostics.as_mut() {
         diagnostics["policy"] = serde_json::json!(policy.as_str());
         for row in &mut rows {
@@ -403,11 +414,9 @@ pub(crate) async fn search_memory_in_store(
         .iter()
         .filter_map(|row| row.get("id").and_then(serde_json::Value::as_str))
         .collect();
-    let links = links
-        .into_iter()
-        .filter(|link| {
-            parse_resource_link_id(&link.uri).is_some_and(|id| visible.contains(id.as_str()))
-        })
-        .collect();
-    Ok((rows, links))
+    page.links.retain(|link| {
+        parse_resource_link_id(&link.uri).is_some_and(|id| visible.contains(id.as_str()))
+    });
+    page.rows = rows;
+    Ok(page)
 }

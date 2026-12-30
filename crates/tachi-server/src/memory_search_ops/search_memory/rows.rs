@@ -442,7 +442,7 @@ pub(super) async fn search_memory_rows_with_named_project_reads(
         None,
     )
     .await
-    .map(|(rows, _)| rows)
+    .map(|page| page.rows)
 }
 
 pub(super) async fn search_memory_rows_with_resources(
@@ -462,6 +462,16 @@ pub(super) async fn search_memory_rows_with_resources(
         None,
     )
     .await
+    .map(|page| (page.rows, page.links))
+}
+
+/// Carry the query embedding with this read, never through the serialized
+/// rows or a second provider/cache lookup.
+#[derive(Default)]
+pub(crate) struct StorePage {
+    pub(crate) rows: Vec<serde_json::Value>,
+    pub(crate) links: Vec<rmcp::model::Resource>,
+    pub(crate) query_vec: Option<Vec<f32>>,
 }
 
 pub(super) async fn search_memory_rows_from_store(
@@ -469,7 +479,7 @@ pub(super) async fn search_memory_rows_from_store(
     mut params: SearchMemoryParams,
     source: RecallSource,
     resource_project: Option<String>,
-) -> Result<(Vec<serde_json::Value>, Vec<rmcp::model::Resource>), String> {
+) -> Result<StorePage, String> {
     params.project = match &source.store {
         StoreRef::NamedProject { project } => Some(project.clone()),
         _ => None,
@@ -500,7 +510,7 @@ async fn search_memory_rows_inner(
     mut named_project_reads: Option<&mut RequestScopedNamedProjectReads>,
     resource_project: Option<String>,
     source: Option<RecallSource>,
-) -> Result<(Vec<serde_json::Value>, Vec<rmcp::model::Resource>), String> {
+) -> Result<StorePage, String> {
     let resource_project = resource_project.filter(|project| {
         params.project.as_deref() == Some(project.as_str())
             && sandbox_role(&params).is_none()
@@ -513,7 +523,7 @@ async fn search_memory_rows_inner(
         .as_deref()
         .is_some_and(|prefix| prefix == "/wiki" || prefix.starts_with("/wiki/"));
     if memory_query_skip_reason(&params).is_some() {
-        return Ok((vec![], vec![]));
+        return Ok(StorePage::default());
     }
     // Only candidate retrieval sees hints. Project inference and domain opt-in
     // must reflect the caller's original query, just like cache planning.
@@ -535,9 +545,8 @@ async fn search_memory_rows_inner(
     let mut embed_degraded: Option<String> = None;
 
     let only_store = source.as_ref().map(|source| &source.store);
-    let embed_query = if literal_reference(&params)
-        || source.as_ref().is_some_and(|s| s.lexical_only)
-    {
+    let local_only = source.as_ref().is_some_and(|s| s.local_only);
+    let embed_query = if literal_reference(&params) || local_only {
         false
     } else if let Some(store) = only_store {
         if params.query_vec.is_some()
@@ -1015,7 +1024,9 @@ async fn search_memory_rows_inner(
     // A caller that reranks needs the complete bodies: the reranker only
     // receives text it can screen whole, and the budget belongs to the final
     // order. `memory_search_ops::rerank` applies it on the way out.
-    if !params.enable_rerank {
+    // The local supplement selects one row from a wider candidate window.
+    // Apply the facade budget after that choice, not in hybrid-rank order.
+    if !params.enable_rerank && !local_only {
         apply_aggregate_evidence_budget(&mut output);
     }
 
@@ -1079,7 +1090,11 @@ async fn search_memory_rows_inner(
         Vec::new()
     };
 
-    Ok((output, resource_links))
+    Ok(StorePage {
+        rows: output,
+        links: resource_links,
+        query_vec: params.query_vec,
+    })
 }
 
 /// Recent active memories for unqueried session-start orientation (`briefing`

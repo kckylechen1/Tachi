@@ -179,7 +179,7 @@ Worker（`delegate`）会话拿到 `tachi_memory`、`tachi_task`、`tachi_staff`
 
 ### 项目优先的记忆库
 
-全局库位于 `~/.tachi/global/tachi-memory.db`，每个项目有自己的库 `<git-root>/.tachi/tachi-memory.db`。每次调用会根据连接请求头、调用附带的项目元数据或 MCP Roots 路由到对应项目。默认先查项目库。如果项目结果都只匹配了少量关键词，检索可以在结果数量上限内补入一条匹配度更高的全局笔记。显式指定 `project` 就只查该项目。项目库没有命中时，按 `content_scope` 查全局记忆或共享 Wiki，再按配置顺序查备用库。若项目结果没有回答问题，可在同一工作区再次调用 `tachi_memory` 的 `search` 或 `ask`，加上 `"read_library": "global"`，省略 `project`。查全局笔记用 `"content_scope": "memory"`，查共享 Wiki 用 `"content_scope": "wiki"`。[记忆库路由说明](docs/engineering/architecture/library-identity-runtime.md#workspace-first-recall-and-writes)
+全局库位于 `~/.tachi/global/tachi-memory.db`，每个项目有自己的库 `<git-root>/.tachi/tachi-memory.db`。每次调用会根据连接请求头、调用附带的项目元数据或 MCP Roots 路由到对应项目。默认先查项目库。如果项目结果的证据较弱，默认检索可以在结果数量上限内补入一条更相关的全局笔记。启用向量检索和重排后，若只有一条缺乏支持的弱匹配，检索可能返回空结果。显式指定 `project` 就只查该项目。项目库没有命中时，按 `content_scope` 查全局记忆或共享 Wiki，再按配置顺序查备用库。若项目结果没有回答问题，可在同一工作区再次调用 `tachi_memory` 的 `search` 或 `ask`，加上 `"read_library": "global"`，省略 `project`。查全局笔记用 `"content_scope": "memory"`，查共享 Wiki 用 `"content_scope": "wiki"`。[记忆库路由说明](docs/engineering/architecture/library-identity-runtime.md#workspace-first-recall-and-writes)
 
 ### 简报、看板与交付状态
 

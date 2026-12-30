@@ -172,6 +172,14 @@ const RERANK_THROTTLE_SYMBOLIC_FLOOR: f64 = 0.50;
 const RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR: f64 = 0.55;
 const RERANK_CROSS_SCRIPT_SUBJECT_ABSTENTION_FLOOR: f64 = 0.45;
 
+/// Below even the more permissive cross-script floor. A missing provider
+/// score says nothing about relevance.
+pub(crate) fn low_rerank_score(row: &Value) -> bool {
+    row["rerank_score"]
+        .as_f64()
+        .is_some_and(|score| score < RERANK_CROSS_SCRIPT_SUBJECT_ABSTENTION_FLOOR)
+}
+
 pub(crate) fn rerank_gate_decision(
     rows: &[Value],
     exact_hc_indices: &[usize],

@@ -106,7 +106,7 @@ pub(crate) struct RecallSource {
     pub(crate) memory: bool,
     pub(crate) wiki: bool,
     pub(crate) record_access: bool,
-    pub(crate) lexical_only: bool,
+    pub(crate) local_only: bool,
 }
 
 impl WorkspaceRecallPlan {
@@ -148,7 +148,7 @@ impl WorkspaceRecallPlan {
         self.memory && self.stage == 1 && self.last_stage >= 1
     }
 
-    /// A weak workspace hit permits one read-only lexical lookup. Even if
+    /// A weak workspace hit permits one read-only local lookup. Even if
     /// global memory aliases the project, never advance to Wiki or fallbacks.
     pub(crate) fn take_global_supplement(
         &mut self,
@@ -161,7 +161,7 @@ impl WorkspaceRecallPlan {
         let mut next = self.next_source(server, false)?;
         if let Some(source) = &mut next {
             source.record_access = false;
-            source.lexical_only = true;
+            source.local_only = true;
         }
         Ok(next)
     }
@@ -311,7 +311,7 @@ impl WorkspaceRecallPlan {
                     memory,
                     wiki,
                     record_access,
-                    lexical_only: false,
+                    local_only: false,
                 }));
             }
         }

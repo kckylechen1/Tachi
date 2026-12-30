@@ -287,6 +287,81 @@ async fn assert_auto_embedding_transition(
 }
 
 #[tokio::test]
+async fn workspace_recall_reuses_the_request_vector_without_a_query_cache() {
+    if !enter_isolated_cache_transition_test(
+        "TACHI_WORKSPACE_VECTOR_CHILD",
+        "workspace_recall_reuses_the_request_vector_without_a_query_cache",
+    ) {
+        return;
+    }
+    let _cache = EnvRestore::set("TACHI_QUERY_EMBEDDING_CACHE", "0");
+    let (server, _project) = make_server_with_project_fixture("vector-recall");
+    let mut outcomes = vec![MockEmbeddingOutcome::Available; 5];
+    outcomes[0] = MockEmbeddingOutcome::Unavailable;
+    let (url, calls, provider) = spawn_mock_embedding_provider(outcomes).await;
+    let _base = EnvRestore::set("VOYAGE_BASE_URL", &url);
+    let _key = EnvRestore::set("VOYAGE_API_KEY", "test-voyage-key");
+    let _embedding = EnvRestore::set("TACHI_SEARCH_DISABLE_QUERY_EMBEDDING", "0");
+    let _attempts = EnvRestore::set("TACHI_RECALL_PROVIDER_ATTEMPTS", "1");
+
+    let mut inventory = make_entry("stock");
+    inventory.text = "Harbor compass supply inventory and wood plank replacement.".into();
+    inventory.summary = inventory.text.clone();
+    let mut weak = vec![0.0; 1024];
+    weak[..2].copy_from_slice(&[0.28, 0.96]); // L2 distance 1.2 from the query
+    inventory.vector = Some(weak);
+    server
+        .with_project_store(|s| s.upsert(&inventory).map_err(|e| e.to_string()))
+        .unwrap();
+
+    let params: TachiMemoryParams = serde_json::from_value(json!({
+        "action": "search", "content_scope": "memory", "format": "json",
+        "query": "harbor compass calibration magnetic deviation correction",
+        "enable_rerank": true, "top_k": 2
+    }))
+    .unwrap();
+    let search = async |params| {
+        let body = crate::facade_memory_ops::handle_tachi_memory(&server, params)
+            .await
+            .unwrap();
+        let mut response: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["status"], "completed", "{response}");
+        response["sections"][0]["rows"].take()
+    };
+    let degraded = search(params.clone()).await;
+    assert_eq!(degraded[0]["id"], "stock", "{degraded}");
+    assert!(has_lexical_degradation(degraded.as_array().unwrap()));
+    let mut scoped = params.clone();
+    scoped.path_prefix = Some("/".into());
+    let rows = search(scoped).await;
+    assert_eq!(rows[0]["id"], "stock", "{rows}");
+    assert_eq!(rows[0]["score"]["vector"], 0.4);
+    let mut no_rerank = params.clone();
+    no_rerank.enable_rerank = false;
+    assert_eq!(search(no_rerank).await[0]["id"], "stock");
+    assert_eq!(search(params.clone()).await, json!([]));
+
+    let mut manual = make_entry("manual");
+    manual.text = "港口指南针磁偏角的校正方法。".into();
+    manual.summary = manual.text.clone();
+    let mut vector = vec![0.0; 1024];
+    vector[0] = 1.0;
+    manual.vector = Some(vector);
+    server
+        .with_global_store(|s| s.upsert(&manual).map_err(|e| e.to_string()))
+        .unwrap();
+
+    let rows = search(params).await;
+    provider.abort();
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(rows[0]["id"], "stock", "{rows}");
+    assert_eq!(rows[1]["id"], "manual", "{rows}");
+    assert_eq!(rows[1]["db"], "global");
+    assert_eq!(rows[1]["score"]["vector"], 1.0);
+    assert!(rows[1].get("rerank_score").is_none());
+}
+
+#[tokio::test]
 async fn provider_recovery_does_not_replay_cached_lexical_fallback() {
     const CHILD_ENV: &str = "TACHI_CACHE_PROVIDER_RECOVERY_CHILD";
     if !enter_isolated_cache_transition_test(
