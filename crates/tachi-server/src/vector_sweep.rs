@@ -820,6 +820,7 @@ mod tests {
         });
 
         let eval_server = server.clone();
+        eval_server.set_tool_profile(Some(tachi_hub::ToolProfile::admin()));
         let eval_task = tokio::spawn(async move {
             for idx in 0..10 {
                 let child_id = format!("coord-eval-{idx}");

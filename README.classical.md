@@ -92,7 +92,7 @@ tachi --daemon --no-project-db --port 6919 serve
 
 ## Agent 一门
 
-寻常 Agent 不必择令旗，接入即得 `tachi_memory`、`tachi_task`、`tachi_agent_eval`、`tachi_staff`、`tachi_a2a` 与只读 `vault_connections` 六器。旧 `standard` 之名仍通此门；旧 `observe`、`coordinate` 保留各自动作之限。Worker 合同仍用 `delegate`，减 `tachi_agent_eval` 为五器，不得递遣偏师。宿主若通 MCP Skills 之法，可自 `skill://tachi/SKILL.md` 随需取用法之卷。
+寻常 Agent 不必择令旗，接入即得 `tachi_memory`、`tachi_task`、`tachi_staff`、`tachi_a2a` 与只读 `vault_connections` 五器。旧 `standard` 之名仍通此门。旧 `observe`、`coordinate` 保留各自动作之限。Worker 合同仍用 `delegate`，亦见五器，不得递遣偏师。宿主若通 MCP Skills 之法，可自 `skill://tachi/SKILL.md` 随需取用法之卷。
 
 `operate`/`ops`、`admin`/`emergency` 及特权别名皆已退役，不再受 CLI、环境变量或 HTTP 元数据之选。维护当走受支持之 owner CLI，逐次验其私令，不扩 Agent 之目录，私令亦不入客端道籍。其所用之 handler 留于内部，为 Ops/admin 兼容之路；公开之面虽减，非物理尽删。
 

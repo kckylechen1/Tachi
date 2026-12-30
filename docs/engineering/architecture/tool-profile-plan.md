@@ -13,13 +13,12 @@ can discover and how retained maintenance handlers are reached.
 ## One ordinary entry
 
 An ordinary host connects to the resident Streamable HTTP endpoint without
-choosing a profile. Its default `tools/list` contains six tools:
+choosing a profile. Its default `tools/list` contains five tools.
 
 | Tool | Responsibility |
 |---|---|
 | `tachi_memory` | Memory retrieval, saving, and reusable context. |
 | `tachi_task` | Task context, claims, progress, and completion evidence. |
-| `tachi_agent_eval` | The bounded native-worker experience ledger. |
 | `tachi_staff` | Explicit external-staffing exceptions and run status. |
 | `tachi_a2a` | Admitted agent coordination. |
 | `vault_connections` | Read-only connection metadata and command preparation. |
@@ -38,7 +37,7 @@ Existing restricted contracts keep their meanings:
 
 | Selector | Retained constraint |
 |---|---|
-| `delegate` / `worker` / `subagent` | Five tools, excluding `tachi_agent_eval`; bounded worker actions and no recursive staffing. |
+| `delegate` / `worker` / `subagent` | Same five tools with bounded worker actions and no recursive staffing. |
 | `observe` / `read` / `reader` | Existing read-oriented action policy. |
 | Memory-writing aliases | `write` / `writer` / `agent` (plus the retired memory-write selector) retained for compatibility; the literal `agent` alias is not renamed into the default surface. |
 | `coordinate` | Existing coordination action policy. |

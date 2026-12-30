@@ -383,19 +383,17 @@ pub struct TachiMemoryParams {
     )]
     pub action: String,
     #[serde(default, alias = "output_format")]
-    #[schemars(
-        description = "Response shape: default JSON for agent automation; pass \"markdown\" for human-readable text."
-    )]
+    #[schemars(description = "JSON by default or markdown for text.")]
     pub format: Option<String>,
 
     // --- search fields ---
     #[serde(default)]
-    #[schemars(description = "[action=search|ask] Query text (required for these actions).")]
+    #[schemars(description = "[search|ask] Required query.")]
     pub query: Option<String>,
     #[serde(default)]
     #[schemars(
         schema_with = "super::tachi_memory_scope_schema",
-        description = "Legacy scope. Prefer content_scope for search/ask and storage_scope for save/checkpoint/extract_facts. [action=search|ask] all, memory, wiki, patterns, sft. [action=save] note, user, project, general, global remain accepted for compatibility."
+        description = "Legacy. Prefer content_scope for reads and storage_scope for writes. [search|ask] all, memory, wiki, patterns, sft. [save] note, user, project, general, global."
     )]
     pub scope: Option<String>,
     /// Content to retrieve; independent of the library selected by project/session binding.
@@ -409,14 +407,10 @@ pub struct TachiMemoryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_scope: Option<String>,
     #[serde(default = "default_memory_top_k")]
-    #[schemars(
-        description = "[action=search|ask] Maximum results to return (default: 6, max: 100)."
-    )]
+    #[schemars(description = "[search|ask] Result limit (default 6, max 100).")]
     pub top_k: usize,
     #[serde(default)]
-    #[schemars(
-        description = "[action=search|ask] Optional path prefix filter, e.g. /scratch/sigil/."
-    )]
+    #[schemars(description = "[search|ask] Path prefix, e.g. /scratch/sigil/.")]
     pub path_prefix: Option<String>,
 
     /// Optional conversation directory boundary, independent of path_prefix.
@@ -438,7 +432,7 @@ pub struct TachiMemoryParams {
     #[serde(default)]
     #[schemars(
         schema_with = "super::memory_category_schema",
-        description = "[action=search|ask|save|checkpoint] Wiki category filter (search/ask), or the category for the saved/checkpointed entry."
+        description = "[search|ask] Wiki filter. [save|checkpoint] Entry category."
     )]
     pub category: Option<String>,
     #[serde(default)]
@@ -448,7 +442,7 @@ pub struct TachiMemoryParams {
     pub include_archived: bool,
     #[serde(default)]
     #[schemars(
-        description = "[action=search|ask] Include training/distillation corpus entries such as /sft/ in normal recall. Defaults false; scope='sft' opts in."
+        description = "[search|ask] Include training data such as /sft/. Off unless enabled or scope='sft'."
     )]
     pub include_training: bool,
     #[serde(default)]
@@ -458,12 +452,12 @@ pub struct TachiMemoryParams {
     pub enable_rerank: bool,
     #[serde(default)]
     #[schemars(
-        description = "[action=search|ask|get] Point-in-time validity filter (ISO 8601). Search/ask return only memories valid at this time; get returns a miss with reason=outside_validity_window when the row is outside its window (tachi#2125)."
+        description = "[search|ask|get] Validity at an ISO 8601 instant. Outside the window, get returns reason=outside_validity_window."
     )]
     pub as_of: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "[action=search|ask] Include superseded (historical) memories (tachi#2126). Default false; get(id) still returns history."
+        description = "[search|ask] Include superseded rows (default false). get still reads history."
     )]
     pub include_superseded: bool,
     #[serde(default)]
@@ -478,9 +472,7 @@ pub struct TachiMemoryParams {
     #[schemars(skip)]
     pub model: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "[action=search|ask] Optional agent role for sandbox filtering. Denied memory/wiki rows are omitted."
-    )]
+    #[schemars(description = "[search|ask] Sandbox role. Denied rows are omitted.")]
     pub agent_role: Option<String>,
 
     // --- save fields ---
@@ -490,12 +482,10 @@ pub struct TachiMemoryParams {
     )]
     pub text: Option<String>,
     #[serde(default)]
-    #[schemars(description = "[action=save|checkpoint] Title for the saved entry or checkpoint.")]
+    #[schemars(description = "[save|checkpoint] Entry title.")]
     pub title: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "[action=save|checkpoint] Short summary stored alongside the saved entry or checkpoint."
-    )]
+    #[schemars(description = "[save|checkpoint] Short summary.")]
     pub summary: Option<String>,
     #[serde(default)]
     #[schemars(description = "[action=save] Topic label for the entry.")]
@@ -524,18 +514,16 @@ pub struct TachiMemoryParams {
     #[serde(default)]
     #[schemars(
         schema_with = "super::save_kind_schema",
-        description = "[action=save] Kind hint: memory, note, wiki, facts, or extract_facts. If omitted, tachi_memory defaults to memory unless scope='note'; title and kind remain handled by tachi_memory."
+        description = "[save] memory (default), note, wiki, facts or extract_facts. scope='note' defaults to note."
     )]
     pub kind: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "[action=save] Hierarchical path. Working notes: /scratch/<project>/..., review notes: /code-review/<project>/..., wiki: /wiki/... e.g. /scratch/sigil/schema-bug-fix"
+        description = "[save] Use /scratch/<project>/... for work, /code-review/<project>/... for reviews or /wiki/... for Wiki."
     )]
     pub path: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "[action=get|save] Memory id to fetch (get) or to update in place instead of creating a new row (save)."
-    )]
+    #[schemars(description = "[get] Fetch this ID. [save] Update this ID in place.")]
     pub id: Option<String>,
     #[serde(default)]
     #[schemars(description = "[action=save] Bypass dedup guards when true.")]
@@ -552,9 +540,7 @@ pub struct TachiMemoryParams {
     #[schemars(description = "[action=save] Validity end (ISO 8601) for time-bounded facts.")]
     pub valid_until: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "[action=save] Prior memory ids this save supersedes/invalidates (tachi#2126)."
-    )]
+    #[schemars(description = "[save] IDs superseded by this entry.")]
     pub supersedes: Vec<String>,
     #[serde(default)]
     #[schemars(
@@ -575,7 +561,7 @@ pub struct TachiMemoryParams {
     /// write can.
     #[serde(default)]
     #[schemars(
-        description = "[action=save|checkpoint] URLs, absolute paths, GitHub shorthands, or tachi-history:// references for project memory."
+        description = "[save|checkpoint] URLs, absolute paths, GitHub shorthands or tachi-history:// references."
     )]
     pub references: Vec<String>,
 
@@ -592,9 +578,7 @@ pub struct TachiMemoryParams {
     #[schemars(skip)]
     pub project_explicit: bool,
     #[serde(default)]
-    #[schemars(
-        description = "Optional area tag (e.g. rust, ci, mcp). Filter on search; stored on save. Does not select the DB — use project for that."
-    )]
+    #[schemars(description = "Area tag for search and save. Use project to select the library.")]
     pub domain: Option<String>,
 
     // --- briefing shape ---
@@ -624,9 +608,7 @@ pub struct TachiMemoryParams {
 
     // --- read-only briefing scope ---
     #[serde(default)]
-    #[schemars(
-        description = "[action=briefing] Optional GitHub issue to scope the read-only presence collision warnings."
-    )]
+    #[schemars(description = "[briefing] GitHub issue for presence conflict warnings.")]
     pub issue_ref: Option<String>,
 }
 

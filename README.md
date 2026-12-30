@@ -235,18 +235,17 @@ the link itself.
 
 ## Agent tool surface
 
-Connect an ordinary agent without choosing a profile. The default tool list has six entries:
+Connect an ordinary agent without choosing a profile. The default catalog contains five tools.
 
 | Tool | Purpose |
 |------|---------|
 | `tachi_memory` | Search, save, brief, and reuse memory. |
 | `tachi_task` | Task briefs, the work board, claims, progress, and completion evidence. |
-| `tachi_agent_eval` | Record and inspect bounded native-worker experience. |
 | `tachi_staff` | Start, supervise, and inspect workers under the explicit staffing policy. |
 | `tachi_a2a` | Same-host project coordination and mailbox receipts. |
 | `vault_connections` | Read saved connection metadata and prepare host commands without exposing secrets. |
 
-Worker (`delegate`) sessions get `tachi_memory`, `tachi_task`, `tachi_staff`, and `tachi_a2a`, plus read-only `vault_connections`: five tools, no `tachi_agent_eval`, and no Staff start action.
+Worker (`delegate`) sessions see the same five tools with narrower actions. Workers cannot start other workers.
 
 Ordinary local delegation defaults to the host's native subagent. Staff start requires an explicit `staffing_reason` and an admitted profile. Tachi supervises the resulting managed native session through the installed harness's protocol; externally attached harnesses retain their own lifecycle.
 

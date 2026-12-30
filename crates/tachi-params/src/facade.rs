@@ -356,11 +356,10 @@ pub use action_inventory::{
 
 mod orchestration;
 pub use orchestration::{
-    CandidateProjectionCandidate, CandidateProjectionParams, EvalRubricParams,
-    MirrorEvalAdjudicateParams, MirrorEvalGetParams, MirrorEvalObserveParams,
+    EvalRubricParams, MirrorEvalAdjudicateParams, MirrorEvalGetParams, MirrorEvalObserveParams,
     MirrorEvalRegisterParams, RouteProjectionParams, TachiAgentEvalParams, TachiAgentsParams,
     TachiBoardParams, TachiOrchestratorParams, TachiStaffParams, TachiVerifyCheckItem,
-    TachiVerifyParams, TACHI_AGENT_EVAL_ACTIONS,
+    TachiVerifyParams,
 };
 
 #[cfg(test)]

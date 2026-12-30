@@ -1,17 +1,5 @@
-//! #1066 First-class mirror eval intake for harness-native subagents:
-//! end-to-end coverage through the actual `tachi_agent_eval`/`tachi_complete`
-//! MCP tool surface. Structural/idempotency/conflict unit coverage for the
-//! write primitives lives in `memcore::db::mirror_eval`; eligibility-gate
-//! unit coverage for the completion projection lives in
-//! `complete_ops::mirror_eval_projection`. This file proves the wiring
-//! between params -> handler -> memcore -> JSON, and the full closed loop
-//! (register/observe/adjudicate -> complete -> aggregate_live) actually
-//! works end-to-end — a class of bug unit tests in isolation cannot catch.
-//!
-//! AC-8 / codex round-2 finding #3b: net-new-capability coverage, no
-//! pre-existing entry point on `origin/main` to regress — structural-
-//! justification exception (compile-red, not behavioral-red); canonical
-//! explanation in `memcore::db::migrations::mirror_eval`'s module doc.
+//! Internal mirror receipts and their use by ordinary task completion.
+//! Public discovery and denial are covered in the profile and HTTP tests.
 
 use super::*;
 use crate::tool_params::{
@@ -19,17 +7,15 @@ use crate::tool_params::{
     MirrorEvalRegisterParams,
 };
 
+fn mirror_server() -> crate::tests::TestServer {
+    let server = make_server();
+    server.set_tool_profile(Some(tachi_hub::ToolProfile::admin()));
+    server
+}
+
 fn agent_eval_params(action: &str) -> TachiAgentEvalParams {
     TachiAgentEvalParams {
         action: action.to_string(),
-        fixture_path: None,
-        limit: None,
-        register: None,
-        observe: None,
-        adjudicate: None,
-        get: None,
-        // tachi#1675 PR2: route_projection payload, unused by these tests.
-        projection: None,
         ..Default::default()
     }
 }
@@ -137,15 +123,48 @@ async fn get(server: &crate::MemoryServer, eval_run_id: &str) -> Value {
     serde_json::from_str(&resp).expect("get JSON")
 }
 
+#[tokio::test]
+async fn ordinary_session_cannot_register_even_when_bypassing_discovery() {
+    let server = make_server();
+    server.set_tool_profile(Some(tachi_hub::ToolProfile::standard()));
+    let native_id = "forbidden-native";
+    let err = server
+        .tachi_agent_eval(Parameters(TachiAgentEvalParams {
+            register: Some(register_payload(native_id, "anthropic/claude-sonnet")),
+            ..agent_eval_params("register")
+        }))
+        .await
+        .unwrap_err();
+    assert!(err.contains("not allowed"), "{err}");
+    let run = server
+        .with_global_store_read(|store| {
+            memcore::get_run_by_native_child_id(store.connection(), native_id)
+                .map_err(|err| err.to_string())
+        })
+        .unwrap();
+    assert!(run.is_none());
+}
+
 /// AC-2 through the actual tool surface: replaying the same native id with
 /// the same content is idempotent (same eval_run_id, no duplicate row); the
 /// same native id with different content is an explicit conflict.
 #[tokio::test]
 async fn register_replay_idempotent_conflict_via_tool_surface() {
-    let server = make_server();
+    let server = mirror_server();
     let first = register(&server, "wire-native-1", "anthropic/claude-sonnet").await;
     let replay = register(&server, "wire-native-1", "anthropic/claude-sonnet").await;
-    assert_eq!(first["eval_run_id"], replay["eval_run_id"]);
+    assert_eq!(first, replay);
+    let view = get(&server, first["eval_run_id"].as_str().unwrap()).await;
+    assert_eq!(first["requested_profile"], "explore");
+    assert_eq!(first["requested_model"], "anthropic/claude-sonnet");
+    assert_eq!(first["requested_agent"], "claude");
+    for field in ["requested_profile", "requested_model", "requested_agent"] {
+        assert_eq!(view[field], first[field]);
+    }
+    assert!(first.get("effective_model").is_none());
+    assert_eq!(view["observation"], Value::Null);
+    assert_eq!(view["cross_model_independent"], false);
+    assert_eq!(view["self_eval"], false);
 
     let conflict = server
         .tachi_agent_eval(Parameters(TachiAgentEvalParams {
@@ -164,7 +183,7 @@ async fn register_replay_idempotent_conflict_via_tool_surface() {
 /// `first_review_findings` entry would round-trip through `get` unredacted.
 #[tokio::test]
 async fn mirror_eval_scrubs_secretish_free_text_fields() {
-    let server = make_server();
+    let server = mirror_server();
     let secret = "eval-redaction-fixture-token";
 
     let registered = register(&server, "wire-native-secret", "anthropic/claude-sonnet").await;
@@ -235,7 +254,7 @@ async fn mirror_eval_scrubs_secretish_free_text_fields() {
 /// NOT adjudicated — observe has no path to write judgment.
 #[tokio::test]
 async fn observe_alone_never_adjudicates_via_tool_surface() {
-    let server = make_server();
+    let server = mirror_server();
     let registered = register(&server, "wire-native-2", "anthropic/claude-sonnet").await;
     let eval_run_id = registered["eval_run_id"].as_str().unwrap();
 
@@ -251,7 +270,7 @@ async fn observe_alone_never_adjudicates_via_tool_surface() {
 /// satisfy it.
 #[tokio::test]
 async fn cross_model_independence_requires_two_known_differing_engines() {
-    let server = make_server();
+    let server = mirror_server();
 
     // Cross-model: producer=claude, verifier=gpt, but under #2012 KNOB1
     // `cross_model_independent` fails closed to `false` without a
@@ -342,7 +361,7 @@ async fn cross_model_independence_requires_two_known_differing_engines() {
 /// regardless of how confident the requested value looks.
 #[tokio::test]
 async fn requested_known_but_unobserved_producer_never_satisfies_independence() {
-    let server = make_server();
+    let server = mirror_server();
 
     let run = register(&server, "wire-native-unobserved", "anthropic/claude-sonnet").await;
     let run_id = run["eval_run_id"].as_str().unwrap();
@@ -380,7 +399,7 @@ async fn requested_known_but_unobserved_producer_never_satisfies_independence() 
 /// eval_run_id are all silently excluded and never fail the completion.
 #[tokio::test]
 async fn complete_projects_only_eligible_eval_run_ids_into_aggregation() {
-    let server = make_server();
+    let server = mirror_server();
 
     let eligible = register(&server, "wire-eligible", "anthropic/claude-sonnet").await;
     let eligible_id = eligible["eval_run_id"].as_str().unwrap().to_string();
@@ -414,6 +433,7 @@ async fn complete_projects_only_eligible_eval_run_ids_into_aggregation() {
     let unadjudicated_id = unadjudicated["eval_run_id"].as_str().unwrap().to_string();
     observe(&server, &unadjudicated_id, Some("anthropic/claude-sonnet")).await;
 
+    server.set_tool_profile(Some(tachi_hub::ToolProfile::standard()));
     let completed = server
         .tachi_complete(Parameters(TachiCompleteParams {
             task_id: Some("mirror-eval-projection-001".to_string()),
@@ -460,12 +480,6 @@ async fn complete_projects_only_eligible_eval_run_ids_into_aggregation() {
     assert!(completed["eval_entry"]["id"].as_str().is_some());
 
     let aggregate_live = {
-        // `aggregate_live` is an operator reporting action the standard
-        // eval-facade gate denies by design; the register/observe/adjudicate
-        // setup above ran under the default profile. Elevate ONLY this
-        // operator read to the observe profile that gate admits and restore
-        // the exact prior profile — the denial itself stays pinned in
-        // tachi-hub.
         let prior_profile = server.active_tool_profile();
         server.set_tool_profile(Some(tachi_hub::ToolProfile::observe()));
         let raw = server
@@ -503,97 +517,5 @@ async fn complete_projects_only_eligible_eval_run_ids_into_aggregation() {
                 .any(|row| row["role"] == "explore" && row["useful_rate"] == 0.0)),
         "the evidence_usable=false / unadjudicated runs must not feed subagent scores: \
          {aggregate:#}"
-    );
-}
-
-#[tokio::test]
-async fn record_persists_atomically_and_rolls_back_on_conflicting_adjudication() {
-    let server = make_server();
-    let register = MirrorEvalRegisterParams {
-        frozen_contract_ref: "kckylechen1/tachi#t4".to_string(),
-        execution_origin: "host_native_subagent".to_string(),
-        lifecycle_owner: "host".to_string(),
-        harness: Some("claude_code_task_tool".to_string()),
-        native_child_id: Some("child-record-ok".to_string()),
-        requested_profile: None,
-        requested_model: Some("claude-sonnet".to_string()),
-        requested_agent: Some("claude".to_string()),
-        requested_task_type: Some("fix_request".to_string()),
-        requested_role: Some("explore".to_string()),
-    };
-    let observe = MirrorEvalObserveParams {
-        eval_run_id: None,
-        native_child_id: None,
-        terminal_outcome: "success".to_string(),
-        duration_ms: Some(1200),
-        cost_tokens: Some(400),
-        cost_usd: None,
-        result_ref: Some("pr#1".to_string()),
-        artifacts: Vec::new(),
-        effective_model: Some("claude-sonnet".to_string()),
-        effective_backend: None,
-        effective_harness: None,
-        effective_role: None,
-        effective_model_revision: None,
-    };
-    let adjudicate = MirrorEvalAdjudicateParams {
-        eval_run_id: None,
-        native_child_id: None,
-        actor: "reviewer".to_string(),
-        verifier_model: Some("gpt-5".to_string()),
-        usefulness: "useful".to_string(),
-        failure_mode: None,
-        first_review_findings: Vec::new(),
-        plan_delta: None,
-        next_prompt_delta: None,
-        evidence_usable: true,
-        used_in_final_claim: true,
-        human_override: false,
-        evidence_ref: "tests pass".to_string(),
-        event_key: Some("record-evt-1".to_string()),
-        rubric: None,
-    };
-
-    let raw = server
-        .tachi_agent_eval(Parameters(TachiAgentEvalParams {
-            action: "record".to_string(),
-            register: Some(register.clone()),
-            observe: Some(observe.clone()),
-            adjudicate: Some(adjudicate.clone()),
-            ..Default::default()
-        }))
-        .await
-        .expect("record shortcut should succeed");
-    let recorded: Value = serde_json::from_str(&raw).expect("record json");
-    let eval_run_id = recorded["eval_run_id"].as_str().expect("eval_run_id");
-    assert_eq!(recorded["observe"]["eval_run_id"], eval_run_id);
-    assert_eq!(recorded["adjudicate"]["eval_run_id"], eval_run_id);
-    assert_eq!(recorded["adjudicate"]["usefulness"], "useful");
-
-    let mut bad_register = register;
-    bad_register.native_child_id = Some("child-record-rollback".to_string());
-    let mut bad_adjudicate = adjudicate;
-    bad_adjudicate.eval_run_id = Some("mismatched-run-id".to_string());
-    let err = server
-        .tachi_agent_eval(Parameters(TachiAgentEvalParams {
-            action: "record".to_string(),
-            register: Some(bad_register),
-            observe: Some(observe),
-            adjudicate: Some(bad_adjudicate),
-            ..Default::default()
-        }))
-        .await
-        .expect_err("mismatched adjudicate eval_run_id must fail and roll back");
-    assert!(err.contains("does not match registered"), "{err}");
-
-    let leaked = server
-        .with_global_store_read(|store| {
-            memcore::get_run_by_native_child_id(store.connection(), "child-record-rollback")
-                .map_err(|e| e.to_string())
-        })
-        .expect("query rollback run");
-    assert!(
-        leaked.is_none(),
-        "rolled back record must leave no orphan run"
     );
 }

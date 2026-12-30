@@ -46,15 +46,10 @@ pub struct TachiTaskParams {
     /// GitHub PR and closure lifecycle actions were retired (#757, #1713, tachi_gh removal).
     #[schemars(schema_with = "tachi_task_action_schema")]
     pub action: TachiTaskAction,
-    /// Response shape: default JSON for agent automation. Pass "markdown" on
-    /// any surviving action for human-readable text.
+    /// JSON by default. Use markdown for text. Intake and complete accept full for details.
     #[serde(default)]
     pub format: Option<String>,
-    /// tachi#1173 items 1+2+3: request the full payload instead of the
-    /// default slim shape. Response verbosity for board/status payloads.
-    /// [action=board]: forwarded to `TachiBoardParams.verbose` -- restores
-    /// identity_receipt/acpx/acpx_events per row and stops folding terminal
-    /// rows into count rows.
+    /// [board|status] Full details. Board expands terminal rows and includes identity and acpx_events.
     #[serde(default)]
     pub verbose: Option<bool>,
     // task text fields
@@ -68,37 +63,27 @@ pub struct TachiTaskParams {
         description = "Requesting agent label; brief/board publish it as self-reported presence, never as admitted AgentIdentity."
     )]
     pub agent_id: Option<String>,
-    /// [action=brief|board] Stable harness conversation ID for advisory presence.
-    /// Use the same value on reconnect/stateless HTTP; never reuse it for another
-    /// conversation. Omit on a dedicated stateful MCP connection.
+    /// [brief|board] Stable conversation ID across reconnects and stateless calls. Never reuse it across conversations. Omit on dedicated sessions.
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Area tag (e.g. rust, mcp) used to scope task context.")]
+    #[schemars(description = "Task area, e.g. rust or mcp.")]
     pub domain: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Optional recall path prefix filter for task context.")]
+    #[schemars(description = "Task recall path prefix.")]
     pub path_prefix: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Maximum context fragments to recall when task context is requested."
-    )]
+    #[schemars(description = "Maximum context fragments.")]
     pub top_k: Option<usize>,
     // feature briefing fields
     #[serde(default)]
-    #[schemars(
-        description = "Canonical docs to prioritize for task context and lifecycle records, e.g. docs/engineering/architecture/subagent-eval-system.md."
-    )]
+    #[schemars(description = "Canonical documents for task context and lifecycle records.")]
     pub doc_paths: Vec<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Canonical spec docs to prioritize for task context and lifecycle records. Kept separate from memory/wiki fragments."
-    )]
+    #[schemars(description = "Canonical specs, separate from memory and Wiki.")]
     pub spec_paths: Vec<String>,
     #[serde(default)]
-    #[schemars(
-        description = "When true, action='brief' may include broader global memory fragments. Default false keeps briefing feature/project scoped."
-    )]
+    #[schemars(description = "[brief] Include global context. Default false.")]
     pub include_global: bool,
     // #527: agent-facing default is compact when omitted; set false for full boards.
     // For status, explicit compact=true omits whole snapshot bodies, event replay,
@@ -107,7 +92,7 @@ pub struct TachiTaskParams {
     // format=full retains its whole snapshot.
     #[serde(default)]
     #[schemars(
-        description = "[action=brief] When true or omitted, use the tight agent packet (smaller top_k). Set false for the full feature board."
+        description = "[brief] Default true. Set false for a full board. [status] True omits bodies and replay."
     )]
     pub compact: Option<bool>,
     // complete fields
@@ -159,7 +144,7 @@ pub struct TachiTaskParams {
     /// [action=complete] Completion notes or summary.
     #[serde(default)]
     pub notes: Option<String>,
-    /// [action=complete] Execution trajectory. Store compact step objects, not raw transcripts.
+    /// [complete] Compact steps only. Omit raw transcripts.
     #[serde(default)]
     pub trajectory: Option<serde_json::Value>,
     /// [action=complete] Unified diff or patch evidence.
@@ -168,34 +153,19 @@ pub struct TachiTaskParams {
     /// [action=complete] Structured subagent eval records.
     #[serde(default)]
     pub subagents: Vec<TachiSubagentEvalParams>,
-    /// [action=complete] `eval_run_id`s from the #1066 host-adapter mirror
-    /// eval intake to project into this completion's eval row. Only rows that
-    /// are ADJUDICATED and
-    /// evidence-usable (and not a self-eval) are projected; unresolved or
-    /// ineligible ids are silently skipped — this never fails the
-    /// completion. Additive/optional — an empty/omitted array is
-    /// byte-compatible with existing callers and leaves `subagents[]`
-    /// untouched.
+    /// [complete] Mirror run IDs. Skip missing, unadjudicated, unusable, self-evaluated or human-overridden runs.
     #[serde(default)]
     pub eval_run_ids: Vec<String>,
-    /// [action=complete] Feedback/prompt-quality rule ids that were applied to this task.
+    /// [complete] Applied feedback rule IDs.
     #[serde(default)]
     pub feedback_rules_applied: Vec<String>,
-    /// [action=complete] Adjudicated vendor-keyed error signatures to record for
-    /// this task's lane (#735). Additive/optional — omitting it is
-    /// byte-compatible with existing callers.
+    /// [complete] Adjudicated error signatures for this role and vendor.
     #[serde(default)]
     pub signatures: Vec<SignatureRecordParams>,
-    /// [action=complete] Leader adjudication rulings to capture as precedent
-    /// memory rows (#950 slice 1: capture only). Additive/optional — an
-    /// empty/omitted array writes no `/precedents` rows and is byte-compatible
-    /// with existing callers.
+    /// [complete] Leader decisions to keep as precedents.
     #[serde(default)]
     pub rulings: Vec<RulingRecordParams>,
-    /// [action=complete|adjudicate] Leader terminal adjudication for a task
-    /// outcome (#1035). On `complete` it writes an append-only row linked to
-    /// the freshly-recorded outcome; on `adjudicate` it writes a post-hoc
-    /// event linked to an already-existing outcome.
+    /// [complete|adjudicate] Append a judgment to the new or existing outcome.
     #[serde(default)]
     pub adjudication: Option<AdjudicationParams>,
     /// [action=complete] Evidence references for verification.
@@ -236,7 +206,7 @@ pub struct TachiTaskParams {
     )]
     #[schemars(
         schema_with = "crate::coerce::opt_integer_from_string_or_number_schema",
-        description = "[action=status] Timeout in seconds for the acpx control command issued by status; default 30, capped at 300."
+        description = "[status] ACP command timeout in seconds (default 30, max 300)."
     )]
     pub timeout_secs: Option<u64>,
     #[serde(default)]
@@ -270,9 +240,7 @@ pub struct TachiTaskParams {
     #[schemars(skip)]
     pub harness_server_url: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Named project DB. Shared across actions; omit for the daemon-bound workspace DB."
-    )]
+    #[schemars(description = "Named project library. Defaults to the bound workspace.")]
     pub project: Option<String>,
     /// The session boundary records whether the caller supplied `project`
     /// before it applies the session's default project (#1041).
@@ -283,17 +251,13 @@ pub struct TachiTaskParams {
     #[schemars(description = "[action=brief] Workflow stage hint, e.g. plan, build, review.")]
     pub stage: Option<String>,
     #[serde(default, alias = "dispatch_profile")]
-    #[schemars(
-        description = "Worker profile id, e.g. claude_plan, glm_51_impl, opencode_builder, codex_55_review, codex_53_fast, kimi_arch, deepseek_explore, or kimi_ux. Distinct from the server ToolProfile."
-    )]
+    #[schemars(description = "Worker profile ID, distinct from the server tool profile.")]
     pub profile: Option<String>,
     #[serde(default)]
     #[schemars(skip)]
     pub credential_profiles: Vec<String>,
     #[serde(default)]
-    #[schemars(
-        description = "GitHub repository in owner/repo format for action='intake'. Optional when issue_ref is owner/repo#123 or a GitHub URL."
-    )]
+    #[schemars(description = "[intake] owner/repo when using number instead of a full issue_ref.")]
     pub repo: Option<String>,
     #[serde(
         default,
@@ -301,7 +265,7 @@ pub struct TachiTaskParams {
     )]
     #[schemars(
         schema_with = "crate::coerce::opt_integer_from_string_or_number_schema",
-        description = "GitHub issue number for action='intake' when repo is supplied."
+        description = "[intake] Issue number with repo."
     )]
     pub number: Option<u64>,
     #[serde(default)]
@@ -313,9 +277,7 @@ pub struct TachiTaskParams {
     )]
     pub pr_ref: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Tachi flow id for feature-scoped artifacts, also linking a completion back to its flow (brief/intake/status/complete)."
-    )]
+    #[schemars(description = "[brief|intake|status|complete] Feature flow ID.")]
     pub flow_id: Option<String>,
     /// [action=complete|status] Dispatch id linked to this task lifecycle event.
     #[serde(default)]
@@ -398,7 +360,7 @@ pub struct TachiTaskParams {
     pub lease_expires_at: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "[action=heartbeat|handoff|release] Required WorkClaim transition version for compare-and-swap."
+        description = "[heartbeat|handoff|release] Required current claim version for compare-and-swap."
     )]
     pub transition_version: Option<i64>,
     #[serde(default)]

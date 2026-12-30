@@ -185,12 +185,11 @@ pub struct TachiStaffParams {
     #[schemars(schema_with = "tachi_staff_action_schema")]
     pub action: String,
 
-    /// Response shape: default JSON for agent automation; pass "markdown" for human-readable text.
+    /// JSON by default or markdown for text.
     #[serde(default)]
     pub format: Option<String>,
 
-    /// Caller submission key for durable start recovery. Optional on start;
-    /// status accepts this key instead of dispatch_id. Never authorizes retry.
+    /// [start|status] Optional recovery key. Status accepts it in place of dispatch_id. Never authorizes retry.
     #[serde(default)]
     pub submission_id: Option<String>,
 
@@ -206,13 +205,7 @@ pub struct TachiStaffParams {
     #[serde(default)]
     pub task: Option<String>,
 
-    /// Typed reason execution is leaving the host harness. REQUIRED for
-    /// `action='start'` (the handler rejects `None` with zero artifacts — the
-    /// admission gate); IGNORED for `status` and `result` (a read-only probe never
-    /// needs a reason, and MUST NOT be pressured to fabricate one). Optional
-    /// at the schema level so `status` and `result` can omit it; the `start`
-    /// handler enforces presence. Reuses [`TachiDispatchReason`] so the
-    /// vocabulary cannot drift.
+    /// Required for start only. Omit on read-only probes.
     #[serde(default)]
     pub staffing_reason: Option<TachiDispatchReason>,
 
@@ -220,8 +213,7 @@ pub struct TachiStaffParams {
     #[serde(default)]
     pub profile: Option<String>,
 
-    /// Optional start-only `provider/model` override for OpenCode native profiles,
-    /// constrained by `$TACHI_HOME/staff.json` (`opencode.providers`).
+    /// [start] OpenCode provider/model override subject to staff.json provider policy.
     #[serde(default)]
     pub model: Option<String>,
 
@@ -229,40 +221,31 @@ pub struct TachiStaffParams {
     #[serde(default)]
     pub worker: Option<String>,
 
-    /// Named project DB for start context or roster scope (defaults to bound project).
+    /// [start|roster] Defaults to the bound project.
     #[serde(default)]
     pub project: Option<String>,
 
-    /// Start-only worker stage assertion. Native profiles fix review or execute.
-    /// The host supplies the task/plan; server planning stages auto and
-    /// plan_execute are retired and rejected before launch.
+    /// [start] Must match the profile stage (review or execute). Host supplies the plan.
     #[serde(default)]
     pub stage: Option<String>,
 
-    /// GitHub issue reference bound to this dispatch. Start-only.
+    /// [start] GitHub issue reference.
     #[serde(default)]
     pub issue_ref: Option<String>,
 
-    /// GitHub PR reference bound to this dispatch. Start-only.
+    /// [start] GitHub PR reference.
     #[serde(default)]
     pub pr_ref: Option<String>,
 
-    /// Tachi flow id for feature-scoped briefing/dispatch/eval linkage. Start-only.
+    /// [start] Feature flow ID.
     #[serde(default)]
     pub flow_id: Option<String>,
 
-    /// tachi#1675 PR1 Seam B: the `recommendation_id` of a persisted internal
-    /// route-recommendation fact, when this start was placed on that advice.
-    /// Optional and start-only — absence is itself evidence (`assignment_mode`
-    /// records `unadvised`, never a fabricated advisory). Typed Staff
-    /// resolution validates it before acceptance: an unknown or stale
-    /// reference is refused with zero claim, workspace artifact, or
-    /// route-decision evidence.
+    /// [start] Persisted route recommendation ID. Unknown or stale IDs are rejected. Omit for unadvised work.
     #[serde(default)]
     pub recommendation_ref: Option<String>,
 
-    /// Optional declared file scope for workspace-write lanes (#894 S2e / #1322),
-    /// retained on the admitted dispatch's automatic presence claim.
+    /// [start] File scope for the workspace-write presence claim.
     #[serde(default)]
     pub declared_file_scope: Option<Vec<String>>,
 }
@@ -416,39 +399,16 @@ pub struct TachiOrchestratorParams {
 
 // ─── Facade: agent eval harness ──────────────────────────────────────────────
 
-pub const TACHI_AGENT_EVAL_ACTIONS: &[&str] = &[
-    "aggregate",
-    "aggregate_live",
-    "telemetry",
-    "perf",
-    "register",
-    "observe",
-    "adjudicate",
-    "record",
-    "get",
-    "route_projection",
-    "candidate_projection",
-    "attach_session",
-    "get_attachment",
-    "ingest_session_event",
-    "get_session_state",
-    "mark_session_connection",
-    "reconnect_session",
-    "advertise_session_capabilities",
-    "request_intervention",
-    "record_intervention_result",
-];
-
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct TachiAgentEvalParams {
     /// aggregate | aggregate_live | telemetry | perf | register | observe |
-    /// adjudicate | record | get | route_projection | candidate_projection | attach_session | get_attachment |
+    /// adjudicate | get | route_projection | attach_session | get_attachment |
     /// ingest_session_event | get_session_state | mark_session_connection |
     /// reconnect_session | advertise_session_capabilities |
     /// request_intervention | record_intervention_result.
     /// aggregate replays a local JSONL
     /// fixture only when TACHI_AGENT_EVAL_ALLOW_FIXTURE=1 is set.
-    /// register/observe/adjudicate/record/get (#1066) are the mirror eval intake for
+    /// register/observe/adjudicate/get (#1066) are the mirror eval intake for
     /// harness-native subagents — work Tachi did not dispatch and only
     /// observes. route_projection (#1675) is the ledger-backed routing
     /// projection that runs in parallel with the `/eval`-memory path.
@@ -489,10 +449,6 @@ pub struct TachiAgentEvalParams {
     /// unclassified task over the default window.
     #[serde(default)]
     pub projection: Option<RouteProjectionParams>,
-
-    /// Read-only native dispatch evidence over caller-supplied candidates.
-    #[serde(default)]
-    pub candidate_projection: Option<CandidateProjectionParams>,
 
     // #1733 generic host-owned ACP attachment admission. These fields remain
     // flat for compatibility with the existing single-facade parameter
@@ -672,31 +628,6 @@ pub struct RouteProjectionParams {
     /// the window are counted as excluded, never silently dropped.
     #[serde(default)]
     pub window_days: Option<u32>,
-}
-
-/// Bounded, caller-supplied candidates; model choice remains with the host.
-#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, JsonSchema)]
-pub struct CandidateProjectionParams {
-    /// Task scope matched against register-time requested_task_type only.
-    #[serde(default)]
-    pub task_type: Option<String>,
-    /// Run-created window in days (default 30, capped at 365).
-    #[serde(default)]
-    pub window_days: Option<u32>,
-    /// Between one and six candidates.
-    #[serde(default)]
-    pub candidates: Vec<CandidateProjectionCandidate>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, JsonSchema)]
-pub struct CandidateProjectionCandidate {
-    pub candidate_id: String,
-    pub model: String,
-    #[serde(default)]
-    pub role: Option<String>,
-    pub harness: String,
-    #[serde(default)]
-    pub model_revision: Option<String>,
 }
 
 /// #1066 `register`: records the parent contract, execution origin,

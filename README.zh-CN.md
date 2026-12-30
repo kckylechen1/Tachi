@@ -148,18 +148,17 @@ python3 scripts/setup_agent_mcp.py --agent claude-code --url http://127.0.0.1:69
 
 ## Agent 工具面
 
-普通 Agent 接入时无需选择配置，默认工具列表共六项：
+普通 Agent 接入时无需选择配置，默认提供五个工具。
 
 | 工具 | 用途 |
 |------|------|
 | `tachi_memory` | 检索、保存、简报与复用记忆。 |
 | `tachi_task` | 任务简报、工作看板、认领、进度与完成证据。 |
-| `tachi_agent_eval` | 记录并查看原生 Worker 的有限经验。 |
 | `tachi_staff` | 按显式的派工策略启动、监督和查看 Worker。 |
 | `tachi_a2a` | 同机项目协作与信箱回执。 |
 | `vault_connections` | 读取已保存的连接元数据，并在不暴露密钥的前提下准备宿主命令。 |
 
-Worker（`delegate`）会话拿到 `tachi_memory`、`tachi_task`、`tachi_staff`、`tachi_a2a` 和只读的 `vault_connections`，共五个工具：不含 `tachi_agent_eval`，也不开放 Staff start 动作。
+Worker（`delegate`）会话可见相同的五个工具，可用动作更少，不能启动其他 Worker。
 
 普通本地委派默认使用宿主的原生 subagent。Staff start 要求明确的 `staffing_reason` 和准入的 profile。Tachi 通过已安装 harness 的协议监督相应的 managed native session；外部附着的 harness 保留自己的生命周期管理。
 

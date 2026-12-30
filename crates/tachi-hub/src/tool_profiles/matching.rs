@@ -1,4 +1,4 @@
-use super::patterns::{DELEGATE_MINIMAL_TOOL_PATTERNS, STANDARD_MINIMAL_TOOL_PATTERNS};
+use super::patterns::STANDARD_MINIMAL_TOOL_PATTERNS;
 use super::types::{default_tool_profile, ToolProfile};
 use rmcp::model::Tool;
 
@@ -70,17 +70,7 @@ pub fn tool_visible(
         return true;
     }
 
-    // Read/worker compatibility policies retain their action restrictions;
-    // there is only one ordinary catalog, with the native eval addition for Lead.
-    if tool_name == "tachi_agent_eval" && !profile.uses_standard_allow_list() {
-        return false;
-    }
-    let patterns = if profile.uses_delegate_allow_list() {
-        DELEGATE_MINIMAL_TOOL_PATTERNS
-    } else {
-        STANDARD_MINIMAL_TOOL_PATTERNS
-    };
-    matches_any_pattern(tool_name, patterns.iter().copied())
+    matches_any_pattern(tool_name, STANDARD_MINIMAL_TOOL_PATTERNS.iter().copied())
 }
 
 fn matches_any_pattern<'a>(tool_name: &str, mut patterns: impl Iterator<Item = &'a str>) -> bool {

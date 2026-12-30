@@ -578,9 +578,9 @@ tachi --daemon --port 6919 --no-project-db serve
 
 ## Available MCP Tools
 
-Once connected, Worker (`delegate`) sessions expose the four coordination facades
+Ordinary Agent and Worker (`delegate`) sessions expose the four coordination facades
 `tachi_memory`, `tachi_task`, `tachi_staff`, and `tachi_a2a`, plus read-only `vault_connections`.
-Ordinary Agent sessions also expose `tachi_agent_eval`, for six tools; no profile setting is needed.
+Ordinary agents need no profile setting. Workers cannot launch other workers.
 The former GitHub control facade was removed; GitHub is a read-only source.
 The remaining inventory in this section documents internal handlers retained
 for server workflows and supported owner CLI commands. They are absent from
@@ -811,8 +811,7 @@ The public recommendation routes, capability-bundle assembly, and generative ski
 
 ### Facade & Delegation
 
-Worker discovery contains `tachi_memory`, `tachi_task`, `tachi_staff`, `tachi_a2a`, and read-only `vault_connections`.
-Default Agent discovery adds `tachi_agent_eval`, for six tools.
+Agent and Worker discovery contains `tachi_memory`, `tachi_task`, `tachi_staff`, `tachi_a2a`, and read-only `vault_connections`.
 
 *Standalone web search is retired. Retained handlers such as `tachi_verify`
 are not additional public MCP tiers.*
@@ -861,12 +860,11 @@ tachi --daemon --port 6919 serve
 python3 scripts/setup_agent_mcp.py --agent claude-code --url http://127.0.0.1:6919/mcp
 ```
 
-The six default tools are `tachi_memory`, `tachi_task`, `tachi_agent_eval`,
+The five default tools are `tachi_memory`, `tachi_task`,
 `tachi_staff`, `tachi_a2a`, and read-only `vault_connections`. The old `standard`
 spelling remains compatible. Existing `observe` and `coordinate` settings (plus
 the retired memory-only profile and legacy `agent` alias) retain their action
-restrictions. Worker contracts keep `delegate`, omit `tachi_agent_eval`,
-and continue to deny recursive staffing.
+restrictions. Worker contracts keep `delegate` and continue to deny recursive staffing.
 
 `operate`/`ops`, `admin`/`emergency`, and their privileged aliases are retired
 and rejected in CLI/environment profile settings and HTTP metadata. Use
