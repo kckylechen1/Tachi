@@ -235,7 +235,8 @@ the link itself.
 
 ## Agent tool surface
 
-Connect an ordinary agent without choosing a profile. The default catalog contains five tools.
+Ordinary agents need no profile setting. The default catalog includes the four facades
+`tachi_memory`, `tachi_task`, `tachi_staff`, and `tachi_a2a`, plus read-only `vault_connections`.
 
 | Tool | Purpose |
 |------|---------|

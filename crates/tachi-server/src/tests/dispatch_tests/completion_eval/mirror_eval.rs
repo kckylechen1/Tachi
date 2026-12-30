@@ -162,7 +162,7 @@ async fn register_replay_idempotent_conflict_via_tool_surface() {
         assert_eq!(view[field], first[field]);
     }
     assert!(first.get("effective_model").is_none());
-    assert_eq!(view["observation"], Value::Null);
+    assert_eq!(view.get("observation"), Some(&Value::Null));
     assert_eq!(view["cross_model_independent"], false);
     assert_eq!(view["self_eval"], false);
 

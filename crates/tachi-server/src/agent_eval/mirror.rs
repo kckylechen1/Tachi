@@ -604,14 +604,17 @@ mod rubric_tests {
     }
 
     fn register(server: &MemoryServer, native_child_id: &str) -> String {
-        register_with_requested_agent(server, native_child_id, None)
+        register_receipt(server, native_child_id, None)["eval_run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
-    fn register_with_requested_agent(
+    fn register_receipt(
         server: &MemoryServer,
         native_child_id: &str,
         requested_agent: Option<&str>,
-    ) -> String {
+    ) -> Value {
         let params = MirrorEvalRegisterParams {
             frozen_contract_ref: "kckylechen1/tachi#1675".to_string(),
             execution_origin: "host_native_subagent".to_string(),
@@ -625,8 +628,7 @@ mod rubric_tests {
             requested_role: None,
         };
         let raw = handle_register(server, params).expect("register succeeds");
-        let value: Value = serde_json::from_str(&raw).unwrap();
-        value["eval_run_id"].as_str().unwrap().to_string()
+        serde_json::from_str(&raw).unwrap()
     }
 
     fn observe(server: &MemoryServer, eval_run_id: &str, effective_model: &str) {
@@ -699,16 +701,31 @@ mod rubric_tests {
     }
 
     #[test]
-    fn canonical_replay_keys_stay_distinct_from_display_escapes() {
+    fn mirror_receipts_preserve_requested_identity_and_canonical_replay() {
         let server = test_server();
+        let omitted = register_receipt(&server, "omitted", None);
+        for key in ["requested_profile", "requested_model", "requested_agent"] {
+            assert_eq!(omitted.get(key), Some(&Value::Null), "{key}");
+        }
+
         let secret = format!("sk-{}", "x".repeat(24));
-        let id =
-            register_with_requested_agent(&server, "receipt", Some(&format!("worker {secret}")));
-        let mut judgment = adjudicate_params(&id, "reviewer", Some("openai/gpt-5"), None);
-        let first = handle_adjudicate(&server, judgment.clone()).unwrap();
+        let registered = register_receipt(&server, "receipt", Some(&format!("worker {secret}")));
+        assert_eq!(registered["requested_agent"], "worker [REDACTED]");
+        assert!(!registered.to_string().contains(&secret));
+        let id = registered["eval_run_id"].as_str().unwrap();
+        let mut judgment = adjudicate_params(id, "reviewer", Some("openai/gpt-5"), None);
+        let adjudicate =
+            |p| -> Value { serde_json::from_str(&handle_adjudicate(&server, p).unwrap()).unwrap() };
+        let first = adjudicate(judgment.clone());
         let canonical = format!("{id}\u{1}reviewer\u{1}useful");
-        judgment.event_key = Some(canonical.clone());
-        assert_eq!(first, handle_adjudicate(&server, judgment.clone()).unwrap());
+        assert_eq!(first["event_key"], canonical);
+        assert_eq!(
+            first["event_key_display"],
+            format!(r"{id}\u{{1}}reviewer\u{{1}}useful")
+        );
+        assert_eq!(first["cross_model_independent"], false);
+        judgment.event_key = Some(canonical);
+        assert_eq!(first, adjudicate(judgment.clone()));
         let err = handle_adjudicate(
             &server,
             MirrorEvalAdjudicateParams {
@@ -721,20 +738,25 @@ mod rubric_tests {
 
         let literal = "literal\\u{1}评审\t";
         judgment.event_key = Some(literal.into());
-        handle_adjudicate(&server, judgment).unwrap();
-        let view = mirror_receipt(&server, &id);
-        assert_eq!(view["requested_agent"], "worker [REDACTED]");
-        assert!(view["requested_model"].is_null());
-        assert!(view["requested_profile"].is_null());
+        let second = adjudicate(judgment);
+        assert_eq!(second["event_key"], literal);
+        assert_eq!(second["event_key_display"], r"literal\\u{1}评审\t");
+        assert_ne!(first["adjudication_id"], second["adjudication_id"]);
+
+        let view = mirror_receipt(&server, id);
+        for key in ["requested_model", "requested_profile"] {
+            assert_eq!(view.get(key), Some(&Value::Null), "{key}");
+        }
+        assert_eq!(view["requested_agent"], registered["requested_agent"]);
+        assert_eq!(view.get("observation"), Some(&Value::Null));
+        assert_eq!(view["cross_model_independent"], false);
         let events = view["adjudications"].as_array().unwrap();
         assert_eq!(events.len(), 2);
-        assert_eq!(events[0]["event_key"], canonical);
-        assert_eq!(
-            events[0]["event_key_display"],
-            format!(r"{id}\u{{1}}reviewer\u{{1}}useful")
-        );
-        assert_eq!(events[1]["event_key"], literal);
-        assert_eq!(events[1]["event_key_display"], r"literal\\u{1}评审\t");
+        for (event, receipt) in events.iter().zip([first, second]) {
+            for key in ["adjudication_id", "event_key", "event_key_display"] {
+                assert_eq!(event[key], receipt[key], "{key}");
+            }
+        }
         assert_eq!(events[0]["insertion_seq"], 1);
         assert_eq!(events[1]["insertion_seq"], 2);
     }
@@ -966,14 +988,14 @@ mod rubric_tests {
     #[test]
     fn independence_basis_self_when_actor_matches_executor_identity() {
         let server = test_server();
-        let eval_run_id =
-            register_with_requested_agent(&server, "native-actor-match", Some("Worker-X"));
-        observe(&server, &eval_run_id, "anthropic/claude-sonnet");
+        let registered = register_receipt(&server, "native-actor-match", Some("Worker-X"));
+        let eval_run_id = registered["eval_run_id"].as_str().unwrap();
+        observe(&server, eval_run_id, "anthropic/claude-sonnet");
 
         let raw = handle_adjudicate(
             &server,
             adjudicate_params(
-                &eval_run_id,
+                eval_run_id,
                 "worker-x",
                 Some("openai/gpt-5"),
                 Some(rubric_block()),

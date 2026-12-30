@@ -206,7 +206,7 @@ pub struct TachiTaskParams {
     )]
     #[schemars(
         schema_with = "crate::coerce::opt_integer_from_string_or_number_schema",
-        description = "[status] ACP command timeout in seconds (default 30, max 300)."
+        description = "[action=status] acpx timeout in seconds (default 30, max 300)."
     )]
     pub timeout_secs: Option<u64>,
     #[serde(default)]
