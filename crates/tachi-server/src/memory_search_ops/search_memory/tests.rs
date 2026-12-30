@@ -9,7 +9,7 @@ use super::cache::{
 use super::filters::project_scope_allows_memory_with_config;
 use super::handlers::handle_search_memory;
 use crate::memory_search_ops::routing_config::RoutingConfig;
-use crate::test_support::EnvRestore;
+use crate::test_support::{enter_isolated_cache_transition_test, EnvRestore};
 use crate::tests::{make_server, make_server_with_temp_home};
 use crate::tool_params::SearchMemoryParams;
 
@@ -267,6 +267,12 @@ async fn heartbeat_queries_retrieve_evidence_and_host_pings_report_the_skip() {
 #[tokio::test]
 async fn cacheable_unattached_named_project_reuses_one_read_store_and_rejects_stale_write_through()
 {
+    if !enter_isolated_cache_transition_test(
+        "TACHI_UNATTACHED_NAMED_PROJECT_CHILD",
+        "cacheable_unattached_named_project_reuses_one_read_store_and_rejects_stale_write_through",
+    ) {
+        return;
+    }
     let _cache = RecallCacheTestOverride::enabled();
     let (mut server, _temp_home) = make_server_with_temp_home();
     let _embedding = EnvRestore::set("TACHI_SEARCH_DISABLE_QUERY_EMBEDDING", "0");

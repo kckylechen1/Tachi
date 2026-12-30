@@ -168,6 +168,24 @@ pub(crate) fn assert_repo_local_db_fixture_not_skipped(path: &Path) {
     );
 }
 
+/// Isolate process-wide embedding overrides from parallel readers that do not take the test lock.
+pub(crate) fn enter_isolated_cache_transition_test(child_env: &str, test_name: &str) -> bool {
+    if std::env::var_os(child_env).is_some() {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .arg(test_name)
+        .arg("--nocapture")
+        .env(child_env, "1")
+        .status()
+        .expect("spawn isolated cache transition test");
+    assert!(
+        status.success(),
+        "isolated transition test failed: {status}"
+    );
+    false
+}
+
 /// RAII guard that restores an environment variable to its prior value on drop.
 ///
 /// Each `EnvRestore` captures the original value (if any) at construction and
