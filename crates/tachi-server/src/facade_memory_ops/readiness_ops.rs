@@ -10,7 +10,9 @@ use super::evidence_format::{
     wants_json, MARKDOWN_EVIDENCE_LIMIT,
 };
 use crate::agent_markdown;
-use crate::facade_search_ops::{collect_tachi_search_sections_detailed, PROJECT_MATCH_NOTE};
+use crate::facade_search_ops::{
+    collect_tachi_search_sections_detailed, SearchView, PROJECT_MATCH_NOTE,
+};
 use crate::tool_params::*;
 use crate::MemoryServer;
 use serde_json::{json, Value};
@@ -127,7 +129,9 @@ pub(crate) async fn handle_memory_ask(
         include_superseded: params.include_superseded,
         include_test: params.include_test,
     };
-    let result = collect_tachi_search_sections_detailed(server, &search_params, None, false).await;
+    let result =
+        collect_tachi_search_sections_detailed(server, &search_params, None, SearchView::Compact)
+            .await;
     let cross_store = result.has_global_supplement();
     let mut evidence = sections_to_evidence(&result.sections)?;
     if let Some(rows) = evidence.as_array_mut() {

@@ -113,8 +113,10 @@ strong token coverage exceeding the best workspace keyword and full-text
 scores. A store-relative rank never qualifies a note by itself.
 
 The lookup appends the note within the memory limit,
-replacing only the last weak result on a full page. The first project result
-keeps its place. Only retained project rows can carry project ResourceLinks.
+replacing only the last weak result on a full page. Search Markdown applies
+its 12-row display cap before deciding whether a slot is free. JSON keeps
+the requested limit. The first project result keeps its place. Only retained
+project rows can carry project ResourceLinks.
 Ask limits the merged Memory and Wiki list to the requested size. A mixed
 list keeps the first workspace note and the global note visible, including
 in Markdown after required anchors. Only this workspace and global memory

@@ -262,8 +262,15 @@ async fn search_facade(
         include_superseded: params.include_superseded,
         include_test: params.include_test,
     };
-    if wants_json(params.format.as_deref()) || wants_full_format(params.format.as_deref()) {
-        let crate::facade_search_ops::SearchSections {
+    let full = wants_full_format(params.format.as_deref());
+    if full || wants_json(params.format.as_deref()) {
+        use crate::facade_search_ops::{SearchSections, SearchView};
+        let view = if full {
+            SearchView::Full
+        } else {
+            SearchView::Compact
+        };
+        let SearchSections {
             sections,
             scope_remapped,
             scope,
@@ -273,7 +280,7 @@ async fn search_facade(
             server,
             &search_params,
             bound_project,
-            wants_full_format(params.format.as_deref()),
+            view,
         )
         .await;
         let sections = sections

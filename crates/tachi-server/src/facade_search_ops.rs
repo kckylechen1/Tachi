@@ -93,7 +93,8 @@ pub(crate) async fn handle_tachi_search(
         return Ok(body);
     }
 
-    let mut result = collect_tachi_search_sections_detailed(server, &params, None, false).await;
+    let mut result =
+        collect_tachi_search_sections_detailed(server, &params, None, SearchView::Markdown).await;
     Ok(format_tachi_search_output(server, &params, &mut result))
 }
 
@@ -105,8 +106,13 @@ pub(crate) async fn handle_tachi_search_with_resources(
     if let Some(library) = params.read_library {
         library.validate_project(params.project.as_deref(), params.project_explicit)?;
     }
-    let mut result =
-        collect_tachi_search_sections_detailed(server, &params, bound_project, false).await;
+    let mut result = collect_tachi_search_sections_detailed(
+        server,
+        &params,
+        bound_project,
+        SearchView::Markdown,
+    )
+    .await;
     Ok((
         format_tachi_search_output(server, &params, &mut result),
         result.links,
@@ -140,13 +146,10 @@ fn format_tachi_search_output(
     if result.library_coverage.is_some() {
         binding_md.push_str(&format!("\n{PROJECT_MATCH_NOTE}"));
     }
-    // The Markdown legend describes section-relative scores. Keep the
-    // global note visible under the display cap with a separate heading.
+    // The Markdown legend describes section-relative scores.
     if result.has_global_supplement() {
         if let Some((_, Value::Array(rows))) = result.sections.first_mut() {
             let global = rows.split_off(rows.len() - 1);
-            rows.truncate(agent_markdown::SEARCH_SECTION_LIMIT - 1);
-            retain_visible_links(&mut result.links, rows);
             result
                 .sections
                 .insert(1, ("Global memory".into(), Value::Array(global)));
@@ -176,7 +179,8 @@ pub(crate) async fn collect_tachi_search_sections(
     server: &MemoryServer,
     params: &TachiSearchParams,
 ) -> (Vec<(String, Value)>, bool, String) {
-    let result = collect_tachi_search_sections_detailed(server, params, None, false).await;
+    let result =
+        collect_tachi_search_sections_detailed(server, params, None, SearchView::Compact).await;
     (result.sections, result.scope_remapped, result.scope)
 }
 
@@ -200,12 +204,33 @@ impl SearchSections {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SearchView {
+    Markdown,
+    Compact,
+    Full,
+}
+
+impl SearchView {
+    // Keep the requested retrieval window. Only the displayed rows can
+    // compete for the final slot or carry links in the response.
+    fn visible_limit(self, top_k: usize) -> usize {
+        let limit = crate::clamp_facade_top_k(top_k);
+        match self {
+            Self::Markdown => limit.min(agent_markdown::SEARCH_SECTION_LIMIT),
+            Self::Compact | Self::Full => limit,
+        }
+    }
+}
+
 pub(crate) async fn collect_tachi_search_sections_detailed(
     server: &MemoryServer,
     params: &TachiSearchParams,
     bound_project: Option<&str>,
-    include_metadata: bool,
+    view: SearchView,
 ) -> SearchSections {
+    let visible_limit = view.visible_limit(params.top_k);
+    let include_metadata = matches!(view, SearchView::Full);
     let resource_project = bound_project
         .filter(|_| {
             crate::memory_resources::resource_issuance_allowed(server, params, bound_project)
@@ -276,7 +301,7 @@ pub(crate) async fn collect_tachi_search_sections_detailed(
                 params,
                 effective,
                 resource_project.clone(),
-                include_metadata,
+                view,
                 &source,
                 &mut query_vec,
             )
@@ -304,7 +329,7 @@ pub(crate) async fn collect_tachi_search_sections_detailed(
             .any(|(_, value)| value.as_array().is_some_and(|rows| !rows.is_empty()))
         {
             let weak = if workspace || default_global {
-                weak_memory_page(params, &sections, query_vec)
+                weak_memory_page(params, &sections, query_vec, visible_limit)
             } else {
                 None
             };
@@ -317,7 +342,7 @@ pub(crate) async fn collect_tachi_search_sections_detailed(
                             &mut sections,
                             &mut links,
                             candidate,
-                            crate::clamp_facade_top_k(params.top_k),
+                            visible_limit,
                         ),
                         Ok(None) => {}
                         Err(error) => sections
@@ -381,9 +406,10 @@ fn weak_memory_page(
     params: &TachiSearchParams,
     sections: &[(String, Value)],
     query_vec: Option<Vec<f32>>,
+    visible_limit: usize,
 ) -> Option<WeakPage> {
     let query = params.query.trim();
-    if params.top_k < 2
+    if visible_limit < 2
         || !matches!(params.scope.to_ascii_lowercase().as_str(), "memory" | "all")
         || params.path_prefix.is_some()
         || params.conversation_scope.is_some()
@@ -411,7 +437,7 @@ fn weak_memory_page(
     }
     // Keep a graph expansion with its source. A scored and supported
     // workspace hit must never lose its slot to a global note.
-    let full = rows.len() == crate::clamp_facade_top_k(params.top_k);
+    let full = rows.len() == visible_limit;
     if full
         && (rows.iter().any(|row| row["graph_injected"] == true)
             || rows.last().is_some_and(rerank_supports))
@@ -622,7 +648,7 @@ async fn collect_tachi_search_source(
     params: &TachiSearchParams,
     effective_scope: &str,
     resource_project: Option<String>,
-    include_metadata: bool,
+    view: SearchView,
     source: &RecallSource,
     query_vec: &mut Option<Vec<f32>>,
 ) -> (Vec<(String, Value)>, Vec<rmcp::model::Resource>) {
@@ -631,7 +657,7 @@ async fn collect_tachi_search_source(
     let mut resource_links = Vec::new();
 
     if source.memory && matches!(effective_scope, "memory" | "all" | "sft") {
-        let mut mem_params = memory_params(params, top_k, include_metadata);
+        let mut mem_params = memory_params(params, top_k, matches!(view, SearchView::Full));
         if effective_scope == "sft" {
             mem_params.path_prefix = Some("/sft".into());
             mem_params.include_training = true;
@@ -648,7 +674,11 @@ async fn collect_tachi_search_source(
             match search_memory_in_store(server, mem_params, source, resource_project).await {
                 Ok(page) => {
                     *query_vec = page.query_vec;
-                    let rows = filter_memory_rows(page.rows, top_k, memory_path_prefix.as_deref());
+                    let rows = filter_memory_rows(
+                        page.rows,
+                        view.visible_limit(params.top_k),
+                        memory_path_prefix.as_deref(),
+                    );
                     resource_links = page.links;
                     retain_visible_links(&mut resource_links, &rows);
                     sections.push(("Memory".to_string(), Value::Array(rows)));

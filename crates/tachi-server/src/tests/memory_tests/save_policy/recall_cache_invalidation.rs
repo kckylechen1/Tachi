@@ -362,6 +362,70 @@ async fn workspace_recall_reuses_the_request_vector_without_a_query_cache() {
 }
 
 #[tokio::test]
+async fn workspace_recall_markdown_protects_the_last_visible_vector_hit() {
+    if !enter_isolated_cache_transition_test(
+        "TACHI_WORKSPACE_MARKDOWN_CHILD",
+        "workspace_recall_markdown_protects_the_last_visible_vector_hit",
+    ) {
+        return;
+    }
+    let name = "visible-vector-page";
+    let (server, _project) = make_server_with_project_fixture(name);
+    let (url, _, provider) =
+        spawn_mock_embedding_provider(vec![MockEmbeddingOutcome::Available; 2]).await;
+    let _base = EnvRestore::set("VOYAGE_BASE_URL", &url);
+    let _key = EnvRestore::set("VOYAGE_API_KEY", "test-voyage-key");
+    let _embedding = EnvRestore::set("TACHI_SEARCH_DISABLE_QUERY_EMBEDDING", "0");
+    let entry = |i: usize| {
+        let mut note = make_entry(&format!("bearing-{i}"));
+        note.path = format!("/notes/station-{i}");
+        note.text = format!("第 {i} 号测站的磁偏角校正记录。");
+        let mut vector = vec![0.0_f32; 1024];
+        vector[0] = if i == 0 { 1.0 } else { 0.68 };
+        vector[i + 1] = (1.0 - vector[0].powi(2)).sqrt();
+        note.vector = Some(vector);
+        note
+    };
+    server
+        .with_named_project_store(name, |store| {
+            for i in 1..=12 {
+                store.upsert(&entry(i)).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    server
+        .with_global_store(|s| s.upsert(&entry(0)).map_err(|e| e.to_string()))
+        .unwrap();
+    let mut params: TachiMemoryParams = serde_json::from_value(json!({
+        "action": "search", "project": name, "content_scope": "memory",
+        "query": "harbor compass calibration magnetic deviation correction",
+        "top_k": 13, "enable_rerank": false, "format": "json"
+    }))
+    .unwrap();
+    params.project_explicit = false;
+    let search = |params| {
+        crate::facade_memory_ops::handle_tachi_memory_with_resources(&server, params, Some(name))
+    };
+    let (body, links) = search(params.clone()).await.unwrap();
+    let json: Value = serde_json::from_str(&body).unwrap();
+    let rows = json["sections"][0]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 13, "{body}");
+    assert_eq!(rows[11]["score"]["vector"], 0.6);
+    assert_eq!(rows[12]["id"], "bearing-0");
+    assert_eq!(links.len(), 12);
+
+    params.format = Some("markdown".into());
+    let (markdown, visible_links) = search(params).await.unwrap();
+    provider.abort();
+    assert!(!markdown.contains("`bearing-0`"), "{markdown}");
+    for i in 1..=12 {
+        assert!(markdown.contains(&format!("`bearing-{i}`")), "{markdown}");
+    }
+    assert_eq!(visible_links, links);
+}
+
+#[tokio::test]
 async fn provider_recovery_does_not_replay_cached_lexical_fallback() {
     const CHILD_ENV: &str = "TACHI_CACHE_PROVIDER_RECOVERY_CHILD";
     if !enter_isolated_cache_transition_test(
