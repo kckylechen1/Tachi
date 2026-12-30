@@ -185,7 +185,7 @@ pub struct TachiSearchParams {
     /// Optional named project DB.
     #[serde(default)]
     #[schemars(
-        description = "Explicit project searches only that library. Omit to search the current workspace first, then global/shared Wiki and configured fallback projects only when no visible result is found."
+        description = "Explicit project searches only that library. Otherwise search the workspace first. Weak matches may add one stronger global note. Misses try global/shared Wiki, then configured fallbacks."
     )]
     pub project: Option<String>,
 
@@ -582,7 +582,7 @@ pub struct TachiMemoryParams {
     // --- shared ---
     #[serde(default)]
     #[schemars(
-        description = "Explicit project targets only that library. Omit for workspace-first recall, then global/shared Wiki and configured fallback projects only on no visible matches. Writes use the bound workspace unless storage_scope is global."
+        description = "Explicit project targets only that library. Search and ask start in the workspace. Weak matches may add one stronger global note. Misses try global/shared Wiki, then fallbacks. Writes default to the workspace."
     )]
     pub project: Option<String>,
     /// #1041 F2: see `crate::memory::SaveMemoryParams::project_explicit` —

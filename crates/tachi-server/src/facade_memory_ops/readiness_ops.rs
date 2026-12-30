@@ -7,10 +7,12 @@ use super::current_work_anchor::{
 };
 use super::evidence_format::{
     build_evidence_summary, evidence_rows, format_agent_status, json_string, sections_to_evidence,
-    wants_json,
+    wants_json, MARKDOWN_EVIDENCE_LIMIT,
 };
 use crate::agent_markdown;
-use crate::facade_search_ops::{collect_tachi_search_sections_detailed, PROJECT_MATCH_NOTE};
+use crate::facade_search_ops::{
+    collect_tachi_search_sections_detailed, SearchView, PROJECT_MATCH_NOTE,
+};
 use crate::tool_params::*;
 use crate::MemoryServer;
 use serde_json::{json, Value};
@@ -93,13 +95,23 @@ pub(crate) async fn handle_memory_ask(
         );
     }
 
+    let json_output = wants_json(params.format.as_deref());
+    let mut top_k = params.top_k.clamp(1, 10);
+    if !json_output {
+        // Required anchors precede memory and keep their existing priority.
+        top_k = top_k.min(
+            MARKDOWN_EVIDENCE_LIMIT
+                .saturating_sub(required_anchors.len())
+                .max(1),
+        );
+    }
     let search_params = TachiSearchParams {
         conversation_scope: params.conversation_scope.clone(),
         auto_conversation_scope: params.auto_conversation_scope,
         multi_evidence_pack: params.multi_evidence_pack,
         query: query.clone(),
         scope: params.scope.clone().unwrap_or_else(|| "all".to_string()),
-        top_k: params.top_k.clamp(3, 10),
+        top_k,
         path_prefix: params.path_prefix.clone(),
         project: params.project.clone(),
         read_library: params.read_library,
@@ -117,17 +129,34 @@ pub(crate) async fn handle_memory_ask(
         include_superseded: params.include_superseded,
         include_test: params.include_test,
     };
-    let result = collect_tachi_search_sections_detailed(server, &search_params, None, false).await;
-    let evidence = sections_to_evidence(&result.sections)?;
-    // Tag each evidence row with the store it came from, and surface a warning
-    // when the user did not pin `project` and evidence spans both stores.
-    let has_project_db = evidence_rows(&evidence)
-        .iter()
-        .any(|row| row.get("db").and_then(Value::as_str) == Some("project"));
-    let uses_global = evidence_rows(&evidence)
-        .iter()
-        .any(|row| row.get("db").and_then(Value::as_str) == Some("global"));
-    let cross_store = params.project.is_none() && has_project_db && uses_global;
+    let result =
+        collect_tachi_search_sections_detailed(server, &search_params, None, SearchView::Compact)
+            .await;
+    let cross_store = result.has_global_supplement();
+    let mut evidence = sections_to_evidence(&result.sections)?;
+    if let Some(rows) = evidence.as_array_mut() {
+        if cross_store && rows.len() > top_k {
+            // Wiki may be interleaved ahead of either memory. Reserve the
+            // first project note and global note, preserving relative order.
+            let mut remaining = top_k - 2;
+            let mut have_project = false;
+            rows.retain(|row| {
+                if row["section"] == "Memory" && (row["db"] == "global" || !have_project) {
+                    have_project |= row["db"] == "project";
+                    true
+                } else if remaining > 0 {
+                    remaining -= 1;
+                    true
+                } else {
+                    false
+                }
+            });
+        } else {
+            // Memory and Wiki each have a search limit. Ask returns one list.
+            rows.truncate(top_k);
+        }
+    }
+    const CROSS_STORE_HINT: &str = "Evidence spans project and global memory. Set `project` for one project or `read_library=global` for the global layer.";
     let evidence = inject_project_tags(evidence);
 
     // #1071: `required_anchors`/`grounding_status` were already resolved
@@ -168,7 +197,7 @@ pub(crate) async fn handle_memory_ask(
         params.project.as_deref(),
         params.read_library,
     );
-    if wants_json(params.format.as_deref()) {
+    if json_output {
         let mut response = json!({
             "status": "completed",
             "query": query,
@@ -177,11 +206,7 @@ pub(crate) async fn handle_memory_ask(
             "synthesis": null,
             "runtime": runtime_binding,
             "cross_store": cross_store,
-            "cross_store_hint": if cross_store {
-                Some("evidence spans global and project stores; pass `project=...` to pin a library or restrict `scope` to one store".to_string())
-            } else {
-                None
-            },
+            "cross_store_hint": cross_store.then_some(CROSS_STORE_HINT),
             "grounding_status": grounding_status.as_str(),
             "required_anchors": required_anchors,
         });
@@ -246,11 +271,7 @@ pub(crate) async fn handle_memory_ask(
         fields.push(("grounding_status", grounding_status.as_str().to_string()));
     }
     if cross_store {
-        fields.push((
-            "cross_store",
-            "evidence spans global and project stores; pin `project=...` to scope to one library"
-                .to_string(),
-        ));
+        fields.push(("cross_store", CROSS_STORE_HINT.to_string()));
     }
     Ok(format_agent_status(
         "Tachi ask",

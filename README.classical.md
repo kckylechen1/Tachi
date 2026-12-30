@@ -83,7 +83,7 @@ tachi --daemon --no-project-db --port 6919 serve
 - **🗂️ 藏经阁流**：以 `path` 分层（如 `/user/preferences`、`/project/architecture`），各阁互不沾染。
 - **🔍 合参诸证**　合诸路之序，又察新旧与图中因缘。汉文长句，须有相应词组，方堪入选。
 - **🕸️ 因果千丝**：存录之时，同实体者自相牵丝；搜魂之时，图谱一脉循丝蔓延。
-- **🔌 宗门为先**　先索本门所藏，有所得即止；无所得，乃循总库与所设诸库次第求之。本门之说未足释疑，可再以 `tachi_memory` 之 `search` 或 `ask`，置 `"read_library": "global"`，略去 `project`。欲索总库笔记，置 `"content_scope": "memory"`；欲索共享 Wiki，则置 `"content_scope": "wiki"`。
+- **🔌 宗门为先**　先索本门所藏。所合者寡，可取总库更切之记一则以补之。明指 `project`，则惟索所指之门。无所得，乃循总库与所设诸库次第求之。本门之说未足释疑，可再以 `tachi_memory` 之 `search` 或 `ask`，置 `"read_library": "global"`，略去 `project`。欲索总库笔记，置 `"content_scope": "memory"`；欲索共享 Wiki，则置 `"content_scope": "wiki"`。
 - **📜 简报与工务榜**：谁司何事、事至何阶，一览可知；“行毕”与“交付”分而记之；未改之典籍不复重送，以省 token。
 - **🔐 藏经密室**　以 Argon2id 与 AES-256-GCM 护本地凭据，各有其用权，密钥可轮替。
 - **🎯 万宝楼**　Hub 掌 skill 与 plugin 之藏。外部 MCP 之器，由各宿主自接之。

@@ -26,7 +26,7 @@ Tachi 是一个单二进制、本地优先的 AI Agent 记忆与协调后端。�
 
 - **结构化的持久记忆**：层级 `path` 命名空间、自由文本 `domain` 标签，以及连接记忆、实体和决策的因果图谱边。
 - **混合检索**：将 FTS5 关键词检索与可选的 Voyage 向量检索结合，同时考虑记忆的新旧和条目间的关联。
-- **项目优先的检索**会停在第一个有可见结果的库。项目里的资料没答全时，Agent 可以主动补查全局记忆或共享 Wiki。
+- **项目优先的检索**会把项目结果排在前面。只有弱匹配时，搜索和问答可以补入一条更相关的全局笔记。指定 `project` 就只查该项目。
 - **任务简报与共享看板**：紧凑的简报、谁在做什么，以及任务是“跑完了”还是“结果真正交付了”。
 - **本地加密保险库**：限定范围的 API 和连接凭据保持加密，并按准入条件提供给具体命令。
 - **一个常驻 Tachi 连接**：Agent 通过 HTTP 共享 Tachi 的记忆和工作工具。第三方 MCP 服务器直接在各宿主中配置；Hub 管理保留的 skill 和 plugin 资产。
@@ -179,7 +179,7 @@ Worker（`delegate`）会话拿到 `tachi_memory`、`tachi_task`、`tachi_staff`
 
 ### 项目优先的记忆库
 
-全局库位于 `~/.tachi/global/tachi-memory.db`，每个项目有自己的库 `<git-root>/.tachi/tachi-memory.db`。每次调用会根据连接请求头、调用附带的项目元数据或 MCP Roots 路由到对应项目。检索先查项目库，有可见结果就返回。没有命中时，才按 `content_scope` 查全局记忆或共享 Wiki，再按配置顺序查备用库。若项目结果没有回答问题，可在同一工作区再次调用 `tachi_memory` 的 `search` 或 `ask`，加上 `"read_library": "global"`，省略 `project`。查全局笔记用 `"content_scope": "memory"`，查共享 Wiki 用 `"content_scope": "wiki"`。[记忆库路由说明](docs/engineering/architecture/library-identity-runtime.md#workspace-first-recall-and-writes)
+全局库位于 `~/.tachi/global/tachi-memory.db`，每个项目有自己的库 `<git-root>/.tachi/tachi-memory.db`。每次调用会根据连接请求头、调用附带的项目元数据或 MCP Roots 路由到对应项目。默认先查项目库。如果项目结果的证据较弱，默认检索可以在结果数量上限内补入一条更相关的全局笔记。启用向量检索和重排后，若只有一条缺乏支持的弱匹配，检索可能返回空结果。显式指定 `project` 就只查该项目。项目库没有命中时，按 `content_scope` 查全局记忆或共享 Wiki，再按配置顺序查备用库。若项目结果没有回答问题，可在同一工作区再次调用 `tachi_memory` 的 `search` 或 `ask`，加上 `"read_library": "global"`，省略 `project`。查全局笔记用 `"content_scope": "memory"`，查共享 Wiki 用 `"content_scope": "wiki"`。[记忆库路由说明](docs/engineering/architecture/library-identity-runtime.md#workspace-first-recall-and-writes)
 
 ### 简报、看板与交付状态
 

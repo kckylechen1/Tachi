@@ -32,7 +32,8 @@ pub(crate) use recall_degradation::{
 };
 pub(crate) use rerank::{
     apply_search_rerank_policy, default_interactive_rerank, expand_search_params_for_rerank,
-    rerank_rows_with_outcome, search_rerank_diagnostics, RerankOutcome, SearchRerankPolicy,
+    low_rerank_score, rerank_rows_with_outcome, search_rerank_diagnostics, weak_lexical_match,
+    RerankOutcome, SearchRerankPolicy,
 };
 pub(crate) use save_memory::handle_remember;
 pub(crate) use save_memory::handle_save_memory;

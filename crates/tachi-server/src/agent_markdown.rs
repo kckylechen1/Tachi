@@ -9,12 +9,14 @@ mod search;
 mod shared;
 mod wiki;
 
-use shared::{format_section_rows, md_escape, wiki_store_badge};
+use shared::{format_section_rows, md_escape};
 
 pub(crate) use alerts::format_alerts;
 pub(crate) use briefing::format_briefing;
-pub(crate) use search::{format_search_memory_markdown, format_search_sections};
-pub(crate) use shared::markup_text;
+pub(crate) use search::{
+    format_search_memory_markdown, format_search_sections, SEARCH_SECTION_LIMIT,
+};
+pub(crate) use shared::{markup_text, wiki_store_badge};
 pub(crate) use wiki::{
     format_wiki_browse_category, format_wiki_browse_stats, format_wiki_read,
     format_wiki_read_ambiguity, format_wiki_search,

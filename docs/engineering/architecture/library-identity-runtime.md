@@ -83,9 +83,9 @@ one library can be selected. The selection belongs to that call, never to the
 shared daemon or a later context-free call. See the
 [HTTP cookbook](http-direct-connect.md#automatic-workspace-selection).
 
-Default ordinary recall searches one layer at a time:
+Ordinary recall starts in the workspace and follows this order.
 
-1. Search the bound workspace and apply relevance, lifecycle, temporal and access filters.
+1. Search the bound workspace and apply relevance, lifecycle, temporal and access filters. Keep workspace results first. When direct evidence is weak, an unscoped search or ask can add one stronger global note.
 2. If no eligible result remains, search global memory. Wiki uses its existing shared-wiki store for this layer; legacy global Wiki is not reintroduced.
 3. If still empty, search the explicitly configured `routing.json` `fallback_projects` list, followed by `fallback_workspaces` directory paths, in order. Stop at the first eligible result.
 
@@ -93,6 +93,41 @@ For example, `{"fallback_projects":["team-notes"],"fallback_workspaces":["/work/
 adds two fallback sources. Directory entries must be absolute, existing workspace
 directories with registered memory stores. Read fallback never creates a database
 or silently registers a new identity; bind a new directory once before listing it.
+
+The extra lookup applies to `tachi_search` and `tachi_memory` search and ask
+with `memory` or `all` content and at least two memory slots. It needs a
+visible workspace memory and checks the entire visible page, including Wiki.
+Explicit filters, a pinned project, exact tokens and strong full-text hits
+keep the workspace result. Broad keyword overlap also stops the lookup unless
+a low rerank score challenges it and vector evidence is weak. A full page
+keeps its graph neighbors, supported vector hits and any final hit backed
+by the reranker.
+
+The lookup reads only global memory, without recording access, calling
+providers, expanding the graph or visiting shared Wiki or fallback projects.
+It reuses the request embedding to find the strongest direct vector match
+in the usual candidate window. The similarity must exceed every workspace
+score on that channel and reach both 0.50 and the configured vector floor.
+On a purely lexical page, the leading global note can also qualify through
+strong token coverage exceeding the best workspace keyword and full-text
+scores. A store-relative rank never qualifies a note by itself.
+
+The lookup appends the note within the memory limit,
+replacing only the last weak result on a full page. Search Markdown applies
+its 12-row display cap before deciding whether a slot is free. JSON keeps
+the requested limit. The first project result keeps its place. Only retained
+project rows can carry project ResourceLinks.
+Ask limits the merged Memory and Wiki list to the requested size. A mixed
+list keeps the first workspace note and the global note visible, including
+in Markdown after required anchors. Only this workspace and global memory
+combination sets `cross_store`. Shared Wiki belongs to the global layer.
+
+With query embeddings and interactive reranking enabled, a default lookup
+can finish empty after the workspace or global layer if its only result
+is a weak memory with a positive similarity below the vector floor or an
+isolated graph neighbor. This requires no supporting rerank score, visible
+Wiki result, degraded memory result or source error. It stops there without
+probing further projects. Explicit library and path requests keep their hits.
 
 When a workspace hit stops default memory recall before layer 2,
 `tachi_memory` search and evidence-based ask include a compact routing receipt.
