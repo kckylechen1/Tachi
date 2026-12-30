@@ -341,13 +341,13 @@ pub(crate) async fn collect_tachi_search_sections_detailed(
                     match global_reference(server, &mut plan, params, include_metadata, page).await
                     {
                         Ok(Some(candidate)) => {
-                            abstain = false;
-                            add_global_reference(
+                            let added = add_global_reference(
                                 &mut sections,
                                 &mut links,
                                 candidate,
                                 visible_limit,
                             );
+                            abstain &= !added;
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -605,19 +605,19 @@ fn add_global_reference(
     links: &mut Vec<rmcp::model::Resource>,
     mut candidate: Value,
     top_k: usize,
-) {
+) -> bool {
     if candidate["graph_injected"] == true
         || sections
             .iter()
             .flat_map(|(_, v)| v.as_array().into_iter().flatten())
             .any(|row| row["id"] == candidate["id"])
     {
-        return;
+        return false;
     }
     // Preserve project order and the caller's limit. A displaced row
     // cannot leave behind a ResourceLink to a hidden project result.
     let Some((_, Value::Array(rows))) = sections.first_mut() else {
-        return;
+        return false;
     };
     if rows.len() == top_k {
         rows.pop();
@@ -630,6 +630,7 @@ fn add_global_reference(
         candidate["pack_rank"] = serde_json::json!(rows.len());
     }
     rows.push(candidate);
+    true
 }
 
 fn retain_visible_links(links: &mut Vec<rmcp::model::Resource>, rows: &[Value]) {

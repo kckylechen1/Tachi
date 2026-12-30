@@ -1010,7 +1010,7 @@ mod execution_tests {
                 )
                 .with_state(sent.clone());
         let provider = install_rerank(&mut server, app).await;
-        let mut params: SearchMemoryParams = serde_json::from_value(json!({
+        let params: SearchMemoryParams = serde_json::from_value(json!({
             "query":"如何找回工作目录", "query_vec":query_vec, "top_k":5, "enable_rerank":true,
             "auto_conversation_scope":false,"graph_expand_hops":0,"format":"json"
         }))
@@ -1026,8 +1026,9 @@ mod execution_tests {
         assert_eq!(calls[0].len(), 2);
         assert_eq!(calls[1].len(), 2);
         assert!(!calls[0].iter().any(|doc| doc.starts_with("restore")));
-        params.query = "其他工作目录".into();
-        let tied = search_memory_in_store(&server, params, &source, None, true)
+        let mut other = params.clone();
+        other.query = "其他工作目录".into();
+        let tied = search_memory_in_store(&server, other, &source, None, true)
             .await
             .unwrap();
         assert!(tied.rows.is_empty());
@@ -1042,9 +1043,17 @@ mod execution_tests {
                         .access_count,
                     0
                 );
-                Ok(())
+                // One missing vector puts coverage at 5/6, below 90%.
+                store
+                    .upsert(&crate::tests::make_entry("awaiting embedding"))
+                    .map_err(|e| e.to_string())
             })
             .unwrap();
+        let degraded = search_memory_in_store(&server, params, &source, None, true)
+            .await
+            .unwrap();
+        assert!(degraded.rows.is_empty());
+        assert_eq!(sent.lock().unwrap().len(), 5, "no translation recheck");
         provider.abort();
     }
 

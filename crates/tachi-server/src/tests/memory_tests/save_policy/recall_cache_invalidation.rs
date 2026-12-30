@@ -296,7 +296,7 @@ async fn workspace_recall_reuses_the_request_vector_without_a_query_cache() {
     }
     let _cache = EnvRestore::set("TACHI_QUERY_EMBEDDING_CACHE", "0");
     let (server, _project) = make_server_with_project_fixture("vector-recall");
-    let mut outcomes = vec![MockEmbeddingOutcome::Available; 5];
+    let mut outcomes = vec![MockEmbeddingOutcome::Available; 6];
     outcomes[0] = MockEmbeddingOutcome::Unavailable;
     let (url, calls, provider) = spawn_mock_embedding_provider(outcomes).await;
     let _base = EnvRestore::set("VOYAGE_BASE_URL", &url);
@@ -341,6 +341,20 @@ async fn workspace_recall_reuses_the_request_vector_without_a_query_cache() {
     assert_eq!(search(no_rerank).await[0]["id"], "stock");
     assert_eq!(search(params.clone()).await, json!([]));
 
+    // A stronger global match with the same ID is removed by the facade.
+    // It cannot turn the unsupported project row into an answer.
+    let mut duplicate = make_entry("stock");
+    duplicate.text = "Instructions for adjusting magnetic instruments.".into();
+    duplicate.summary = duplicate.text.clone();
+    let mut embedding = vec![0.0; 1024];
+    embedding[..2].copy_from_slice(&[0.6, 0.8]);
+    duplicate.vector = Some(embedding);
+    server
+        .with_global_store(|s| s.upsert(&duplicate).map_err(|e| e.to_string()))
+        .unwrap();
+    assert_eq!(search(params.clone()).await, json!([]));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+
     let mut manual = make_entry("manual");
     manual.text = "港口指南针磁偏角的校正方法。".into();
     manual.summary = manual.text.clone();
@@ -353,7 +367,7 @@ async fn workspace_recall_reuses_the_request_vector_without_a_query_cache() {
 
     let rows = search(params).await;
     provider.abort();
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
     assert_eq!(rows[0]["id"], "stock", "{rows}");
     assert_eq!(rows[1]["id"], "manual", "{rows}");
     assert_eq!(rows[1]["db"], "global");

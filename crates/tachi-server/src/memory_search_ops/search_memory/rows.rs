@@ -474,6 +474,14 @@ pub(crate) struct StorePage {
     pub(crate) query_vec: Option<Vec<f32>>,
 }
 
+impl StorePage {
+    pub(super) fn is_degraded(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.get("recall_quality").is_some())
+    }
+}
+
 pub(super) async fn search_memory_rows_from_store(
     server: &MemoryServer,
     mut params: SearchMemoryParams,

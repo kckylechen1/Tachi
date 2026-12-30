@@ -409,6 +409,9 @@ async fn translation_candidates(
         }),
     )
     .await?;
+    if pool.is_degraded() {
+        return Ok(None);
+    }
     pool.rows.retain(|row| {
         row["score"]["vector"]
             .as_f64()
@@ -447,6 +450,7 @@ pub(crate) async fn search_memory_in_store(
         .then(|| search_rerank_diagnostics(&page.rows, top_k));
     let workspace = workspace_query
         && source.record_access
+        && !page.is_degraded()
         && !matches!(source.store, crate::tool_params::StoreRef::LegacyGlobal);
     let (mut rows, policy) = apply_rerank(
         server,
