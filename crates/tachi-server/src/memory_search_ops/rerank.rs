@@ -472,8 +472,9 @@ pub(crate) fn translated_body(han: bool, body: &str) -> bool {
 // the reranker narrowly prefers a different hit from the vector search.
 pub(crate) fn contested_vector(rows: &[Value], best_vector: f64) -> bool {
     let floor = memcore::RecallConfig::get().vector_only_similarity_floor;
-    let mut leader = 0.0_f64;
-    let mut challenger = 0.0_f64;
+    let mut vector_leader_score = 0.0_f64;
+    let mut best_model = 0.0;
+    let mut winning_vector = 0.0_f64;
     for row in rows {
         let Some(model) = row["rerank_score"].as_f64() else {
             continue;
@@ -482,14 +483,22 @@ pub(crate) fn contested_vector(rows: &[Value], best_vector: f64) -> bool {
             continue;
         };
         if v == best_vector {
-            leader = leader.max(model);
-        } else if v >= floor && v > 0.0 {
-            challenger = challenger.max(model);
+            vector_leader_score = vector_leader_score.max(model);
+        }
+        // Keyword hits can win the rerank without passing the vector floor.
+        // Check the actual winner, including all tied scores, before comparing.
+        if model > best_model {
+            best_model = model;
+            winning_vector = v;
+        } else if model == best_model {
+            winning_vector = winning_vector.min(v);
         }
     }
-    challenger >= RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR
-        && leader < challenger
-        && leader > challenger * RUNNER_UP_RATIO
+    winning_vector > 0.0
+        && winning_vector >= floor
+        && best_model >= RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR
+        && vector_leader_score < best_model
+        && vector_leader_score > best_model * RUNNER_UP_RATIO
 }
 
 pub(crate) fn marginal_translation(query: &str, row: &Value) -> Option<bool> {

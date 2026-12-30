@@ -994,6 +994,15 @@ mod tests {
             weak_memory_page(&params, pages, Some(vec![1.0]), 3).is_some()
         };
         assert!(compare(&pages));
+        // A decisive keyword hit can win reranking below the vector floor.
+        let mut with_fts = pages.clone();
+        with_fts[0].1.as_array_mut().unwrap().insert(
+            0,
+            json!(
+                {"score":{"symbolic":0.4,"fts":0.35,"vector":0.43},"rerank_score":0.94}
+            ),
+        );
+        assert!(weak_memory_page(&params, &with_fts, Some(vec![1.0]), 5).is_none());
         pages[0].1[0]["rerank_score"] = json!(0.58);
         assert!(!compare(&pages));
         pages[0].1[0]["rerank_score"] = json!(0.89);
