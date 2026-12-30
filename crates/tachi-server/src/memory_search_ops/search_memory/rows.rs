@@ -204,7 +204,7 @@ pub(crate) async fn search_wiki_store_candidates(
         // including the explicit drafts-browsing escape hatch canon doc §7
         // requires. Without the bypass, the shared lifecycle backstop would
         // drop a non-Active row here before that downstream gate ever saw it.
-        let results = with_recall_store_search(server, store, &params, record_access, true)?;
+        let results = with_recall_store_search(server, store, &params, record_access, None, true)?;
 
         let mut scoped = results
             .into_iter()
@@ -479,6 +479,7 @@ pub(super) async fn search_memory_rows_from_store(
     mut params: SearchMemoryParams,
     source: RecallSource,
     resource_project: Option<String>,
+    recall_config: Option<memcore::RecallConfig>,
 ) -> Result<StorePage, String> {
     params.project = match &source.store {
         StoreRef::NamedProject { project } => Some(project.clone()),
@@ -491,7 +492,7 @@ pub(super) async fn search_memory_rows_from_store(
             params,
             true,
             source.record_access,
-            None,
+            recall_config.as_ref(),
             None,
             resource_project,
             Some(source),
@@ -612,10 +613,17 @@ async fn search_memory_rows_inner(
                 source_resource_links.extend(links);
                 results
             } else {
-                with_recall_store_search(server, store, &params, record_access, false)?
+                with_recall_store_search(
+                    server,
+                    store,
+                    &params,
+                    record_access,
+                    recall_config,
+                    false,
+                )?
             }
         } else {
-            with_recall_store_search(server, store, &params, record_access, false)?
+            with_recall_store_search(server, store, &params, record_access, recall_config, false)?
         };
         let scope = if matches!(store, StoreRef::LegacyGlobal) {
             DbScope::Global

@@ -170,6 +170,7 @@ pub(super) fn with_recall_store_search(
     source: &StoreRef,
     params: &SearchMemoryParams,
     record_access: bool,
+    recall_config: Option<&RecallConfig>,
     bypass_wiki_lifecycle_gate: bool,
 ) -> Result<Vec<memcore::SearchResult>, String> {
     if let StoreRef::NamedProject { project } = source {
@@ -179,7 +180,7 @@ pub(super) fn with_recall_store_search(
             None,
             params,
             record_access,
-            None,
+            recall_config,
             bypass_wiki_lifecycle_gate,
             format!("Search failed in project '{project}'"),
         );
@@ -189,7 +190,7 @@ pub(super) fn with_recall_store_search(
             store,
             params,
             record_access,
-            None,
+            recall_config,
             bypass_wiki_lifecycle_gate,
         )
         .map_err(|error| format!("Search failed in {source:?}: {error}"))
@@ -558,6 +559,7 @@ mod project_store_identity_tests {
             &StoreRef::LegacyGlobal,
             &global_params,
             true,
+            None,
             false,
         )
         .expect("global recall search");
@@ -594,6 +596,7 @@ mod project_store_identity_tests {
             &StoreRef::BoundProject,
             &project_params,
             true,
+            None,
             false,
         )
         .expect("project recall search");

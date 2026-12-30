@@ -98,9 +98,37 @@ pub(crate) fn search_rerank_diagnostics(rows: &[Value], top_k: usize) -> Value {
 pub(crate) async fn apply_search_rerank_policy(
     server: &MemoryServer,
     query: &str,
+    rows: Vec<Value>,
+    top_k: usize,
+    enable_rerank: bool,
+) -> (Vec<Value>, SearchRerankPolicy) {
+    apply_rerank(
+        server,
+        query,
+        rows,
+        top_k,
+        enable_rerank,
+        Evidence::Standard,
+    )
+    .await
+}
+
+/// The ordinary gate also serves Wiki, Foundry and explicitly scoped reads.
+/// Only a default workspace query may use the additional evidence rules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Evidence {
+    Standard,
+    Workspace,
+    Translation,
+}
+
+pub(super) async fn apply_rerank(
+    server: &MemoryServer,
+    query: &str,
     mut rows: Vec<Value>,
     top_k: usize,
     enable_rerank: bool,
+    evidence: Evidence,
 ) -> (Vec<Value>, SearchRerankPolicy) {
     if !enable_rerank {
         rows.truncate(top_k);
@@ -137,7 +165,8 @@ pub(crate) async fn apply_search_rerank_policy(
         RerankGate::Proceed => {}
     }
 
-    let (reranked, outcome) = rerank_rows_with_outcome(server, query, rows, top_k).await;
+    let (reranked, outcome) = rerank_full_rows(server, query, rows, top_k, evidence).await;
+    let reranked = finish_reranked_rows(reranked, top_k);
     let policy = match outcome {
         RerankOutcome::Applied => SearchRerankPolicy::Applied,
         RerankOutcome::Fallback => {
@@ -423,6 +452,69 @@ fn cross_script_ascii_subject_covered(query: &str, doc: &str) -> bool {
     query_tokens.iter().all(|t| doc_tokens.contains(t))
 }
 
+// A translation can have little literal overlap. A mixed query must still
+// establish its ASCII subject through the normal lexical gate.
+pub(super) fn single_script_is_han(query: &str) -> Option<bool> {
+    let han = query.chars().any(is_cjk_char);
+    let latin = query.chars().any(|ch| ch.is_ascii_alphabetic());
+    (han != latin && (!han || !query.chars().any(|ch| ch.is_ascii_digit()))).then_some(han)
+}
+
+pub(super) fn translated_body(han: bool, body: &str) -> bool {
+    body.chars().any(is_cjk_char) != han
+        && (!han || body.chars().any(|ch| ch.is_ascii_alphabetic()))
+}
+
+// Require a complete comparison of the screened documents and a 10% model
+// lead. Below the vector floor only a strong translation can be returned.
+// For weaker scores require a normal vector match plus either a translation
+// or a clear vector lead independent of the model's order.
+fn corroborated_winner(
+    query: &str,
+    rows: &[Value],
+    docs: &[String],
+    scores: &std::collections::HashMap<usize, f64>,
+    evidence: Evidence,
+) -> Option<usize> {
+    if evidence == Evidence::Standard || scores.len() < 2 {
+        return None;
+    }
+    let (&index, &score) = scores.iter().max_by(|a, b| a.1.total_cmp(b.1))?;
+    if !score.is_finite()
+        || docs
+            .iter()
+            .enumerate()
+            .any(|(i, d)| !d.trim().is_empty() && !scores.contains_key(&i))
+        || scores
+            .iter()
+            .any(|(&i, &s)| !s.is_finite() || (i != index && s > score * 0.90))
+        || docs[index].trim().is_empty()
+        || rows[index]["graph_injected"] == true
+    {
+        return None;
+    }
+    let translated = translated_body(single_script_is_han(query)?, &docs[index]);
+    if evidence == Evidence::Translation {
+        return (translated && score >= RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR).then_some(index);
+    }
+    let vector = rows[index]["score"]["vector"].as_f64()?;
+    if !(0.40..RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR).contains(&score)
+        || !weak_lexical_match(&rows[index])
+        || vector < memcore::RecallConfig::get().vector_only_similarity_floor
+        || vector <= 0.0
+    {
+        return None;
+    }
+    let distinct = vector >= 0.50
+        && rows.iter().enumerate().all(|(i, row)| {
+            i == index
+                || row["score"]["vector"]
+                    .as_f64()
+                    .is_some_and(|v| v <= vector * 0.95)
+        });
+    (distinct || translated).then_some(index)
+}
+
 pub(crate) fn weak_lexical_match(row: &Value) -> bool {
     if row.get("match_type").and_then(Value::as_str) == Some("exact_token") {
         return false;
@@ -459,7 +551,7 @@ pub(crate) async fn rerank_rows_with_outcome(
     rows: Vec<Value>,
     top_k: usize,
 ) -> (Vec<Value>, RerankOutcome) {
-    let (rows, outcome) = rerank_full_rows(server, query, rows, top_k).await;
+    let (rows, outcome) = rerank_full_rows(server, query, rows, top_k, Evidence::Standard).await;
     (finish_reranked_rows(rows, top_k), outcome)
 }
 
@@ -468,6 +560,7 @@ async fn rerank_full_rows(
     query: &str,
     rows: Vec<Value>,
     top_k: usize,
+    evidence: Evidence,
 ) -> (Vec<Value>, RerankOutcome) {
     if rows.len() <= 1 || tachi_runtime_core::secret_scan::contains_secret_like(query) {
         return (
@@ -505,15 +598,20 @@ async fn rerank_full_rows(
                     provider_scores.entry(index).or_insert(score);
                 }
             }
+            let winner = corroborated_winner(query, &rows, &docs, &provider_scores, evidence);
             let mut surviving_rows = Vec::with_capacity(rows.len());
             let mut new_index_of = vec![None; rows.len()];
             for (orig_idx, row) in rows.iter().enumerate() {
+                if evidence == Evidence::Translation && winner != Some(orig_idx) {
+                    continue;
+                }
                 let floor = if cross_script_ascii_subject_covered(query, &docs[orig_idx]) {
                     RERANK_CROSS_SCRIPT_SUBJECT_ABSTENTION_FLOOR
                 } else {
                     RERANK_WEAK_LEXICAL_ABSTENTION_FLOOR
                 };
-                let abstain = weak_lexical_match(row)
+                let abstain = winner != Some(orig_idx)
+                    && weak_lexical_match(row)
                     && provider_scores
                         .get(&orig_idx)
                         .is_some_and(|&score| score < floor);
@@ -596,6 +694,15 @@ mod execution_tests {
     async fn server_with_local_rerank(
         app: Router,
     ) -> (crate::tests::TestServer, tokio::task::AbortHandle) {
+        let mut server = crate::tests::make_server();
+        let provider = install_rerank(&mut server, app).await;
+        (server, provider)
+    }
+
+    async fn install_rerank(
+        server: &mut crate::tests::TestServer,
+        app: Router,
+    ) -> tokio::task::AbortHandle {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/rerank", listener.local_addr().unwrap());
         let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -604,7 +711,6 @@ mod execution_tests {
             model: "unused".into(),
             api_key_envs: vec![],
         };
-        let mut server = crate::tests::make_server();
         server.replace_llm(
             LlmClient::new_with_config(
                 ProviderRuntimeConfig {
@@ -621,7 +727,7 @@ mod execution_tests {
             )
             .unwrap(),
         );
-        (server, provider.abort_handle())
+        provider.abort_handle()
     }
 
     /// Every candidate must compete, however long: the evidence budget trims
@@ -750,6 +856,195 @@ mod execution_tests {
                 .starts_with("rerank_fallback:"));
             assert_eq!(actual[1]["recall_quality"], rows[1]["recall_quality"]);
         }
+        provider.abort();
+    }
+
+    #[tokio::test]
+    async fn corroborated_winner_needs_independent_evidence_and_a_clear_model_lead() {
+        let app = Router::new().route(
+            "/rerank",
+            post(|| async {
+                Json(json!({"data": [
+                    {"index": 1, "relevance_score": 0.43},
+                    {"index": 0, "relevance_score": 0.31}
+                ]}))
+            }),
+        );
+        let (server, provider) = server_with_local_rerank(app).await;
+        let rows = |text: &str, vector: f64| {
+            vec![
+                json!({"id":"weak","text":"weekly build report",
+                "score":{"final":1.0,"vector":0.47,"symbolic":0.2}}),
+                json!({"id":"manual","text":text,
+                "score":{"final":0.7,"vector":vector,"symbolic":0.1}}),
+            ]
+        };
+        let query = "How should I recover my workspace?";
+        for (text, score, keep) in [
+            ("工作目录恢复说明", 0.46, true),
+            ("工作目录恢复说明", 0.38, false),
+            ("older restoration notes", 0.46, false),
+            ("older restoration notes", 0.56, true),
+        ] {
+            let (out, policy) = apply_rerank(
+                &server,
+                query,
+                rows(text, score),
+                5,
+                true,
+                Evidence::Workspace,
+            )
+            .await;
+            assert_eq!(policy, SearchRerankPolicy::Applied);
+            assert_eq!(out.len(), usize::from(keep), "{text} @ {score}");
+            if keep {
+                assert_eq!(out[0]["id"], "manual");
+                assert_eq!(out[0]["rerank_score"], 0.43);
+            }
+        }
+        let mut candidates = rows("工作目录恢复说明", 0.46);
+        let (standard, _) =
+            apply_search_rerank_policy(&server, query, candidates.clone(), 5, true).await;
+        assert!(standard.is_empty());
+        let docs = candidates
+            .iter()
+            .map(build_rerank_document)
+            .collect::<Vec<_>>();
+        for scores in [vec![(1, 0.43), (0, 0.41)], vec![(1, 0.43)]] {
+            assert_eq!(
+                corroborated_winner(
+                    query,
+                    &candidates,
+                    &docs,
+                    &scores.into_iter().collect(),
+                    Evidence::Workspace
+                ),
+                None
+            );
+        }
+        // A wide vector lead cannot supply a missing named subject.
+        let (mixed, _) = apply_rerank(
+            &server,
+            "如何恢复 Proxima 工作区",
+            rows("older restoration notes", 0.56),
+            5,
+            true,
+            Evidence::Workspace,
+        )
+        .await;
+        assert!(mixed.is_empty());
+        candidates[1]["graph_injected"] = json!(true);
+        let (graph, _) =
+            apply_rerank(&server, query, candidates, 5, true, Evidence::Workspace).await;
+        assert!(graph.is_empty());
+        provider.abort();
+    }
+
+    #[tokio::test]
+    async fn workspace_recall_rechecks_translations_read_only_and_rejects_a_tie() {
+        use crate::memory_search_ops::{routing_config::RecallSource, search_memory_in_store};
+        use crate::tool_params::StoreRef;
+        let (mut server, _db) = crate::tests::make_server_with_project_fixture("translations");
+        let source = RecallSource {
+            store: StoreRef::BoundProject,
+            memory: true,
+            wiki: false,
+            record_access: true,
+            local_only: false,
+        };
+        let mut query_vec = vec![0.0f32; 1024];
+        query_vec[0] = 1.0;
+        server
+            .with_project_store(|store| {
+                for (index, (text, similarity)) in [
+                    ("monthly spending", 0.48f32),
+                    ("yearly budget", 0.46),
+                    ("restore previous workspace", 0.44),
+                    ("documents folder", 0.43),
+                    ("archived files", 0.38),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut entry = crate::tests::make_entry(text);
+                    entry.text = text.into();
+                    let mut v = vec![0.0f32; 1024];
+                    v[0] = 1.0 - 2.0 * (1.0 - similarity).powi(2);
+                    v[index + 1] = (1.0 - v[0] * v[0]).sqrt();
+                    entry.vector = Some(v);
+                    store.upsert(&entry).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let sent = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let app =
+            Router::new()
+                .route(
+                    "/rerank",
+                    post(
+                        |State(sent): State<Arc<Mutex<Vec<Vec<String>>>>>,
+                         Json(body): Json<Value>| async move {
+                            let docs: Vec<String> =
+                                serde_json::from_value(body["documents"].clone()).unwrap();
+                            sent.lock().unwrap().push(docs.clone());
+                            let data: Vec<_> = docs
+                                .iter()
+                                .enumerate()
+                                .map(|(index, text)| {
+                                    let score = if text.starts_with("restore") {
+                                        0.64
+                                    } else if text.starts_with("documents")
+                                        && body["query"].as_str().unwrap().contains("其他")
+                                    {
+                                        0.63
+                                    } else {
+                                        0.2
+                                    };
+                                    json!({"index":index,"relevance_score":score})
+                                })
+                                .collect();
+                            Json(json!({"data":data}))
+                        },
+                    ),
+                )
+                .with_state(sent.clone());
+        let provider = install_rerank(&mut server, app).await;
+        let mut params: SearchMemoryParams = serde_json::from_value(json!({
+            "query":"如何找回工作目录", "query_vec":query_vec, "top_k":5, "enable_rerank":true,
+            "auto_conversation_scope":false,"graph_expand_hops":0,"format":"json"
+        }))
+        .unwrap();
+        let page = search_memory_in_store(&server, params.clone(), &source, None, true)
+            .await
+            .unwrap();
+        assert_eq!(page.rows.len(), 1, "{:?}", sent.lock().unwrap());
+        assert_eq!(page.rows[0]["text"], "restore previous workspace");
+        assert_eq!(page.rows[0]["rerank_score"], 0.64);
+        let calls = sent.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].len(), 2);
+        assert_eq!(calls[1].len(), 2);
+        assert!(!calls[0].iter().any(|doc| doc.starts_with("restore")));
+        params.query = "其他工作目录".into();
+        let tied = search_memory_in_store(&server, params, &source, None, true)
+            .await
+            .unwrap();
+        assert!(tied.rows.is_empty());
+        assert_eq!(sent.lock().unwrap().len(), 4);
+        server
+            .with_project_store(|store| {
+                assert_eq!(
+                    store
+                        .get("restore previous workspace")
+                        .unwrap()
+                        .unwrap()
+                        .access_count,
+                    0
+                );
+                Ok(())
+            })
+            .unwrap();
         provider.abort();
     }
 

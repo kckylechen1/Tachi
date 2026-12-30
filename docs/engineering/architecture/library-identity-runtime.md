@@ -94,7 +94,19 @@ adds two fallback sources. Directory entries must be absolute, existing workspac
 directories with registered memory stores. Read fallback never creates a database
 or silently registers a new identity; bind a new directory once before listing it.
 
-The extra lookup applies to `tachi_search` and `tachi_memory` search and ask
+With reranking enabled, a default workspace search can retain a clear
+model winner with weak keyword overlap when the embedding supports either
+a cross-script match or a distinct vector lead. This requires scores for
+all submitted bodies. Mixed Han and ASCII queries keep the ordinary gate.
+
+If the reranker rejects the entire workspace page, an unfiltered search
+with at least two memory slots can compare translations just below the
+default vector floor. This costs at most one additional rerank. It reuses
+the query embedding and reads only the same project without recording
+access or expanding the graph. Only one strong winner can qualify. A
+custom vector floor disables this comparison.
+
+The extra global lookup applies to `tachi_search` and `tachi_memory` search and ask
 with `memory` or `all` content and at least two memory slots. It needs a
 visible workspace memory and checks the entire visible page, including Wiki.
 Explicit filters, a pinned project, exact tokens and strong full-text hits
@@ -127,7 +139,14 @@ can finish empty after the workspace or global layer if its only result
 is a weak memory with a positive similarity below the vector floor or an
 isolated graph neighbor. This requires no supporting rerank score, visible
 Wiki result, degraded memory result or source error. It stops there without
-probing further projects. Explicit library and path requests keep their hits.
+probing further projects.
+
+A page of weak keyword matches can also finish empty when a low-scoring
+memory matches at least as well on both lexical channels as every visible
+result, including Wiki. This requires a measured vector match below the
+floor and no stronger evidence, degraded row, graph neighbor, source error
+or qualifying global supplement. Explicit library and path requests keep
+their hits.
 
 When a workspace hit stops default memory recall before layer 2,
 `tachi_memory` search and evidence-based ask include a compact routing receipt.

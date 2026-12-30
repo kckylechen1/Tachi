@@ -10,6 +10,9 @@ use super::rows::{
     search_memory_rows_with_named_project_reads, search_memory_rows_with_resources,
 };
 use crate::agent_markdown::{format_search_memory_markdown, wants_explicit_json};
+use crate::memory_search_ops::rerank::{
+    apply_rerank, single_script_is_han, translated_body, Evidence,
+};
 use crate::memory_search_ops::routing_config::RecallSource;
 use crate::memory_search_ops::{
     apply_search_rerank_policy, expand_search_params_for_rerank, normalize_json_relevance,
@@ -367,6 +370,56 @@ fn parse_resource_link_id(uri: &str) -> Option<String> {
     crate::memory_resources::parse_resource_uri(uri).map(|reference| reference.id)
 }
 
+// After a successful abstention, reuse the embedding in one bounded,
+// read-only query of the same project. Respect custom vector cutoffs.
+// These rows remain provisional until a second model judgment.
+async fn translation_candidates(
+    server: &MemoryServer,
+    params: &SearchMemoryParams,
+    source: &RecallSource,
+    resource_project: Option<String>,
+    vector: Option<&[f32]>,
+) -> Result<Option<super::rows::StorePage>, String> {
+    let (Some(han), Some(vector)) = (single_script_is_han(&params.query), vector) else {
+        return Ok(None);
+    };
+    let config = memcore::RecallConfig::get();
+    let floor = config.corroborated_vector_floor();
+    let normal = config.vector_only_similarity_floor;
+    if normal != memcore::RecallConfig::default().vector_only_similarity_floor || floor >= normal {
+        return Ok(None);
+    }
+    let mut pool = super::rows::search_memory_rows_from_store(
+        server,
+        SearchMemoryParams {
+            query_vec: Some(vector.to_vec()),
+            graph_expand_hops: 0,
+            multi_evidence_pack: false,
+            top_k: params.normalized_top_k().min(params.candidates_per_channel),
+            ..params.clone()
+        },
+        RecallSource {
+            record_access: false,
+            ..source.clone()
+        },
+        resource_project,
+        Some(memcore::RecallConfig {
+            vector_only_similarity_floor: floor,
+            ..config.clone()
+        }),
+    )
+    .await?;
+    pool.rows.retain(|row| {
+        row["score"]["vector"]
+            .as_f64()
+            .is_some_and(|v| v >= floor && v < normal)
+            && row["text"]
+                .as_str()
+                .is_some_and(|body| translated_body(han, body))
+    });
+    Ok((pool.rows.len() >= 2).then_some(pool))
+}
+
 /// Single-library public recall. A merged-cache entry cannot establish that
 /// the workspace was empty, so the staged plan executes each source directly.
 pub(crate) async fn search_memory_in_store(
@@ -374,6 +427,7 @@ pub(crate) async fn search_memory_in_store(
     params: SearchMemoryParams,
     source: &RecallSource,
     resource_project: Option<String>,
+    workspace_query: bool,
 ) -> Result<super::rows::StorePage, String> {
     let mut params = local_reference_policy(params);
     params.enable_rerank &= !source.local_only;
@@ -384,20 +438,57 @@ pub(crate) async fn search_memory_in_store(
         server,
         search_params,
         source.clone(),
-        resource_project,
+        resource_project.clone(),
+        None,
     )
     .await?;
     let mut diagnostics = params
         .include_metadata
         .then(|| search_rerank_diagnostics(&page.rows, top_k));
-    let (mut rows, policy) = apply_search_rerank_policy(
+    let workspace = workspace_query
+        && source.record_access
+        && !matches!(source.store, crate::tool_params::StoreRef::LegacyGlobal);
+    let (mut rows, policy) = apply_rerank(
         server,
         &params.query,
         page.rows,
         top_k,
         params.enable_rerank,
+        if workspace {
+            Evidence::Workspace
+        } else {
+            Evidence::Standard
+        },
     )
     .await;
+    if workspace && rows.is_empty() && policy == SearchRerankPolicy::Applied {
+        if let Some(pool) = translation_candidates(
+            server,
+            &params,
+            source,
+            resource_project,
+            page.query_vec.as_deref(),
+        )
+        .await?
+        {
+            diagnostics = params
+                .include_metadata
+                .then(|| search_rerank_diagnostics(&pool.rows, top_k));
+            let (extra, result) = apply_rerank(
+                server,
+                &params.query,
+                pool.rows,
+                top_k,
+                true,
+                Evidence::Translation,
+            )
+            .await;
+            if result == SearchRerankPolicy::Applied {
+                rows = extra;
+                page.links = pool.links;
+            }
+        }
+    }
     // Preserve the hybrid fallback. A failed rerank cannot authorize
     // semantic replacement or abstention in the workspace facade.
     if policy == SearchRerankPolicy::Fallback {
