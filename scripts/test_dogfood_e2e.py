@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dogfood_e2e as dogfood
@@ -171,6 +171,30 @@ class DogfoodComparisonTests(unittest.TestCase):
                 result, output = self.compare(baseline, candidate)
                 self.assertEqual(result, 0, output)
                 self.assertEqual("FIXED       first / known defect" in output, status == "PASS")
+
+    def test_shared_session_and_binding_renew_after_private_scenarios(self):
+        def shared(ctx):
+            ctx.check("live binding", ctx.bound_project == ctx.current, ctx.bound_project)
+            ctx.done()
+
+        def private(ctx):
+            first.call.side_effect = RuntimeError("expired session")
+            ctx.check("private ran", True, "")
+            ctx.done()
+
+        first, second = Mock(), Mock()
+        for session, project in ((first, "before"), (second, "after")):
+            session.call.return_value = (True, {"binding": {"session_project": project}}, "")
+        chosen = [dogfood.Scenario("before", (), shared),
+                  dogfood.Scenario("private", (), private, shared_daemon=False),
+                  dogfood.Scenario("after", (), shared)]
+        with patch.object(dogfood.Daemon, "start"), \
+             patch.object(dogfood.Daemon, "cli", return_value=subprocess.CompletedProcess(["tachi"], 0, "test", "")), \
+             patch.object(dogfood, "make_fixture_repo", return_value=Path("repo")), \
+             patch.object(dogfood, "McpSession", side_effect=[first, second]), contextlib.redirect_stdout(io.StringIO()):
+            run = dogfood.run_binary(Path(sys.executable), chosen, keep=False)
+        self.assertEqual(run.completed, ["before", "private", "after"])
+        self.assertEqual([c.status for c in run.checks], ["PASS"] * 3, run.checks)
 
     def test_private_daemon_only_run_skips_outer_shared_daemon_and_repo(self):
         def body(ctx):
