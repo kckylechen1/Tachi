@@ -173,6 +173,45 @@ class PackageReleaseBinaryTests(unittest.TestCase):
         ]
         self.assertEqual(leftovers, [], "a temporary manifest was left behind")
 
+    def test_sums_file_writes_distinct_per_target_fragments_without_touching_default_manifest(self) -> None:
+        self.stage_binary("")
+        linux_triple = "x86_64-unknown-linux-gnu"
+        self.stage_binary(linux_triple, runs=False)
+
+        fragment_dir = self.root / "fragments"
+        host_sums = self.out / f"tachi-v{VERSION}-SHASUMS256-{HOST}.txt"
+        linux_sums = fragment_dir / f"tachi-v{VERSION}-SHASUMS256-{linux_triple}.txt"
+        default_sums = self.out / f"tachi-v{VERSION}-SHASUMS256.txt"
+
+        host_result = self.run_packager("--triple", HOST, "--sums-file", str(host_sums))
+        self.assertEqual(host_result.returncode, 0, host_result.stderr)
+
+        linux_result = self.run_packager("--triple", linux_triple, "--sums-file", str(linux_sums))
+        self.assertEqual(linux_result.returncode, 0, linux_result.stderr)
+
+        host_tarball = self.out / f"tachi-v{VERSION}-{HOST}.tar.gz"
+        linux_tarball = self.out / f"tachi-v{VERSION}-{linux_triple}.tar.gz"
+        host_digest = hashlib.sha256(host_tarball.read_bytes()).hexdigest()
+        linux_digest = hashlib.sha256(linux_tarball.read_bytes()).hexdigest()
+
+        self.assertEqual(
+            host_sums.read_text(encoding="utf-8"),
+            f"{host_digest}  {host_tarball.name}\n",
+        )
+        self.assertEqual(
+            linux_sums.read_text(encoding="utf-8"),
+            f"{linux_digest}  {linux_tarball.name}\n",
+        )
+        self.assertFalse(default_sums.exists(), "default SHASUMS256 manifest was unexpectedly created")
+
+        for directory in (self.out, fragment_dir):
+            leftovers = [
+                entry.name
+                for entry in directory.iterdir()
+                if entry.name.startswith(".tachi-SHASUMS256")
+            ]
+            self.assertEqual(leftovers, [], f"temporary manifest left behind in {directory}")
+
 
 if __name__ == "__main__":
     unittest.main()

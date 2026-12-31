@@ -9,6 +9,7 @@
 #   scripts/package_release_binary.sh 1.7.0
 #   scripts/package_release_binary.sh 1.7.0 --triple aarch64-apple-darwin
 #   scripts/package_release_binary.sh 1.7.0 --skip-build   # package existing release binary
+#   scripts/package_release_binary.sh 1.7.0 --sums-file tachi-v1.7.0-SHASUMS256-aarch64-apple-darwin.txt
 #
 # Env:
 #   CARGO_TARGET_DIR  — cargo target dir (default: cargo's default)
@@ -19,6 +20,7 @@ VERSION="${1:-}"
 shift || true
 TRIPLE=""
 SKIP_BUILD=0
+SUMS_FILE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --triple)
@@ -29,6 +31,14 @@ while [[ $# -gt 0 ]]; do
       SKIP_BUILD=1
       shift
       ;;
+    --sums-file)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "error: --sums-file requires a path" >&2
+        exit 2
+      fi
+      SUMS_FILE="$2"
+      shift 2
+      ;;
     *)
       echo "unknown arg: $1" >&2
       exit 2
@@ -37,7 +47,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$VERSION" ]]; then
-  echo "usage: $0 <version> [--triple <rust-triple>] [--skip-build]" >&2
+  echo "usage: $0 <version> [--triple <rust-triple>] [--skip-build] [--sums-file <path>]" >&2
   exit 2
 fi
 VERSION="${VERSION#v}"
@@ -156,8 +166,10 @@ echo "   sha256=$SHA"
 # written whole and moved into place with one rename: a write that fails or is
 # interrupted leaves an existing manifest untouched, and adjacent extensions
 # (e.g. `.tar.gz.sig`) are preserved.
-SUMS="$OUT_DIR/tachi-v${VERSION}-SHASUMS256.txt"
-sums_tmp="$(mktemp "$OUT_DIR/.tachi-SHASUMS256.XXXXXX")"
+SUMS="${SUMS_FILE:-$OUT_DIR/tachi-v${VERSION}-SHASUMS256.txt}"
+sums_dir="$(dirname "$SUMS")"
+mkdir -p "$sums_dir"
+sums_tmp="$(mktemp "$sums_dir/.tachi-SHASUMS256.XXXXXX")"
 if [[ -f "$SUMS" ]]; then
   # A group's status is its last command's, so the two steps are joined with
   # `&&`: an `awk` that died part-way through the old manifest must not be

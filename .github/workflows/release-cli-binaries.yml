@@ -89,7 +89,8 @@ jobs:
         run: |
           chmod +x scripts/package_release_binary.sh
           scripts/package_release_binary.sh "${{ needs.resolve-version.outputs.version }}" \
-            --triple "${{ matrix.triple }}"
+            --triple "${{ matrix.triple }}" \
+            --sums-file "tachi-v${{ needs.resolve-version.outputs.version }}-SHASUMS256-${{ matrix.triple }}.txt"
 
       - name: Verify codesign (#937)
         env:
@@ -116,7 +117,7 @@ jobs:
           name: cli-${{ matrix.triple }}
           path: |
             tachi-v${{ needs.resolve-version.outputs.version }}-${{ matrix.triple }}.tar.gz
-            tachi-v${{ needs.resolve-version.outputs.version }}-SHASUMS256.txt
+            tachi-v${{ needs.resolve-version.outputs.version }}-SHASUMS256-${{ matrix.triple }}.txt
           if-no-files-found: error
 
   publish-private-release:
@@ -138,25 +139,42 @@ jobs:
           merge-multiple: true
 
       - name: Merge SHASUMS and list assets
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
         working-directory: dist
         run: |
+          set -euo pipefail
+          shopt -s nullglob
           ls -la
-          VERSION="${{ needs.resolve-version.outputs.version }}"
-          # Merge any per-job SHASUMS fragments.
-          cat tachi-v${VERSION}-SHASUMS256.txt 2>/dev/null | sort -u > "tachi-v${VERSION}-SHASUMS256.merged.txt" || true
-          if [ -s "tachi-v${VERSION}-SHASUMS256.merged.txt" ]; then
-            mv "tachi-v${VERSION}-SHASUMS256.merged.txt" "tachi-v${VERSION}-SHASUMS256.txt"
-          else
-            # Rebuild from tarballs if fragments missing.
-            : > "tachi-v${VERSION}-SHASUMS256.txt"
-            for f in tachi-v${VERSION}-*.tar.gz; do
-              [ -f "$f" ] || continue
-              echo "$(sha256sum "$f" | awk '{print $1}')  $f" >> "tachi-v${VERSION}-SHASUMS256.txt"
-            done
+
+          tarballs=(tachi-v"${VERSION}"-*.tar.gz)
+          if (( ${#tarballs[@]} == 0 )); then
+            echo "error: no tachi-v${VERSION}-*.tar.gz tarballs found in dist/" >&2
+            exit 1
           fi
+
+          fragments=(tachi-v"${VERSION}"-SHASUMS256-*.txt)
+          if (( ${#fragments[@]} == 0 )); then
+            echo "error: no tachi-v${VERSION}-SHASUMS256-*.txt fragments found in dist/" >&2
+            exit 1
+          fi
+
+          SUMS_FILE="tachi-v${VERSION}-SHASUMS256.txt"
+          LC_ALL=C sort -k2,2 -u "${fragments[@]}" > "$SUMS_FILE"
+
+          for tarball in "${tarballs[@]}"; do
+            if ! awk -v target="$tarball" '$2 == target { found = 1 } END { exit !found }' "$SUMS_FILE"; then
+              echo "error: missing checksum entry for $tarball in $SUMS_FILE" >&2
+              exit 1
+            fi
+          done
+
+          sha256sum -c "$SUMS_FILE"
+          rm -f -- "${fragments[@]}"
+
           echo "=== assets ==="
-          ls -la tachi-v${VERSION}-*
-          cat "tachi-v${VERSION}-SHASUMS256.txt"
+          ls -la tachi-v"${VERSION}"-*
+          cat "$SUMS_FILE"
 
       - name: Ensure private GitHub Release and upload assets
         env:
