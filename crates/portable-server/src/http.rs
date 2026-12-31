@@ -83,7 +83,10 @@ async fn run(
     let health_server = server.clone();
     let http_config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(true)
-        .with_stateless_protocol_metadata_required(true);
+        .with_stateless_protocol_metadata_required(true)
+        // No browser origin is registered; clients that send no `Origin`
+        // (CLI, MCP hosts) are unaffected.
+        .enforce_origin_validation();
 
     let mcp_service = StreamableHttpService::new(
         move || Ok(server.clone()),
@@ -112,7 +115,9 @@ async fn run(
         .nest_service("/mcp", mcp_service)
         .layer(axum::middleware::from_fn(
             normalize_malformed_mcp_json_response,
-        ));
+        ))
+        // Outermost: runs before every route, including `/health` and `/mcp`.
+        .layer(axum::middleware::from_fn(require_loopback_host));
 
     // No `with_graceful_shutdown`/cancellation-token wiring: `tokio::select!`
     // drops whichever branch didn't resolve, so the signal branches below
@@ -202,6 +207,54 @@ where
             return;
         }
     }
+}
+
+fn is_valid_host_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+/// Whether a `Host` header names the loopback daemon: `localhost`, `127.0.0.1`,
+/// or `[::1]`, each with an optional valid `u16` port.
+fn is_loopback_host(value: &str) -> bool {
+    let value = value.trim();
+    if let Some(bracketed) = value.strip_prefix('[') {
+        let Some((name, rest)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if name != "::1" {
+            return false;
+        }
+        return rest.is_empty() || rest.strip_prefix(':').is_some_and(is_valid_host_port);
+    }
+    let (name, port) = match value.rsplit_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (value, None),
+    };
+    port.is_none_or(is_valid_host_port)
+        && (name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1")
+}
+
+/// Rejects requests whose `Host` header does not name the loopback daemon.
+async fn require_loopback_host(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let named_loopback = request
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(is_loopback_host);
+    if !named_loopback {
+        // The rejected value is attacker-chosen text and is not logged.
+        eprintln!("[portable-server] rejected request whose Host is not the loopback daemon");
+        return axum::response::IntoResponse::into_response((
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({ "error": "Host header is not allowed" })),
+        ));
+    }
+    next.run(request).await
 }
 
 /// `/health` JSON body. Auth posture v1 is loopback-trust (see [`serve_http`]
@@ -674,5 +727,213 @@ mod tests {
 
         drop(client);
         serve_task.abort();
+    }
+
+    #[test]
+    fn loopback_host_names_follow_the_mcp_allowlist() {
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "localhost:6919",
+            "127.0.0.1",
+            "127.0.0.1:6919",
+            "[::1]",
+            "[::1]:1",
+        ] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in [
+            "example.com",
+            "non-loopback.invalid:6919",
+            "127.0.0.1.example.com",
+            "localhost.attacker.example",
+            "127.0.0.1:abc",
+            "127.0.0.1:",
+            "0.0.0.0",
+            "::1",
+            "[::1",
+            "[::1]junk",
+            "[::1].attacker.example",
+            "[::1]:",
+            "[::1]:x",
+            "[::1]:99999",
+            "[localhost]",
+            "[localhost]:6919",
+            "[127.0.0.1]",
+            "127.0.0.1:99999",
+            "",
+        ] {
+            assert!(!is_loopback_host(host), "{host:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn health_and_mcp_reject_non_loopback_or_missing_host_and_allow_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        install_tls_provider();
+        let (listener, local_addr) = bind_loopback(0).await.expect("bind ephemeral port");
+        let port = local_addr.port();
+        let task = tokio::spawn(run(listener, boot()));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let health_url = format!("http://{local_addr}/health");
+        let mcp_url = format!("http://{local_addr}/mcp");
+
+        for host in [
+            "127.0.0.1".to_string(),
+            format!("127.0.0.1:{port}"),
+            "localhost".to_string(),
+            format!("LOCALHOST:{port}"),
+            "[::1]".to_string(),
+            format!("[::1]:{port}"),
+        ] {
+            let resp = client
+                .get(&health_url)
+                .header(reqwest::header::HOST, &host)
+                .send()
+                .await
+                .expect("GET /health with loopback Host");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "Host {host}");
+        }
+
+        for host in [
+            format!("non-loopback.invalid:{port}"),
+            "attacker.example".to_string(),
+            "127.0.0.1.attacker.example".to_string(),
+            "localhost.attacker.example".to_string(),
+            "127.0.0.1:".to_string(),
+            "[::1]junk".to_string(),
+        ] {
+            let resp = client
+                .get(&health_url)
+                .header(reqwest::header::HOST, &host)
+                .send()
+                .await
+                .expect("GET /health with non-loopback Host");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "GET /health Host {host:?}"
+            );
+            let body: serde_json::Value = resp.json().await.expect("403 json body");
+            assert_eq!(
+                body,
+                serde_json::json!({ "error": "Host header is not allowed" })
+            );
+
+            let mcp_resp = client
+                .post(&mcp_url)
+                .header(reqwest::header::HOST, &host)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "application/json, text/event-stream",
+                )
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": { "name": "host-check", "version": "1.0" }
+                    }
+                }))
+                .send()
+                .await
+                .expect("POST /mcp with non-loopback Host");
+            assert_eq!(
+                mcp_resp.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "POST /mcp Host {host:?}"
+            );
+        }
+
+        // HTTP/1.0 request omitting the Host header must also be rejected with 403.
+        let mut stream = tokio::net::TcpStream::connect(local_addr)
+            .await
+            .expect("connect raw tcp");
+        stream
+            .write_all(b"GET /health HTTP/1.0\r\n\r\n")
+            .await
+            .expect("write raw request");
+        let mut raw_response = String::new();
+        stream
+            .read_to_string(&mut raw_response)
+            .await
+            .expect("read raw response");
+        assert!(
+            raw_response.starts_with("HTTP/1.0 403") || raw_response.starts_with("HTTP/1.1 403"),
+            "missing Host header must return 403, got: {raw_response:?}"
+        );
+        assert!(
+            raw_response.contains("Host header is not allowed"),
+            "expected JSON error message for missing Host, got: {raw_response:?}"
+        );
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_browser_origin_and_allows_requests_without_origin() {
+        install_tls_provider();
+        let (listener, local_addr) = bind_loopback(0).await.expect("bind ephemeral port");
+        let port = local_addr.port();
+        let task = tokio::spawn(run(listener, boot()));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mcp_url = format!("http://{local_addr}/mcp");
+        let initialize = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "header-check", "version": "1.0" }
+            }
+        });
+
+        // Requests without an Origin header continue to succeed with HTTP 200.
+        let ok_resp = client
+            .post(&mcp_url)
+            .header(reqwest::header::HOST, format!("127.0.0.1:{port}"))
+            .header(
+                reqwest::header::ACCEPT,
+                "application/json, text/event-stream",
+            )
+            .json(&initialize)
+            .send()
+            .await
+            .expect("POST /mcp without Origin");
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+
+        // Requests carrying any Origin header are rejected with HTTP 403.
+        for origin in [
+            "https://untrusted.invalid".to_string(),
+            "http://localhost:8080".to_string(),
+            format!("http://127.0.0.1:{port}"),
+            "null".to_string(),
+        ] {
+            let resp = client
+                .post(&mcp_url)
+                .header(reqwest::header::HOST, format!("127.0.0.1:{port}"))
+                .header(reqwest::header::ORIGIN, &origin)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "application/json, text/event-stream",
+                )
+                .json(&initialize)
+                .send()
+                .await
+                .expect("POST /mcp with Origin");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "Origin {origin}"
+            );
+        }
+
+        task.abort();
+        let _ = task.await;
     }
 }
