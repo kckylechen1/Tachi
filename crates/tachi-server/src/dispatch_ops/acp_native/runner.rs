@@ -1331,7 +1331,7 @@ pub(crate) async fn run_remote_native_review<F, Fut, G, SpawnedFut>(
     runtime_dir: &Path,
     dispatch_id: &str,
     prompt: String,
-    deadline: tokio::time::Instant,
+    deadline: impl std::future::Future<Output = ()>,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     before_spawn: F,
     on_spawned: G,
@@ -1460,7 +1460,14 @@ where
         };
     };
 
-    if let Err(err_class) = on_spawned(pid).await {
+    tokio::pin!(deadline);
+    let started = tokio::select! {
+        biased;
+        () = &mut deadline => Err("execution_timeout"),
+        _ = cancel_rx.changed() => Err("execution_interrupted"),
+        result = on_spawned(pid) => result,
+    };
+    if let Err(err_class) = started {
         #[cfg(unix)]
         let (_, liveness) = crate::dispatch_ops::subprocess::terminate_reap_and_prove(
             &mut child,
@@ -1529,11 +1536,12 @@ where
     }
 
     let turn_result = tokio::select! {
+        biased;
+        () = &mut deadline => TurnOutcome::Timeout,
         res = driver.run_turn(&spec, None) => match res {
             Ok(outcome) if !outcome.output.trim().is_empty() => TurnOutcome::Ok(outcome.output),
             _ => TurnOutcome::Failed,
         },
-        _ = tokio::time::sleep_until(deadline) => TurnOutcome::Timeout,
         changed = cancel_rx.changed() => {
             if changed.is_ok() && *cancel_rx.borrow() {
                 TurnOutcome::Canceled

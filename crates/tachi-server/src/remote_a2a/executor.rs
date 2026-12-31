@@ -5,6 +5,8 @@
 use super::admission::Connection;
 use super::config::{open_verified_command_file, DestinationPolicy, GatewayConfig};
 use super::profile::{JobKind, RemoteJob, StaticContext};
+#[cfg(windows)]
+use super::windows::{validate_recovery_run_root, JobChild as Child};
 use crate::dispatch_ops::{run_remote_native_review, RemoteNativeReviewOutcome};
 use crate::MemoryServer;
 use memcore::db::a2a::{
@@ -22,19 +24,25 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(not(windows))]
 use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
+#[cfg(not(windows))]
+use tokio::process::Child;
+use tokio::process::Command;
 use tokio::sync::{watch, OwnedRwLockReadGuard, RwLock};
 use tokio::task::JoinHandle;
 
 const LOG_TARGET: &str = "tachi::remote_a2a";
-const MAX_ADAPTER_OUTPUT_BYTES: usize = 64 * 1024;
+pub(super) const MAX_ADAPTER_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_VERIFY_ENTRYPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const MACOS_IPC_BROKERS: &str = r#"(deny appleevent-send)(deny mach-lookup)(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.FSEvents") (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd.agent"))"#;
+#[cfg(unix)]
 const KILL_GRACE_MS: u64 = 300;
+#[cfg(unix)]
 const PGID_REAP_POLL_MS: u64 = 25;
+#[cfg(not(windows))]
 const PGID_REAP_TIMEOUT_MS: u64 = 2_000;
-const WORKTREE_ADD_TIMEOUT_SECS: u64 = 15;
+const WORKTREE_ADD_TIMEOUT_SECS: u32 = 15;
 const STDOUT_DRAIN_TIMEOUT_SECS: u64 = 2;
 const LEASE_SAFETY_MARGIN_SECS: i64 = 2;
 const DEFAULT_EXECUTION_TIMEOUT_SECS: u32 = 300;
@@ -143,10 +151,21 @@ fn write_pgid_marker(
     run_root: &Path,
     mut payload: Value,
 ) -> Result<(), String> {
-    create_private_dir(&pgid_dir(config))?;
-    payload["run_root"] = json!(run_root.to_string_lossy());
+    #[cfg(windows)]
+    let root = run_root.to_str().ok_or("invalid execution root encoding")?;
+    #[cfg(not(windows))]
+    let root = run_root.to_string_lossy();
+    payload["run_root"] = json!(root);
     let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-    crate::utils::write_owner_only_file_atomic(&pgid_file(config, local_run_id), &bytes)
+    #[cfg(windows)]
+    {
+        super::windows::write_marker(&config.canonical_home, local_run_id, &bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        create_private_dir(&pgid_dir(config))?;
+        crate::utils::write_owner_only_file_atomic(&pgid_file(config, local_run_id), &bytes)
+    }
 }
 
 fn remove_pgid_marker(config: &GatewayConfig, local_run_id: &str) {
@@ -303,12 +322,19 @@ fn kill_and_confirm_pgid_gone_blocking(pgid: libc::pid_t, leader_token: Option<&
     process_group_is_gone(pgid)
 }
 
-#[cfg(not(windows))]
 #[derive(serde::Deserialize)]
 struct RunPgidMarker {
     state: String,
     run_root: Option<PathBuf>,
+    #[cfg(windows)]
+    job_name: Option<String>,
+    #[cfg(windows)]
+    pid: Option<u32>,
+    #[cfg(windows)]
+    creation_filetime: Option<u64>,
+    #[cfg(not(windows))]
     pgid: Option<i32>,
+    #[cfg(not(windows))]
     boot_id: Option<String>,
     #[cfg(unix)]
     leader_start_token: Option<String>,
@@ -393,40 +419,39 @@ fn validate_recovery_run_root(
     Ok(())
 }
 
-/// Windows can reconcile never-started admissions, including cancel requests.
-/// Refuse evidence of execution before any terminal transition or cleanup.
 #[cfg(windows)]
-pub(super) fn recover_orphaned_gateway_runs(
+fn recovery_markers(
     server: &MemoryServer,
     config: &GatewayConfig,
-    _gateway_actor: &A2aTransitionActor,
-) -> Result<(), String> {
-    if config.worker_runs_dir.is_some() || config.canonical_worker_runs_dir.is_some() {
-        return Err("Windows cannot recover a remote worker_runs_dir".into());
+) -> Result<std::collections::BTreeSet<String>, String> {
+    if config.worker_runs_dir.is_some() && config.canonical_worker_runs_dir.is_none() {
+        return Err("unverified Windows worker_runs_dir".into());
     }
-    // This home is dedicated to the gateway. Reject leftover OS markers even
-    // if the corresponding ledger row is missing or belongs to an old identity.
-    super::windows::require_no_markers(&pgid_dir(config))?;
-    let started: bool = server.with_global_store_read(|store| {
-        store.connection().query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM a2a_remote_runs r
-                WHERE r.lifecycle_state='started'
-                   OR ((r.lifecycle_state IN ('admitted','cancel_requested') OR r.cleanup_state='pending')
-                       AND (r.external_ref IS NOT NULL OR EXISTS(
-                           SELECT 1 FROM a2a_delivery_receipts d
-                           WHERE d.envelope_id=r.envelope_id AND d.state='remote_started'
-                       )))
-            )", [], |row| row.get(0),
-        ).map_err(|e| e.to_string())
+    let ids = super::windows::marker_ids(&pgid_dir(config))?;
+    // Include canceled runs and previous gateway identities. A missing marker
+    // for any started run must never be mistaken for an admit-only request.
+    server.with_global_store_read(|store| {
+        let mut stmt = store.connection().prepare(
+            "SELECT r.local_run_id FROM a2a_remote_runs r
+             WHERE r.lifecycle_state='started'
+                OR ((r.lifecycle_state IN ('admitted','cancel_requested') OR r.cleanup_state='pending')
+                    AND (r.external_ref IS NOT NULL OR EXISTS(
+                        SELECT 1 FROM a2a_delivery_receipts d
+                        WHERE d.envelope_id=r.envelope_id AND d.state='remote_started'
+                    )))"
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        for row in rows {
+            let id = row.map_err(|e| e.to_string())?;
+            if !ids.contains(&id) {
+                return Err(format!("missing recovery marker for started run {id}"));
+            }
+        }
+        Ok(())
     })?;
-    if started {
-        return Err("Windows cannot recover a started remote worker".into());
-    }
-    Ok(())
+    Ok(ids)
 }
 
-#[cfg(not(windows))]
 /// On gateway startup, verify any previously spawned worker process group is
 /// dead before failing non-terminal runs or sweeping pending workspace cleanups.
 /// Never relaunches an orphaned run and never releases a slot while an old
@@ -436,6 +461,16 @@ pub(super) fn recover_orphaned_gateway_runs(
     config: &GatewayConfig,
     gateway_actor: &A2aTransitionActor,
 ) -> Result<(), String> {
+    #[cfg(windows)]
+    let ids = recovery_markers(server, config)?;
+    #[cfg(windows)]
+    if ids.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let markers = Some(serde_json::to_string(&ids).map_err(|e| e.to_string())?);
+    #[cfg(not(windows))]
+    let markers: Option<String> = None;
     let candidates: Vec<(String, String, String, String, String)> =
         server.with_global_store_read(|store| {
             let mut stmt = store
@@ -445,13 +480,14 @@ pub(super) fn recover_orphaned_gateway_runs(
                      FROM a2a_remote_runs r
                      JOIN a2a_envelopes e ON e.envelope_id = r.envelope_id
                      WHERE e.recipient_agent_identity_id = ?1
-                       AND (r.lifecycle_state IN ('admitted', 'started', 'cancel_requested')
-                            OR r.cleanup_state = 'pending')
+                       AND ((?2 IS NULL AND (r.lifecycle_state IN ('admitted', 'started', 'cancel_requested')
+                            OR r.cleanup_state = 'pending'))
+                            OR r.local_run_id IN (SELECT value FROM json_each(?2)))
                      ORDER BY r.admitted_at, r.envelope_id",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([&gateway_actor.agent_identity_id], |row| {
+                .query_map(rusqlite::params![gateway_actor.agent_identity_id, markers], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -466,51 +502,79 @@ pub(super) fn recover_orphaned_gateway_runs(
             Ok(rows)
         })?;
 
+    #[cfg(windows)]
+    if candidates.len() != ids.len() {
+        return Err("orphaned execution marker without matching gateway run".into());
+    }
     for (envelope_id, local_run_id, repository, lifecycle_state, cleanup_state) in candidates {
         let marker_path = pgid_file(config, &local_run_id);
-        let run_root = match std::fs::read_to_string(&marker_path) {
-            Ok(raw) => {
-                let marker: RunPgidMarker = serde_json::from_str(&raw).map_err(|_| {
-                    format!("unreadable orphaned run pgid marker for {local_run_id}")
-                })?;
-                let run_root = marker
-                    .run_root
-                    .as_ref()
-                    .ok_or_else(|| format!("missing recovery run_root for {local_run_id}"))?;
-                validate_recovery_run_root(config, &local_run_id, run_root)?;
-                match marker.state.as_str() {
-                    "admitted_for_execution" | "reaped" | "terminal_persist_failed" => {}
-                    "spawning" | "running" => {
-                        current_boot_id()
-                            .and_then(|boot_id| recover_process_group(&marker, &boot_id))
-                            .map_err(|err| {
-                                format!("orphaned run {local_run_id}: {err}; refusing to free slot or delete worktree")
-                            })?;
-                        write_pgid_marker(
-                            config,
-                            &local_run_id,
-                            run_root,
-                            json!({"state": "reaped"}),
-                        )?;
-                    }
-                    _ => return Err(format!("unknown recovery marker state for {local_run_id}")),
-                }
-                run_root.clone()
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if lifecycle_state != "started" {
-                    continue;
-                }
-                return Err(format!(
-                    "missing recovery marker for started run {local_run_id}; refusing to guess run_root"
-                ));
+        #[cfg(windows)]
+        let raw = super::windows::read_marker(&marker_path)?;
+        #[cfg(not(windows))]
+        let raw = match std::fs::read(&marker_path) {
+            Ok(raw) => raw,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound && lifecycle_state != "started" =>
+            {
+                continue
             }
             Err(err) => {
                 return Err(format!(
-                    "cannot read orphaned run pgid marker for {local_run_id}: {err}"
-                ));
+                    "cannot read recovery marker for {lifecycle_state} run {local_run_id}: {err}"
+                ))
             }
         };
+        let run_root = {
+            let marker: RunPgidMarker = serde_json::from_slice(&raw)
+                .map_err(|_| format!("unreadable orphaned run pgid marker for {local_run_id}"))?;
+            let run_root = marker
+                .run_root
+                .as_ref()
+                .ok_or_else(|| format!("missing recovery run_root for {local_run_id}"))?;
+            validate_recovery_run_root(config, &local_run_id, run_root)?;
+            match marker.state.as_str() {
+                #[cfg(windows)]
+                "admitted_for_execution" if lifecycle_state == "started" => {
+                    return Err(format!(
+                        "started run {local_run_id} has no process identity"
+                    ));
+                }
+                "admitted_for_execution" | "reaped" | "terminal_persist_failed" => {}
+                "spawning" | "running" => {
+                    #[cfg(windows)]
+                    let result = {
+                        if marker.state == "running"
+                            && (marker.pid.is_none() || marker.creation_filetime.is_none())
+                        {
+                            return Err(format!("missing process identity for {local_run_id}"));
+                        }
+                        super::windows::recover_job(
+                            &local_run_id,
+                            marker
+                                .job_name
+                                .as_deref()
+                                .ok_or("missing remote job name")?,
+                            marker.pid,
+                            marker.creation_filetime,
+                        )
+                        .map_err(|e| e.to_string())
+                    };
+                    #[cfg(not(windows))]
+                    let result = current_boot_id()
+                        .and_then(|boot_id| recover_process_group(&marker, &boot_id));
+                    result.map_err(|err| {
+                        format!("orphaned run {local_run_id}: {err}; refusing to free slot or delete worktree")
+                    })?;
+                    write_pgid_marker(config, &local_run_id, run_root, json!({"state": "reaped"}))?;
+                }
+                _ => return Err(format!("unknown recovery marker state for {local_run_id}")),
+            }
+            run_root.clone()
+        };
+        #[cfg(windows)]
+        // Pin every ancestor through cleanup. The worker may have modified
+        // its own tree while it was being terminated, so inspect it again.
+        let _parent = validate_recovery_run_root(config, &local_run_id, &run_root)?;
 
         if matches!(
             lifecycle_state.as_str(),
@@ -566,7 +630,8 @@ struct AdmittedJobSnapshot {
 }
 
 pub(super) fn has_execution_marker(config: &GatewayConfig, local_run_id: &str) -> bool {
-    pgid_file(config, local_run_id).exists()
+    // An unreadable marker cannot authorize reclaiming an admission.
+    pgid_file(config, local_run_id).try_exists().unwrap_or(true)
 }
 
 pub(super) fn reconcile_unmarked_admitted_runs(
@@ -678,13 +743,68 @@ fn create_private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct ExecutionDeadline {
+    monotonic: tokio::time::Instant,
+    wall_deadline: jiff::Timestamp,
+}
+
+impl ExecutionDeadline {
+    fn effective_deadline(lease: jiff::Timestamp, configured_secs: u32) -> Self {
+        let start = tokio::time::Instant::now();
+        let now = jiff::Timestamp::now();
+        let wall_deadline = (lease - jiff::SignedDuration::from_secs(LEASE_SAFETY_MARGIN_SECS))
+            .min(now + jiff::SignedDuration::from_secs(i64::from(configured_secs)));
+        Self {
+            monotonic: start
+                + Duration::try_from(now.duration_until(wall_deadline)).unwrap_or_default(),
+            wall_deadline,
+        }
+    }
+
+    fn cap(self, seconds: u32) -> Self {
+        Self {
+            monotonic: self
+                .monotonic
+                .min(tokio::time::Instant::now() + Duration::from_secs(u64::from(seconds))),
+            wall_deadline: self
+                .wall_deadline
+                .min(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(i64::from(seconds))),
+        }
+    }
+
+    fn expired(self) -> bool {
+        jiff::Timestamp::now() >= self.wall_deadline
+            || tokio::time::Instant::now() >= self.monotonic
+    }
+
+    // Monotonic clocks can pause across suspend. Never wait longer than one
+    // awake second before checking the absolute lease and runtime again.
+    async fn wait(self) {
+        loop {
+            let now = tokio::time::Instant::now();
+            let wall_left =
+                Duration::try_from(jiff::Timestamp::now().duration_until(self.wall_deadline))
+                    .unwrap_or_default();
+            if wall_left.is_zero() || now >= self.monotonic {
+                return;
+            }
+            tokio::time::sleep_until(
+                self.monotonic
+                    .min(now + wall_left.min(Duration::from_secs(1))),
+            )
+            .await;
+        }
+    }
+}
+
 async fn prepare_isolated_worktree(
     config: &GatewayConfig,
     run_id: &str,
     dest: &DestinationPolicy,
     run_root: &Path,
     head_sha: &str,
-    deadline: tokio::time::Instant,
+    deadline: ExecutionDeadline,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(PathBuf, PathBuf), (&'static str, bool)> {
     const PREPARE_FAILED: (&str, bool) = ("workspace_prepare_failed", true);
@@ -739,34 +859,30 @@ async fn prepare_isolated_worktree(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let boot_id = current_boot_id().map_err(|_| PREPARE_FAILED)?;
-    mark_spawning(config, run_id, run_root, &boot_id).map_err(|_| PREPARE_FAILED)?;
-    let mut child = cmd.spawn().map_err(|_| PREPARE_FAILED)?;
-    let pgid = child.id().map(|pid| pid as ProcessGroupId);
-    if mark_running(config, run_id, run_root, child.id(), &boot_id).is_err() {
-        let reaped = terminate_and_reap(&mut child, pgid).await;
-        return Err(("process_identity_unavailable", reaped));
-    }
-    let git_deadline =
-        deadline.min(tokio::time::Instant::now() + Duration::from_secs(WORKTREE_ADD_TIMEOUT_SECS));
-    let exit_observed = tokio::select! {
-        result = wait_for_run_leader(&mut child, pgid, git_deadline) => result,
-        changed = cancel_rx.changed() => {
-            let reaped = terminate_and_reap(&mut child, pgid).await;
-            if changed.is_ok() && *cancel_rx.borrow() {
-                return Err(("canceled_before_spawn", reaped));
-            }
-            return Err(("workspace_prepare_failed", reaped));
-        }
-    };
-    if !terminate_and_reap(&mut child, pgid).await {
+    let git_deadline = deadline.cap(WORKTREE_ADD_TIMEOUT_SECS);
+    let (mut child, pgid) =
+        spawn_marked(config, run_id, run_root, &mut cmd, git_deadline, cancel_rx)
+            .await
+            .map_err(|(reason, reaped)| {
+                (
+                    match reason {
+                        "spawn_failed" => "workspace_prepare_failed",
+                        "execution_timeout" => "workspace_prepare_timeout",
+                        other => other,
+                    },
+                    reaped,
+                )
+            })?;
+    let (exit, reaped) = supervise_child(&mut child, pgid, git_deadline, cancel_rx).await;
+    if !reaped {
         return Err(("process_group_still_alive", false));
     }
     write_pgid_marker(config, run_id, run_root, json!({"state": "reaped"}))
         .map_err(|_| PREPARE_FAILED)?;
-    match exit_observed {
-        Ok(false) => return Err(("workspace_prepare_timeout", true)),
-        Ok(true) if child.wait().await.is_ok_and(|status| status.success()) => {}
+    match exit {
+        Err("execution_timeout") => return Err(("workspace_prepare_timeout", true)),
+        Err("canceled") => return Err(("canceled_before_spawn", true)),
+        Ok(status) if status.success() => {}
         _ => return Err(PREPARE_FAILED),
     }
     let canon_worktree = std::fs::canonicalize(&worktree).map_err(|_| PREPARE_FAILED)?;
@@ -1185,21 +1301,16 @@ async fn execute_supervised_run(
                 reaped: true,
             },
             Ok(lease_expires_at) => {
-                // P1 #10: cap execution deadline by remaining local claim lease minus margin.
-                let now = jiff::Timestamp::now();
-                let remaining_secs =
-                    (lease_expires_at.as_second() - now.as_second() - LEASE_SAFETY_MARGIN_SECS)
-                        .max(1) as u64;
-                let configured_secs = u64::from(match job.job {
+                let configured_secs = match job.job {
                     JobKind::ReviewRevision => dest
                         .review_timeout_secs
                         .unwrap_or(dest.lease_ttl_secs.min(DEFAULT_EXECUTION_TIMEOUT_SECS)),
                     JobKind::VerifyPr => dest
                         .verify_timeout_secs
                         .unwrap_or(dest.lease_ttl_secs.min(DEFAULT_EXECUTION_TIMEOUT_SECS)),
-                });
-                let deadline = tokio::time::Instant::now()
-                    + Duration::from_secs(configured_secs.min(remaining_secs));
+                };
+                let deadline =
+                    ExecutionDeadline::effective_deadline(lease_expires_at, configured_secs);
 
                 match prepare_isolated_worktree(
                     &config,
@@ -1394,6 +1505,100 @@ fn build_review_prompt(job: &AdmittedJobSnapshot) -> String {
     prompt
 }
 
+async fn spawn_marked(
+    config: &GatewayConfig,
+    run_id: &str,
+    run_root: &Path,
+    cmd: &mut Command,
+    deadline: ExecutionDeadline,
+    cancel_rx: &watch::Receiver<bool>,
+) -> Result<(Child, Option<ProcessGroupId>), (&'static str, bool)> {
+    let check = || {
+        if *cancel_rx.borrow() {
+            Err("canceled_before_spawn")
+        } else if deadline.expired() {
+            Err("execution_timeout")
+        } else {
+            Ok(())
+        }
+    };
+    check().map_err(|reason| (reason, true))?;
+    #[cfg(windows)]
+    {
+        let (job, name) =
+            super::windows::Job::create(run_id).map_err(|_| ("spawn_failed", true))?;
+        write_pgid_marker(
+            config,
+            run_id,
+            run_root,
+            json!({"state":"spawning","job_name":name}),
+        )
+        .map_err(|_| ("spawn_failed", true))?;
+        let child = job
+            .spawn_suspended(cmd.as_std())
+            .map_err(|_| ("spawn_failed", true))?;
+        // No user code can run until a durable identity is available for restart.
+        let start = (|| {
+            let creation = child
+                .creation_time()
+                .map_err(|_| "process_identity_unavailable")?;
+            write_pgid_marker(config, run_id, run_root, json!({
+                "state":"running", "job_name":name, "pid":child.pid, "creation_filetime":creation
+            })).map_err(|_| "process_identity_unavailable")?;
+            check()?;
+            child.resume().map_err(|_| "spawn_failed")
+        })();
+        if let Err(reason) = start {
+            return Err((reason, child.reap().await.is_ok()));
+        }
+        Ok((child, None))
+    }
+    #[cfg(not(windows))]
+    {
+        let boot_id = current_boot_id().map_err(|_| ("spawn_failed", true))?;
+        mark_spawning(config, run_id, run_root, &boot_id).map_err(|_| ("spawn_failed", true))?;
+        check().map_err(|reason| (reason, true))?;
+        let mut child = cmd.spawn().map_err(|_| ("spawn_failed", true))?;
+        let pgid = child.id().map(|pid| pid as ProcessGroupId);
+        if let Err(reason) = mark_running(config, run_id, run_root, child.id(), &boot_id) {
+            return Err((reason, terminate_and_reap(&mut child, pgid).await));
+        }
+        Ok((child, pgid))
+    }
+}
+
+// The leader exiting never proves the rest of the tree has drained.
+async fn supervise_child(
+    child: &mut Child,
+    pgid: Option<ProcessGroupId>,
+    deadline: ExecutionDeadline,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> (Result<std::process::ExitStatus, &'static str>, bool) {
+    let observed = tokio::select! {
+        biased;
+        () = deadline.wait() => Err("execution_timeout"),
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                Err("canceled")
+            } else {
+                Err("execution_interrupted")
+            }
+        }
+        result = wait_for_run_leader(child, pgid, deadline.monotonic) => match result {
+            Ok(true) if !deadline.expired() => Ok(()),
+            Ok(_) => Err("execution_timeout"),
+            Err(_) => Err("verify_command_failed"),
+        }
+    };
+    let reaped = terminate_and_reap(child, pgid).await;
+    let exit = match observed {
+        Err(reason) => Err(reason),
+        Ok(()) if reaped => child.wait().await.map_err(|_| "verify_command_failed"),
+        Ok(()) => Err("process_group_still_alive"),
+    };
+    (exit, reaped)
+}
+
 async fn wait_for_run_leader(
     child: &mut Child,
     pgid: Option<ProcessGroupId>,
@@ -1419,7 +1624,13 @@ async fn wait_for_run_leader(
     }
 }
 
+#[cfg(windows)]
+async fn terminate_and_reap(child: &mut Child, _: Option<ProcessGroupId>) -> bool {
+    child.reap().await.is_ok()
+}
+
 /// Signals the group while the child still reserves its PID, then proves ESRCH.
+#[cfg(not(windows))]
 async fn terminate_and_reap(child: &mut Child, pgid: Option<ProcessGroupId>) -> bool {
     #[cfg(unix)]
     if let Some(pgid) = pgid {
@@ -1510,7 +1721,7 @@ async fn run_native_review(
     run_root: &Path,
     worktree: &Path,
     runtime_dir: &Path,
-    deadline: tokio::time::Instant,
+    deadline: ExecutionDeadline,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> TerminalVerdict {
     let Some(profile) = tachi_dispatch::native_session_profile(&job.policy_profile) else {
@@ -1587,11 +1798,16 @@ async fn run_native_review(
         runtime_dir,
         &job.local_run_id,
         build_review_prompt(job),
-        deadline,
+        deadline.wait(),
         cancel_rx,
         || async {
             authorize_worker_start(server, gateway_actor, &job.envelope_id).await?;
-            mark_spawning(config, &job.local_run_id, run_root, &boot_id).map_err(|_| "spawn_failed")
+            mark_spawning(config, &job.local_run_id, run_root, &boot_id)
+                .map_err(|_| "spawn_failed")?;
+            if deadline.expired() {
+                return Err("execution_timeout");
+            }
+            Ok(())
         },
         |pid| async move {
             mark_running(
@@ -1805,7 +2021,7 @@ async fn run_verify_pr(
     run_root: &Path,
     worktree: &Path,
     runtime_dir: &Path,
-    deadline: tokio::time::Instant,
+    deadline: ExecutionDeadline,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> TerminalVerdict {
     let Some(verify_cmd) = dest.verify_command.as_deref() else {
@@ -1913,44 +2129,37 @@ async fn run_verify_pr(
         };
     }
 
-    let Ok(boot_id) = current_boot_id().and_then(|boot_id| {
-        mark_spawning(config, &job.local_run_id, run_root, &boot_id)?;
-        Ok(boot_id)
-    }) else {
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Failed,
-            summary: None,
-            error_class: Some("spawn_failed"),
-            external_ref: None,
-            reaped: true,
-        };
-    };
-    if *cancel_rx.borrow() {
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Canceled,
-            summary: None,
-            error_class: None,
-            external_ref: None,
-            reaped: true,
-        };
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(_) => {
+    let (mut child, pgid) = match spawn_marked(
+        config,
+        &job.local_run_id,
+        run_root,
+        &mut cmd,
+        deadline,
+        cancel_rx,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err((error_class, reaped)) => {
+            let canceled = error_class == "canceled_before_spawn";
             return TerminalVerdict {
-                outcome: RemoteTerminalOutcome::Failed,
+                outcome: if canceled {
+                    RemoteTerminalOutcome::Canceled
+                } else {
+                    RemoteTerminalOutcome::Failed
+                },
                 summary: None,
-                error_class: Some("spawn_failed"),
+                error_class: (!canceled).then_some(error_class),
                 external_ref: None,
-                reaped: true,
+                reaped,
             };
         }
     };
-    let pgid = child.id().map(|pid| pid as ProcessGroupId);
-    let started = match mark_running(config, &job.local_run_id, run_root, child.id(), &boot_id) {
-        Ok(()) => record_spawned_worker_start(server, gateway_actor, &job.envelope_id, None).await,
-        Err(error_class) => Err(error_class),
+    let started = tokio::select! {
+        biased;
+        () = deadline.wait() => Err("execution_timeout"),
+        _ = cancel_rx.changed() => Err("execution_interrupted"),
+        result = record_spawned_worker_start(server, gateway_actor, &job.envelope_id, None) => result,
     };
     if let Err(error_class) = started {
         let reaped = terminate_and_reap(&mut child, pgid).await;
@@ -1968,57 +2177,40 @@ async fn run_verify_pr(
         };
     }
 
+    #[cfg(not(windows))]
     let mut stdout_reader = child.stdout.take();
+    #[cfg(not(windows))]
     let mut read_stdout = tokio::spawn(async move {
         let mut buf = Vec::new();
         if let Some(reader) = stdout_reader.take() {
-            let _ = reader
+            reader
                 .take((MAX_ADAPTER_OUTPUT_BYTES + 1) as u64)
                 .read_to_end(&mut buf)
-                .await;
+                .await?;
         }
-        buf
+        Ok::<_, std::io::Error>(buf)
     });
 
-    let exit_observed = tokio::select! {
-        result = wait_for_run_leader(&mut child, pgid, deadline) => result,
-        changed = cancel_rx.changed() => {
-            let reaped = terminate_and_reap(&mut child, pgid).await;
+    let (exit, reaped) = supervise_child(&mut child, pgid, deadline, cancel_rx).await;
+    #[cfg(windows)]
+    let mut read_stdout = child.stdout;
+    let exit_status = match exit {
+        Ok(status) => status,
+        Err(reason) => {
             read_stdout.abort();
-            if changed.is_ok() && *cancel_rx.borrow() {
-                return TerminalVerdict {
-                    outcome: RemoteTerminalOutcome::Canceled,
-                    summary: None,
-                    error_class: None,
-                    external_ref: None,
-                    reaped,
-                };
-            }
+            let canceled = reason == "canceled";
             return TerminalVerdict {
-                outcome: RemoteTerminalOutcome::Failed,
+                outcome: if canceled {
+                    RemoteTerminalOutcome::Canceled
+                } else {
+                    RemoteTerminalOutcome::Failed
+                },
                 summary: None,
-                error_class: Some("execution_interrupted"),
+                error_class: (!canceled).then_some(reason),
                 external_ref: None,
                 reaped,
             };
         }
-    };
-
-    let reaped = terminate_and_reap(&mut child, pgid).await;
-    if matches!(exit_observed, Ok(false)) {
-        read_stdout.abort();
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Failed,
-            summary: None,
-            error_class: Some("execution_timeout"),
-            external_ref: None,
-            reaped,
-        };
-    }
-    let exit_status = if matches!(exit_observed, Ok(true)) && reaped {
-        child.wait().await.ok()
-    } else {
-        None
     };
     let stdout = match tokio::time::timeout(
         Duration::from_secs(STDOUT_DRAIN_TIMEOUT_SECS),
@@ -2026,7 +2218,7 @@ async fn run_verify_pr(
     )
     .await
     {
-        Ok(Ok(buf)) => buf,
+        Ok(Ok(Ok(buf))) => buf,
         _ => {
             read_stdout.abort();
             return TerminalVerdict {
@@ -2049,16 +2241,7 @@ async fn run_verify_pr(
             reaped,
         };
     }
-    let Some(status) = exit_status else {
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Failed,
-            summary: None,
-            error_class: Some("verify_command_failed"),
-            external_ref: None,
-            reaped,
-        };
-    };
-    if !status.success() {
+    if !exit_status.success() {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
             summary: None,
@@ -2096,6 +2279,28 @@ async fn run_verify_pr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn wall_clock_expiry_wins_even_when_monotonic_time_is_paused() {
+        let now = jiff::Timestamp::now();
+        let lease = now + jiff::SignedDuration::from_secs(30);
+        let mut deadline = ExecutionDeadline::effective_deadline(lease, 60);
+        assert_eq!(
+            deadline.wall_deadline,
+            lease - jiff::SignedDuration::from_secs(LEASE_SAFETY_MARGIN_SECS)
+        );
+        assert!(!deadline.expired());
+        assert!(
+            ExecutionDeadline::effective_deadline(lease, 5).wall_deadline < deadline.wall_deadline
+        );
+        // Simulate waking after the wall budget was consumed during suspend.
+        deadline.wall_deadline = now;
+        assert!(deadline.expired());
+        let before = tokio::time::Instant::now();
+        deadline.wait().await;
+        assert_eq!(tokio::time::Instant::now(), before);
+        assert!(before < deadline.monotonic);
+    }
 
     #[tokio::test]
     async fn shutdown_drains_a_run_registered_by_an_in_flight_admission() {
@@ -2255,11 +2460,12 @@ mod tests {
             assert!(recover_orphaned_gateway_runs(&server, &config, &actor).is_err());
             std::fs::remove_file(marker).unwrap();
             std::fs::remove_dir(markers).unwrap();
-            server.with_global_store(|store| {
-                store.connection().execute(
-                    "UPDATE a2a_remote_runs SET lifecycle_state='started' WHERE envelope_id='executed'", [],
-                ).map_err(|e| e.to_string())
-            }).unwrap();
+            server
+                .with_global_store(|store| {
+                    record_remote_task_started(store.connection(), &actor, "executed", None)
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap();
             assert!(recover_orphaned_gateway_runs(&server, &config, &actor)
                 .unwrap_err()
                 .contains("started"));
@@ -2270,6 +2476,7 @@ mod tests {
                 assert_eq!(count, 1);
                 Ok(())
             }).unwrap();
+            exercise_windows_recovery(&server, &mut config, &actor, &root, &run_ids);
         }
         #[cfg(not(windows))]
         {
@@ -2314,6 +2521,103 @@ mod tests {
                 Ok(())
             }).unwrap();
         }
+    }
+
+    #[cfg(windows)]
+    fn exercise_windows_recovery(
+        server: &MemoryServer,
+        config: &mut GatewayConfig,
+        actor: &A2aTransitionActor,
+        root: &Path,
+        ids: &[String; 2],
+    ) {
+        use crate::managed_run_control::windows_status::tests::convert_to_junction;
+        let state = |envelope: &str| {
+            server.with_global_store_read(|store| {
+                store.connection().query_row(
+                    "SELECT lifecycle_state, cleanup_state FROM a2a_remote_runs WHERE envelope_id=?1",
+                    [envelope], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                ).map_err(|e| e.to_string())
+            }).unwrap()
+        };
+        let id = &ids[1];
+        let runs = root.join("runs");
+        let run = runs.join(id);
+        let protected = config.canonical_home.join(id);
+        std::fs::create_dir(&protected).unwrap();
+        let sentinel = protected.join("keep");
+        std::fs::write(&sentinel, b"protected").unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        convert_to_junction(&run, &protected).unwrap();
+        for unsafe_root in [&run, &protected] {
+            write_pgid_marker(config, id, unsafe_root, json!({"state":"reaped"})).unwrap();
+            assert!(recover_orphaned_gateway_runs(server, config, actor)
+                .unwrap_err()
+                .contains("invalid recovery run_root"));
+            assert_eq!(state("executed"), ("started".into(), "pending".into()));
+            assert!(pgid_file(config, id).exists());
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"protected");
+        }
+        std::fs::remove_dir(&run).unwrap();
+        std::fs::create_dir(&run).unwrap();
+        config.canonical_worker_runs_dir = Some(runs.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut cmd = Command::new(std::env::var_os("ComSpec").unwrap());
+        cmd.args(["/d", "/c", "ping.exe", "-n", "60", "127.0.0.1"])
+            .env("PATH", sanitized_worker_path());
+        let deadline = ExecutionDeadline::effective_deadline(
+            jiff::Timestamp::now() + jiff::SignedDuration::from_secs(120),
+            60,
+        );
+        let (cancel, mut rx) = watch::channel(false);
+        let (child, _) = runtime
+            .block_on(spawn_marked(config, id, &run, &mut cmd, deadline, &rx))
+            .unwrap();
+        let marker: RunPgidMarker =
+            serde_json::from_slice(&std::fs::read(pgid_file(config, id)).unwrap()).unwrap();
+        assert_eq!(marker.state, "running");
+        assert_eq!(marker.pid, Some(child.pid));
+        assert_eq!(
+            marker.creation_filetime,
+            Some(child.creation_time().unwrap())
+        );
+        // Retain the original handle to force recovery through OpenJobObjectW.
+        recover_orphaned_gateway_runs(server, config, actor).unwrap();
+        assert!(!runtime.block_on(child.wait()).unwrap().success());
+        assert_eq!(state("executed"), ("failed".into(), "cleaned".into()));
+        assert_eq!(state("admit-only"), ("admitted".into(), "pending".into()));
+        assert!(!run.exists() && !pgid_file(config, id).exists());
+
+        let id = &ids[0];
+        let run = runs.join(id);
+        std::fs::create_dir(&run).unwrap();
+        let (mut child, pgid) = runtime
+            .block_on(spawn_marked(config, id, &run, &mut cmd, deadline, &rx))
+            .unwrap();
+        server
+            .with_global_store(|store| {
+                record_remote_task_started(store.connection(), actor, "admit-only", None)
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        let path = pgid_file(config, id);
+        let mut marker: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        cancel.send(true).unwrap();
+        let (result, reaped) =
+            runtime.block_on(supervise_child(&mut child, pgid, deadline, &mut rx));
+        assert_eq!(result.unwrap_err(), "canceled");
+        assert!(reaped);
+        drop(child);
+        // Simulate PID reuse by naming this live test process with a different FILETIME.
+        marker["pid"] = json!(std::process::id());
+        marker["creation_filetime"] = json!(1);
+        write_pgid_marker(config, id, &run, marker).unwrap();
+        recover_orphaned_gateway_runs(server, config, actor).unwrap();
+        assert_eq!(state("admit-only"), ("failed".into(), "cleaned".into()));
+        assert!(!run.exists() && !path.exists());
     }
 
     #[cfg(unix)]
