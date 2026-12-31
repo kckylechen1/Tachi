@@ -130,7 +130,7 @@ pub(in crate::memory_search_ops::save_memory) fn build_save_entry(
         && crate::memory_search_ops::checkpoint_freshness::checkpoint_date(&path).is_some();
     if target_db == DbScope::Project
         && (filed_decision || dated_checkpoint)
-        && safe_text.len() <= crate::enrichment::FULL_TEXT_EMBEDDING_BYTES
+        && safe_text.len() <= crate::enrichment::EMBEDDING_ONLY_MAX_BYTES
         && metadata.get("auto_chunked") != Some(&json!(true))
     {
         if summary.trim().is_empty() {

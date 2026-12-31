@@ -3,6 +3,7 @@ mod input;
 use crate::foundry_runtime_ops::enqueue_foundry_capture_maintenance_with_binding;
 use crate::server_state::{DbScope, MemoryServer};
 use completion::admitted_enrichment_is_terminal;
+pub(crate) use input::embedding_input;
 use input::embedding_input_for_item;
 use memcore::store::enrichment::EnrichmentInvocationReceipts;
 use memcore::{MemoryEntry, MemoryStore};
@@ -123,6 +124,7 @@ pub(crate) struct EnrichmentItem {
     pub(crate) id: String,
     pub(crate) text: String,
     pub(crate) auto_chunked: bool,
+    summary_predates_body: bool,
     pub(crate) summary: String,
     pub(crate) keywords: Vec<String>,
     pub(crate) entities: Vec<String>,
@@ -181,7 +183,7 @@ impl EnrichmentItem {
     }
 }
 
-pub(crate) const FULL_TEXT_EMBEDDING_BYTES: usize = 500;
+pub(crate) const EMBEDDING_ONLY_MAX_BYTES: usize = 500;
 
 /// Stamped by save_memory after resolving the target and scrubbing the body.
 /// A policy skip is neither a model invocation nor an extraction attempt.
@@ -327,6 +329,11 @@ pub(crate) fn build_enrichment_item(
             .get("auto_chunked")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        summary_predates_body: entry
+            .metadata
+            .pointer("/provenance/summary_predates_body")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true),
         summary: entry.summary.clone(),
         keywords: entry.keywords.clone(),
         entities: entry.entities.clone(),
@@ -940,7 +947,7 @@ impl MemoryServer {
 
         match self.with_global_store(|store| {
             let candidates = store
-                .claim_auth_failed_enrichment_retries(LIMIT_PER_DB)
+                .claim_auth_failed_enrichment_retries_with_provenance(LIMIT_PER_DB)
                 .map_err(|e| format!("claim global auth-failed enrichment retries: {e}"))?;
             Ok(self.enqueue_retry_candidates(candidates, DbScope::Global, None, None))
         }) {
@@ -953,7 +960,7 @@ impl MemoryServer {
         if self.project_db_path_buf().is_some() {
             match self.with_project_store(|store| {
                 let candidates = store
-                    .claim_auth_failed_enrichment_retries(LIMIT_PER_DB)
+                    .claim_auth_failed_enrichment_retries_with_provenance(LIMIT_PER_DB)
                     .map_err(|e| format!("claim project auth-failed enrichment retries: {e}"))?;
                 Ok(self.enqueue_retry_candidates(candidates, DbScope::Project, None, None))
             }) {
@@ -974,14 +981,14 @@ impl MemoryServer {
 
     fn enqueue_retry_candidates(
         &self,
-        candidates: Vec<memcore::store::enrichment::EnrichmentRetryCandidate>,
+        candidates: Vec<(memcore::store::enrichment::EnrichmentRetryCandidate, bool)>,
         target_db: DbScope,
         named_project: Option<String>,
         db_path: Option<PathBuf>,
     ) -> usize {
         let mut queued = 0usize;
         let keyword_flag = write_keyword_enrichment_enabled();
-        for candidate in candidates {
+        for (candidate, summary_predates_body) in candidates {
             let needs_keyword_enrichment = keyword_flag
                 && !candidate.embedding_only
                 && (candidate.failed_stage == "keywords"
@@ -998,6 +1005,7 @@ impl MemoryServer {
                 id: candidate.id,
                 text: candidate.text,
                 auto_chunked: candidate.auto_chunked,
+                summary_predates_body,
                 summary: candidate.summary,
                 keywords: candidate.keywords,
                 entities: candidate.entities,
@@ -1359,50 +1367,35 @@ impl MemoryServer {
         }
 
         // 3. Batch embedding for items that need it
-        let embed_indices: Vec<usize> = items
+        let (admitted_embeddings, regular_embeddings): (Vec<_>, Vec<_>) = items
             .iter()
             .enumerate()
             .filter(|(i, item)| active[*i] && item.needs_embedding)
-            .map(|(i, _)| i)
-            .collect();
-
-        let embed_texts: Vec<String> = embed_indices
-            .iter()
-            .map(|&i| {
-                let generated_summary = summaries[i].as_deref();
-                let mut item = items[i].clone();
-                if let Some(kws) = keywords_out[i].as_ref() {
-                    item.keywords = kws.clone();
-                }
-                if let Some(ents) = entities_out[i].as_ref() {
-                    item.entities = ents.clone();
-                }
-                embedding_input_for_item(&item, generated_summary)
+            .map(|(i, item)| {
+                (
+                    i,
+                    embedding_input_for_item(
+                        item,
+                        summaries[i].as_deref(),
+                        keywords_out[i].as_deref(),
+                        entities_out[i].as_deref(),
+                    ),
+                )
             })
-            .collect();
+            .partition(|(item_idx, _)| items[*item_idx].admitted_intent.is_some());
 
         let mut embed_results: Vec<Option<Vec<f32>>> = vec![None; items.len()];
 
-        let (admitted_embeddings, regular_embeddings): (Vec<_>, Vec<_>) = embed_indices
-            .into_iter()
-            .zip(embed_texts)
-            .partition(|(item_idx, _)| items[*item_idx].admitted_intent.is_some());
-
         if !regular_embeddings.is_empty() {
-            let regular_texts: Vec<_> = regular_embeddings
-                .iter()
-                .map(|(_, text)| crate::memory_search_ops::scrub_secrets(text).0)
-                .collect();
+            let (indices, regular_texts): (Vec<_>, Vec<_>) = regular_embeddings.into_iter().unzip();
             match self
                 .llm
                 .embed_voyage_batch(&regular_texts, "document")
                 .await
             {
                 Ok(vecs) => {
-                    for (vec_idx, (item_idx, _)) in regular_embeddings.iter().enumerate() {
-                        if vec_idx < vecs.len() {
-                            embed_results[*item_idx] = Some(vecs[vec_idx].clone());
-                        }
+                    for (&idx, vector) in indices.iter().zip(vecs) {
+                        embed_results[idx] = Some(vector);
                     }
                     tracing::info!(
                         "[enrichment-batcher] batch embedded {} texts in 1 API call",
@@ -1411,7 +1404,7 @@ impl MemoryServer {
                 }
                 Err(error) => {
                     tracing::warn!("[enrichment-batcher] batch embedding failed: {error}");
-                    for (item_idx, _) in &regular_embeddings {
+                    for item_idx in &indices {
                         record_stage_failure(self, &items[*item_idx], "embedding", &error).await;
                     }
                 }
@@ -1422,7 +1415,7 @@ impl MemoryServer {
         // multiple durable owners (or ordinary, non-durable items) into one
         // provider future would let one lost lease discard the whole batch.
         for (item_idx, text) in admitted_embeddings {
-            let texts = vec![crate::memory_search_ops::scrub_secrets(&text).0];
+            let texts = [text];
             let result = self
                 .run_admitted_enrichment_egress(
                     &items[item_idx],

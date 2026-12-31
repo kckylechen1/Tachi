@@ -24,6 +24,16 @@ pub struct VectorBackfillEntry {
     pub revision: i64,
 }
 
+/// Server document context read in the same snapshot as the missing vector.
+#[derive(Debug, Clone)]
+pub struct VectorBackfillDocument {
+    pub entry: VectorBackfillEntry,
+    pub keywords: Vec<String>,
+    pub entities: Vec<String>,
+    pub auto_chunked: bool,
+    pub summary_predates_body: bool,
+}
+
 /// Counts over the exact eligible population used by vector-backfill selection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VectorBackfillCounts {
@@ -119,13 +129,50 @@ impl MemoryStore {
         limit: Option<usize>,
         domains: &crate::DomainFilter,
     ) -> Result<Vec<VectorBackfillEntry>, MemoryError> {
+        self.select_missing_vectors(scope, limit, domains, "", |entry, _| Ok(entry))
+    }
+
+    pub fn vector_backfill_documents(
+        &self,
+        scope: VectorBackfillScope,
+        limit: Option<usize>,
+        domains: &crate::DomainFilter,
+    ) -> Result<Vec<VectorBackfillDocument>, MemoryError> {
+        use crate::store::enrichment::parse_json_string_list;
+        self.select_missing_vectors(
+            scope,
+            limit,
+            domains,
+            ", m.keywords, m.entities,
+               json_type(CASE WHEN json_valid(m.metadata) THEN m.metadata ELSE '{}' END, '$.auto_chunked') IS 'true',
+               json_type(CASE WHEN json_valid(m.metadata) THEN m.metadata ELSE '{}' END, '$.provenance.summary_predates_body') IS 'true'",
+            |entry, row| {
+                Ok(VectorBackfillDocument {
+                    entry,
+                    keywords: parse_json_string_list(row.get(5)?),
+                    entities: parse_json_string_list(row.get(6)?),
+                    auto_chunked: row.get(7)?,
+                    summary_predates_body: row.get(8)?,
+                })
+            },
+        )
+    }
+
+    fn select_missing_vectors<T>(
+        &self,
+        scope: VectorBackfillScope,
+        limit: Option<usize>,
+        domains: &crate::DomainFilter,
+        extra_columns: &'static str,
+        project: impl Fn(VectorBackfillEntry, &rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, MemoryError> {
         domains.validate()?;
         let bound = domains.names().map(crate::search::domain_json);
         let where_clause = vector_backfill_eligible_where(scope, true);
         let order_by = crate::embed_config::embed_selection_order_by("m.");
         let limit = limit.map(|value| value as i64).unwrap_or(-1);
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT m.id, m.text, m.summary, m.revision, m.domain
+            "SELECT m.id, m.text, m.summary, m.revision, m.domain{extra_columns}
              FROM memories m
              LEFT JOIN memories_vec v ON v.id = m.id
              WHERE {where_clause}
@@ -134,13 +181,16 @@ impl MemoryStore {
              LIMIT ?1"
         ))?;
         let rows = stmt.query_map(rusqlite::params![limit, bound], |row| {
-            Ok(VectorBackfillEntry {
-                id: row.get(0)?,
-                text: row.get(1)?,
-                summary: row.get(2)?,
-                revision: row.get(3)?,
-                domain: row.get(4)?,
-            })
+            project(
+                VectorBackfillEntry {
+                    id: row.get(0)?,
+                    text: row.get(1)?,
+                    summary: row.get(2)?,
+                    revision: row.get(3)?,
+                    domain: row.get(4)?,
+                },
+                row,
+            )
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }

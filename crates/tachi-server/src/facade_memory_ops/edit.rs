@@ -112,7 +112,7 @@ fn refresh_summary_for_updated_body(
         && !entry.path.trim().trim_matches('/').is_empty();
     let short_project_decision = target_db == crate::DbScope::Project
         && filed_decision
-        && body.len() <= crate::enrichment::FULL_TEXT_EMBEDDING_BYTES
+        && body.len() <= crate::enrichment::EMBEDDING_ONLY_MAX_BYTES
         && entry.metadata.get("auto_chunked") != Some(&json!(true));
     if short_project_decision {
         entry.summary = body.to_owned();
@@ -575,7 +575,7 @@ mod tests {
             "QuartzCache retention TTL is configured to 180 days. {}",
             "Context details for long decision body. ".repeat(15)
         );
-        assert!(long_body.len() > crate::enrichment::FULL_TEXT_EMBEDDING_BYTES);
+        assert!(long_body.len() > crate::enrichment::EMBEDDING_ONLY_MAX_BYTES);
         let long_receipt = edit_call(
             &server,
             json!({
