@@ -42,13 +42,27 @@ The original admission method changed no schema. The Product store now uses
 v48, including review results. Portable remains at v44. Test against an
 isolated home or an authorized stopped copy, never an incidental live user store.
 
-The home, config and private key must belong to the gateway OS account and have
-no group/other permissions (`0700` directory, `0600` files). Certificate and CA
+On Unix, the home, config and private key must belong to the gateway OS
+account and have no group/other permissions (`0700` directory, `0600` files). Certificate and CA
 files may be readable but must be owned by that account and not group/other
 writable. Operator files are bounded to 64 KiB and opened without following a
 final symlink. Unknown fields and ambiguous key/identity enrollments are refused.
-The initial platform boundary uses Unix ownership/permissions; other platforms
-need their own verified protection adapter before running this gateway.
+
+On Windows, `serve` supports `refusal_only` (default) and `admit_only`. Use
+`probe`, `submit`, `resume`, `status --reconcile`, `cancel` and `revoke` with
+the same mTLS enrollment, including over Tailscale. Omit `worker_runs_dir`.
+Windows refuses startup with execution markers or unresolved started runs.
+`execute` remains Unix-only pending Job Object supervision and worker token
+isolation.
+
+Use absolute paths on local NTFS without junctions, reparse points or hard
+links. The account must have access. Only that account, SYSTEM and built-in
+Administrators may own the objects or receive grants on the home, config,
+key, request, databases and lock. Disable ACL inheritance on these private
+objects (protected DACL) and give the home an inheritable account-only grant
+for new files. Certificate and CA files may additionally grant read/execute
+access to others. The gateway checks permissions and never repairs an
+existing ACL.
 
 An enrollment maps one public key to one stable identity and host in the
 configured trust domain. Obtain the public-key digest without reading a private

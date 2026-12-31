@@ -37,7 +37,7 @@ fn write_private_fixture(anchor: &AnchoredRunStatus, name: &str, bytes: &[u8], s
     file
 }
 
-fn set_fixture_dacl(file: &File, sddl: &str, protected: bool) {
+pub(crate) fn set_fixture_dacl(file: &File, sddl: &str, protected: bool) {
     let security = PrivateSecurity::from_sddl(sddl).unwrap();
     let mut dacl = null_mut();
     let mut present = 0;
@@ -288,7 +288,7 @@ fn retained_ancestors_prevent_directory_rename_and_swap() {
 
 /// Build a real NTFS mount-point reparse buffer. Unlike symbolic links,
 /// junction creation does not depend on Developer Mode or symlink privileges.
-fn convert_to_junction(directory: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn convert_to_junction(directory: &Path, target: &Path) -> io::Result<()> {
     let target = target.canonicalize()?;
     let dos_name = target.as_os_str().encode_wide().collect::<Vec<_>>();
     let prefix = r"\\?\".encode_utf16().collect::<Vec<_>>();

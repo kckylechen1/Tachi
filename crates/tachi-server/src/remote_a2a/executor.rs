@@ -303,6 +303,7 @@ fn kill_and_confirm_pgid_gone_blocking(pgid: libc::pid_t, leader_token: Option<&
     process_group_is_gone(pgid)
 }
 
+#[cfg(not(windows))]
 #[derive(serde::Deserialize)]
 struct RunPgidMarker {
     state: String,
@@ -313,6 +314,7 @@ struct RunPgidMarker {
     leader_start_token: Option<String>,
 }
 
+#[cfg(not(windows))]
 fn recover_process_group(marker: &RunPgidMarker, boot_id: &str) -> Result<(), String> {
     if marker
         .boot_id
@@ -344,6 +346,7 @@ fn recover_process_group(marker: &RunPgidMarker, boot_id: &str) -> Result<(), St
     ))
 }
 
+#[cfg(not(windows))]
 fn validate_recovery_run_root(
     config: &GatewayConfig,
     local_run_id: &str,
@@ -390,6 +393,40 @@ fn validate_recovery_run_root(
     Ok(())
 }
 
+/// Windows can reconcile never-started admissions, including cancel requests.
+/// Refuse evidence of execution before any terminal transition or cleanup.
+#[cfg(windows)]
+pub(super) fn recover_orphaned_gateway_runs(
+    server: &MemoryServer,
+    config: &GatewayConfig,
+    _gateway_actor: &A2aTransitionActor,
+) -> Result<(), String> {
+    if config.worker_runs_dir.is_some() || config.canonical_worker_runs_dir.is_some() {
+        return Err("Windows cannot recover a remote worker_runs_dir".into());
+    }
+    // This home is dedicated to the gateway. Reject leftover OS markers even
+    // if the corresponding ledger row is missing or belongs to an old identity.
+    super::windows::require_no_markers(&pgid_dir(config))?;
+    let started: bool = server.with_global_store_read(|store| {
+        store.connection().query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM a2a_remote_runs r
+                WHERE r.lifecycle_state='started'
+                   OR ((r.lifecycle_state IN ('admitted','cancel_requested') OR r.cleanup_state='pending')
+                       AND (r.external_ref IS NOT NULL OR EXISTS(
+                           SELECT 1 FROM a2a_delivery_receipts d
+                           WHERE d.envelope_id=r.envelope_id AND d.state='remote_started'
+                       )))
+            )", [], |row| row.get(0),
+        ).map_err(|e| e.to_string())
+    })?;
+    if started {
+        return Err("Windows cannot recover a started remote worker".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
 /// On gateway startup, verify any previously spawned worker process group is
 /// dead before failing non-terminal runs or sweeping pending workspace cleanups.
 /// Never relaunches an orphaned run and never releases a slot while an old
@@ -2204,46 +2241,79 @@ mod tests {
             "private_key": home.join("key"), "peer_ca": home.join("ca"), "peers": [],
         })).unwrap();
         config.canonical_home = home;
-        config.canonical_worker_runs_dir = Some(root.join("original-worker-runs"));
-        let original_run_root = remote_run_root(&config, &run_ids[1]);
-        let auth = original_run_root.join("runtime/home/.codex/auth.json");
-        create_private_dir(auth.parent().unwrap()).unwrap();
-        std::fs::write(&auth, r#"{"fixture":"provider-auth"}"#).unwrap();
-        create_private_dir(&original_run_root.join("worktree")).unwrap();
-        write_pgid_marker(
-            &config,
-            &run_ids[1],
-            &original_run_root,
-            json!({"state": "admitted_for_execution"}),
-        )
-        .unwrap();
+        #[cfg(windows)]
+        {
+            recover_orphaned_gateway_runs(&server, &config, &actor).unwrap();
+            config.worker_runs_dir = Some(root.join("unsupported"));
+            assert!(recover_orphaned_gateway_runs(&server, &config, &actor).is_err());
+            config.worker_runs_dir = None;
+            let markers = pgid_dir(&config);
+            std::fs::create_dir(&markers).unwrap();
+            recover_orphaned_gateway_runs(&server, &config, &actor).unwrap();
+            let marker = pgid_file(&config, &run_ids[1]);
+            std::fs::write(&marker, r#"{"state":"running"}"#).unwrap();
+            assert!(recover_orphaned_gateway_runs(&server, &config, &actor).is_err());
+            std::fs::remove_file(marker).unwrap();
+            std::fs::remove_dir(markers).unwrap();
+            server.with_global_store(|store| {
+                store.connection().execute(
+                    "UPDATE a2a_remote_runs SET lifecycle_state='started' WHERE envelope_id='executed'", [],
+                ).map_err(|e| e.to_string())
+            }).unwrap();
+            assert!(recover_orphaned_gateway_runs(&server, &config, &actor)
+                .unwrap_err()
+                .contains("started"));
+            server.with_global_store_read(|store| {
+                let count: i64 = store.connection().query_row(
+                    "SELECT count(*) FROM a2a_remote_runs WHERE lifecycle_state='started' AND cleanup_state='pending'", [], |row| row.get(0)
+                ).unwrap();
+                assert_eq!(count, 1);
+                Ok(())
+            }).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            config.canonical_worker_runs_dir = Some(root.join("original-worker-runs"));
+            let original_run_root = remote_run_root(&config, &run_ids[1]);
+            let auth = original_run_root.join("runtime/home/.codex/auth.json");
+            create_private_dir(auth.parent().unwrap()).unwrap();
+            std::fs::write(&auth, r#"{"fixture":"provider-auth"}"#).unwrap();
+            create_private_dir(&original_run_root.join("worktree")).unwrap();
+            write_pgid_marker(
+                &config,
+                &run_ids[1],
+                &original_run_root,
+                json!({"state": "admitted_for_execution"}),
+            )
+            .unwrap();
 
-        config.canonical_worker_runs_dir = Some(root.join("restarted-worker-runs"));
-        let restarted_run_root = remote_run_root(&config, &run_ids[1]);
-        create_private_dir(&restarted_run_root).unwrap();
-        recover_orphaned_gateway_runs(&server, &config, &actor).unwrap();
+            config.canonical_worker_runs_dir = Some(root.join("restarted-worker-runs"));
+            let restarted_run_root = remote_run_root(&config, &run_ids[1]);
+            create_private_dir(&restarted_run_root).unwrap();
+            recover_orphaned_gateway_runs(&server, &config, &actor).unwrap();
 
-        assert!(precheck_launch_authority(&server, &actor, "admit-only").is_ok());
-        assert!(!original_run_root.exists());
-        assert!(restarted_run_root.is_dir());
-        assert!(!pgid_file(&config, &run_ids[1]).exists());
-        server.with_global_store_read(|store| {
-            let conn = store.connection();
-            let state = |id| {
-                conn.query_row(
-                    "SELECT lifecycle_state, cleanup_state FROM a2a_remote_runs WHERE envelope_id=?1",
-                    [id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                ).unwrap()
-            };
-            assert_eq!(state("admit-only"), ("admitted".into(), "pending".into()));
-            assert_eq!(state("executed"), ("failed".into(), "cleaned".into()));
-            let error_class: String = conn.query_row(
-                "SELECT json_extract(detail, '$.error_class') FROM a2a_delivery_receipts
-                 WHERE envelope_id='executed' AND state='remote_failed'", [], |row| row.get(0),
-            ).unwrap();
-            assert_eq!(error_class, "gateway_restarted_run_orphaned");
-            Ok(())
-        }).unwrap();
+            assert!(precheck_launch_authority(&server, &actor, "admit-only").is_ok());
+            assert!(!original_run_root.exists());
+            assert!(restarted_run_root.is_dir());
+            assert!(!pgid_file(&config, &run_ids[1]).exists());
+            server.with_global_store_read(|store| {
+                let conn = store.connection();
+                let state = |id| {
+                    conn.query_row(
+                        "SELECT lifecycle_state, cleanup_state FROM a2a_remote_runs WHERE envelope_id=?1",
+                        [id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    ).unwrap()
+                };
+                assert_eq!(state("admit-only"), ("admitted".into(), "pending".into()));
+                assert_eq!(state("executed"), ("failed".into(), "cleaned".into()));
+                let error_class: String = conn.query_row(
+                    "SELECT json_extract(detail, '$.error_class') FROM a2a_delivery_receipts
+                     WHERE envelope_id='executed' AND state='remote_failed'", [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(error_class, "gateway_restarted_run_orphaned");
+                Ok(())
+            }).unwrap();
+        }
     }
 
     #[cfg(unix)]

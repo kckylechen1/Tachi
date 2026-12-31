@@ -110,6 +110,13 @@ pub(super) struct GatewayConfig {
     pub canonical_origin_db: Option<PathBuf>,
     #[serde(skip)]
     pub canonical_worker_runs_dir: Option<PathBuf>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    home_anchor:
+        Option<std::sync::Arc<crate::managed_run_control::windows_status::DirectoryAuthority>>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    origin_anchor: Option<std::sync::Arc<super::windows::PinnedFile>>,
 }
 
 pub(super) fn identifier(value: &str) -> bool {
@@ -124,8 +131,19 @@ pub(super) fn identifier(value: &str) -> bool {
 
 impl GatewayConfig {
     pub fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
+        #[cfg(windows)]
+        let (bytes, config_path) = {
+            let input = super::windows::operator(path, true)?;
+            let canonical = input.path()?;
+            (read_bounded(input.file)?, canonical)
+        };
+        #[cfg(not(windows))]
         let bytes = read_operator_file(path, true)?;
         let mut config: Self = serde_json::from_slice(&bytes)?;
+        #[cfg(windows)]
+        if config.execution_mode == DestinationExecutionMode::Execute {
+            return Err("remote gateway execute mode is not supported on Windows yet".into());
+        }
         if config.schema_version != "tachi.remote_gateway.v1"
             || ![
                 &config.agent_identity_id,
@@ -141,32 +159,66 @@ impl GatewayConfig {
         {
             return Err("invalid remote gateway identity, schema or enrollment count".into());
         }
-        protected_path(&config.home, true)?;
-        config.canonical_config_path = std::fs::canonicalize(path)?;
-        config.canonical_home = std::fs::canonicalize(&config.home)?;
-        if config.private_key.is_absolute() && config.private_key.exists() {
-            config.canonical_private_key = std::fs::canonicalize(&config.private_key)?;
-        }
-        if let Some(origin_db) = &config.origin_database {
-            let canon_origin = origin_db.canonicalize()?;
-            if !origin_db.is_absolute() || !canon_origin.starts_with(&config.canonical_home) {
+        #[cfg(windows)]
+        {
+            use super::windows;
+            use crate::managed_run_control::windows_status::handle_path;
+            if config.worker_runs_dir.is_some() {
                 return Err(
+                    "remote gateway worker_runs_dir is not supported on Windows yet".into(),
+                );
+            }
+            let home = windows::home(&config.home)?;
+            config.canonical_config_path = config_path;
+            config.canonical_home = handle_path(home.directory())?;
+            config.home = config.canonical_home.clone();
+            config.home_anchor = Some(std::sync::Arc::new(home));
+            config.canonical_private_key = windows::operator(&config.private_key, true)?.path()?;
+            windows::operator(&config.certificate, false)?;
+            windows::operator(&config.peer_ca, false)?;
+            if let Some(path) = &config.origin_database {
+                let origin = windows::open_state_file(path, false)?;
+                let canonical = origin.path()?;
+                if !canonical.starts_with(&config.canonical_home) {
+                    return Err("origin database must be under its protected home".into());
+                }
+                config.canonical_origin_db = Some(canonical.clone());
+                config.origin_database = Some(canonical);
+                config.origin_anchor = Some(std::sync::Arc::new(origin));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            protected_path(&config.home, true)?;
+            config.canonical_config_path = std::fs::canonicalize(path)?;
+            config.canonical_home = std::fs::canonicalize(&config.home)?;
+            if config.private_key.is_absolute() && config.private_key.exists() {
+                config.canonical_private_key = std::fs::canonicalize(&config.private_key)?;
+            }
+            if let Some(origin_db) = &config.origin_database {
+                let canon_origin = origin_db.canonicalize()?;
+                if !origin_db.is_absolute() || !canon_origin.starts_with(&config.canonical_home) {
+                    return Err(
                     "origin database must be an existing absolute path under its protected home"
                         .into(),
                 );
-            }
-            let metadata = std::fs::symlink_metadata(origin_db)?;
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
-                return Err("origin database must be an existing regular file".into());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
-                    return Err("origin database has unsafe ownership or write permissions".into());
                 }
+                let metadata = std::fs::symlink_metadata(origin_db)?;
+                if !metadata.is_file() || metadata.file_type().is_symlink() {
+                    return Err("origin database must be an existing regular file".into());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0
+                    {
+                        return Err(
+                            "origin database has unsafe ownership or write permissions".into()
+                        );
+                    }
+                }
+                config.canonical_origin_db = Some(canon_origin);
             }
-            config.canonical_origin_db = Some(canon_origin);
         }
         if let Some(endpoint) = &config.public_endpoint {
             validate_endpoint(endpoint)?;
@@ -228,6 +280,7 @@ impl GatewayConfig {
             }
         }
         validate_destinations(&mut config.destinations, config.execution_mode)?;
+        #[cfg(not(windows))]
         if let Some(runs_dir) = &config.worker_runs_dir {
             protected_path(runs_dir, true)?;
             let canon_runs = std::fs::canonicalize(runs_dir)?;
@@ -387,6 +440,15 @@ pub(super) fn read_operator_file(path: &Path, private: bool) -> Result<Vec<u8>, 
     if !path.is_absolute() {
         return Err("remote gateway paths must be explicit absolute paths".into());
     }
+    #[cfg(windows)]
+    let file = super::windows::operator(path, private)?.file;
+    #[cfg(not(windows))]
+    let file = open_operator_file(path, private)?;
+    read_bounded(file)
+}
+
+#[cfg(not(windows))]
+fn open_operator_file(path: &Path, private: bool) -> Result<std::fs::File, Box<dyn Error>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -407,6 +469,10 @@ pub(super) fn read_operator_file(path: &Path, private: bool) -> Result<Vec<u8>, 
             return Err("remote gateway operator file has unsafe ownership or permissions".into());
         }
     }
+    Ok(file)
+}
+
+pub(super) fn read_bounded(file: std::fs::File) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut bytes = Vec::new();
     file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > 64 * 1024 {
@@ -425,6 +491,7 @@ pub(super) fn public_key_digest(cert: &CertificateDer<'_>) -> Result<String, rus
 
 // This protects operator files against other OS users. It is deliberately not
 // presented as isolation from a worker running under the gateway's own UID.
+#[cfg(not(windows))]
 fn protected_path(path: &Path, directory: bool) -> Result<(), Box<dyn Error>> {
     if !path.is_absolute() {
         return Err("remote gateway paths must be explicit absolute paths".into());
@@ -452,6 +519,19 @@ fn protected_path(path: &Path, directory: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(super) use super::windows::resolve_pinned_git_dir;
+
+pub(super) fn gitdir_spec(raw: &str) -> Result<&str, Box<dyn Error>> {
+    raw.lines()
+        .next()
+        .and_then(|line| line.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "remote destination .git file is missing a valid gitdir directive".into())
+}
+
+#[cfg(not(windows))]
 pub(super) fn resolve_pinned_git_dir(
     repo_root: &Path,
 ) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
@@ -472,15 +552,7 @@ pub(super) fn resolve_pinned_git_dir(
         std::fs::canonicalize(&dot_git)?
     } else {
         let raw = std::fs::read_to_string(&dot_git)?;
-        let Some(spec) = raw
-            .lines()
-            .next()
-            .and_then(|line| line.trim().strip_prefix("gitdir:"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err("remote destination .git file is missing a valid gitdir directive".into());
-        };
+        let spec = gitdir_spec(&raw)?;
         let git_path = Path::new(spec);
         let resolved = if git_path.is_absolute() {
             git_path.to_path_buf()

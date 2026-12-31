@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import errno
 import hashlib
 import http.client
@@ -23,9 +24,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
+def _windows_private(path: Path) -> None:
+    # Only freshly created fixtures. Protect each input itself, and propagate
+    # the same user-only grant to new SQLite sidecars and temporary files.
+    row = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"])
+    sid = next(csv.reader([row.decode(errors="replace").strip()]))[1]
+    rights = "(OI)(CI)F" if path.is_dir() else "F"
+    subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:{rights}"],
+                   check=True, stdout=subprocess.DEVNULL)
+
+
 def _private_text(path: Path, text: str) -> None:
     path.write_text(text)
-    path.chmod(0o600)
+    if os.name == "nt":
+        _windows_private(path)
+    else:
+        path.chmod(0o600)
 
 
 def _run(ctx, daemon, label: str, command: list[str], data: bytes | None = None):
@@ -51,6 +65,10 @@ def _origin_cli(ctx, daemon, config, mode, step, action, *args):
 
 def _pki(ctx, daemon, root: Path) -> tuple[Path, dict]:
     openssl = shutil.which("openssl", path=daemon.env["PATH"])
+    if os.name == "nt" and not openssl:
+        git_root = Path(shutil.which("git", path=daemon.env["PATH"])).parent.parent
+        search = os.pathsep.join(str(git_root / directory / "bin") for directory in ("mingw64", "usr"))
+        openssl = shutil.which("openssl", path=search)
     ctx.require("openssl is available for ephemeral TLS certificates", openssl is not None,
                 "uses the isolated daemon PATH")
     root.mkdir(mode=0o700)
@@ -65,11 +83,11 @@ CN = dogfood
 [ca]
 default_ca = local_ca
 [local_ca]
-database = {root / 'index'}
-serial = {root / 'serial'}
-new_certs_dir = {root / 'issued'}
-certificate = {root / 'ca.pem'}
-private_key = {root / 'ca.key'}
+database = {(root / 'index').as_posix()}
+serial = {(root / 'serial').as_posix()}
+new_certs_dir = {(root / 'issued').as_posix()}
+certificate = {(root / 'ca.pem').as_posix()}
+private_key = {(root / 'ca.key').as_posix()}
 default_md = sha256
 default_days = 2
 policy = names
@@ -120,7 +138,10 @@ authorityKeyIdentifier = keyid,issuer
         invoke(f"create ephemeral {name} key", "req", "-new", "-newkey", "rsa:2048",
                "-nodes", "-config", config, "-subj", f"/CN=dogfood-{name}",
                "-keyout", key, "-out", csr)
-        key.chmod(0o600)
+        if os.name == "nt":
+            _windows_private(key)
+        else:
+            key.chmod(0o600)
         dates = ["-startdate", "20000101000000Z", "-enddate", "20010101000000Z"] \
             if name == "expired" else []
         invoke(f"sign ephemeral {name} certificate", "ca", "-batch", "-notext",
@@ -252,7 +273,8 @@ def _start_gateway(ctx, gateway, config):
         gateway.process = subprocess.Popen(
             [str(gateway.tachi), "a2a", "remote", "serve", "--config", str(config)],
             env=gateway.env, cwd=gateway.home, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
+               else {"start_new_session": True}),
         )
     _wait_ready(ctx, gateway)
 
@@ -770,8 +792,12 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
     admit_root.mkdir(mode=0o700)
     gw = Daemon(ctx.daemon.tachi, admit_root / "gateway", free_port())
     orig = Daemon(ctx.daemon.tachi, admit_root / "origin", free_port())
-    gw.app_home.chmod(0o700)
-    orig.app_home.chmod(0o700)
+    if os.name == "nt":
+        _windows_private(gw.app_home)
+        _windows_private(orig.app_home)
+    else:
+        gw.app_home.chmod(0o700)
+        orig.app_home.chmod(0o700)
     repo = make_fixture_repo(admit_root).resolve()
     subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin",
                     "https://github.com/owner/admit.git"], check=True, env=orig.env)
@@ -861,10 +887,19 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
         with closing(sqlite3.connect(orig.app_home / "global" / "tachi-memory.db")) as conn:
             orig_project = conn.execute("SELECT canonical_project FROM session_claims WHERE claim_id=?",
                                         (claim["claim_id"],)).fetchone()[0]
+        if os.name == "nt":
+            _windows_private(Path(orig_config["origin_database"]))
         orig_config["peers"][0]["outbound"][0]["canonical_project"] = orig_project
         _private_text(orig_path, json.dumps(orig_config))
 
         _start_gateway(ctx, gw, gw_path)
+        if os.name == "nt":
+            contender = _run(ctx, gw, "second Windows supervisor exits immediately", [
+                str(gw.tachi), "a2a", "remote", "serve", "--config", str(gw_path),
+            ])
+            ctx.require("Windows supervisor lock refuses a second process before bind",
+                        contender.returncode != 0 and "cannot acquire remote gateway supervisor lock" in _output(contender),
+                        _output(contender))
         gw_db = gw.app_home / "global.db"
         alpha = _client(ca, gw.port, leaves["cloud"])
         beta = _client(ca, gw.port, leaves["second"])
@@ -994,6 +1029,33 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
                   reconciled["remote_receipt"] == cancel_res and reconciled["remote_task_id"] == task_id
                   and all(restored[key] == prov[key] for key in ("input_digest", "local_run_id", "local_claim"))
                   and counts == (1, 1, 0), {"receipt": reconciled["remote_receipt"], "counts": counts})
+
+        if os.name == "nt":
+            # A second CLI cancellation must return the same durable request.
+            canceled_again = orig_cli("repeat cancellation", "cancel", "--submission", submitted["submission_id"])
+            ctx.check("Windows cancel is idempotent", canceled_again["remote_receipt"] == cancel_res,
+                      canceled_again)
+            gw.stop()
+            del gw_config["execution_mode"]
+            _private_text(gw_path, json.dumps(gw_config))
+            _start_gateway(ctx, gw, gw_path)
+            health = orig_cli("default mode", "probe", "--peer", "agent-mac")
+            ctx.require("Windows probe reaches the non-executing gateway",
+                        health["execution"] == "unavailable", health)
+            _private_text(req_file, json.dumps({**req_payload, "nonce": "refusal-nonce",
+                                                "idempotency_key": "refusal-job"}))
+            refused = orig_cli("default mode", "submit", "--request", str(req_file))
+            resumed = orig_cli("default mode", "resume", "--submission", refused["submission_id"])
+            current = orig_cli("default mode", "status", "--reconcile", "--submission", refused["submission_id"])
+            ctx.check("Windows default refusal persists across reconciliation",
+                      refused["current_state"] == "refused" and current == resumed == refused
+                      and admission_counts() == (1, 1, 0), current)
+            revoked = _origin_cli(ctx, gw, gw_path, "Windows", "peer key", "revoke",
+                                  "--admission", health["peer"]["admission_id"])
+            with closing(_client(ca, gw.port, leaves["cloud"])) as fresh:
+                denied, evidence = _refused(fresh)
+            ctx.check("Windows revocation prevents fresh admission",
+                      revoked.get("scope") == "mtls-peer-key" and denied, evidence)
     finally:
         if alpha is not None:
             alpha.close()
@@ -1515,6 +1577,16 @@ elif pr == 103:
 
 
 def register_scenarios(scenario, Daemon, free_port, McpSession, make_fixture_repo):
+    if os.name == "nt":
+        @scenario("remote-admission", shared_daemon=False)
+        def windows_remote_gateway(ctx):
+            root = ctx.daemon.home / "remote"
+            root.mkdir()
+            _windows_private(root)
+            ca, leaves = _pki(ctx, ctx.daemon, root / "pki")
+            _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves)
+            ctx.done()
+
     @scenario("remote-admission", "a2a-remote", "identity", shared_daemon=False)
     def remote_admission_enforces_tls_identity_and_revocation(ctx):
         root = ctx.daemon.home / f"remote-admission-{ctx.tag}"

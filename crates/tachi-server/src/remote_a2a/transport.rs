@@ -162,6 +162,8 @@ fn init_logging() {
 pub(super) struct GatewaySupervisorLock {
     #[cfg(unix)]
     file: std::fs::File,
+    #[cfg(windows)]
+    lock: super::windows::PinnedFile,
 }
 
 #[cfg(unix)]
@@ -174,6 +176,24 @@ impl Drop for GatewaySupervisorLock {
         unsafe {
             libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for GatewaySupervisorLock {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{Storage::FileSystem::UnlockFileEx, System::IO::OVERLAPPED};
+        // SAFETY: same live synchronous handle and byte range as LockFileEx.
+        unsafe {
+            UnlockFileEx(
+                self.lock.file.as_raw_handle(),
+                0,
+                1,
+                0,
+                &mut OVERLAPPED::default(),
+            )
+        };
     }
 }
 
@@ -198,7 +218,32 @@ pub(super) fn acquire_gateway_supervisor_lock(
         }
         Ok(GatewaySupervisorLock { file: lock })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY},
+            System::IO::OVERLAPPED,
+        };
+
+        let lock = super::windows::open_state_file(&home.join("remote-gateway.lock"), true)?;
+        // SAFETY: synchronous handle, offset zero, one byte, no pending I/O.
+        if unsafe {
+            LockFileEx(
+                lock.file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut OVERLAPPED::default(),
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(GatewaySupervisorLock { lock })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = home;
         Err(std::io::Error::new(
@@ -238,19 +283,21 @@ pub(super) async fn serve(
         Some(config.agent_identity_id.clone()),
         true,
     )?;
-    if let Some((Some(identity), connection_id, state)) = server.work_claim_connection() {
-        if state == "self_asserted" {
-            let gateway_actor = memcore::db::a2a::A2aTransitionActor {
-                agent_identity_id: identity,
-                connection_id,
-            };
-            super::executor::recover_orphaned_gateway_runs(&server, &config, &gateway_actor)?;
-            server.with_global_store(|store| {
-                memcore::db::a2a::reconcile_active_remote_runs(store.connection(), &gateway_actor)
-                    .map_err(|error| error.to_string())
-            })?;
-        }
+    let Some((Some(identity), connection_id, state)) = server.work_claim_connection() else {
+        return Err("remote gateway recovery requires a local principal".into());
+    };
+    if state != "self_asserted" {
+        return Err("remote gateway recovery requires the local self-asserted admission".into());
     }
+    let gateway_actor = memcore::db::a2a::A2aTransitionActor {
+        agent_identity_id: identity,
+        connection_id,
+    };
+    super::executor::recover_orphaned_gateway_runs(&server, &config, &gateway_actor)?;
+    server.with_global_store(|store| {
+        memcore::db::a2a::reconcile_active_remote_runs(store.connection(), &gateway_actor)
+            .map_err(|error| error.to_string())
+    })?;
     let execution_label = match config.execution_mode {
         super::config::DestinationExecutionMode::Execute => "enabled",
         super::config::DestinationExecutionMode::RefusalOnly

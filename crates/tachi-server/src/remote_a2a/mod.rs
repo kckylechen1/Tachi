@@ -7,6 +7,8 @@ mod profile;
 mod rpc;
 mod submissions;
 mod transport;
+#[cfg(windows)]
+mod windows;
 
 use config::GatewayConfig;
 use std::error::Error;
@@ -73,6 +75,10 @@ pub(crate) fn run(
         } else {
             None
         };
+        // SQLite opens by name. Keep the checked file and every ancestor
+        // pinned without delete sharing until all connections have closed.
+        #[cfg(windows)]
+        let _gateway_db = windows::open_state_file(&config.canonical_home.join("global.db"), true)?;
         let server = crate::MemoryServer::new_without_background_workers(
             database,
             None,
