@@ -20,7 +20,7 @@ use crate::memory_search_ops::{
     handle_save_memory, handle_search_memory, RecallCacheRaceHook, RecallCacheRacePoint,
     RecallCacheTestOverride,
 };
-use crate::test_support::EnvRestore;
+use crate::test_support::{enter_isolated_cache_transition_test, EnvRestore};
 use crate::tool_params::ArchiveMemoryParams;
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -92,23 +92,6 @@ async fn spawn_mock_embedding_provider(
             .expect("serve mock embedding provider");
     });
     (format!("http://{address}"), calls, task)
-}
-
-fn enter_isolated_cache_transition_test(child_env: &str, test_name: &str) -> bool {
-    if std::env::var_os(child_env).is_some() {
-        return true;
-    }
-    let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
-        .arg(test_name)
-        .arg("--nocapture")
-        .env(child_env, "1")
-        .status()
-        .expect("spawn isolated cache transition test");
-    assert!(
-        status.success(),
-        "isolated transition test failed: {status}"
-    );
-    false
 }
 
 fn has_lexical_degradation(rows: &[Value]) -> bool {

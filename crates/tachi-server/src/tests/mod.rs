@@ -3,16 +3,20 @@ use memcore::{HubCapability, MemoryEntry, MemoryStore, MigrationAuthority};
 use rusqlite::params;
 use serde_json::json;
 
+// Install the offline default before any locked fixture snapshots it. Otherwise
+// a guard can restore an unset value after the first server initializes.
+pub(crate) fn ensure_query_embedding_default() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| std::env::set_var("TACHI_SEARCH_DISABLE_QUERY_EMBEDDING", "1"));
+}
+
 fn ensure_test_env() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         if std::env::var_os("TACHI_TEST_DISABLE_PROVIDER_KEY_HEALTH_PERSIST").is_none() {
             std::env::set_var("TACHI_TEST_DISABLE_PROVIDER_KEY_HEALTH_PERSIST", "1");
         }
-        // Unit tests exercise local search semantics. Do not let a real or
-        // placeholder Voyage key turn those tests into network/provider-health
-        // tests; vector-specific tests pass explicit query vectors.
-        std::env::set_var("TACHI_SEARCH_DISABLE_QUERY_EMBEDDING", "1");
+        ensure_query_embedding_default();
         std::env::set_var("TACHI_TEST_DISABLE_RECALL_CONFIG", "1");
         std::env::set_var("TACHI_WIKI_INGEST_ALLOW_ANY_LOCAL_FILE", "1");
         // close_loop's wiki drafting prefers a backend-model distill; force the
