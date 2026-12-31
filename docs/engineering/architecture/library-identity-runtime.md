@@ -126,12 +126,21 @@ providers, expanding the graph or visiting shared Wiki or fallback projects.
 It reuses the request embedding to find the strongest direct vector match
 in the usual candidate window. Normally, similarity must exceed every
 workspace score on that channel and reach both 0.50 and the configured
-vector floor. One exception applies with space left, no keyword or Wiki
-hits, and one direct project match in another script. If its similarity
-reaches the default floor but falls below 0.50 and its rerank score is
-in [0.40, 0.55), a second cross-script match above 95% of that similarity
-can fill the spare slot. Both need complete bodies and healthy results.
-Custom vector floors disable the exception.
+vector floor. With reranking enabled and a spare memory slot, two cases
+can also qualify at the default vector-only floor. Both require healthy
+results and a complete global body.
+
+- If no workspace vector reaches the floor, the first global hybrid hit
+  must be the only global candidate in the window to reach it. It must
+  also have both full-text and symbolic matches. A workspace graph
+  expansion, supported keyword match or positive rerank decision prevents
+  this exception.
+- With no keyword or Wiki hits and one direct project match in another
+  script, a second cross-script match above 95% of its similarity can
+  qualify. The project match needs a complete body, similarity from the
+  default floor up to but excluding 0.50, and a rerank score in [0.40, 0.55).
+
+Custom vector-only floors disable both exceptions.
 On a purely lexical page, the leading global note can also qualify through
 strong token coverage exceeding the best workspace keyword and full-text
 scores. A store-relative rank never qualifies a note by itself.
