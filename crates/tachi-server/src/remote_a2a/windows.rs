@@ -583,10 +583,12 @@ impl Drop for LocalSid {
     }
 }
 
-fn restricted_token(run: &str) -> io::Result<OwnedHandle> {
+fn restricted_token(run: &str, security: &PrivateSecurity) -> io::Result<OwnedHandle> {
     use windows_sys::Win32::Security::{
-        CreateRestrictedToken, GetTokenInformation, TokenGroups, DISABLE_MAX_PRIVILEGE,
-        SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_QUERY,
+        CreateRestrictedToken, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl,
+        SetTokenInformation, TokenDefaultDacl, TokenGroups, DISABLE_MAX_PRIVILEGE,
+        SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL,
+        TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_QUERY,
     };
     use windows_sys::Win32::System::SystemServices::SE_GROUP_LOGON_ID;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -603,11 +605,12 @@ fn restricted_token(run: &str) -> io::Result<OwnedHandle> {
     let mut disable = Vec::new();
     let mut token = null_mut();
     // SAFETY: the process pseudo-handle is valid. The aligned variable length
-    // TokenGroups buffer and all pointed-to SIDs outlive CreateRestrictedToken.
+    // TokenGroups buffer, security descriptor DACL, and all pointed-to SIDs
+    // outlive CreateRestrictedToken and SetTokenInformation.
     unsafe {
         checked(OpenProcessToken(
             GetCurrentProcess(),
-            TOKEN_QUERY | TOKEN_DUPLICATE,
+            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
             &mut token,
         ))?;
         let source = OwnedHandle::from_raw_handle(token);
@@ -660,11 +663,32 @@ fn restricted_token(run: &str) -> io::Result<OwnedHandle> {
             allow.as_ptr(),
             &mut restricted,
         ))?;
-        Ok(OwnedHandle::from_raw_handle(restricted))
+        let restricted = OwnedHandle::from_raw_handle(restricted);
+        let (mut present, mut dacl, mut defaulted) = (0, null_mut(), 0);
+        checked(GetSecurityDescriptorDacl(
+            security.attributes().lpSecurityDescriptor,
+            &mut present,
+            &mut dacl,
+            &mut defaulted,
+        ))?;
+        if present == 0 || dacl.is_null() || IsValidAcl(dacl) == 0 {
+            return Err(io::Error::other("missing restricted worker default DACL"));
+        }
+        let default_dacl = TOKEN_DEFAULT_DACL { DefaultDacl: dacl };
+        checked(SetTokenInformation(
+            restricted.as_raw_handle(),
+            TokenDefaultDacl,
+            (&raw const default_dacl).cast(),
+            size_of::<TOKEN_DEFAULT_DACL>() as u32,
+        ))?;
+        Ok(restricted)
     }
 }
 
-pub(super) struct Worker(OwnedHandle);
+pub(super) struct Worker {
+    token: OwnedHandle,
+    security: PrivateSecurity,
+}
 
 impl Worker {
     // Install inheritable grants at creation, before Git or the credential
@@ -680,10 +704,17 @@ impl Worker {
             (random >> 64) as u32,
             (random >> 96) as u32
         );
-        let token = restricted_token(&sid)?;
         let user = UserSid::process()
             .and_then(|s| s.text())
             .map_err(io::Error::other)?;
+        // Grant generic access on worker kernel objects (processes, threads,
+        // unnamed pipes) only to the gateway user, SYSTEM, and this run's SID,
+        // excluding the shared logon SID so concurrent workers stay isolated.
+        let kernel_security = PrivateSecurity::from_sddl(&format!(
+            "O:{user}D:P(A;;GA;;;{user})(A;;GA;;;SY)(A;;GA;;;{sid})"
+        ))
+        .map_err(io::Error::other)?;
+        let token = restricted_token(&sid, &kernel_security)?;
         let create = |parent: &File, name: &OsStr, grant: &str| {
             // OWNER RIGHTS suppresses implicit owner WRITE_DAC on RX objects.
             let security = PrivateSecurity::from_sddl(&format!(
@@ -716,7 +747,10 @@ impl Worker {
         for name in ["worktree", "verified-bin"] {
             create(&run, name.as_ref(), &format!("(A;OICI;FRFX;;;{sid})"))?;
         }
-        Ok(Self(token))
+        Ok(Self {
+            token,
+            security: kernel_security,
+        })
     }
 }
 
@@ -892,32 +926,54 @@ impl Job {
                     | CREATE_SUSPENDED;
                 let dir = cwd.as_ref().map_or(null(), |p| p.as_ptr());
                 let startup = (&raw const startup).cast();
+                let prep_security = if matches!(launch, Launch::Preparation) {
+                    let user = UserSid::process()
+                        .and_then(|s| s.text())
+                        .map_err(io::Error::other)?;
+                    Some(
+                        PrivateSecurity::from_sddl(&format!(
+                            "O:{user}D:P(A;;GA;;;{user})(A;;GA;;;SY)"
+                        ))
+                        .map_err(io::Error::other)?,
+                    )
+                } else {
+                    None
+                };
                 checked(match launch {
-                    Launch::Preparation => CreateProcessW(
-                        application.as_ptr(),
-                        line.as_mut_ptr(),
-                        null(),
-                        null(),
-                        1,
-                        flags,
-                        env.as_ptr().cast(),
-                        dir,
-                        startup,
-                        &mut info,
-                    ),
-                    Launch::Verify(worker) | Launch::Review(worker) => CreateProcessAsUserW(
-                        worker.0.as_raw_handle(),
-                        application.as_ptr(),
-                        line.as_mut_ptr(),
-                        null(),
-                        null(),
-                        1,
-                        flags,
-                        env.as_ptr().cast(),
-                        dir,
-                        startup,
-                        &mut info,
-                    ),
+                    Launch::Preparation => {
+                        let attributes = prep_security
+                            .as_ref()
+                            .expect("preparation security")
+                            .attributes();
+                        CreateProcessW(
+                            application.as_ptr(),
+                            line.as_mut_ptr(),
+                            &attributes,
+                            &attributes,
+                            1,
+                            flags,
+                            env.as_ptr().cast(),
+                            dir,
+                            startup,
+                            &mut info,
+                        )
+                    }
+                    Launch::Verify(worker) | Launch::Review(worker) => {
+                        let attributes = worker.security.attributes();
+                        CreateProcessAsUserW(
+                            worker.token.as_raw_handle(),
+                            application.as_ptr(),
+                            line.as_mut_ptr(),
+                            &attributes,
+                            &attributes,
+                            1,
+                            flags,
+                            env.as_ptr().cast(),
+                            dir,
+                            startup,
+                            &mut info,
+                        )
+                    }
                 })
             })();
             DeleteProcThreadAttributeList(list);
@@ -1461,8 +1517,22 @@ mod tests {
         let local = root.join("run/runtime/local.txt");
         fs::write(&local, b"ok").unwrap();
         assert_eq!(fs::read(&local).unwrap(), b"ok");
-        let pid = std::env::var("TACHI_TEST_PID").unwrap().parse().unwrap();
-        access(open_process(pid).map(|process| assert!(process.is_some())));
+        // Verify TokenDefaultDacl permits unnamed pipe creation for child stdio inside restricted workers.
+        let piped = std::process::Command::new(std::env::var_os("ComSpec").unwrap())
+            .args(["/d", "/c", "echo", "piped-child-ok"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(piped.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&piped.stdout).trim(),
+            "piped-child-ok"
+        );
+        for var in ["TACHI_TEST_PID", "TACHI_TEST_SIBLING_PID"] {
+            let pid = std::env::var(var).unwrap().parse().unwrap();
+            access(open_process(pid).map(|process| assert!(process.is_some())));
+        }
         println!("kernel-probe-ok");
     }
 
@@ -1474,8 +1544,22 @@ mod tests {
         fs::create_dir(root.join("home")).unwrap();
         fs::write(root.join("home/key"), b"gateway").unwrap();
         permissions(&root.join("home/key"), "");
-        let _other = Worker::prepare(&root.join("sibling")).unwrap();
-        fs::write(root.join("sibling/runtime/secret.txt"), b"other").unwrap();
+        let other_root = root.join("sibling");
+        let other = Worker::prepare(&other_root).unwrap();
+        fs::write(other_root.join("runtime/secret.txt"), b"other").unwrap();
+        let mut sibling_cmd = std::process::Command::new(std::env::var_os("ComSpec").unwrap());
+        sibling_cmd
+            .current_dir(other_root.join("worktree"))
+            .args(["/d", "/c", "ping.exe", "-n", "60", "127.0.0.1"])
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("TEMP", other_root.join("runtime"))
+            .env("TMP", other_root.join("runtime"));
+        let sibling_child = Job::create("sibling")
+            .unwrap()
+            .0
+            .spawn_suspended(&sibling_cmd, Launch::Verify(&other))
+            .unwrap();
+        sibling_child.resume().unwrap();
         let run = root.join("run");
         let worker = Worker::prepare(&run).unwrap();
         fs::write(run.join("worktree/tracked.txt"), b"tracked").unwrap();
@@ -1499,6 +1583,7 @@ mod tests {
             cmd.current_dir(run.join("worktree"))
                 .env("TACHI_TEST_ROOT", &root)
                 .env("TACHI_TEST_PID", std::process::id().to_string())
+                .env("TACHI_TEST_SIBLING_PID", sibling_child.pid.to_string())
                 .env(
                     "TACHI_TEST_RESTRICTED",
                     if restricted { "yes" } else { "no" },
@@ -1535,6 +1620,7 @@ mod tests {
                 fs::remove_file(run.join("runtime/local.txt")).unwrap();
             }
         }
+        sibling_child.reap().await.unwrap();
     }
 
     #[test]

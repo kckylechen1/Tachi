@@ -853,6 +853,7 @@ if ($env:TACHI_HOME -or $env:MEMORY_DB_PATH -or $env:CODEX_HOME) { throw 'host e
 $ready = [IO.Path]::Combine($env:TEMP, 'worker.pid')
 [IO.File]::WriteAllText($ready, [string]$PID)
 if ([IO.File]::ReadAllText($ready) -ne [string]$PID) { throw 'runtime' }
+if (([string](& cmd.exe /d /c "echo piped-child")).Trim() -ne 'piped-child') { throw 'piped child' }
 if ($env:TACHI_REMOTE_PULL_REQUEST -eq '100') { Start-Sleep -Seconds 90; exit 2 }
 @{status='completed';repository=$env:TACHI_REMOTE_REPOSITORY;pull_request=99;
   head_sha=$env:TACHI_REMOTE_HEAD_SHA;receipt_url='https://github.com/owner/admit/pull/99#issuecomment-777001'} | ConvertTo-Json -Compress
