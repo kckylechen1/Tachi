@@ -771,8 +771,7 @@ fn below_minimum_retrieval_evidence(
         || evidence
             .single_technical_subject
             .is_some_and(|subject| subject.matches(entry));
-    let hybrid_vec_floor =
-        (base_vec_floor - 0.025).max(evidence.recall_config.raw_vector_similarity_floor);
+    let hybrid_vec_floor = evidence.recall_config.corroborated_vector_floor();
     if base_vec_floor > 0.0
         && vec_score.is_some_and(|score| score >= hybrid_vec_floor)
         && has_minimum_symbolic_coverage

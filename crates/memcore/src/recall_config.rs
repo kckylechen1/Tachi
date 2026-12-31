@@ -200,6 +200,11 @@ impl Default for RecallConfig {
 }
 
 impl RecallConfig {
+    /// Weak vector matches in this band still require independent evidence.
+    pub fn corroborated_vector_floor(&self) -> f64 {
+        (self.vector_only_similarity_floor - 0.025).max(self.raw_vector_similarity_floor)
+    }
+
     pub fn get() -> &'static RecallConfig {
         static CONFIG: OnceLock<RecallConfig> = OnceLock::new();
         CONFIG.get_or_init(Self::load)

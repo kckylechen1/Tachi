@@ -6,7 +6,10 @@
 
 use crate::agent_markdown;
 use crate::memory_search_ops::routing_config::{RecallSource, WorkspaceRecallPlan};
-use crate::memory_search_ops::{low_rerank_score, search_memory_in_store, weak_lexical_match};
+use crate::memory_search_ops::{
+    complete_body, contested_vector, low_rerank_score, marginal_translation,
+    search_memory_in_store, translated_body, weak_lexical_match, CLOSE_VECTOR_RATIO,
+};
 use crate::tool_params::*;
 use crate::MemoryServer;
 use serde_json::Value;
@@ -334,24 +337,32 @@ pub(crate) async fn collect_tachi_search_sections_detailed(
                 None
             };
             if let Some(page) = weak {
-                let online = params.enable_rerank && page.query_vec.is_some();
+                let mut abstain = params.enable_rerank
+                    && page.query_vec.is_some()
+                    && (page.rejected || unsupported_singleton(&sections));
                 if workspace {
                     match global_reference(server, &mut plan, params, include_metadata, page).await
                     {
-                        Ok(Some(candidate)) => add_global_reference(
-                            &mut sections,
-                            &mut links,
-                            candidate,
-                            visible_limit,
-                        ),
+                        Ok(Some(candidate)) => {
+                            let added = add_global_reference(
+                                &mut sections,
+                                &mut links,
+                                candidate,
+                                visible_limit,
+                            );
+                            abstain &= !added;
+                        }
                         Ok(None) => {}
-                        Err(error) => sections
-                            .push(("Memory".into(), Value::String(format!("Error: {error}")))),
+                        Err(error) => {
+                            abstain = false;
+                            sections
+                                .push(("Memory".into(), Value::String(format!("Error: {error}"))));
+                        }
                     }
                 }
                 // Abstain only after the optional read. Do not turn an
                 // unsupported answer into permission to visit another project.
-                if online && unsupported_singleton(&sections) {
+                if abstain {
                     return SearchSections {
                         sections: empty_sections,
                         ..result
@@ -396,20 +407,21 @@ pub(crate) async fn collect_tachi_search_sections_detailed(
 
 // Compare direct channels only. A section-relative score.final can be 1.0
 // even for a single weak match.
-struct WeakPage {
+struct WeakPage<'q> {
     query_vec: Option<Vec<f32>>,
     best_vector: f64,
     lexical_only: Option<f64>,
+    rejected: bool,
+    missing_name: Option<&'q str>,
+    translation_from_han: Option<bool>,
+    allow_hybrid_leader: bool,
 }
 
-fn weak_memory_page(
-    params: &TachiSearchParams,
-    sections: &[(String, Value)],
-    query_vec: Option<Vec<f32>>,
-    visible_limit: usize,
-) -> Option<WeakPage> {
+fn unfiltered_memory_query(params: &TachiSearchParams, visible_limit: usize) -> bool {
     let query = params.query.trim();
-    if visible_limit < 2
+    !(visible_limit < 2
+        || (params.project.is_some() && params.project_explicit)
+        || params.read_library.is_some()
         || !matches!(params.scope.to_ascii_lowercase().as_str(), "memory" | "all")
         || params.path_prefix.is_some()
         || params.conversation_scope.is_some()
@@ -426,8 +438,45 @@ fn weak_memory_page(
         || !params.context_symbols.is_empty()
         || memcore::scorer::is_id_like_exact_query(query)
         || memcore::noise::short_number_reference(query).is_some()
-        || memcore::noise::short_cjk_reference(query)
-    {
+        || memcore::noise::short_cjk_reference(query))
+}
+
+// A name inside a question can distinguish otherwise identical tasks.
+// Ignore ordinary sentence initials, acronyms and ambiguous lists of names.
+fn subject_name(query: &str) -> Option<&str> {
+    let mut names = query
+        .trim_start_matches(|ch: char| !ch.is_alphanumeric())
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .enumerate()
+        .filter(|(i, word)| {
+            word.len() >= 4
+                && word.as_bytes()[0].is_ascii_uppercase()
+                && (*i != 0
+                    || word
+                        .as_bytes()
+                        .windows(2)
+                        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase()))
+        });
+    let (_, name) = names.next()?;
+    (names.next().is_none() && name.bytes().any(|b| b.is_ascii_lowercase())).then_some(name)
+}
+
+fn mentions(row: &Value, name: &str) -> bool {
+    ["text", "summary", "path", "topic"].iter().any(|field| {
+        row[*field].as_str().is_some_and(|s| {
+            s.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|t| t.eq_ignore_ascii_case(name))
+        })
+    })
+}
+
+fn weak_memory_page<'q>(
+    params: &'q TachiSearchParams,
+    sections: &[(String, Value)],
+    query_vec: Option<Vec<f32>>,
+    visible_limit: usize,
+) -> Option<WeakPage<'q>> {
+    if !unfiltered_memory_query(params, visible_limit) {
         return None;
     }
     let (name, memory) = sections.first()?;
@@ -446,22 +495,66 @@ fn weak_memory_page(
     }
     let config = memcore::RecallConfig::get();
     let mut best_vector = 0.0_f64;
+    let mut protected = false;
     let mut lexical_only = Some(0.0_f64);
+    // A low score only contradicts keyword matches no stronger than the
+    // judged row on either lexical channel. Keep unscored stronger matches.
+    let rejected_scores = rows
+        .iter()
+        .find(|row| low_rerank_score(row))
+        .and_then(|row| {
+            Some((
+                row["score"]["symbolic"].as_f64()?,
+                row["score"]["fts"].as_f64()?,
+            ))
+        });
+    let review = params.enable_rerank && query_vec.is_some();
+    let mut echoes = review && rows.len() > 1 && rejected_scores.is_some();
+    let mut missing_name = review.then(|| subject_name(&params.query)).flatten();
+    let mut comparable = review;
+    let spare_slot = review
+        && !full
+        && config.vector_only_similarity_floor
+            == memcore::RecallConfig::default().vector_only_similarity_floor;
+    let mut translation = spare_slot;
+    let mut allow_hybrid_leader = spare_slot;
     for (_, section) in sections {
         for row in section.as_array()? {
             let fts = row["score"]["fts"].as_f64()?;
             let symbolic = row["score"]["symbolic"].as_f64()?;
             let vector = row["score"]["vector"].as_f64()?;
-            // Only an actual low rerank can challenge broad keyword overlap.
-            // Keep corroborated vector matches and never evict a good vector hit.
-            let semantic = vector > 0.0 && vector >= config.vector_only_similarity_floor;
-            if row["match_type"] == "exact_token"
-                || fts > config.or_fallback_fts_score_factor
-                || (!weak_lexical_match(row) && (semantic || !low_rerank_score(row)))
-                || (semantic && (full || fts > 0.0))
-            {
+            if row["match_type"] == "exact_token" || fts > config.or_fallback_fts_score_factor {
                 return None;
             }
+            let graph = row["graph_injected"] == true;
+            let degraded = row.get("recall_quality").is_some();
+            let confirmed = rerank_supports(row);
+            // An edge cannot vouch for a seed that didn't survive selection.
+            let can_reject = (echoes || missing_name.is_some())
+                && !degraded
+                && symbolic < 0.75
+                && !confirmed
+                && (!graph
+                    || row["graph_provenance"]["from_id"]
+                        .as_str()
+                        .is_some_and(|id| !rows.iter().any(|other| other["id"] == id)));
+            let semantic = vector > 0.0 && vector >= config.vector_only_similarity_floor;
+            echoes &= can_reject
+                && !semantic
+                && (low_rerank_score(row)
+                    || rejected_scores.is_some_and(|(s, f)| symbolic <= s && fts <= f));
+            missing_name = missing_name.filter(|name| {
+                can_reject
+                    && vector < MIN_GLOBAL_SIMILARITY
+                    && complete_body(row).is_some()
+                    && !mentions(row, name)
+            });
+            translation &= !degraded && symbolic == 0.0 && fts == 0.0;
+            allow_hybrid_leader &= !confirmed;
+            let lexical = !weak_lexical_match(row);
+            let supported = lexical && !low_rerank_score(row);
+            comparable &= !degraded && !graph && !supported;
+            protected |= supported || (semantic && (lexical || full || fts > 0.0));
             best_vector = best_vector.max(vector);
             if vector > 0.0 || row.get("rerank_score").is_some() {
                 lexical_only = None;
@@ -470,13 +563,47 @@ fn weak_memory_page(
             }
         }
     }
-    if query_vec.is_none() && lexical_only.is_none() {
+    // A split decision on two close semantic hits can justify another read.
+    // A full page can give up only an unjudged, weaker tail with no FTS hit.
+    let contested = protected
+        && comparable
+        && contested_vector(rows, best_vector)
+        && (!full
+            || rows.last().is_some_and(|row| {
+                row.get("rerank_score").is_none()
+                    && row["score"]["fts"] == 0.0
+                    && row["score"]["vector"]
+                        .as_f64()
+                        .is_some_and(|v| v < best_vector)
+            }));
+    let rejected = missing_name.is_some() || (echoes && best_vector > 0.0);
+    if (protected && !rejected && !contested) || (query_vec.is_none() && lexical_only.is_none()) {
         return None;
     }
+    // A lone, marginal translation is a hypothesis. With room to spare,
+    // keep a comparable translation from the other library as well.
+    let translation_from_han = if translation
+        && (config.vector_only_similarity_floor..MIN_GLOBAL_SIMILARITY).contains(&best_vector)
+        && rows[0]["graph_injected"] != true
+        && rows[1..].iter().all(|r| r["graph_injected"] == true)
+        && sections[1..]
+            .iter()
+            .all(|(_, s)| s.as_array().is_some_and(Vec::is_empty))
+    {
+        marginal_translation(&params.query, &rows[0])
+    } else {
+        None
+    };
     Some(WeakPage {
+        rejected,
         query_vec,
         best_vector,
         lexical_only,
+        missing_name,
+        translation_from_han,
+        allow_hybrid_leader: allow_hybrid_leader
+            && comparable
+            && best_vector < config.vector_only_similarity_floor,
     })
 }
 
@@ -508,18 +635,20 @@ fn unsupported_singleton(sections: &[(String, Value)]) -> bool {
         })
 }
 
+const MIN_GLOBAL_SIMILARITY: f64 = 0.50;
+
 async fn global_reference(
     server: &MemoryServer,
     plan: &mut WorkspaceRecallPlan,
     params: &TachiSearchParams,
     include_metadata: bool,
-    page: WeakPage,
+    mut page: WeakPage<'_>,
 ) -> Result<Option<Value>, String> {
     let Some(source) = plan.take_global_supplement(server)? else {
         return Ok(None);
     };
     let mut search = SearchMemoryParams {
-        query_vec: page.query_vec,
+        query_vec: page.query_vec.take(),
         graph_expand_hops: 0,
         ..memory_params(params, 1, include_metadata)
     };
@@ -531,30 +660,16 @@ async fn global_reference(
         search.multi_evidence_pack = false;
     }
     let limit = search.top_k;
-    let result = search_memory_in_store(server, search, &source, None).await?;
-    let mut rows = filter_memory_rows(result.rows, limit, None);
+    let result = search_memory_in_store(server, search, &source, None, false).await?;
+    let rows = filter_memory_rows(result.rows, limit, None);
     if semantic {
-        // Cross-library evidence needs a stronger match than ordinary recall.
-        const MIN_GLOBAL_SIMILARITY: f64 = 0.50;
-        let floor = memcore::RecallConfig::get()
-            .vector_only_similarity_floor
-            .max(MIN_GLOBAL_SIMILARITY);
-        let mut best = page.best_vector;
-        let mut winner = None;
-        for (index, row) in rows.iter().enumerate() {
-            if let Some(score) = row["score"]["vector"].as_f64() {
-                if score >= floor && score > best {
-                    best = score;
-                    winner = Some(index);
-                }
-            }
-        }
-        if let Some(index) = winner {
-            return Ok(Some(rows.swap_remove(index)));
+        if let Some(index) = page.global_vector_match(&rows) {
+            return Ok(rows.into_iter().nth(index));
         }
     }
     Ok(rows.into_iter().next().filter(|row| {
-        !weak_lexical_match(row)
+        page.missing_name.is_none_or(|name| mentions(row, name))
+            && !weak_lexical_match(row)
             && page.lexical_only.is_some_and(|best| {
                 row["score"]["symbolic"]
                     .as_f64()
@@ -563,24 +678,68 @@ async fn global_reference(
     }))
 }
 
+impl WeakPage<'_> {
+    fn global_vector_match(&self, rows: &[Value]) -> Option<usize> {
+        let floor = memcore::RecallConfig::get().vector_only_similarity_floor;
+        let mut best = 0.0;
+        let mut winner = None;
+        for (i, row) in rows.iter().enumerate() {
+            let Some(score) = row["score"]["vector"].as_f64() else {
+                continue;
+            };
+            if score <= best
+                || score < floor
+                || self.missing_name.is_some_and(|s| !mentions(row, s))
+            {
+                continue;
+            }
+            let stronger = score >= MIN_GLOBAL_SIMILARITY && score > self.best_vector;
+            let close_translation = self.translation_from_han.is_some_and(|han| {
+                score > self.best_vector * CLOSE_VECTOR_RATIO
+                    && row.get("recall_quality").is_none()
+                    && complete_body(row).is_some_and(|body| translated_body(han, body))
+            });
+            // Below 0.50 require independent lexical support and a single
+            // qualifying vector at the head of the global hybrid results.
+            let corroborated = self.allow_hybrid_leader
+                && i == 0
+                && score < MIN_GLOBAL_SIMILARITY
+                && row["score"]["fts"].as_f64().is_some_and(|s| s > 0.0)
+                && row["score"]["symbolic"].as_f64().is_some_and(|s| s > 0.0)
+                && complete_body(row).is_some()
+                && rows.iter().all(|r| r.get("recall_quality").is_none())
+                && !rows[1..].iter().any(|other| {
+                    other["score"]["vector"]
+                        .as_f64()
+                        .is_some_and(|v| v >= floor)
+                });
+            if stronger || close_translation || corroborated {
+                best = score;
+                winner = Some(i);
+            }
+        }
+        winner
+    }
+}
+
 fn add_global_reference(
     sections: &mut [(String, Value)],
     links: &mut Vec<rmcp::model::Resource>,
     mut candidate: Value,
     top_k: usize,
-) {
+) -> bool {
     if candidate["graph_injected"] == true
         || sections
             .iter()
             .flat_map(|(_, v)| v.as_array().into_iter().flatten())
             .any(|row| row["id"] == candidate["id"])
     {
-        return;
+        return false;
     }
     // Preserve project order and the caller's limit. A displaced row
     // cannot leave behind a ResourceLink to a hidden project result.
     let Some((_, Value::Array(rows))) = sections.first_mut() else {
-        return;
+        return false;
     };
     if rows.len() == top_k {
         rows.pop();
@@ -593,6 +752,7 @@ fn add_global_reference(
         candidate["pack_rank"] = serde_json::json!(rows.len());
     }
     rows.push(candidate);
+    true
 }
 
 fn retain_visible_links(links: &mut Vec<rmcp::model::Resource>, rows: &[Value]) {
@@ -671,7 +831,16 @@ async fn collect_tachi_search_source(
                 }),
             ));
         } else {
-            match search_memory_in_store(server, mem_params, source, resource_project).await {
+            let workspace_query = unfiltered_memory_query(params, view.visible_limit(params.top_k));
+            match search_memory_in_store(
+                server,
+                mem_params,
+                source,
+                resource_project,
+                workspace_query,
+            )
+            .await
+            {
                 Ok(page) => {
                     *query_vec = page.query_vec;
                     let rows = filter_memory_rows(
@@ -711,7 +880,7 @@ async fn collect_tachi_search_source(
                 }),
             ));
         } else {
-            match search_memory_in_store(server, pattern_params, source, None).await {
+            match search_memory_in_store(server, pattern_params, source, None, false).await {
                 Ok(page) => {
                     let rows = parse_pattern_rows(page.rows, top_k);
                     sections.push(("Patterns".to_string(), Value::Array(strip_metadata(rows))));
@@ -755,4 +924,229 @@ async fn collect_tachi_search_source(
     }
 
     (sections, resource_links)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn missing_product_is_not_supported_by_generic_hits_in_memory_and_wiki() {
+        let mut params: TachiSearchParams = serde_json::from_value(json!({
+            "query":"Which GraniteStore driver rebuilt the index?", "enable_rerank":true
+        }))
+        .unwrap();
+        let rejected = |params: &TachiSearchParams, pages: &[(String, Value)]| {
+            weak_memory_page(params, pages, Some(vec![1.0]), 5).is_some_and(|page| page.rejected)
+        };
+        let mut pages = vec![
+            (
+                "Memory".into(),
+                json!([
+                    {"text":"A driver rebuilt the index", "score":{"symbolic":0.4,"fts":0.4,"vector":0.46}}
+                ]),
+            ),
+            (
+                "Wiki".into(),
+                json!([
+                    {"text":"Driver reference", "score":{"symbolic":0.2,"fts":0.3,"vector":0.0}}
+                ]),
+            ),
+        ];
+        assert!(rejected(&params, &pages));
+        let page = weak_memory_page(&params, &pages, Some(vec![1.0]), 5).unwrap();
+        let shared = [
+            json!({"text":"Indexer driver", "score":{"vector":0.65}}),
+            json!({"text":"GraniteStore index instructions", "score":{"vector":0.58}}),
+        ];
+        assert_eq!(page.global_vector_match(&shared), Some(1));
+        pages[0].1[0]["text_fragment"] = json!(true);
+        assert!(!rejected(&params, &pages));
+        pages[0].1[0]["text_fragment"] = json!(false);
+        params.query = "“Which driver rebuilt the index?”".to_string();
+        assert!(!rejected(&params, &pages));
+        params.query = "Which GraniteStore driver rebuilt the index?".to_string();
+        params.enable_rerank = false;
+        assert!(!rejected(&params, &pages));
+        params.enable_rerank = true;
+        pages[1].1[0]["text"] = json!("granitestore driver setup");
+        assert!(!rejected(&params, &pages));
+        pages.pop();
+        pages[0].1[0]["recall_quality"] = json!({"degraded":"rerank_fallback"});
+        assert!(!rejected(&params, &pages));
+    }
+
+    #[test]
+    fn orphan_graph_edges_do_not_rescue_rejected_sources() {
+        let params = serde_json::from_value(json!({
+            "query":"会议纪要从哪里导出", "enable_rerank":true
+        }))
+        .unwrap();
+        let mut pages = vec![(
+            "Memory".into(),
+            json!([
+                {"id":"a","score":{"symbolic":0.52,"fts":0.4,"vector":0.43},"rerank_score":0.27},
+                {"id":"b","score":{"symbolic":0.6,"fts":0.2,"vector":0.0},"rerank_score":0.32},
+                {"graph_injected":true,"graph_provenance":{"from_id":"missing"},"score":{"symbolic":0.0,"fts":0.0,"vector":0.0}}
+            ]),
+        )];
+        let rejected = |pages: &[(String, Value)]| {
+            weak_memory_page(&params, pages, Some(vec![1.0]), 5).is_some_and(|page| page.rejected)
+        };
+        assert!(rejected(&pages));
+        pages[0].1[2]["graph_provenance"]["from_id"] = json!("a");
+        assert!(!rejected(&pages));
+    }
+
+    #[test]
+    fn inconclusive_rerank_can_compare_global_without_evicting_a_supported_tail() {
+        let params = serde_json::from_value(json!({
+            "query":"本地存储 audit 何时切换", "enable_rerank":true
+        }))
+        .unwrap();
+        let mut pages = vec![(
+            "Memory".into(),
+            json!([
+                {"score":{"symbolic":0.3,"fts":0.2,"vector":0.51},"rerank_score":0.61},
+                {"score":{"symbolic":0.3,"fts":0.0,"vector":0.54},"rerank_score":0.59},
+                {"score":{"symbolic":0.1,"fts":0.0,"vector":0.46}}
+            ]),
+        )];
+        let compare = |pages: &[(String, Value)]| {
+            weak_memory_page(&params, pages, Some(vec![1.0]), 3).is_some()
+        };
+        assert!(compare(&pages));
+        // A decisive keyword hit can win reranking below the vector floor.
+        let mut with_fts = pages.clone();
+        with_fts[0].1.as_array_mut().unwrap().insert(
+            0,
+            json!(
+                {"score":{"symbolic":0.4,"fts":0.35,"vector":0.43},"rerank_score":0.94}
+            ),
+        );
+        assert!(weak_memory_page(&params, &with_fts, Some(vec![1.0]), 5).is_none());
+        pages[0].1[0]["rerank_score"] = json!(0.58);
+        assert!(!compare(&pages));
+        pages[0].1[0]["rerank_score"] = json!(0.89);
+        assert!(!compare(&pages));
+        pages[0].1[0]["rerank_score"] = json!(0.61);
+        pages[0].1[2]["rerank_score"] = json!(0.58);
+        assert!(!compare(&pages));
+    }
+
+    #[test]
+    fn global_hybrid_leader_needs_unambiguous_support_below_the_supplement_floor() {
+        let params = serde_json::from_value(json!({
+            "query":"where is the archive index rebuilt", "enable_rerank":true
+        }))
+        .unwrap();
+        let mut pages = vec![(
+            "Memory".into(),
+            json!([{"score":{"symbolic":0.2,"fts":0.31,"vector":0.38}}]),
+        )];
+        let shared = [
+            json!({"text":"Archive index rebuild schedule","score":{"symbolic":0.4,"fts":0.45,"vector":0.47}}),
+            json!({"text":"Other archives","score":{"symbolic":0.2,"fts":0.3,"vector":0.38}}),
+        ];
+        let choose = |pages: &[(String, Value)], rows: &[Value]| {
+            weak_memory_page(&params, pages, Some(vec![1.0]), 2)
+                .and_then(|page| page.global_vector_match(rows))
+        };
+        assert_eq!(choose(&pages, &shared), Some(0));
+        let mut similar = shared.clone();
+        similar[1]["score"]["vector"] = json!(0.46);
+        assert_eq!(choose(&pages, &similar), None);
+        let mut no_fts = shared.clone();
+        no_fts[0]["score"]["fts"] = json!(0.0);
+        assert_eq!(choose(&pages, &no_fts), None);
+        let mut reversed = shared.clone();
+        reversed.reverse();
+        assert_eq!(choose(&pages, &reversed), None);
+        // Reranking can establish a translated project answer even with
+        // limited keyword overlap and a vector below the default floor.
+        let mut confirmed = pages.clone();
+        confirmed[0].1[0]["rerank_score"] = json!(0.99);
+        assert_eq!(choose(&confirmed, &shared), None);
+        pages[0].1[0]["recall_quality"] = json!({"degraded":"lexical_only"});
+        assert_eq!(choose(&pages, &shared), None);
+    }
+
+    #[test]
+    fn close_translation_needs_a_spare_slot_and_an_uncertain_translation() {
+        let params = serde_json::from_value(json!({
+            "query":"哪个设备负责归档", "enable_rerank":true
+        }))
+        .unwrap();
+        let mut pages = vec![(
+            "Memory".into(),
+            json!([
+                {"text":"Archive host", "score":{"symbolic":0.0,"fts":0.0,"vector":0.49},"rerank_score":0.51}
+            ]),
+        )];
+        let shared = [
+            json!({"text":"设备目录","score":{"vector":0.49}}),
+            json!({"text":"Tape library","score":{"vector":0.48}}),
+            json!({"text":"Audit log","score":{"vector":0.45}}),
+        ];
+        let choose = |pages: &[(String, Value)]| {
+            weak_memory_page(&params, pages, Some(vec![1.0]), 2)
+                .and_then(|page| page.global_vector_match(&shared))
+        };
+        assert_eq!(choose(&pages), Some(1));
+        pages[0].1[0]["rerank_score"] = json!(0.86);
+        assert_eq!(choose(&pages), None);
+        pages[0].1[0]["rerank_score"] = json!(0.51);
+        pages[0].1.as_array_mut().unwrap().push(json!({
+            "score":{"symbolic":0.0,"fts":0.0,"vector":0.0},"graph_injected":true
+        }));
+        assert_eq!(choose(&pages), None);
+    }
+
+    #[test]
+    fn weak_memory_page_preserves_unjudged_stronger_matches_and_degraded_results() {
+        let params: TachiSearchParams = serde_json::from_value(json!({
+            "query":"where is the notes archive", "scope":"all", "enable_rerank":true
+        }))
+        .unwrap();
+        let verdict = |params: &TachiSearchParams, pages: &[(String, Value)]| {
+            weak_memory_page(params, pages, Some(vec![1.0]), 5).is_some_and(|page| page.rejected)
+        };
+        let mut page = vec![
+            (
+                "Memory".to_string(),
+                json!([
+                    {"score":{"symbolic":0.6,"fts":0.35,"vector":0.0},"rerank_score":0.32},
+                    {"score":{"symbolic":0.6,"fts":0.27,"vector":0.43}}
+                ]),
+            ),
+            (
+                "Wiki".to_string(),
+                json!([{"score":{"symbolic":0.2,"fts":0.0,"vector":0.0}}]),
+            ),
+        ];
+        assert!(verdict(&params, &page));
+        let mut scoped = params.clone();
+        scoped.project = Some("target".into());
+        assert!(!verdict(&scoped, &page));
+        scoped.project_explicit = false;
+        assert!(verdict(&scoped, &page));
+        scoped.path_prefix = Some("/archive".to_owned());
+        assert!(!verdict(&scoped, &page));
+        page[1].1[0]["score"]["symbolic"] = json!(0.7);
+        assert!(!verdict(&params, &page));
+        page.pop();
+        for (key, value) in [
+            ("recall_quality", json!({"degraded":"lexical_only"})),
+            ("rerank_score", json!(0.67)),
+            ("match_type", json!("exact_token")),
+            ("score", json!({"symbolic":0.6,"fts":0.27,"vector":0.48})),
+        ] {
+            let mut copy = page.clone();
+            copy[0].1[1][key] = value;
+            assert!(!verdict(&params, &copy), "{key}");
+        }
+        page[0].1[0].as_object_mut().unwrap().remove("rerank_score");
+        assert!(!verdict(&params, &page));
+    }
 }
