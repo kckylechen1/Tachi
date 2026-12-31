@@ -8,6 +8,9 @@ on:
         description: "Version (without leading v)"
         required: false
 
+permissions:
+  contents: read
+
 jobs:
   resolve-version:
     runs-on: ubuntu-24.04
@@ -56,7 +59,7 @@ jobs:
           - runner: macos-14
             platform: arm64_sonoma
           - runner: macos-15
-            platform: sonoma
+            platform: arm64_sequoia
 
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -79,6 +82,7 @@ jobs:
         run: |
           python3 scripts/update_homebrew_formula.py \
             tap/Formula/tachi.rb \
+            --mode source \
             --version "${{ needs.resolve-version.outputs.version }}"
 
       - name: Register local tap
@@ -120,6 +124,46 @@ jobs:
             echo "== codesign --verify ($bottle) =="
             codesign --verify --strict "$BIN"
           done
+
+      - name: Verify bottle platform tag
+        env:
+          EXPECTED_PLATFORM: ${{ matrix.platform }}
+        run: |
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          import sys
+
+          expected = os.environ["EXPECTED_PLATFORM"]
+          manifests = sorted(glob.glob("tachi--*.json"))
+          if not manifests:
+              print("error: no bottle JSON manifest found", file=sys.stderr)
+              sys.exit(1)
+
+          found_tags: set[str] = set()
+          for path in manifests:
+              with open(path, encoding="utf-8") as fh:
+                  data = json.load(fh)
+              for info in data.values():
+                  if not isinstance(info, dict):
+                      continue
+                  bottle_info = (
+                      info["bottle"] if isinstance(info.get("bottle"), dict) else info
+                  )
+                  tags = bottle_info.get("tags")
+                  if isinstance(tags, dict):
+                      found_tags.update(tags.keys())
+
+          if expected not in found_tags:
+              print(
+                  f"error: expected bottle platform tag {expected!r}, found {sorted(found_tags)!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"Verified bottle platform tag: {expected}")
+          PY
 
       - name: Upload bottle artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -174,6 +218,7 @@ jobs:
         run: |
           python3 scripts/update_homebrew_formula.py \
             tap/Formula/tachi.rb \
+            --mode source \
             --version "${{ needs.resolve-version.outputs.version }}" \
             --bottle-manifest bottle-manifest.json \
             --bottle-root-url "https://github.com/${{ env.TAP_REPO }}/releases/download/tachi-${{ needs.resolve-version.outputs.version }}"
