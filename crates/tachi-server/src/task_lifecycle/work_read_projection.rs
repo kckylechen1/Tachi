@@ -436,6 +436,7 @@ fn project_attached_receipts(
     claims: &[memcore::SessionClaim],
     selected_keys: &BTreeSet<WorkKey>,
     limit: usize,
+    include_agent_eval_ref: bool,
 ) -> Result<Option<std::collections::BTreeMap<String, ProjectAttachedReceipt>>, memcore::MemoryError>
 {
     let host = memcore::HarnessSessionHostAdmission {
@@ -489,22 +490,32 @@ fn project_attached_receipts(
                         .ok()
                         .flatten()
                 });
+            let mut summary = json!({
+                "attachment_id":id, "work_claim_id":claim.claim_id,
+                "availability":"available", "lifecycle_owner":"HarnessNativeAttached",
+                "canonical_state":state.canonical_state.map(|s| s.as_str()),
+                "canonical_revision":state.canonical_revision,
+                "conflicting_terminal":state.conflicting_terminal,
+                "cleanup_recorded":state.cleanup_recorded,
+                "last_event_id":state.last_event_id,
+                "evidence_ref":{"source":"harness_session_state","attachment_id":id,"revision":state.canonical_revision},
+            });
+            if include_agent_eval_ref {
+                if let Some(obj) = summary.as_object_mut() {
+                    obj.insert(
+                        "result_ref".to_string(),
+                        json!({
+                            "tool":"tachi_agent_eval","action":"get_session_state","attachment_id":id,"protocol_version":1,
+                            "host_identity":host.host_identity,"admission_receipt_ref":receipt_ref
+                        }),
+                    );
+                }
+            }
             receipts.insert(
                 id.clone(),
                 ProjectAttachedReceipt {
                     claim_id: claim.claim_id.clone(),
-                    summary: json!({
-                        "attachment_id":id, "work_claim_id":claim.claim_id,
-                        "availability":"available", "lifecycle_owner":"HarnessNativeAttached",
-                        "canonical_state":state.canonical_state.map(|s| s.as_str()),
-                        "canonical_revision":state.canonical_revision,
-                        "conflicting_terminal":state.conflicting_terminal,
-                        "cleanup_recorded":state.cleanup_recorded,
-                        "last_event_id":state.last_event_id,
-                        "evidence_ref":{"source":"harness_session_state","attachment_id":id,"revision":state.canonical_revision},
-                        "result_ref":{"tool":"tachi_agent_eval","action":"get_session_state","attachment_id":id,"protocol_version":1,
-                            "host_identity":host.host_identity,"admission_receipt_ref":receipt_ref},
-                    }),
+                    summary,
                     delivery,
                 },
             );
@@ -714,12 +725,18 @@ fn scoped_work_read(
         if receipt_count > MAX_SCOPED_RECEIPTS {
             return Ok(Err("project_receipt_limit"));
         }
+        let include_agent_eval_ref = tachi_hub::tool_visible(
+            "tachi_agent_eval",
+            server.active_tool_profile(),
+            crate::server_handler::current_exposed_tool_patterns().as_deref(),
+        );
         let (attached, attached_available) = match project_attached_receipts(
             conn,
             &binding,
             &claims,
             &selected_keys,
             MAX_SCOPED_RECEIPTS - receipt_count,
+            include_agent_eval_ref,
         ) {
             Ok(Some(receipts)) => (receipts, true),
             Ok(None) => return Ok(Err("project_receipt_limit")),

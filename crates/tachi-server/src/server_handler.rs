@@ -33,9 +33,15 @@ pub(crate) fn current_exposed_tool_patterns() -> Option<Vec<String>> {
 }
 
 pub(crate) fn tool_not_found_result(tool_name: &str) -> rmcp::model::CallToolResult {
-    rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
-        "tool not found: '{tool_name}'. Call tools/list and use an exact visible tool name. Management operations use supported owner CLI commands."
-    ))])
+    let message = if tool_name == "tachi_agent_eval" {
+        "tool not found: 'tachi_agent_eval'. 'tachi_agent_eval' is retired from public profiles; use tachi_task(action=\"complete\") with subagents or eval_run_ids, or call tools/list to inspect visible tools."
+            .to_string()
+    } else {
+        format!(
+            "tool not found: '{tool_name}'. Call tools/list and use an exact visible tool name. Management operations use supported owner CLI commands."
+        )
+    };
+    rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)])
 }
 
 /// F3 (#495/#913): action denied by ToolProfile (distinct from tool-not-found).

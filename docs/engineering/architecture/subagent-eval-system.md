@@ -72,13 +72,15 @@ Subagent eval rows are production eval data, not ordinary working memory.
 
 Current behavior:
 
-- `tachi_task(action="complete")` writes task outcomes under `/eval/YYYY-MM-DD/<task_id>`.
+- `tachi_task(action="complete")` writes task outcomes under `/eval/YYYY-MM-DD/<task_id>` (with `subagents` or existing `eval_run_ids`).
 - Eval rows use `category="eval"`.
 - Ordinary memory search excludes `/eval` / `category=eval`.
 - Explicit `/eval` scoped search can retrieve eval rows.
-- `tachi_agent_eval(action="aggregate_live")` aggregates live `/eval` memory.
-- `tachi_agent_eval(action="aggregate", fixture_path=...)` is fixture replay for
-  local evaluation only and requires `TACHI_AGENT_EVAL_ALLOW_FIXTURE=1`.
+- `tachi_agent_eval` is retired from standard Agent sessions and restricted to
+  admin profiles (see `docs/UPGRADING.md`). On admin profiles,
+  `tachi_agent_eval(action="aggregate_live")` aggregates live `/eval` memory,
+  and `tachi_agent_eval(action="aggregate", fixture_path=...)` is fixture replay
+  for local evaluation only (requires `TACHI_AGENT_EVAL_ALLOW_FIXTURE=1`).
 
 This keeps Tachi memory-first without creating an unmanaged JSONL double-write
 track. If production eval volume later becomes large, add a dedicated indexed
@@ -91,11 +93,14 @@ ledger or generated-column indexes instead of storing duplicate live state.
 3. Delegate only bounded, verifiable slices.
 4. Require each helper to report evidence, not just conclusions.
 5. The leader integrates, edits, verifies, and owns final output.
-6. Call `tachi_task(action="complete", subagents=[...])`.
-7. Run `tachi_agent_eval(action="aggregate_live")` periodically to update
-   routing hypotheses.
+6. Call `tachi_task(action="complete", subagents=[...])` (or pass existing
+   `eval_run_ids`) to record task-level evidence. Standard Agent sessions do not
+   call `tachi_agent_eval`; stored evaluations and `tachi eval recall` remain
+   available for operator review.
 
-`aggregate_live` now returns three evidence layers:
+On admin profiles, `aggregate_live` (and its read-only aliases `telemetry` and
+`perf`) returns three evidence layers from the same `/eval` memory source
+without creating a second ledger:
 
 | Field | Purpose |
 |---|---|
@@ -103,9 +108,6 @@ ledger or generated-column indexes instead of storing duplicate live state.
 | `subagent_scores` | helper usefulness, plan-change, and failure counts by role/agent/model/task type |
 | `performance_matrix` | leader and subagent latency, token, cost, quality, verification, retry, and override metrics |
 
-Use `tachi_agent_eval(action="telemetry")` or `action="perf"` as readable aliases
-when the goal is specifically to inspect the live performance matrix. These
-aliases use the same `/eval` memory source; they do not create a second ledger.
 This matrix is read-only reporting for operator review. The retired tune-facade
 route simulation and proposal handlers that consumed it are removed. Live routing
 consumes DecisionFactLedger evidence; it does not use this matrix to adjust
