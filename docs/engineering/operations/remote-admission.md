@@ -110,6 +110,69 @@ carry request bytes, headers or key material. Admitted peers and refused RPCs
 are logged with the peer identity and the JSON-RPC code. `RUST_LOG` selects
 the level.
 
+## Signed project presence
+
+By default, peers cannot read or publish project activity. To enable a one-way
+observation, the source operator adds `presence_export` to the reader's
+existing peer entry. The reader adds `presence_import` and an HTTPS `endpoint`
+to its entry for that source. Both sides keep their existing identity and key
+pins. Job grants do not enable either direction.
+
+| Peer entry | Additional fields |
+| --- | --- |
+| Source, for the reader | `"presence_export": ["api-remote-42"]` |
+| Reader, for the source | `"endpoint": "https://source.example:6920", "presence_import": [{"local_project":"api-local-17","remote_project":"api-remote-42"}]` |
+
+Use the exact canonical project recorded on each host's WorkClaim. Local
+checkout paths can give the same repository different names. Each local
+project can select one source. Each peer accepts at most 64 mappings and 64
+exports. Changing the mapping requires a gateway restart.
+
+The gateway reads the selected `origin_database` or its own `home/global.db`.
+To use claims from the ordinary daemon, select its existing global database
+under the protected home. Use the same protected home for the importing
+gateway and its trusted local daemon. On Unix the gateway creates a mode
+`0600` `presence.sock` there when imports are configured. The full socket
+path must fit the host's Unix socket path limit. The daemon asks for its local
+project over this socket. It never loads the gateway signing key. Only the
+gateway's TLS endpoint may be forwarded. Worker isolation still requires the
+separate OS and API authority checks in [#2428](https://github.com/kckylechen1/Tachi/issues/2428).
+
+After initializing both gateway ledgers, the reader operator can check a mapping
+without creating a local claim or opening a new store.
+
+```bash
+tachi a2a remote presence --config /absolute/reader.json \
+  --peer agent-source-gateway --project api-local-17
+```
+
+Each pull performs a pinned health check, then sends a fresh challenge to
+`POST /presence`. The source signs the closed `tachi.presence_sync/v1` snapshot
+with its TLS leaf key. The reader verifies the signature against the pinned
+TLS peer and checks the nonce, trust domain, both identities, hosts, public
+key digests, project, time window and key retirement in both ledgers when
+configured. A response carries at most 32 active claims and 32 KiB. Each
+claim includes an ID, observed agent label, mode, state, heartbeat and lease
+expiry. Branch and commit are optional. Omitted rows set `truncated`. Paths,
+file scopes, transcripts and memory bodies stay local.
+
+For an admitted reader holding a current local project claim, unfiltered
+`tachi_task(action="board")` can include `remote_presence`. Where already
+accessible, untargeted `peer_query(noun="presence")` places the observation
+under `result.remote_presence`. Neither changes local counts, grants a claim,
+identifies a callback target, or proves completion. The signer attests to a
+gateway observation. Individual claimants and their models receive no new
+identity or authority.
+
+The maximum lifetime is 30 seconds, shortened by the earliest lease expiry
+or five-minute heartbeat deadline. Future clock skew is limited to five
+seconds. Missing, stale, revoked and unverifiable observations mean unknown
+availability. An empty snapshot does not prove availability. The CLI reports
+a failed pull with a non-zero exit. Local views keep their own results and
+report `status: unknown` on an unsuccessful pull. The field is omitted when
+the local socket is absent or the gateway reports no mapping for the project.
+The reader neither caches observations nor persists remote claims.
+
 ## Revoke an enrolled key
 
 ```bash

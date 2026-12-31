@@ -138,6 +138,20 @@ pub(super) async fn handle_tachi_task_facade(
                     params.project.as_deref(),
                     &mut board,
                 );
+                #[cfg(unix)]
+                if params.flow_id.is_none()
+                    && params.issue_ref.is_none()
+                    && board["work_read_model"]["available"] == true
+                {
+                    if let Some(observation) = crate::remote_a2a::observation(
+                        server,
+                        board["work_read_model"]["scope"]["project"].as_str(),
+                    )
+                    .await
+                    {
+                        board["remote_presence"] = observation;
+                    }
+                }
                 let raw = serde_json::to_string(&board).map_err(|e| e.to_string())?;
                 return format_facade_response(
                     "Tachi task board",

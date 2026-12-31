@@ -12,7 +12,9 @@
 //! ## v1 whitelist (owner ruling 2026-07-17, "observe-only v1 of the
 //! `tachi_peer` facade")
 //!
-//! - `presence` (S1, #1049) — claims-table heartbeat board.
+//! - `presence` (S1, #1049) reads the local claims board. An untargeted
+//!   request can also carry a separately labeled gateway observation (#1171).
+//!   Only the local board participates in target resolution.
 //! - `run` (this leaf) — resolves `target_session_client` to its active
 //!   claim's `dispatch_id`, then reads that dispatch's run-dir
 //!   `status.json` (the same safe projection `board`/`task_facade` already
@@ -110,6 +112,27 @@ pub(crate) struct PeerPublicationRead {
 }
 
 impl PeerPublicationRead {
+    #[cfg(unix)]
+    pub(crate) fn current(
+        server: &MemoryServer,
+        local: &crate::claims_ops::project_ownership::LocalProject,
+    ) -> bool {
+        let Ok(read) = Self::open_global(server) else {
+            return false;
+        };
+        let Ok(tx) = read.store.connection().unchecked_transaction() else {
+            return false;
+        };
+        memcore::db::session_claims::has_current_project_claim(
+            &tx,
+            &local.project,
+            &local.identity,
+            &local.connection_id,
+            &jiff::Timestamp::now().to_string(),
+        )
+        .unwrap_or(false)
+    }
+
     /// Open a dedicated read-only connection at `db_path`
     /// (`OpenFlags::SQLITE_OPEN_READ_ONLY`). Any failure (file missing, not a
     /// valid store, schema too new) is a `source unavailable` condition — the
@@ -472,11 +495,16 @@ fn turn_boundary_callback(peer: &ResolvedPeerTarget) -> serde_json::Value {
     })
 }
 
-/// `peer_query` entry point. Never fails the tool call: every failure mode
-/// (denied noun, unreadable source) is a structured envelope, not an `Err`.
-pub(crate) fn handle_peer_query(
+#[cfg(test)]
+fn handle_peer_query(server: &MemoryServer, params: PeerQueryParams) -> Result<String, String> {
+    render_peer_query(server, params, None)
+}
+
+/// A denied noun or unreadable source returns a structured envelope.
+pub(crate) fn render_peer_query(
     server: &MemoryServer,
     params: PeerQueryParams,
+    remote_presence: Option<serde_json::Value>,
 ) -> Result<String, String> {
     let now_query = jiff::Timestamp::now();
     let snapshot_at = memcore::time_compat::rfc3339_compat(now_query);
@@ -511,7 +539,14 @@ pub(crate) fn handle_peer_query(
                 },
                 Err(err) => PresenceOutcome::Unavailable(err),
             };
-            presence_envelope(target.as_deref(), &snapshot_at, &answered_at, outcome)
+            let mut envelope =
+                presence_envelope(target.as_deref(), &snapshot_at, &answered_at, outcome);
+            if let Some(value) =
+                remote_presence.filter(|_| target.is_none() && envelope["status"] == "ok")
+            {
+                envelope["result"]["remote_presence"] = value;
+            }
+            envelope
         }
         Some(PeerNoun::Run) => {
             let answered_at = memcore::time_compat::rfc3339_compat(jiff::Timestamp::now());

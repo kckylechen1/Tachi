@@ -4,7 +4,8 @@ mod admission;
 mod config;
 mod executor;
 mod presence;
-pub(crate) use presence::pull_presence;
+#[cfg(unix)]
+pub(crate) use presence::local::observation;
 mod profile;
 mod rpc;
 mod submissions;
@@ -24,10 +25,13 @@ pub(crate) fn run(
             peer,
             project,
         } => {
+            let config = std::sync::Arc::new(GatewayConfig::load(config)?);
             let snapshot = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(pull_presence(config, peer, project))?;
+                .block_on(presence::pull_presence(&config, Some(peer), project))?
+                .and_then(presence::Observation::render)
+                .ok_or("remote presence unavailable")?;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
             return Ok(());
         }

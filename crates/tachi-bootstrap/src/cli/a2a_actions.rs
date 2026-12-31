@@ -22,8 +22,10 @@ pub enum RemoteA2aAction {
     Presence {
         #[arg(long, value_name = "PATH")]
         config: PathBuf,
+        /// Enrolled source gateway's agent identity.
         #[arg(long)]
         peer: String,
+        /// Local canonical project with an explicit presence_import mapping.
         #[arg(long)]
         project: String,
     },

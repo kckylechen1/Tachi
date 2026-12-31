@@ -19,12 +19,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc, time::Duration};
 
+#[cfg(unix)]
+pub(super) mod local;
+
 const SCHEMA: &str = "tachi.presence_sync/v1";
 const DOMAIN: &[u8] = b"Tachi\0tachi.presence_sync/v1\0mtls-peer/v1\0";
 const MAX_ROWS: usize = 32;
 const MAX_BYTES: usize = 32 * 1024;
 const TTL: SignedDuration = SignedDuration::from_secs(30);
 const SKEW: SignedDuration = SignedDuration::from_secs(5);
+const HEARTBEAT_TTL: SignedDuration = SignedDuration::from_mins(5);
 const UNAVAILABLE: &str = "remote presence unavailable";
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -120,6 +124,7 @@ impl Claim {
     fn valid(&self, now: Timestamp) -> bool {
         identifier(&self.claim_id)
             && self.claim_id.len() <= 128
+            && !self.claim_id.contains('/')
             && crate::session_identity::valid_agent_identity_assertion(&self.agent_identity_id)
             && identifier(&self.agent_identity_id)
             && self.branch.as_deref().is_none_or(branch_allowed)
@@ -127,7 +132,7 @@ impl Claim {
             && self.state == "active"
             && matches!(self.mode.as_str(), "read_only" | "writable")
             && self.heartbeat_at <= now + SKEW
-            && self.heartbeat_at > now - SignedDuration::from_mins(5)
+            && self.heartbeat_at > now - HEARTBEAT_TTL
             && self.lease_expires_at > now
             && self.lease_expires_at > self.heartbeat_at
     }
@@ -151,6 +156,14 @@ struct Signed {
 }
 
 impl Snapshot {
+    fn deadline(issued: Timestamp, claims: &[Claim]) -> Timestamp {
+        claims.iter().fold(issued + TTL, |until, row| {
+            until
+                .min(row.lease_expires_at)
+                .min(row.heartbeat_at + HEARTBEAT_TTL)
+        })
+    }
+
     fn message(&self) -> Option<Vec<u8>> {
         let mut bytes = DOMAIN.to_vec();
         serde_json::to_writer(&mut bytes, self).ok()?;
@@ -174,11 +187,15 @@ impl Snapshot {
         (body.len() <= MAX_BYTES).then_some(body)
     }
 
-    fn advisory(self, expected: &Challenge, now: Timestamp) -> Option<Value> {
-        if self.challenge != *expected
+    fn current(&self, now: Timestamp) -> bool {
+        if self.challenge.schema_version != SCHEMA
+            || !identifier(&self.challenge.source.host_id)
+            || !crate::session_identity::valid_agent_identity_assertion(
+                &self.challenge.source.agent_identity_id,
+            )
+            || !crate::path_utils::is_canonical_project_identity(&self.challenge.canonical_project)
             || self.issued_at > now + SKEW
             || self.issued_at <= now - TTL
-            || self.expires_at != self.issued_at + TTL
             || self.expires_at <= now
             || self.claims.len() > MAX_ROWS
             || !self
@@ -189,15 +206,40 @@ impl Snapshot {
                 .claims
                 .iter()
                 .all(|c| c.valid(now) && c.valid(self.issued_at))
+            || self.expires_at != Self::deadline(self.issued_at, &self.claims)
         {
+            return false;
+        }
+        true
+    }
+
+    fn accept(self, expected: &Challenge, now: Timestamp) -> Option<Self> {
+        (self.challenge == *expected && self.current(now)).then_some(self)
+    }
+}
+
+// Private gateway-to-daemon frame. The MCP projection is rebuilt from the
+// closed schema so that enrollment material never becomes a tool result.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Observation {
+    local_project: String,
+    snapshot: Snapshot,
+}
+
+impl Observation {
+    pub(super) fn render(self) -> Option<Value> {
+        let row = self.snapshot;
+        if !row.current(Timestamp::now()) {
             return None;
         }
+        let source = row.challenge.source;
         Some(json!({
-            "schema_version": SCHEMA, "advisory": true,
-            "source": {"agent_identity_id": expected.source.agent_identity_id, "host_id": expected.source.host_id},
-            "canonical_project": expected.canonical_project,
-            "issued_at": self.issued_at, "expires_at": self.expires_at,
-            "truncated": self.truncated, "claims": self.claims
+            "schema_version": SCHEMA, "advisory": true, "status":"observed",
+            "source": {"agent_identity_id": source.agent_identity_id, "host_id": source.host_id},
+            "canonical_project": row.challenge.canonical_project, "local_project": self.local_project,
+            "issued_at": row.issued_at, "expires_at": row.expires_at,
+            "truncated": row.truncated, "claims": row.claims
         }))
     }
 }
@@ -212,6 +254,11 @@ fn checked_origin(config: &GatewayConfig, peer: &Peer) -> Option<rusqlite::Conne
         )
         .ok()?;
         db.busy_timeout(Duration::from_millis(250)).ok()?;
+        if memcore::db::migrations::read_schema_version(&db).ok()?
+            != memcore::db::migrations::EXPECTED_SCHEMA_VERSION
+        {
+            return None;
+        }
         let evidence = format!("attestation:mtls-peer:{}", peer.public_key_sha256);
         let revoked =
             memcore::verified_mtls_key_is_revoked(&db, &config.issuer_id, &evidence).ok()?;
@@ -231,7 +278,11 @@ fn export(connection: &Connection, request: Challenge) -> Option<Vec<u8>> {
         return None;
     }
     let mut expected = challenge(config, peer, &request.canonical_project, false)?;
-    expected.nonce = uuid::Uuid::parse_str(&request.nonce).ok()?.to_string();
+    let nonce = uuid::Uuid::parse_str(&request.nonce).ok()?;
+    if nonce.get_version_num() != 4 {
+        return None;
+    }
+    expected.nonce = nonce.to_string();
     if request != expected {
         return None;
     }
@@ -254,7 +305,7 @@ fn export(connection: &Connection, request: Challenge) -> Option<Vec<u8>> {
     let body = Snapshot {
         challenge: request,
         issued_at: now,
-        expires_at: now + TTL,
+        expires_at: Snapshot::deadline(now, &claims),
         truncated: total > claims.len(),
         claims,
     }
@@ -298,27 +349,46 @@ pub(super) async fn handle(
     }
 }
 
-pub(crate) async fn pull_presence(
-    config_path: &Path,
-    peer: &str,
-    project: &str,
-) -> Result<Value, &'static str> {
-    let config = GatewayConfig::load(config_path).map_err(|_| UNAVAILABLE)?;
-    let peer = config
+// SQLite may wait for a writer in either ledger. Never block the gateway's
+// transport workers while resolving the current retirement status.
+async fn check_peer(config: &Arc<GatewayConfig>, peer: &Peer) -> Result<(), &'static str> {
+    let config = config.clone();
+    let peer = peer.clone();
+    tokio::task::spawn_blocking(move || checked_origin(&config, &peer).map(drop))
+        .await
+        .ok()
+        .flatten()
+        .ok_or(UNAVAILABLE)
+}
+
+pub(super) async fn pull_presence(
+    config: &Arc<GatewayConfig>,
+    agent: Option<&str>,
+    local_project: &str,
+) -> Result<Option<Observation>, &'static str> {
+    let Some((peer, project)) = config
         .peers
         .iter()
-        .find(|p| p.agent_identity_id == peer && p.presence_import.iter().any(|key| key == project))
-        .ok_or(UNAVAILABLE)?;
-    let client = transport::pinned_client(&config, peer).map_err(|_| UNAVAILABLE)?;
-    checked_origin(&config, peer).ok_or(UNAVAILABLE)?;
-    transport::probe_with_client(&config, peer, &client)
+        .filter(|p| agent.is_none_or(|id| id == p.agent_identity_id))
+        .find_map(|p| {
+            p.presence_import
+                .iter()
+                .find(|g| g.local_project == local_project)
+                .map(|g| (p, g.remote_project.as_str()))
+        })
+    else {
+        return Ok(None);
+    };
+    let client = transport::pinned_client(config, peer).map_err(|_| UNAVAILABLE)?;
+    check_peer(config, peer).await?;
+    transport::probe_with_client(config, peer, &client)
         .await
         .map_err(|_| UNAVAILABLE)?;
-    let query = challenge(&config, peer, project, true).ok_or(UNAVAILABLE)?;
+    let query = challenge(config, peer, project, true).ok_or(UNAVAILABLE)?;
     let endpoint = url::Url::parse(peer.endpoint.as_deref().ok_or(UNAVAILABLE)?)
         .and_then(|url| url.join("/presence"))
         .map_err(|_| UNAVAILABLE)?;
-    checked_origin(&config, peer).ok_or(UNAVAILABLE)?;
+    check_peer(config, peer).await?;
     let mut response = client
         .post(endpoint)
         .json(&query)
@@ -352,11 +422,15 @@ pub(crate) async fn pull_presence(
         &ring::default_provider().signature_verification_algorithms,
     )
     .map_err(|_| UNAVAILABLE)?;
-    checked_origin(&config, peer).ok_or(UNAVAILABLE)?;
-    signed
+    check_peer(config, peer).await?;
+    let snapshot = signed
         .snapshot
-        .advisory(&query, Timestamp::now())
-        .ok_or(UNAVAILABLE)
+        .accept(&query, Timestamp::now())
+        .ok_or(UNAVAILABLE)?;
+    Ok(Some(Observation {
+        local_project: local_project.to_owned(),
+        snapshot,
+    }))
 }
 
 #[cfg(test)]
@@ -380,15 +454,34 @@ mod tests {
                     "heartbeat_at":now, "lease_expires_at":now + SignedDuration::from_mins(2)}]
         });
         let read = |value: Value, at| {
-            serde_json::from_value::<Snapshot>(value)
+            let snapshot = serde_json::from_value::<Snapshot>(value)
                 .ok()?
-                .advisory(&expected, at)
+                .accept(&expected, at)?;
+            Observation {
+                local_project: "local".into(),
+                snapshot,
+            }
+            .render()
         };
         let advisory = read(snapshot.clone(), now).unwrap();
         assert_eq!(advisory["claims"][0]["agent_identity_id"], "owner");
         assert_eq!(advisory["source"]["agent_identity_id"], "gateway");
         assert!(advisory["source"].get("public_key_sha256").is_none());
         assert!(read(snapshot.clone(), now + TTL).is_none());
+        for (field, instant) in [
+            ("heartbeat_at", now - HEARTBEAT_TTL + SKEW),
+            ("lease_expires_at", now + SKEW),
+        ] {
+            let mut near_expiry = snapshot.clone();
+            near_expiry["claims"][0][field] = json!(instant);
+            assert!(read(near_expiry.clone(), now).is_none());
+            near_expiry["expires_at"] = json!(now + SKEW);
+            assert!(read(near_expiry.clone(), now).is_some());
+            assert!(read(near_expiry, now + SKEW).is_none());
+        }
+        let mut repeated = snapshot.clone();
+        repeated["claims"] = json!([snapshot["claims"][0], snapshot["claims"][0]]);
+        assert!(read(repeated, now).is_none());
         for (path, replacement) in [
             ("/challenge/nonce", json!(uuid::Uuid::new_v4().to_string())),
             ("/challenge/canonical_project", json!("other")),
@@ -431,6 +524,12 @@ mod tests {
         let current = || checked_origin(&config, &config.peers[0]).is_some();
         let create = |path| {
             let db = rusqlite::Connection::open(path).unwrap();
+            db.pragma_update(
+                None,
+                "user_version",
+                memcore::db::migrations::EXPECTED_SCHEMA_VERSION,
+            )
+            .unwrap();
             db.execute_batch("CREATE TABLE identity_admission_verification_receipts(admission_id,issuer_id,verification_method,evidence_ref);
                               CREATE TABLE identity_admission_verification_revocations(admission_id);").unwrap();
             db.execute(

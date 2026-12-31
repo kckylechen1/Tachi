@@ -256,11 +256,13 @@ pub(super) async fn serve(
         super::config::DestinationExecutionMode::RefusalOnly
         | super::config::DestinationExecutionMode::AdmitOnly => "unavailable",
     };
+    let config = Arc::new(config);
+    #[cfg(unix)]
+    let _presence = super::presence::local::listen(config.clone()).await?;
     println!(
         "{}",
         json!({"remote_gateway_listening":listener.local_addr()?.to_string(),"execution":execution_label})
     );
-    let config = Arc::new(config);
     let run_registry = Arc::new(super::executor::RemoteRunRegistry::new());
     let slots = Arc::new(AdmissionSlots::new());
     let unauthenticated: UnauthenticatedEvents =
