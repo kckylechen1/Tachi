@@ -547,12 +547,28 @@ pub enum QuarantineAction {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum DaemonAction {
+    /// Start the resident HTTP MCP daemon.
+    Start {
+        /// Port for HTTP daemon (default: 6919)
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Stop any running daemon for this DB scope, wait for lock release, and start a fresh HTTP daemon.
+    Restart {
+        /// Port for HTTP daemon (default: 6919)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Clear a stale PID record after acquiring its daemon lock before starting.
+        /// The stable lock path is retained; a live lock owner is never bypassed.
+        #[arg(long)]
+        force: bool,
+    },
     /// Show the running daemon's PID, port, started_at, and lock state.
     Status {
         #[arg(long)]
         json: bool,
     },
-    /// Send SIGTERM to the running daemon (no-op if no daemon is alive).
+    /// Send SIGTERM to the running daemon and wait for exit and lock release (no-op if no daemon is alive).
     Kill {
         /// Clear a stale PID record after acquiring its daemon lock.
         /// The stable lock path is retained; a live lock owner is never bypassed.

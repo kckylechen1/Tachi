@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::path::PathBuf;
-use tachi_bootstrap::cli::Commands;
+use tachi_bootstrap::cli::{Commands, DaemonAction};
 
 pub(super) fn run_if_a2a_command(
     command: &Commands,
@@ -245,11 +245,18 @@ pub(super) async fn run_pre_serve_command(
             .await?;
             Ok(true)
         }
-        Commands::Daemon { action } => {
-            crate::status_ops::status_cli::run_daemon(action.clone(), app_home, global_db_path)
+        Commands::Daemon { action } => match action {
+            DaemonAction::Start { .. } | DaemonAction::Restart { .. } => Ok(false),
+            DaemonAction::Status { .. } | DaemonAction::Kill { .. } | DaemonAction::Reap { .. } => {
+                crate::status_ops::status_cli::run_daemon(
+                    action.clone(),
+                    app_home,
+                    global_db_path,
+                )
                 .await?;
-            Ok(true)
-        }
+                Ok(true)
+            }
+        },
         Commands::Watcher { action } => {
             crate::status_ops::status_cli::run_watcher(
                 action.clone(),
@@ -326,7 +333,7 @@ pub(super) async fn run_pre_serve_command(
             .await?;
             Ok(true)
         }
-        Commands::Serve => Ok(false),
+        Commands::Serve { .. } => Ok(false),
         _ => {
             super::super::cli_tool::run_cli_command(
                 command.clone(),

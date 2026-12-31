@@ -54,63 +54,183 @@ pub(crate) async fn run_daemon(
                         )
                     }
                     crate::status_ops::DaemonStatus::None => println!(
-                        "[i] no daemon running for this DB scope; background workers are paused. Stdio MCP clients may still be active; run `tachi daemon reap --json` to inspect live/stale clients."
+                        "[i] no HTTP daemon running for this DB scope; background workers are paused. Run `tachi daemon start` to start the resident HTTP daemon."
                     ),
                 }
             }
             Ok(())
         }
         DaemonAction::Kill { force } => {
-            match crate::status_ops::collect_daemon_status(app_home, global_db_path) {
-                crate::status_ops::DaemonStatus::Running { pid, .. } => {
-                    #[cfg(unix)]
-                    {
-                        // SAFETY: `kill(pid, SIGTERM)` sends a signal to an OS
-                        // pid; it passes no pointers across the FFI boundary and
-                        // aliases no Rust memory. A stale/invalid pid yields
-                        // ESRCH and is handled below.
-                        let r = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-                        if r == 0 {
-                            println!("[OK] sent SIGTERM to daemon pid={pid}");
-                        } else {
-                            let err = std::io::Error::last_os_error();
-                            return Err(format!("kill({pid}) failed: {err}").into());
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        return Err("daemon kill is only implemented on unix".into());
-                    }
-                }
-                crate::status_ops::DaemonStatus::StalePid { pid, lock_path } => {
-                    if force {
-                        clear_stale_lock_record(&lock_path)
-                            .map_err(|error| stale_lock_cleanup_error(&lock_path, error))?;
-                        println!(
-                            "[OK] cleared stale lock record {} (pid {pid} was not alive; stable path retained)",
-                            lock_path.display()
-                        );
-                    } else {
-                        println!(
-                            "[!] pid {pid} in {} is not alive; rerun with --force to clear the stale lock record",
-                            lock_path.display()
-                        );
-                    }
-                }
-                crate::status_ops::DaemonStatus::Foreign { reason, .. } => {
-                    println!("[!] refusing to kill foreign daemon for current DB scope: {reason}");
-                }
-                crate::status_ops::DaemonStatus::Unavailable { reason, .. } => {
-                    println!("[!] refusing to kill daemon: process liveness unavailable: {reason}");
-                }
-                crate::status_ops::DaemonStatus::None => {
-                    println!("[OK] no daemon to kill for current DB scope");
-                }
-            }
-            Ok(())
+            kill_daemon(app_home, global_db_path, force, DAEMON_STOP_TIMEOUT).await
         }
         DaemonAction::Reap { apply, json } => reap_stale_processes(app_home, apply, json),
+        DaemonAction::Start { .. } | DaemonAction::Restart { .. } => {
+            unreachable!("daemon start/restart are handled by serve bootstrap")
+        }
     }
+}
+
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(unix)]
+const DAEMON_STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+pub(crate) async fn stop_daemon_for_restart(
+    app_home: &Path,
+    global_db_path: &Path,
+    force: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    kill_daemon(app_home, global_db_path, force, DAEMON_STOP_TIMEOUT).await
+}
+
+async fn kill_daemon(
+    app_home: &Path,
+    global_db_path: &Path,
+    force: bool,
+    timeout: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match crate::status_ops::collect_daemon_status(app_home, global_db_path) {
+        crate::status_ops::DaemonStatus::Running { pid, lock_path } => {
+            #[cfg(unix)]
+            {
+                // SAFETY: `kill(pid, SIGTERM)` sends a signal to an OS
+                // pid; it passes no pointers across the FFI boundary and
+                // aliases no Rust memory. A stale/invalid pid yields
+                // ESRCH and is handled below.
+                let r = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                if r == 0 {
+                    wait_for_daemon_exit(pid, &lock_path, timeout).await?;
+                    println!("[OK] stopped daemon pid={pid} (sent SIGTERM; lock released)");
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ESRCH) {
+                        wait_for_daemon_exit(pid, &lock_path, timeout).await?;
+                        println!("[OK] daemon pid={pid} already exited (lock released)");
+                    } else {
+                        return Err(format!("kill({pid}) failed: {err}").into());
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (pid, lock_path, timeout);
+                return Err("daemon kill is only implemented on unix".into());
+            }
+        }
+        crate::status_ops::DaemonStatus::StalePid { pid, lock_path } => {
+            if force {
+                clear_stale_lock_record(&lock_path)
+                    .map_err(|error| stale_lock_cleanup_error(&lock_path, error))?;
+                println!(
+                    "[OK] cleared stale lock record {} (pid {pid} was not alive; stable path retained)",
+                    lock_path.display()
+                );
+            } else {
+                return Err(format!(
+                    "pid {pid} in {} is not alive; rerun with --force to clear the stale lock record",
+                    lock_path.display()
+                )
+                .into());
+            }
+        }
+        crate::status_ops::DaemonStatus::Foreign { reason, .. } => {
+            return Err(format!(
+                "refusing to kill foreign daemon for current DB scope: {reason}"
+            )
+            .into());
+        }
+        crate::status_ops::DaemonStatus::Unavailable { reason, .. } => {
+            return Err(format!(
+                "refusing to kill daemon: process liveness unavailable: {reason}"
+            )
+            .into());
+        }
+        crate::status_ops::DaemonStatus::None => {
+            println!("[OK] no daemon to kill for current DB scope");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn wait_for_daemon_exit(
+    pid: i32,
+    lock_path: &Path,
+    timeout: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if !process_alive(i64::from(pid)) || is_zombie_process(pid) {
+            match crate::daemon_lock::DaemonLock::acquire_existing(lock_path) {
+                Ok(lock) => {
+                    drop(lock);
+                    return Ok(());
+                }
+                Err(crate::daemon_lock::DaemonLockError::Io(err))
+                    if err.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return Ok(());
+                }
+                Err(crate::daemon_lock::DaemonLockError::AlreadyRunning { .. }) => {}
+                Err(err) => {
+                    return Err(format!(
+                        "daemon pid {pid} exited, but failed to verify lock release at {}: {err}",
+                        lock_path.display()
+                    )
+                    .into());
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let formatted = if timeout >= Duration::from_secs(1) {
+                format!("{}s", timeout.as_secs())
+            } else {
+                format!("{}ms", timeout.as_millis())
+            };
+            return Err(format!(
+                "timed out after {formatted} waiting for daemon pid={pid} to exit and release lock {}",
+                lock_path.display()
+            )
+            .into());
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(DAEMON_STOP_POLL_INTERVAL.min(remaining)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_zombie_process(pid: i32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start()) else {
+        return false;
+    };
+    after_comm.starts_with('Z')
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_zombie_process(pid: i32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim_start()
+                .starts_with('Z')
+        })
+        .unwrap_or(false)
+}
+
+fn is_daemon_command_line(command: &str) -> bool {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    if tokens.iter().any(|&tok| tok == "--daemon") {
+        return true;
+    }
+    tokens
+        .windows(2)
+        .any(|w| w[0] == "daemon" && matches!(w[1], "start" | "restart"))
 }
 
 /// Acquire a stale lock path before clearing its PID record. Dropping the
@@ -443,7 +563,7 @@ fn reap_stale_processes(
             continue;
         }
 
-        let is_daemon = command.contains("--daemon");
+        let is_daemon = is_daemon_command_line(&command);
         let (kind, reap, reason): (&'static str, bool, &'static str) = if ppid == 1 && !is_daemon {
             (
                 "orphan-stdio",
@@ -1154,5 +1274,170 @@ mod tests {
         std::env::set_var("TACHI_REAP_STDIO_PARENT_CAP", "5");
         assert_eq!(reap_stdio_parent_cap(), 5);
         std::env::remove_var("TACHI_REAP_STDIO_PARENT_CAP");
+    }
+
+    #[test]
+    fn daemon_command_line_recognizes_legacy_and_subcommand_starts() {
+        assert!(is_daemon_command_line("/usr/local/bin/tachi --daemon --port 6919"));
+        assert!(is_daemon_command_line(
+            "/usr/local/bin/tachi serve --daemon --port 6919"
+        ));
+        assert!(is_daemon_command_line(
+            "/usr/local/bin/tachi daemon start --port 6919"
+        ));
+        assert!(is_daemon_command_line(
+            "/usr/local/bin/tachi --no-project-db daemon restart --port 6919"
+        ));
+        assert!(!is_daemon_command_line("/usr/local/bin/tachi daemon status"));
+        assert!(!is_daemon_command_line("/usr/local/bin/tachi serve"));
+    }
+
+    #[tokio::test]
+    async fn daemon_kill_is_idempotent_when_no_daemon_is_running() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let global_db_path = dir.path().join("global").join("tachi-memory.db");
+        kill_daemon(dir.path(), &global_db_path, false, Duration::from_secs(1))
+            .await
+            .expect("daemon kill should exit 0 when no daemon is running");
+    }
+
+    #[tokio::test]
+    async fn daemon_kill_returns_error_on_stale_pid_without_force_and_clears_with_force() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let global_db_path = dir.path().join("global").join("tachi-memory.db");
+        let lock_path = crate::daemon_lock::scoped_daemon_lock_path(dir.path(), &global_db_path);
+        let stale_pid = i32::MAX;
+        std::fs::write(&lock_path, format!("{stale_pid}\n")).expect("seed stale lock PID");
+
+        let err = kill_daemon(dir.path(), &global_db_path, false, Duration::from_secs(1))
+            .await
+            .expect_err("stale pid without --force must return non-zero error");
+        assert!(
+            err.to_string().contains("--force"),
+            "error should guide caller to --force: {err}"
+        );
+
+        kill_daemon(dir.path(), &global_db_path, true, Duration::from_secs(1))
+            .await
+            .expect("stale pid with --force should clear record and succeed");
+        assert!(matches!(
+            crate::status_ops::collect_daemon_status(dir.path(), &global_db_path),
+            crate::status_ops::DaemonStatus::None
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_kill_returns_error_on_foreign_daemon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let global_db_path = dir.path().join("global").join("tachi-memory.db");
+        let other_db_path = dir.path().join("other").join("tachi-memory.db");
+        let lock_path = crate::daemon_lock::legacy_daemon_lock_path(dir.path());
+        let pid_path = crate::daemon_lock::legacy_daemon_pid_path(dir.path());
+        let _holder = crate::daemon_lock::DaemonLock::acquire(&lock_path).expect("hold lock");
+        std::fs::write(
+            &pid_path,
+            serde_json::json!({
+                "pid": std::process::id(),
+                "port": 6919,
+                "global_db": other_db_path.display().to_string(),
+                "version": crate::build_info::PKG_VERSION,
+                "git_sha": crate::build_info::GIT_SHA,
+            })
+            .to_string(),
+        )
+        .expect("write foreign pid receipt");
+
+        let err = kill_daemon(dir.path(), &global_db_path, true, Duration::from_secs(1))
+            .await
+            .expect_err("foreign daemon must return error even with --force");
+        assert!(
+            err.to_string().contains("refusing to kill foreign daemon"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_kill_waits_for_exit_and_lock_release_and_times_out_if_stuck() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let global_db_path = dir.path().join("global").join("tachi-memory.db");
+        let lock_path = crate::daemon_lock::scoped_daemon_lock_path(dir.path(), &global_db_path);
+        let pid_path = crate::daemon_lock::scoped_daemon_pid_path(dir.path(), &global_db_path);
+
+        // Spawn a child that traps SIGTERM, sleeps briefly, then exits cleanly.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "trap 'sleep 0.15; exit 0' TERM; while true; do sleep 1; done"])
+            .spawn()
+            .expect("spawn test child");
+        let child_pid = child.id() as i32;
+        std::fs::write(&lock_path, format!("{child_pid}\n")).expect("seed child lock pid");
+        std::fs::write(
+            &pid_path,
+            serde_json::json!({
+                "pid": child_pid,
+                "port": 6919,
+                "global_db": global_db_path.display().to_string(),
+                "version": crate::build_info::PKG_VERSION,
+                "git_sha": crate::build_info::GIT_SHA,
+            })
+            .to_string(),
+        )
+        .expect("seed child pid receipt");
+
+        // Reap the child on a background thread so kill(pid, 0) observes exit promptly.
+        let reaper = std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+
+        // Give sh a moment to install its trap.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        kill_daemon(dir.path(), &global_db_path, false, Duration::from_secs(5))
+            .await
+            .expect("kill_daemon should wait for child exit and lock release");
+        reaper.join().expect("reaper thread");
+        assert!(
+            !process_alive(i64::from(child_pid)),
+            "child process must have exited before kill_daemon returned"
+        );
+        crate::daemon_lock::DaemonLock::acquire(&lock_path)
+            .expect("lock must be immediately acquirable after kill_daemon returns");
+
+        // Now verify timeout behavior with a child that ignores SIGTERM.
+        let mut stuck = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; while true; do sleep 1; done"])
+            .spawn()
+            .expect("spawn stuck child");
+        let stuck_pid = stuck.id() as i32;
+        std::fs::write(&lock_path, format!("{stuck_pid}\n")).expect("seed stuck lock pid");
+        std::fs::write(
+            &pid_path,
+            serde_json::json!({
+                "pid": stuck_pid,
+                "port": 6919,
+                "global_db": global_db_path.display().to_string(),
+                "version": crate::build_info::PKG_VERSION,
+                "git_sha": crate::build_info::GIT_SHA,
+            })
+            .to_string(),
+        )
+        .expect("seed stuck pid receipt");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let err = kill_daemon(
+            dir.path(),
+            &global_db_path,
+            false,
+            Duration::from_millis(150),
+        )
+        .await
+        .expect_err("stuck process must trigger timeout error");
+        let _ = stuck.kill();
+        let _ = stuck.wait();
+        assert!(
+            err.to_string().contains("timed out"),
+            "timeout error expected: {err}"
+        );
     }
 }

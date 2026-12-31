@@ -201,7 +201,7 @@ async fn render_one(
         }
         crate::status_ops::DaemonStatus::None => {
             println!(
-                "  [!] no daemon running (single-process/stdio mode; background tasks paused)"
+                "  [!] no HTTP daemon running (background tasks paused; run `tachi daemon start`)"
             );
         }
     }

@@ -23,7 +23,10 @@ fn startup_test_cli() -> Cli {
         gc_enabled: None,
         gc_initial_delay_secs: None,
         gc_interval_secs: None,
-        command: Some(Commands::Serve),
+        command: Some(Commands::Serve {
+            daemon: false,
+            port: None,
+        }),
     }
 }
 
@@ -106,7 +109,10 @@ async fn legacy_global_copy_requires_destination_ownership_and_preserves_existin
         home: root.path().to_path_buf(),
         app_home: app_home.clone(),
         operator_config_home: None,
-        command: Commands::Serve,
+        command: Commands::Serve {
+            daemon: false,
+            port: None,
+        },
         defer_manifest_startup: true,
         git_root: None,
         schema_migration: memcore::MigrationAuthority::Deny,
@@ -248,7 +254,10 @@ fn startup_test_context(root: &Path, app_home: &Path) -> StartupContext {
         home: root.to_path_buf(),
         app_home: app_home.to_path_buf(),
         operator_config_home: None,
-        command: Commands::Serve,
+        command: Commands::Serve {
+            daemon: false,
+            port: None,
+        },
         defer_manifest_startup: false,
         git_root: Some(root.to_path_buf()),
         schema_migration: memcore::MigrationAuthority::Deny,
@@ -1070,11 +1079,16 @@ fn daily_distill_marker_path_lives_under_app_home() {
 
 #[test]
 fn no_project_serve_detaches_launch_cwd_only_for_mcp_serve() {
-    assert!(no_project_serve_detaches_launch_cwd(&Commands::Serve, true));
-    assert!(!no_project_serve_detaches_launch_cwd(
-        &Commands::Serve,
-        false
-    ));
+    let serve = Commands::Serve {
+        daemon: false,
+        port: None,
+    };
+    let daemon_start = Commands::Daemon {
+        action: DaemonAction::Start { port: None },
+    };
+    assert!(no_project_serve_detaches_launch_cwd(&serve, true));
+    assert!(no_project_serve_detaches_launch_cwd(&daemon_start, true));
+    assert!(!no_project_serve_detaches_launch_cwd(&serve, false));
     assert!(!no_project_serve_detaches_launch_cwd(
         &Commands::Stats,
         true
@@ -1083,14 +1097,18 @@ fn no_project_serve_detaches_launch_cwd_only_for_mcp_serve() {
 
 #[test]
 fn project_local_env_loading_skips_no_project_and_vault_commands() {
-    assert!(!should_load_project_local_env(&Commands::Serve, true));
+    let serve = Commands::Serve {
+        daemon: false,
+        port: None,
+    };
+    assert!(!should_load_project_local_env(&serve, true));
     assert!(!should_load_project_local_env(
         &Commands::Vault {
             action: tachi_bootstrap::cli::VaultAction::Status,
         },
         false
     ));
-    assert!(should_load_project_local_env(&Commands::Serve, false));
+    assert!(should_load_project_local_env(&serve, false));
 }
 
 #[test]
@@ -1148,13 +1166,30 @@ fn vault_status_does_not_create_project_alias_from_cwd() {
 
 #[test]
 fn manifest_startup_is_deferred_for_no_project_daemon_serve() {
-    assert!(should_defer_manifest_startup(&Commands::Serve, true, true));
+    assert!(should_defer_manifest_startup(
+        &Commands::Serve {
+            daemon: true,
+            port: None,
+        },
+        true,
+        true
+    ));
+    assert!(should_defer_manifest_startup(
+        &Commands::Daemon {
+            action: DaemonAction::Start { port: None },
+        },
+        true,
+        true
+    ));
 }
 
 #[test]
 fn manifest_startup_stays_enabled_for_no_project_stdio_serve() {
     assert!(!should_defer_manifest_startup(
-        &Commands::Serve,
+        &Commands::Serve {
+            daemon: false,
+            port: None,
+        },
         false,
         true
     ));
@@ -1163,7 +1198,10 @@ fn manifest_startup_stays_enabled_for_no_project_stdio_serve() {
 #[test]
 fn manifest_startup_stays_enabled_for_project_daemon_serve() {
     assert!(!should_defer_manifest_startup(
-        &Commands::Serve,
+        &Commands::Serve {
+            daemon: true,
+            port: None,
+        },
         true,
         false
     ));
@@ -1852,15 +1890,17 @@ fn retired_stdio_refuses_before_startup_or_store_side_effects() {
             cli.global_db = Some(global.clone());
             cli.project_db = Some(project.clone());
             cli.allow_schema_migration = true;
-            if !explicit_serve {
+            if explicit_serve {
+                let error = tokio_main(cli).unwrap_err().to_string();
+                assert!(error.contains("stdio has been retired"), "{error}");
+                assert!(
+                    error.contains("tachi daemon start --port 6919"),
+                    "{error}"
+                );
+            } else {
                 cli.command = None;
+                tokio_main(cli).expect("bare tachi should print help and exit 0");
             }
-            let error = tokio_main(cli).unwrap_err().to_string();
-            assert!(error.contains("stdio has been retired"), "{error}");
-            assert!(
-                error.contains("tachi --daemon --port 6919 serve"),
-                "{error}"
-            );
             assert!(!project.parent().unwrap().exists());
             if existing {
                 assert_eq!(std::fs::read(&global).unwrap(), b"existing DB sentinel");
@@ -1992,7 +2032,10 @@ async fn manifest_init_then_delete_apply_on_clean_clone_defers_alias_until_db_ma
     );
 
     let mut serve_cli = startup_test_cli();
-    serve_cli.command = Some(Commands::Serve);
+    serve_cli.command = Some(Commands::Serve {
+        daemon: false,
+        port: None,
+    });
     let mut serve_ctx = startup_test_context(&root, &app_home);
     serve_ctx.home = fixture.path().to_path_buf();
     let hygiene = run_startup_hygiene(&serve_cli, &serve_ctx, &global_db)

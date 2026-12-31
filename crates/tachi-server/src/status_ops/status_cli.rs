@@ -4,7 +4,7 @@ mod foundry;
 mod status_render;
 mod watcher;
 
-pub(crate) use daemon_cli::run_daemon;
+pub(crate) use daemon_cli::{run_daemon, stop_daemon_for_restart};
 pub(crate) use foundry::run_foundry;
 // Test-only re-export (`status_ops/tests` uses `status_cli::is_checkpoint_fixture_path`).
 #[cfg(test)]

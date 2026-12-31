@@ -1,4 +1,4 @@
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use std::path::PathBuf;
 
 // ─── CLI Arguments ────────────────────────────────────────────────────────────
@@ -83,9 +83,45 @@ pub struct Cli {
     #[arg(long)]
     pub gc_interval_secs: Option<u64>,
 
-    /// CLI command (defaults to `serve` when omitted)
+    /// CLI command (prints help when omitted unless `--daemon` is passed)
     #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+impl Cli {
+    /// Returns true when this invocation starts the resident HTTP daemon
+    /// (`tachi --daemon`, `tachi --daemon serve`, `tachi serve --daemon`,
+    /// `tachi daemon start`, or `tachi daemon restart`).
+    pub fn is_daemon_start(&self) -> bool {
+        match self.command.as_ref() {
+            None => self.daemon,
+            Some(Commands::Serve { daemon, .. }) => self.daemon || *daemon,
+            Some(Commands::Daemon {
+                action: DaemonAction::Start { .. } | DaemonAction::Restart { .. },
+            }) => true,
+            _ => false,
+        }
+    }
+
+    /// Returns the effective HTTP daemon port, preferring a subcommand `--port`
+    /// override over the top-level `--port` flag.
+    pub fn effective_daemon_port(&self) -> u16 {
+        match self.command.as_ref() {
+            Some(Commands::Serve { port: Some(p), .. })
+            | Some(Commands::Daemon {
+                action: DaemonAction::Start { port: Some(p) },
+            })
+            | Some(Commands::Daemon {
+                action: DaemonAction::Restart { port: Some(p), .. },
+            }) => *p,
+            _ => self.port,
+        }
+    }
+
+    /// Print top-level CLI help to stdout.
+    pub fn print_help() -> std::io::Result<()> {
+        Self::command().print_help()
+    }
 }
 
 mod a2a_actions;

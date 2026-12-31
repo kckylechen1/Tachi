@@ -1884,3 +1884,64 @@ fn remember_parses_tags_and_references_flags() {
             ]
     ));
 }
+
+#[test]
+fn cli_entry_and_daemon_lifecycle_verbs_parse_consistently() {
+    let bare = Cli::try_parse_from(["tachi"]).expect("bare tachi should parse");
+    assert!(!bare.daemon);
+    assert!(bare.command.is_none());
+    assert!(!bare.is_daemon_start());
+    assert_eq!(bare.effective_daemon_port(), 6919);
+
+    let launch_agent = Cli::try_parse_from([
+        "tachi",
+        "--daemon",
+        "--port",
+        "7123",
+        "--global-db",
+        "/tmp/global.db",
+        "--no-project-db",
+    ])
+    .expect("LaunchAgent --daemon invocation without subcommand should parse");
+    assert!(launch_agent.daemon);
+    assert!(launch_agent.command.is_none());
+    assert!(launch_agent.is_daemon_start());
+    assert_eq!(launch_agent.effective_daemon_port(), 7123);
+
+    let legacy_serve = Cli::try_parse_from(["tachi", "--daemon", "--port", "7124", "serve"])
+        .expect("legacy `tachi --daemon --port <p> serve` should parse");
+    assert!(legacy_serve.is_daemon_start());
+    assert_eq!(legacy_serve.effective_daemon_port(), 7124);
+
+    let natural_serve = Cli::try_parse_from(["tachi", "serve", "--daemon", "--port", "7125"])
+        .expect("`tachi serve --daemon --port <p>` should parse");
+    assert!(natural_serve.is_daemon_start());
+    assert_eq!(natural_serve.effective_daemon_port(), 7125);
+
+    let bare_serve = Cli::try_parse_from(["tachi", "serve"]).expect("`tachi serve` should parse");
+    assert!(!bare_serve.is_daemon_start());
+
+    let daemon_start = Cli::try_parse_from(["tachi", "daemon", "start", "--port", "7126"])
+        .expect("`tachi daemon start --port <p>` should parse");
+    assert!(daemon_start.is_daemon_start());
+    assert_eq!(daemon_start.effective_daemon_port(), 7126);
+
+    let daemon_restart =
+        Cli::try_parse_from(["tachi", "daemon", "restart", "--port", "7127", "--force"])
+            .expect("`tachi daemon restart --port <p> --force` should parse");
+    assert!(daemon_restart.is_daemon_start());
+    assert_eq!(daemon_restart.effective_daemon_port(), 7127);
+    assert!(matches!(
+        daemon_restart.command,
+        Some(Commands::Daemon {
+            action: DaemonAction::Restart {
+                port: Some(7127),
+                force: true,
+            }
+        })
+    ));
+
+    let daemon_status = Cli::try_parse_from(["tachi", "--daemon", "daemon", "status"])
+        .expect("unrelated subcommand with top-level --daemon should parse");
+    assert!(!daemon_status.is_daemon_start());
+}

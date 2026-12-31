@@ -93,8 +93,15 @@ pub struct RecallCoverageArgs {
 pub enum Commands {
     /// Search local Antigravity, Claude Code, Codex and OpenCode discussions as JSON without opening Tachi stores.
     History(Box<HistoryArgs>),
-    /// Start MCP Server (default when no subcommand is provided)
-    Serve,
+    /// Start the HTTP MCP daemon (requires `--daemon`; prefer `tachi daemon start`)
+    Serve {
+        /// Start the resident HTTP MCP daemon (required for serve; stdio is retired)
+        #[arg(long)]
+        daemon: bool,
+        /// Port for HTTP daemon (default: 6919)
+        #[arg(long)]
+        port: Option<u16>,
+    },
     /// Local mailbox and remote admission administration.
     A2a {
         #[command(subcommand)]
@@ -595,7 +602,7 @@ pub enum Commands {
         #[arg(long)]
         all_dbs: bool,
     },
-    /// Inspect or terminate the running tachi daemon.
+    /// Start, restart, inspect, or stop the resident HTTP tachi daemon.
     Daemon {
         #[command(subcommand)]
         action: DaemonAction,

@@ -6,7 +6,7 @@ use memcore::MemoryStore;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tachi_bootstrap::cli::{Cli, Commands};
+use tachi_bootstrap::cli::{Cli, Commands, DaemonAction};
 use tachi_hub::should_expose_skill_tool;
 
 mod backfill_commands;
@@ -29,8 +29,18 @@ pub(crate) use self::daemon::{daemon_http_router, observe_daemon_health_reads_fo
 use self::logging::*;
 use self::runtime::*;
 
+fn is_serve_like_command(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Serve { .. }
+            | Commands::Daemon {
+                action: DaemonAction::Start { .. } | DaemonAction::Restart { .. }
+            }
+    )
+}
+
 fn no_project_serve_detaches_launch_cwd(command: &Commands, no_project_db: bool) -> bool {
-    no_project_db && matches!(command, Commands::Serve)
+    no_project_db && is_serve_like_command(command)
 }
 
 fn should_load_project_local_env(command: &Commands, no_project_db: bool) -> bool {
@@ -38,7 +48,7 @@ fn should_load_project_local_env(command: &Commands, no_project_db: bool) -> boo
 }
 
 fn should_defer_manifest_startup(command: &Commands, daemon: bool, no_project_db: bool) -> bool {
-    daemon && no_project_db && matches!(command, Commands::Serve)
+    daemon && no_project_db && is_serve_like_command(command)
 }
 
 fn is_a2a_sticky_cutover(command: &Commands) -> bool {
@@ -666,7 +676,10 @@ fn initialize_startup_context(cli: &Cli) -> Result<StartupContext, Box<dyn std::
     }
     let app_home = app_home_resolution.path;
 
-    let command = cli.command.clone().unwrap_or(Commands::Serve);
+    let command = cli.command.clone().unwrap_or(Commands::Serve {
+        daemon: cli.daemon,
+        port: None,
+    });
     if let Commands::Migrate {
         apply,
         rename_legacy,
@@ -689,7 +702,7 @@ fn initialize_startup_context(cli: &Cli) -> Result<StartupContext, Box<dyn std::
     }
     let load_project_local_env = should_load_project_local_env(&command, cli.no_project_db);
     let defer_manifest_startup =
-        should_defer_manifest_startup(&command, cli.daemon, cli.no_project_db);
+        should_defer_manifest_startup(&command, cli.is_daemon_start(), cli.no_project_db);
     let git_root = if load_project_local_env {
         find_project_git_root()
     } else {
@@ -721,7 +734,7 @@ fn initialize_startup_context(cli: &Cli) -> Result<StartupContext, Box<dyn std::
     {
         // Refuse unsupported singleton ownership before tracing or cwd setup.
         #[cfg(not(windows))]
-        if matches!(command, Commands::Serve) {
+        if is_serve_like_command(&command) {
             return Err(crate::daemon_lock::unsupported_daemon_lock_error().into());
         }
         if !read_only_migrate_plan {
@@ -796,7 +809,7 @@ async fn resolve_global_db(
             target: "tachi::manifest::startup",
             "--daemon --no-project-db serve deferred manifest startup hygiene"
         );
-    } else if matches!(ctx.command, Commands::Serve) && manifest_path.exists() {
+    } else if is_serve_like_command(&ctx.command) && manifest_path.exists() {
         match crate::manifest::gc_manifest(&manifest_path) {
             Ok(report) => {
                 if report.aborted {
@@ -1167,7 +1180,7 @@ async fn run_startup_hygiene(
         return Ok(None);
     }
 
-    if cli.daemon && project_db_path.is_some() {
+    if cli.is_daemon_start() && project_db_path.is_some() {
         if explicit_project_db {
             eprintln!(
                 "Daemon mode: using explicit project DB path {} (single-project mode)",
@@ -1343,12 +1356,13 @@ fn build_server_state(
     if embedded_mcp_facade() {
         eprintln!("[embedded-mcp] owner background tasks disabled; forwarding to scoped daemon");
     } else {
-        if !cli.daemon {
+        let is_daemon = cli.is_daemon_start();
+        if !is_daemon {
             bg_handles.extend(hygiene.spawn_wal_and_gc(&server, true, &background_shutdown));
         }
         run_startup_integrity_checks(&server, hygiene.project_db_path.is_some())?;
         load_cached_skill_tools(&server);
-        if !cli.daemon {
+        if !is_daemon {
             bg_handles.push(report_pipeline_and_spawn_daily_distill(
                 &server,
                 &ctx.app_home,
@@ -1383,7 +1397,8 @@ async fn start_server_transport(
         crate::build_info::build_version_string(),
         crate::build_info::GIT_SHA
     );
-    eprintln!("Transport: HTTP daemon on port {}", cli.port);
+    let daemon_port = cli.effective_daemon_port();
+    eprintln!("Transport: HTTP daemon on port {daemon_port}");
     eprintln!("Global DB: {}", global_db_path.display());
     if let Some(ref p) = hygiene.project_db_path {
         eprintln!("Project DB: {}", p.display());
@@ -1433,7 +1448,7 @@ async fn start_server_transport(
             ctx.app_home.clone(),
             global_db_path.to_path_buf(),
             hygiene.project_db_path.clone(),
-            cli.port,
+            daemon_port,
             owner,
             release,
         )
@@ -1463,8 +1478,12 @@ async fn start_server_transport(
 }
 
 pub(super) fn tokio_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    if !cli.daemon && matches!(cli.command.as_ref(), None | Some(Commands::Serve)) {
-        return Err("Tachi MCP stdio has been retired. Start the resident HTTP server with `tachi --daemon --port 6919 serve`, then configure a native Streamable HTTP client at http://127.0.0.1:6919/mcp. Existing command/args MCP entries must be replaced with an HTTP URL; no stdin proxy or automatic daemon fallback is available.".into());
+    if !cli.daemon && cli.command.is_none() {
+        Cli::print_help()?;
+        return Ok(());
+    }
+    if matches!(cli.command.as_ref(), Some(Commands::Serve { .. })) && !cli.is_daemon_start() {
+        return Err("Tachi MCP stdio has been retired. Start the resident HTTP server with `tachi daemon start --port 6919` (or `tachi serve --daemon --port 6919`), then configure a native Streamable HTTP client at http://127.0.0.1:6919/mcp. Existing command/args MCP entries must be replaced with an HTTP URL; no stdin proxy or automatic daemon fallback is available.".into());
     }
     if let Some(Commands::Mcp {
         action: tachi_bootstrap::cli::McpAction::Task(args),
@@ -1516,7 +1535,7 @@ pub(super) fn tokio_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             crate::wiki_ops::ensure_wiki_export_supported()?;
         }
         #[cfg(not(windows))]
-        if cli.daemon && matches!(cli.command.as_ref(), None | Some(Commands::Serve)) {
+        if cli.is_daemon_start() {
             return Err(crate::daemon_lock::unsupported_daemon_lock_error().into());
         }
     }
@@ -1526,7 +1545,7 @@ pub(super) fn tokio_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // files and marking daemon mode call `set_var`, which no other thread's
     // `getenv` may race with.
     let ctx = initialize_startup_context(&cli)?;
-    if cli.daemon {
+    if cli.is_daemon_start() {
         // MCP write handlers execute locally instead of re-forwarding to
         // ourselves over HTTP.
         std::env::set_var("TACHI_DAEMON", "1");
@@ -1555,7 +1574,18 @@ async fn tokio_main_inner(
     shutdown_checkpoint: &mut ShutdownWalCheckpointer,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let global_db_path = resolve_global_db(&cli, &ctx).await?;
-    *daemon_lock = if cli.daemon && matches!(ctx.command, Commands::Serve) {
+    if let Commands::Daemon {
+        action: DaemonAction::Restart { force, .. },
+    } = &ctx.command
+    {
+        crate::status_ops::status_cli::stop_daemon_for_restart(
+            &ctx.app_home,
+            &global_db_path,
+            *force,
+        )
+        .await?;
+    }
+    *daemon_lock = if cli.is_daemon_start() {
         Some(daemon::acquire_startup_daemon_lock(
             &ctx.app_home,
             &global_db_path,
@@ -1569,7 +1599,7 @@ async fn tokio_main_inner(
     };
 
     let state = build_server_state(&cli, &ctx, &global_db_path, &hygiene)?;
-    let daemon_wal_paths = if cli.daemon && matches!(ctx.command, Commands::Serve) {
+    let daemon_wal_paths = if cli.is_daemon_start() {
         opened_daemon_wal_paths(&state.server)
     } else {
         Vec::new()

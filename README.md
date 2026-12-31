@@ -67,13 +67,17 @@ tachi daemon status
 
 ### 2. Start the daemon
 
-If you manage the daemon yourself, start it once with this command.
+If you manage the daemon yourself, start or restart it with `tachi daemon`:
 
 ```sh
-tachi --daemon --no-project-db --port 6919 serve
+tachi daemon start --port 6919
+# or global-only mode without a repo-local project DB:
+tachi --no-project-db daemon start --port 6919
+# restart an existing daemon cleanly:
+tachi daemon restart --port 6919
 ```
 
-First-party Tachi MCP is served **only over HTTP**. Clients never spawn or replace the daemon, and neither bare `tachi` nor `tachi serve` starts an MCP pipe.
+First-party Tachi MCP is served **only over HTTP**. Clients never spawn or replace the daemon; bare `tachi` prints CLI help, and `tachi serve` requires `--daemon` (for example `tachi serve --daemon --port 6919` or legacy `tachi --daemon --no-project-db --port 6919 serve`).
 
 ### 3. Connect your agent
 

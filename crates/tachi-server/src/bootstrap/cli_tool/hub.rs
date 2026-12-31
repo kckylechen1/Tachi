@@ -4,7 +4,9 @@ use memcore::HubCapability;
 use rusqlite::OptionalExtension as _;
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use tachi_bootstrap::cli::{Cli, Commands, HubAction, McpAction};
+use tachi_bootstrap::cli::{Cli, HubAction, McpAction};
+#[cfg(test)]
+use tachi_bootstrap::cli::Commands;
 
 use super::super::{open_cli_store, print_pretty_json};
 
@@ -63,9 +65,7 @@ fn resolve_hub_enable_preflight_db(cli: &Cli, home: &Path, app_home: &Path) -> O
     {
         return None;
     }
-    let defer_manifest = cli.daemon
-        && cli.no_project_db
-        && matches!(cli.command.as_ref(), None | Some(Commands::Serve));
+    let defer_manifest = cli.is_daemon_start() && cli.no_project_db;
     let manifest_path = app_home.join("manifest.json");
     if !defer_manifest && manifest_path.exists() {
         if let Some(entry) = crate::manifest::Manifest::load(&manifest_path)
