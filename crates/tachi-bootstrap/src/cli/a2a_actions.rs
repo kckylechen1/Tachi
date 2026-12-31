@@ -18,6 +18,15 @@ pub enum A2aAction {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum RemoteA2aAction {
+    /// Pull one advisory signed WorkClaim snapshot from an enrolled gateway.
+    Presence {
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        project: String,
+    },
     /// Freeze an authorized origin job, then make at most three durable attempts.
     Submit {
         #[arg(long, value_name = "PATH")]

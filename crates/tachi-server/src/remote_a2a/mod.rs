@@ -3,6 +3,8 @@
 mod admission;
 mod config;
 mod executor;
+mod presence;
+pub(crate) use presence::pull_presence;
 mod profile;
 mod rpc;
 mod submissions;
@@ -17,6 +19,18 @@ pub(crate) fn run(
     allow_schema_migration: bool,
 ) -> Result<(), Box<dyn Error>> {
     let path = match action {
+        RemoteA2aAction::Presence {
+            config,
+            peer,
+            project,
+        } => {
+            let snapshot = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(pull_presence(config, peer, project))?;
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            return Ok(());
+        }
         RemoteA2aAction::Serve { config }
         | RemoteA2aAction::Submit { config, .. }
         | RemoteA2aAction::Resume { config, .. }
@@ -94,7 +108,9 @@ pub(crate) fn run(
                 Ok(())
             }
             // A probe returned above, before any store was opened.
-            RemoteA2aAction::Probe { .. } => unreachable!("probe returned before the store"),
+            RemoteA2aAction::Probe { .. } | RemoteA2aAction::Presence { .. } => {
+                unreachable!("read-only command returned before the store")
+            }
             RemoteA2aAction::Submit { .. }
             | RemoteA2aAction::Resume { .. }
             | RemoteA2aAction::Status { .. }

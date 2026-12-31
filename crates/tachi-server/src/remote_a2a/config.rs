@@ -35,6 +35,11 @@ pub(super) struct Peer {
     /// Independent outbound permission; inbound grants never authorize egress.
     #[serde(default)]
     pub outbound: Vec<OriginGrant>,
+    /// Exact canonical project names, independent of job permissions.
+    #[serde(default)]
+    pub presence_import: Vec<String>,
+    #[serde(default)]
+    pub presence_export: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -190,6 +195,17 @@ impl GatewayConfig {
             }
             if let Some(endpoint) = &peer.endpoint {
                 validate_endpoint(endpoint)?;
+            }
+            for projects in [&peer.presence_import, &peer.presence_export] {
+                if projects.len() > 64
+                    || projects.iter().any(|p| !identifier(p))
+                    || projects.iter().collect::<HashSet<_>>().len() != projects.len()
+                {
+                    return Err("invalid or ambiguous presence projects".into());
+                }
+            }
+            if !peer.presence_import.is_empty() && peer.endpoint.is_none() {
+                return Err("presence import requires an enrolled endpoint".into());
             }
             let mut repositories = HashSet::new();
             if peer.repositories.len() > 64

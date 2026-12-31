@@ -363,6 +363,7 @@ pub(super) async fn serve(
                     );
                     let router = Router::new()
                         .route("/health", get(health))
+                        .route("/presence", post(super::presence::handle))
                         .route("/rpc", post(super::rpc::handle))
                         .route("/.well-known/agent-card.json", get(super::rpc::agent_card))
                         .with_state(connection);
@@ -521,6 +522,7 @@ pub(super) fn pinned_client(
     .with_client_auth_cert(config.certificates()?, config.key()?)?;
     Ok(reqwest::Client::builder()
         .use_preconfigured_tls(tls)
+        .tls_info(true)
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
