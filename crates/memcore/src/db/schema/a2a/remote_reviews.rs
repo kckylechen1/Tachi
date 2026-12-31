@@ -1,7 +1,7 @@
 //! Product v48: bounded review output, retained with the remote envelope body.
 use super::*;
 
-const TABLE: &str = r#"
+pub(super) const TABLE: &str = r#"
 CREATE TABLE a2a_remote_review_results (
     envelope_id TEXT PRIMARY KEY NOT NULL,
     output TEXT NOT NULL CHECK (length(CAST(output AS BLOB)) <= 65536),
@@ -56,10 +56,12 @@ mod tests {
             )
             .unwrap()
         });
-        let store = MemoryStore::open_with_context(
-            path.to_str().unwrap(),
-            &DbOpenContext::open_existing_allow("v48 review migration"),
-        )
+        let store = with_prefix(48, || {
+            MemoryStore::open_with_context(
+                path.to_str().unwrap(),
+                &DbOpenContext::open_existing_allow("v48 review migration"),
+            )
+        })
         .unwrap();
         let conn = store.connection();
         assert_eq!(
@@ -98,7 +100,11 @@ mod tests {
         drop(raw);
         let mut context = DbOpenContext::open_existing_allow("current corrupt review table");
         context.migration = MigrationAuthority::Deny;
-        assert!(MemoryStore::open_with_context(path.to_str().unwrap(), &context).is_err());
+        assert!(with_prefix(48, || MemoryStore::open_with_context(
+            path.to_str().unwrap(),
+            &context
+        ))
+        .is_err());
         let raw = Connection::open(&path).unwrap();
         assert_eq!(
             raw.query_row(

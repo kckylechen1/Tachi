@@ -30,7 +30,7 @@ pub enum SnapshotError {
         "snapshot has a write-ahead log with frames or a rollback journal to recover beside it: {0}; checkpoint and truncate the log, or let a writable connection recover the journal, before an immutable open"
     )]
     PendingWrites(std::path::PathBuf),
-    #[error("unsupported snapshot schema version {0} (expected Portable 41/44 or Product 48)")]
+    #[error("unsupported snapshot schema version {0} (expected Portable 41/44 or Product 49)")]
     UnsupportedVersion(i64),
     #[error("corrupt or incomplete snapshot schema: {0}")]
     InvalidSchema(String),

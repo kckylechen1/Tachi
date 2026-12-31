@@ -121,7 +121,7 @@ pub(super) fn inspect(conn: &Connection) -> Result<SchemaCapabilities, SnapshotE
 pub(super) fn profile_for_version(version: i64) -> Result<StoreProfile, SnapshotError> {
     match version {
         41 | 44 => Ok(StoreProfile::PortableKernel),
-        48 => Ok(StoreProfile::TachiFull),
+        49 => Ok(StoreProfile::TachiFull),
         _ => Err(SnapshotError::UnsupportedVersion(version)),
     }
 }

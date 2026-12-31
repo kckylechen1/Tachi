@@ -26,27 +26,32 @@ pub use coordination::{
 mod remote;
 #[cfg(feature = "admin")]
 pub use remote::{
-    admit_remote_task, insert_remote_rejection, is_retained_task_quota_exceeded, list_remote_tasks,
+    admit_remote_task, complete_remote_workspace_task,
+    find_authorized_remote_task_by_idempotency_key, insert_remote_rejection,
+    is_retained_task_quota_exceeded, list_remote_tasks, read_authorized_remote_workspace_output,
     read_remote_task, read_remote_task_with_review, reconcile_active_remote_runs,
     reconcile_remote_run_if_expired, record_completed_remote_review,
     record_remote_task_cancel_requested, record_remote_task_cleanup, record_remote_task_started,
-    record_remote_task_terminal, NewRemoteTask, RemoteAdapterKind, RemoteAdmissionDecision,
-    RemoteCleanupStatus, RemoteJobGrant, RemoteLocalAdmissionSpec, RemoteReceiptDetail,
-    RemoteRejectionReason, RemoteRunLifecycleState, RemoteTask, RemoteTaskAccess,
-    RemoteTaskEnvelope, RemoteTaskHeader, RemoteTaskInsertOutcome, RemoteTaskPage,
-    RemoteTaskReceipt, RemoteTaskRun, RemoteTerminalOutcome, RemoteTerminalTransition,
-    A2A_REMOTE_JOB_KIND, MAX_REMOTE_JOB_BYTES, MAX_REMOTE_REVIEW_BYTES,
-    MAX_RETAINED_REMOTE_TASKS_PER_PEER, REMOTE_CLOCK_SKEW_TOLERANCE_SECS,
-    RETAINED_TASK_QUOTA_EXCEEDED,
+    record_remote_task_terminal, record_remote_workspace_stage, NewRemoteTask, RemoteAdapterKind,
+    RemoteAdmissionDecision, RemoteCleanupStatus, RemoteJobGrant, RemoteLocalAdmissionSpec,
+    RemoteReceiptDetail, RemoteRejectionReason, RemoteRunLifecycleState, RemoteTask,
+    RemoteTask as RemoteTaskSnapshot, RemoteTaskAccess, RemoteTaskEnvelope, RemoteTaskHeader,
+    RemoteTaskInsertOutcome, RemoteTaskPage, RemoteTaskReceipt, RemoteTaskRun, RemoteTaskTarget,
+    RemoteTerminalOutcome, RemoteTerminalTransition, RemoteWorkspaceApplyState,
+    RemoteWorkspaceGrant, RemoteWorkspaceOperation, RemoteWorkspaceOutcome, RemoteWorkspaceOutput,
+    A2A_REMOTE_JOB_KIND, A2A_REMOTE_JOB_V2_KIND, MAX_REMOTE_JOB_BYTES, MAX_REMOTE_REVIEW_BYTES,
+    MAX_REMOTE_WORKSPACE_BYTES, MAX_RETAINED_REMOTE_TASKS_PER_PEER,
+    REMOTE_CLOCK_SKEW_TOLERANCE_SECS, RETAINED_TASK_QUOTA_EXCEEDED,
 };
 #[cfg(feature = "admin")]
 mod submissions;
 #[cfg(feature = "admin")]
 pub use submissions::{
-    finish_remote_submission, prepare_remote_submission, read_remote_submission,
-    reconcile_remote_submission, remote_submission_attempt_is_current, reserve_remote_submission,
-    verify_append_only_provenance, RemoteSubmission, RemoteSubmissionAttempt,
-    RemoteSubmissionBinding, RemoteSubmissionResult,
+    finish_remote_submission, mark_remote_submission_cancel_requested, prepare_remote_submission,
+    read_remote_submission, reconcile_remote_submission, remote_submission_attempt_is_current,
+    reserve_remote_submission, verify_append_only_provenance, RemoteSubmission,
+    RemoteSubmission as RemoteSubmissionRow, RemoteSubmissionAttempt, RemoteSubmissionBinding,
+    RemoteSubmissionResult,
 };
 
 pub const A2A_COORDINATION_KIND: &str = "coordination/v1";

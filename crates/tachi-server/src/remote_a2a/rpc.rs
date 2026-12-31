@@ -14,7 +14,7 @@ use memcore::db::a2a::{
     admit_remote_task, is_retained_task_quota_exceeded, list_remote_tasks, read_remote_task,
     record_remote_task_cancel_requested, NewRemoteTask, RemoteAdapterKind, RemoteAdmissionDecision,
     RemoteJobGrant, RemoteLocalAdmissionSpec, RemoteRejectionReason, RemoteTask, RemoteTaskAccess,
-    RemoteTaskHeader, RemoteTaskInsertOutcome,
+    RemoteTaskHeader, RemoteTaskInsertOutcome, RemoteTaskTarget,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -277,6 +277,7 @@ fn binding(connection: &Connection) -> Result<memcore::VerifiedAdmissionBinding,
 fn access(connection: &Connection) -> RemoteTaskAccess {
     RemoteTaskAccess {
         destination_agent_identity_id: connection.config.agent_identity_id.clone(),
+        workspace_grants: vec![],
         destination_host_id: connection.config.host_id.clone(),
         grants: connection
             .peer
@@ -486,10 +487,17 @@ fn dispatch(
                 expires_at: job.expires_at.clone(),
                 recipient_agent_identity_id: job.recipient.clone(),
                 header: RemoteTaskHeader {
-                    repository: job.repository.clone(),
-                    job: job.job.as_str().to_string(),
-                    head_sha: job.head_sha.clone(),
-                    pull_request: job.pull_request.map(i64::from),
+                    target: match job.job {
+                        JobKind::ReviewRevision => RemoteTaskTarget::ReviewRevision {
+                            repository: job.repository.clone(),
+                            head_sha: job.head_sha.clone(),
+                        },
+                        JobKind::VerifyPr => RemoteTaskTarget::VerifyPr {
+                            repository: job.repository.clone(),
+                            head_sha: job.head_sha.clone(),
+                            pull_request: job.pull_request.map(i64::from),
+                        },
+                    },
                     origin_claim_id: job.origin_claim.claim_id.clone(),
                     origin_claim_version: job.origin_claim.transition_version as i64,
                     destination_host_id: connection.config.host_id.clone(),
@@ -688,6 +696,7 @@ fn dispatch(
 }
 
 fn task_value(task: &RemoteTask) -> Result<Value, RpcError> {
+    let (repository, head_sha) = task.header.target.git().ok_or(INTERNAL)?;
     let envelope = &task.envelope;
     let status_state = match envelope.current_state.as_str() {
         "remote_rejected" => "TASK_STATE_REJECTED",
@@ -761,8 +770,8 @@ fn task_value(task: &RemoteTask) -> Result<Value, RpcError> {
             "input_digest":envelope.body_digest,"origin":envelope.issuer_agent_identity_id,
             "origin_admission_ref":envelope.issuer_admission_id,
             "destination":envelope.recipient_agent_identity_id,"destination_host_id":task.header.destination_host_id,
-            "trust_domain":envelope.issuer_trust_domain,"repository":task.header.repository,
-            "head_sha":task.header.head_sha,"job":task.header.job,
+            "trust_domain":envelope.issuer_trust_domain,"repository":repository,
+            "head_sha":head_sha,"job":task.header.target.job(),
             "origin_claim":{"claim_id":task.header.origin_claim_id,"transition_version":task.header.origin_claim_version},
             "local_claim":local_claim,"local_run_id":local_run_id,"revision":envelope.state_version,"receipts":receipts
         }}

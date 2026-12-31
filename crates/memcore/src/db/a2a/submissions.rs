@@ -50,6 +50,8 @@ pub struct RemoteSubmission {
     pub remote_task_id: Option<String>,
     pub remote_receipt: Option<Value>,
     pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_at: Option<String>,
 }
 
 pub struct RemoteSubmissionAttempt {
@@ -124,7 +126,7 @@ fn authorize(
     Ok(())
 }
 
-const COLUMNS: &str = "submission_id,origin_agent_identity_id,origin_admission_id,binding,idempotency_key,nonce,trust_domain,body,body_digest,issued_at,expires_at,current_state,state_version,attempts,attempt_until,last_error,retry_allowed,remote_task_id,remote_receipt,updated_at";
+const COLUMNS: &str = "submission_id,origin_agent_identity_id,origin_admission_id,binding,idempotency_key,nonce,trust_domain,body,body_digest,issued_at,expires_at,current_state,state_version,attempts,attempt_until,last_error,retry_allowed,remote_task_id,remote_receipt,updated_at,cancel_requested_at";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteSubmission> {
     let json = |index| -> rusqlite::Result<Value> {
@@ -164,6 +166,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteSubmission> {
             None
         },
         updated_at: row.get(19)?,
+        cancel_requested_at: row.get(20)?,
     })
 }
 
@@ -185,6 +188,37 @@ pub fn read_remote_submission(
 ) -> Result<RemoteSubmission, MemoryError> {
     with_composable_write(conn, |conn| {
         admission(conn, actor)?;
+        read(conn, actor, id)
+    })
+}
+
+/// Freeze further sends without inventing a destination receipt. An unsent
+/// submission remains pending with zero attempts. An outstanding POST can
+/// still report its task id so the origin can forward the cancellation.
+pub fn mark_remote_submission_cancel_requested(
+    conn: &Connection,
+    actor: &A2aTransitionActor,
+    id: &str,
+) -> Result<RemoteSubmission, MemoryError> {
+    with_composable_write(conn, |conn| {
+        admission(conn, actor)?;
+        let current = read(conn, actor, id)?;
+        if current.cancel_requested_at.is_some() {
+            return Ok(current);
+        }
+        let changed = conn.execute(
+            "UPDATE a2a_remote_submissions SET cancel_requested_at=?3,updated_at=?3,
+                retry_allowed=0,state_version=state_version+1
+             WHERE submission_id=?1 AND origin_agent_identity_id=?2
+               AND current_state IN ('pending','in_flight','unknown','submitted','working')
+               AND cancel_requested_at IS NULL",
+            params![id, actor.agent_identity_id, now_utc_iso()],
+        )?;
+        if changed != 1 {
+            return Err(invalid(
+                "cannot request cancellation of a terminal submission",
+            ));
+        }
         read(conn, actor, id)
     })
 }
@@ -297,7 +331,8 @@ pub fn reserve_remote_submission(
         admission(conn, actor)?;
         let submission = read(conn, actor, id)?;
         let now = jiff::Timestamp::now();
-        if !submission.retry_allowed
+        if submission.cancel_requested_at.is_some()
+            || !submission.retry_allowed
             || matches!(
                 submission.current_state.as_str(),
                 "refused"
@@ -379,7 +414,7 @@ pub fn remote_submission_attempt_is_current(
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM a2a_remote_submissions WHERE submission_id=?1 AND
              origin_agent_identity_id=?2 AND attempt_token=?3 AND current_state='in_flight'
-             AND unixepoch(attempt_until)>unixepoch(?4))",
+             AND cancel_requested_at IS NULL AND unixepoch(attempt_until)>unixepoch(?4))",
             params![
                 attempt.submission.submission_id,
                 actor.agent_identity_id,
@@ -449,7 +484,7 @@ pub fn finish_remote_submission(
         };
         let changed = conn.execute(
             "UPDATE a2a_remote_submissions SET current_state=?4,state_version=state_version+1,
-             attempt_token=NULL,attempt_until=NULL,last_error=?5,retry_allowed=?6,remote_task_id=?7,
+             attempt_token=NULL,attempt_until=NULL,last_error=?5,retry_allowed=(?6 AND cancel_requested_at IS NULL),remote_task_id=?7,
              remote_receipt=?8,updated_at=?9 WHERE submission_id=?1 AND origin_agent_identity_id=?2
              AND attempt_token=?3 AND current_state='in_flight'",
             params![

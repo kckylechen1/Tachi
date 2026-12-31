@@ -26,6 +26,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
 
+mod target;
+pub use target::{
+    RemoteTaskTarget, RemoteWorkspaceApplyState, RemoteWorkspaceGrant, RemoteWorkspaceOperation,
+};
+mod workspace;
+pub use workspace::{
+    complete_remote_workspace_task, read_authorized_remote_workspace_output,
+    record_remote_workspace_stage, RemoteWorkspaceOutcome, RemoteWorkspaceOutput,
+    MAX_REMOTE_WORKSPACE_BYTES,
+};
+
+pub const A2A_REMOTE_JOB_V2_KIND: &str = "tachi.remote_job/v2";
 pub const A2A_REMOTE_JOB_KIND: &str = "tachi.remote_job/v1";
 pub const MAX_REMOTE_JOB_BYTES: usize = 32768;
 pub const MAX_REMOTE_REVIEW_BYTES: usize = 64 * 1024;
@@ -53,13 +65,9 @@ pub fn is_retained_task_quota_exceeded(error: &MemoryError) -> bool {
 /// Retained after body GC. The destination host comes from gateway config,
 /// not from a claim by the remote sender.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RemoteTaskHeader {
-    pub repository: String,
-    pub job: String,
-    pub head_sha: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pull_request: Option<i64>,
+    #[serde(flatten)]
+    pub target: RemoteTaskTarget,
     pub origin_claim_id: String,
     pub origin_claim_version: i64,
     pub destination_host_id: String,
@@ -79,6 +87,7 @@ pub struct RemoteTaskAccess {
     pub destination_agent_identity_id: String,
     pub destination_host_id: String,
     pub grants: Vec<RemoteJobGrant>,
+    pub workspace_grants: Vec<RemoteWorkspaceGrant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +156,7 @@ impl RemoteRejectionReason {
 pub enum RemoteAdapterKind {
     NativeReview,
     Dgx2VerifyPr,
+    NativeWorkspace,
 }
 
 impl RemoteAdapterKind {
@@ -154,6 +164,7 @@ impl RemoteAdapterKind {
         match self {
             Self::NativeReview => "native_review",
             Self::Dgx2VerifyPr => "dgx2_verify_pr",
+            Self::NativeWorkspace => "native_workspace",
         }
     }
 
@@ -161,6 +172,7 @@ impl RemoteAdapterKind {
         match raw {
             "native_review" => Ok(Self::NativeReview),
             "dgx2_verify_pr" => Ok(Self::Dgx2VerifyPr),
+            "native_workspace" => Ok(Self::NativeWorkspace),
             other => Err(format!("unknown remote adapter kind '{other}'")),
         }
     }
@@ -314,11 +326,10 @@ pub struct RemoteTaskRun {
     pub canonical_project: String,
     pub local_claim_id: String,
     pub local_claim_version: i64,
-    pub repository: String,
-    pub job: String,
-    pub head_sha: String,
+    #[serde(flatten)]
+    pub target: RemoteTaskTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pull_request: Option<i64>,
+    pub apply_state: Option<RemoteWorkspaceApplyState>,
     pub adapter_kind: RemoteAdapterKind,
     pub policy_profile: String,
     pub resource_slot: String,
@@ -385,15 +396,19 @@ const TASK_COLUMNS: &str = "e.envelope_id,e.kind,e.issuer_agent_identity_id,e.is
 // Count, cursor resolution and page selection use this identical predicate.
 // Grants are filtered before pagination; even a known foreign task id cannot
 // change the visible count or become a cursor into another principal's rows.
-const SCOPE: &str = "e.kind='tachi.remote_job/v1'
+const SCOPE: &str = "e.kind IN ('tachi.remote_job/v1','tachi.remote_job/v2')
     AND e.issuer_agent_identity_id=?1 AND e.issuer_trust_domain=?2
     AND e.recipient_agent_identity_id=?3
     AND json_extract(e.remote_metadata,'$.destination_host_id')=?4
-    AND EXISTS (
-        SELECT 1 FROM json_each(?5) AS grant
+    AND ((e.kind='tachi.remote_job/v1' AND EXISTS (
+        SELECT 1 FROM json_each(?5,'$.git') AS grant
         WHERE json_extract(grant.value,'$.repository')=json_extract(e.remote_metadata,'$.repository')
           AND json_extract(grant.value,'$.job')=json_extract(e.remote_metadata,'$.job')
-    )";
+    )) OR (e.kind='tachi.remote_job/v2' AND json_extract(e.remote_metadata,'$.job')='workspace_agent' AND EXISTS (
+        SELECT 1 FROM json_each(?5,'$.workspace') AS grant, json_each(grant.value,'$.operations') AS op
+        WHERE json_extract(grant.value,'$.workspace_id')=json_extract(e.remote_metadata,'$.workspace_id')
+          AND op.value=json_extract(e.remote_metadata,'$.workspace_operation')
+    )))";
 
 fn invalid(message: &str) -> MemoryError {
     MemoryError::InvalidArg(format!("remote task {message}"))
@@ -412,14 +427,7 @@ fn validate_access(access: &RemoteTaskAccess) -> Result<String, MemoryError> {
         &access.destination_agent_identity_id,
     )?;
     refuse_blank("remote destination host", &access.destination_host_id)?;
-    Ok(serde_json::to_string(&access.grants)?)
-}
-
-fn has_grant(access: &RemoteTaskAccess, header: &RemoteTaskHeader) -> bool {
-    access
-        .grants
-        .iter()
-        .any(|grant| grant.repository == header.repository && grant.job == header.job)
+    Ok(serde_json::json!({"git": access.grants, "workspace": access.workspace_grants}).to_string())
 }
 
 fn validate_request(
@@ -432,8 +440,6 @@ fn validate_request(
         ("remote envelope id", request.envelope_id.as_str()),
         ("remote nonce", request.nonce.as_str()),
         ("remote idempotency key", request.idempotency_key.as_str()),
-        ("remote repository", request.header.repository.as_str()),
-        ("remote head SHA", request.header.head_sha.as_str()),
         (
             "remote origin claim",
             request.header.origin_claim_id.as_str(),
@@ -444,26 +450,22 @@ fn validate_request(
     if request.canonical_body.is_empty() || request.canonical_body.len() > MAX_REMOTE_JOB_BYTES {
         return Err(invalid("body must contain 1..=32768 bytes"));
     }
-    if !matches!(request.header.job.as_str(), "review_revision" | "verify_pr")
-        || !(0..=MAX_SAFE_INTEGER).contains(&request.header.origin_claim_version)
-    {
+    if !(0..=MAX_SAFE_INTEGER).contains(&request.header.origin_claim_version) {
         return Err(invalid("has an unsupported job or origin claim version"));
     }
     if request.recipient_agent_identity_id != gateway.agent_identity_id
         || request.recipient_agent_identity_id != access.destination_agent_identity_id
         || request.header.destination_host_id != access.destination_host_id
-        || !has_grant(access, &request.header)
+        || !request.header.target.authorized(access)
     {
-        return Err(invalid(
-            "is not authorized for this destination and repository/job",
-        ));
+        return Err(invalid("is not authorized for this destination and target"));
     }
     // The outer wire parser owns the complete closed profile. Re-check the
     // fields that determine storage identity, replay and access here so a
     // producer cannot persist a header/grant unrelated to the digested body.
     let body: serde_json::Value = serde_json::from_str(&request.canonical_body)?;
     for (field, expected) in [
-        ("kind", A2A_REMOTE_JOB_KIND),
+        ("kind", request.header.target.kind()),
         ("sender", binding.agent_identity_id.as_str()),
         ("recipient", request.recipient_agent_identity_id.as_str()),
         ("trust_domain", binding.trust_domain.as_str()),
@@ -471,9 +473,6 @@ fn validate_request(
         ("nonce", request.nonce.as_str()),
         ("issued_at", request.issued_at.as_str()),
         ("expires_at", request.expires_at.as_str()),
-        ("repository", request.header.repository.as_str()),
-        ("head_sha", request.header.head_sha.as_str()),
-        ("job", request.header.job.as_str()),
     ] {
         if body.get(field).and_then(serde_json::Value::as_str) != Some(expected) {
             return Err(invalid(
@@ -487,27 +486,7 @@ fn validate_request(
     {
         return Err(invalid("body does not match its retained origin claim"));
     }
-    match request.header.job.as_str() {
-        "review_revision" => {
-            if request.header.pull_request.is_some() || body.get("pull_request").is_some() {
-                return Err(invalid("review_revision must not carry pull_request"));
-            }
-        }
-        "verify_pr" => match (
-            request.header.pull_request,
-            body.get("pull_request").and_then(serde_json::Value::as_i64),
-        ) {
-            (Some(pr), Some(body_pr))
-                if pr == body_pr && (1..=i64::from(u32::MAX)).contains(&pr) => {}
-            _ => {
-                return Err(invalid(
-                    "verify_pr requires a matching positive pull_request",
-                ))
-            }
-        },
-        _ => unreachable!("checked above"),
-    }
-    Ok(())
+    request.header.target.validate_body(&body)
 }
 
 fn validate_admission_spec(
@@ -528,11 +507,7 @@ fn validate_admission_spec(
     if spec.writable && spec.worktree_path.trim().is_empty() {
         return Err(invalid("writable admission requires a worktree path"));
     }
-    let expected_adapter = match header.job.as_str() {
-        "review_revision" => RemoteAdapterKind::NativeReview,
-        "verify_pr" => RemoteAdapterKind::Dgx2VerifyPr,
-        _ => return Err(invalid("unsupported remote job")),
-    };
+    let expected_adapter = header.target.adapter(spec.writable)?;
     if spec.adapter_kind != expected_adapter {
         return Err(invalid("adapter kind does not match remote job"));
     }
@@ -576,7 +551,7 @@ fn sqlite_now_ts(conn: &Connection) -> Result<(String, jiff::Timestamp), MemoryE
     Ok((now, parsed))
 }
 
-const RUN_COLUMNS: &str = "local_run_id,canonical_project,local_claim_id,local_claim_version,repository,job,head_sha,pull_request,adapter_kind,policy_profile,resource_slot,lifecycle_state,cleanup_state,external_ref,admitted_at,updated_at";
+const RUN_COLUMNS: &str = "local_run_id,canonical_project,local_claim_id,local_claim_version,repository,job,head_sha,pull_request,adapter_kind,policy_profile,resource_slot,lifecycle_state,cleanup_state,external_ref,admitted_at,updated_at,workspace_id,enrollment_revision,workspace_operation,baseline_digest,apply_state";
 
 fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteTaskRun> {
     let adapter_raw: String = row.get(8)?;
@@ -597,10 +572,34 @@ fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteTaskRun> {
         canonical_project: row.get(1)?,
         local_claim_id: row.get(2)?,
         local_claim_version: row.get(3)?,
-        repository: row.get(4)?,
-        job: row.get(5)?,
-        head_sha: row.get(6)?,
-        pull_request: row.get(7)?,
+        target: match row.get::<_, String>(5)?.as_str() {
+            "review_revision" => RemoteTaskTarget::ReviewRevision {
+                repository: row.get(4)?,
+                head_sha: row.get(6)?,
+            },
+            "verify_pr" => RemoteTaskTarget::VerifyPr {
+                repository: row.get(4)?,
+                head_sha: row.get(6)?,
+                pull_request: row.get(7)?,
+            },
+            "workspace_agent" => RemoteTaskTarget::WorkspaceAgent {
+                workspace_id: row.get(16)?,
+                enrollment_revision: row.get(17)?,
+                workspace_operation: serde_json::from_value(serde_json::Value::String(
+                    row.get(18)?,
+                ))
+                .map_err(|e| conv_err(18, e.to_string()))?,
+                baseline_digest: row.get(19)?,
+            },
+            other => return Err(conv_err(5, format!("unknown remote job '{other}'"))),
+        },
+        apply_state: row
+            .get::<_, Option<String>>(20)?
+            .map(|raw| {
+                serde_json::from_value(serde_json::Value::String(raw))
+                    .map_err(|e| conv_err(20, e.to_string()))
+            })
+            .transpose()?,
         adapter_kind: RemoteAdapterKind::parse(&adapter_raw).map_err(|e| conv_err(8, e))?,
         policy_profile: row.get(9)?,
         resource_slot: row.get(10)?,
@@ -838,7 +837,7 @@ fn insert_envelope(
           recipient_identity_assurance,issuer_trust_domain,recipient_trust_domain,
           issuer_trust_basis,recipient_trust_basis,idempotency_key,created_at,expires_at,
           current_state,state_version,canonical_project,remote_nonce,remote_metadata)
-         VALUES (?1,'tachi.remote_job/v1',?2,?3,?4,?5,?6,?7,?8,'verified','self_asserted',?9,
+         VALUES (?1,?17,?2,?3,?4,?5,?6,?7,?8,'verified','self_asserted',?9,
                  'same_host','current_verified_mtls_peer','current_local_connection',?10,?11,?12,
                  ?13,2,?14,?15,?16)",
         params![
@@ -855,9 +854,10 @@ fn insert_envelope(
             created_at,
             expires_at,
             current_state,
-            format!("remote:{}", request.header.repository),
+            request.header.target.project(),
             request.nonce,
-            metadata
+            metadata,
+            request.header.target.kind()
         ],
     )?;
     Ok(())
@@ -942,7 +942,7 @@ pub fn admit_remote_task(
         let existing: Option<(String, String)> = conn
             .query_row(
                 "SELECT envelope_id,body_digest FROM a2a_envelopes
-                 WHERE kind='tachi.remote_job/v1' AND issuer_agent_identity_id=?1 AND idempotency_key=?2",
+                 WHERE kind IN ('tachi.remote_job/v1','tachi.remote_job/v2') AND issuer_agent_identity_id=?1 AND idempotency_key=?2",
                 params![binding.agent_identity_id, request.idempotency_key],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -961,7 +961,7 @@ pub fn admit_remote_task(
         }
         let nonce_used: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM a2a_envelopes
-             WHERE kind='tachi.remote_job/v1' AND issuer_agent_identity_id=?1
+             WHERE kind IN ('tachi.remote_job/v1','tachi.remote_job/v2') AND issuer_agent_identity_id=?1
                AND issuer_trust_domain=?2 AND remote_nonce=?3)",
             params![
                 binding.agent_identity_id,
@@ -992,47 +992,15 @@ pub fn admit_remote_task(
         let expires_at = crate::db::common::normalize_utc_iso(&request.expires_at)?;
         let retained: i64 = conn.query_row(
             "SELECT COUNT(*) FROM a2a_envelopes
-             WHERE issuer_agent_identity_id=?1 AND kind='tachi.remote_job/v1' AND body IS NOT NULL",
+             WHERE issuer_agent_identity_id=?1 AND kind IN ('tachi.remote_job/v1','tachi.remote_job/v2') AND body IS NOT NULL",
             params![binding.agent_identity_id],
             |row| row.get(0),
         )?;
         if retained >= MAX_RETAINED_REMOTE_TASKS_PER_PEER {
             return Err(invalid("retained task quota exceeded"));
         }
-        let spec = match decision {
-            RemoteAdmissionDecision::Reject(reason) => {
-                return finish_rejected_admission(
-                    conn,
-                    binding,
-                    gateway,
-                    &local.admission_id,
-                    access,
-                    &grants,
-                    request,
-                    &digest,
-                    &created_at,
-                    &expires_at,
-                    &now,
-                    *reason,
-                );
-            }
-            RemoteAdmissionDecision::Admit(spec)
-            | RemoteAdmissionDecision::AdmitSupervised(spec) => {
-                validate_admission_spec(&request.header, spec)?;
-                spec
-            }
-        };
-        if matches!(decision, RemoteAdmissionDecision::Admit(_)) {
-            reconcile_active_remote_runs(conn, gateway)?;
-        }
-        let active_in_slot: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM a2a_remote_runs
-             WHERE resource_slot=?1 AND lifecycle_state IN ('admitted','started','cancel_requested')",
-            params![spec.resource_slot],
-            |row| row.get(0),
-        )?;
-        if active_in_slot >= i64::from(spec.max_concurrent_runs) {
-            return finish_rejected_admission(
+        let reject = |reason| {
+            finish_rejected_admission(
                 conn,
                 binding,
                 gateway,
@@ -1044,8 +1012,41 @@ pub fn admit_remote_task(
                 &created_at,
                 &expires_at,
                 &now,
-                RemoteRejectionReason::ResourceExhausted,
-            );
+                reason,
+            )
+        };
+        let spec = match decision {
+            RemoteAdmissionDecision::Reject(reason) => return reject(*reason),
+            RemoteAdmissionDecision::Admit(spec)
+            | RemoteAdmissionDecision::AdmitSupervised(spec) => {
+                validate_admission_spec(&request.header, spec)?;
+                spec
+            }
+        };
+        if matches!(decision, RemoteAdmissionDecision::Admit(_)) {
+            reconcile_active_remote_runs(conn, gateway)?;
+        }
+        let (branch, expected_head, role, scope) = request.header.target.claim_fields();
+        // A workspace can have distinct staging paths, issue refs and slots.
+        // Its enrolled writer must still be exclusive across all of them.
+        let writer_conflict = spec.writable && spec.adapter_kind == RemoteAdapterKind::NativeWorkspace
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_claims WHERE canonical_project=?1 AND branch=?2
+                 AND role='remote_workspace' AND mode='writable' AND state IN ('active','orphaned'))",
+                params![spec.canonical_project, branch], |row| row.get::<_,bool>(0),
+            )?;
+        let active_in_slot: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM a2a_remote_runs
+             WHERE resource_slot=?1 AND lifecycle_state IN ('admitted','started','cancel_requested')",
+            params![spec.resource_slot],
+            |row| row.get(0),
+        )?;
+        if writer_conflict || active_in_slot >= i64::from(spec.max_concurrent_runs) {
+            return reject(if writer_conflict {
+                RemoteRejectionReason::ClaimConflict
+            } else {
+                RemoteRejectionReason::ResourceExhausted
+            });
         }
         let local_run_id = format!("rrun-{}", uuid::Uuid::new_v4());
         let local_claim_id = format!("rclaim-{}", uuid::Uuid::new_v4());
@@ -1059,19 +1060,16 @@ pub fn admit_remote_task(
             issue_ref: Some(spec.issue_ref.clone()),
             flow_id: None,
             dispatch_id: Some(local_run_id.clone()),
-            branch: request.header.repository.clone(),
+            branch,
             worktree_path: spec.worktree_path.clone(),
-            declared_file_scope: "readonly:remote_job".into(),
-            role: match request.header.job.as_str() {
-                "review_revision" => "remote_review".into(),
-                _ => "remote_verify".into(),
-            },
+            declared_file_scope: scope.into(),
+            role: role.into(),
             mode: if spec.writable {
                 WorkClaimMode::Writable
             } else {
                 WorkClaimMode::ReadOnly
             },
-            expected_head: request.header.head_sha.clone(),
+            expected_head,
             lease_expires_at: lease_expires_at.clone(),
             created_at: now.clone(),
         };
@@ -1084,20 +1082,7 @@ pub fn admit_remote_task(
             Ok(()) => {}
             Err(MemoryError::WorkClaimConflict(_))
             | Err(MemoryError::WorkClaimIncompatibleState(_)) => {
-                return finish_rejected_admission(
-                    conn,
-                    binding,
-                    gateway,
-                    &local.admission_id,
-                    access,
-                    &grants,
-                    request,
-                    &digest,
-                    &created_at,
-                    &expires_at,
-                    &now,
-                    RemoteRejectionReason::ClaimConflict,
-                );
+                return reject(RemoteRejectionReason::ClaimConflict);
             }
             Err(other) => return Err(other),
         }
@@ -1116,17 +1101,21 @@ pub fn admit_remote_task(
             "INSERT INTO a2a_remote_runs
              (envelope_id,local_run_id,canonical_project,local_claim_id,local_claim_version,
               repository,job,head_sha,pull_request,adapter_kind,policy_profile,resource_slot,
-              lifecycle_state,cleanup_state,external_ref,admitted_at,updated_at)
-             VALUES (?1,?2,?3,?4,0,?5,?6,?7,?8,?9,?10,?11,'admitted','pending',NULL,?12,?12)",
+              lifecycle_state,cleanup_state,external_ref,admitted_at,updated_at,
+              workspace_id,enrollment_revision,workspace_operation,baseline_digest,apply_state)
+             SELECT envelope_id,?2,?3,?4,0,
+                    json_extract(remote_metadata,'$.repository'),json_extract(remote_metadata,'$.job'),
+                    json_extract(remote_metadata,'$.head_sha'),json_extract(remote_metadata,'$.pull_request'),
+                    ?5,?6,?7,'admitted','pending',NULL,?8,?8,
+                    json_extract(remote_metadata,'$.workspace_id'),json_extract(remote_metadata,'$.enrollment_revision'),
+                    json_extract(remote_metadata,'$.workspace_operation'),json_extract(remote_metadata,'$.baseline_digest'),
+                    CASE WHEN json_extract(remote_metadata,'$.workspace_operation') IN ('prepare_edit','apply_edit') THEN 'pending' END
+             FROM a2a_envelopes WHERE envelope_id=?1",
             params![
                 request.envelope_id,
                 local_run_id,
                 spec.canonical_project,
                 local_claim_id,
-                request.header.repository,
-                request.header.job,
-                request.header.head_sha,
-                request.header.pull_request,
                 spec.adapter_kind.as_str(),
                 spec.policy_profile,
                 spec.resource_slot,
@@ -1212,7 +1201,7 @@ pub fn record_remote_task_started(
             .query_row(
                 "SELECT issuer_agent_identity_id,issuer_admission_id,issuer_trust_domain,
                         recipient_agent_identity_id,current_state,state_version,expires_at
-                 FROM a2a_envelopes WHERE envelope_id=?1 AND kind='tachi.remote_job/v1'",
+                 FROM a2a_envelopes WHERE envelope_id=?1 AND kind IN ('tachi.remote_job/v1','tachi.remote_job/v2')",
                 [envelope_id],
                 |row| {
                     Ok((
@@ -1398,6 +1387,29 @@ pub fn record_remote_task_terminal(
     error_class: Option<&str>,
     external_ref: Option<&str>,
 ) -> Result<RemoteTerminalTransition, MemoryError> {
+    record_terminal(
+        conn,
+        gateway,
+        envelope_id,
+        outcome,
+        summary_digest,
+        error_class,
+        external_ref,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_terminal(
+    conn: &Connection,
+    gateway: &A2aTransitionActor,
+    envelope_id: &str,
+    outcome: RemoteTerminalOutcome,
+    summary_digest: Option<&str>,
+    error_class: Option<&str>,
+    external_ref: Option<&str>,
+    workspace_result: Option<(RemoteWorkspaceOutcome, &RemoteWorkspaceOutput)>,
+) -> Result<RemoteTerminalTransition, MemoryError> {
     if let Some(digest) = summary_digest {
         validate_digest_64(digest)?;
     }
@@ -1417,7 +1429,7 @@ pub fn record_remote_task_terminal(
         let env_row: Option<(String, String, i64)> = conn
             .query_row(
                 "SELECT recipient_agent_identity_id,current_state,state_version
-                 FROM a2a_envelopes WHERE envelope_id=?1 AND kind='tachi.remote_job/v1'",
+                 FROM a2a_envelopes WHERE envelope_id=?1 AND kind IN ('tachi.remote_job/v1','tachi.remote_job/v2')",
                 [envelope_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -1430,6 +1442,11 @@ pub fn record_remote_task_terminal(
         if recipient_identity != gateway.agent_identity_id {
             return Err(invalid("gateway identity does not own this remote run"));
         }
+        if workspace_result.is_some()
+            && !matches!(run.target, RemoteTaskTarget::WorkspaceAgent { .. })
+        {
+            return Err(invalid("workspace output requires workspace_agent"));
+        }
         if matches!(
             run.lifecycle_state,
             RemoteRunLifecycleState::Completed
@@ -1438,7 +1455,7 @@ pub fn record_remote_task_terminal(
         ) {
             return Ok(RemoteTerminalTransition::AlreadyTerminal(run));
         }
-        if outcome == RemoteTerminalOutcome::Completed {
+        if workspace_result.is_some() || outcome == RemoteTerminalOutcome::Completed {
             let has_started: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM a2a_delivery_receipts
                  WHERE envelope_id=?1 AND state='remote_started')",
@@ -1455,6 +1472,20 @@ pub fn record_remote_task_terminal(
                     "cannot record completed outcome without an authenticated started receipt",
                 ));
             }
+        }
+        if let Some((status, result)) = workspace_result {
+            workspace::finish(conn, envelope_id, &run, status, result)?;
+        } else if matches!(run.target, RemoteTaskTarget::WorkspaceAgent { .. }) {
+            if outcome == RemoteTerminalOutcome::Completed {
+                return Err(invalid("completed workspace requires its result"));
+            }
+            // Generic cancellation and lease recovery have no output to publish.
+            // Preserve an interrupted apply marker for local recovery.
+            conn.execute(
+                "UPDATE a2a_remote_runs SET apply_state='failed'
+                          WHERE envelope_id=?1 AND apply_state IN ('pending','prepared')",
+                [envelope_id],
+            )?;
         }
         let claim_released_version = match get_claim(conn, &run.local_claim_id)? {
             Some(claim)
@@ -1473,6 +1504,11 @@ pub fn record_remote_task_terminal(
             }
             _ => None,
         };
+        if workspace_result.is_some() && claim_released_version.is_none() {
+            return Err(invalid(
+                "workspace completion could not release the bound claim",
+            ));
+        }
         let (now, _) = sqlite_now_ts(conn)?;
         let next_version = state_version + 1;
         let final_ext = external_ref
@@ -1534,7 +1570,7 @@ pub fn record_completed_remote_review(
     with_composable_write(conn, |conn| {
         let run = read_run_row(conn, envelope_id)?
             .ok_or_else(|| invalid("run does not exist for remote task"))?;
-        if run.job != "review_revision" {
+        if !matches!(run.target, RemoteTaskTarget::ReviewRevision { .. }) {
             return Err(invalid("review output requires review_revision"));
         }
         let transition = record_remote_task_terminal(
@@ -1585,7 +1621,7 @@ pub fn record_remote_task_cleanup(
         let env_row: Option<(String, String, i64)> = conn
             .query_row(
                 "SELECT recipient_agent_identity_id,current_state,state_version
-                 FROM a2a_envelopes WHERE envelope_id=?1 AND kind='tachi.remote_job/v1'",
+                 FROM a2a_envelopes WHERE envelope_id=?1 AND kind IN ('tachi.remote_job/v1','tachi.remote_job/v2')",
                 [envelope_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -1651,17 +1687,22 @@ pub fn record_remote_task_cleanup(
     })
 }
 
-/// Fail orphaned or lease-expired active destination runs deterministically.
 fn headers_match_for_replay(existing: &RemoteTaskHeader, incoming: &RemoteTaskHeader) -> bool {
-    existing.repository == incoming.repository
-        && existing.job == incoming.job
-        && existing.head_sha == incoming.head_sha
-        && existing.origin_claim_id == incoming.origin_claim_id
-        && existing.origin_claim_version == incoming.origin_claim_version
-        && existing.destination_host_id == incoming.destination_host_id
-        && (existing.pull_request == incoming.pull_request || existing.pull_request.is_none())
+    // The body digest already matched. v46 verify_pr refusals omitted the PR number.
+    if let RemoteTaskTarget::VerifyPr {
+        pull_request: None, ..
+    } = &existing.target
+    {
+        let mut legacy = incoming.clone();
+        if let RemoteTaskTarget::VerifyPr { pull_request, .. } = &mut legacy.target {
+            *pull_request = None;
+        }
+        return existing == &legacy;
+    }
+    existing == incoming
 }
 
+/// Fail orphaned or lease-expired active destination runs deterministically.
 pub fn reconcile_active_remote_runs(
     conn: &Connection,
     gateway: &A2aTransitionActor,
@@ -1808,6 +1849,33 @@ pub fn read_remote_task(
     })
 }
 
+/// Probe the sender-wide partial unique index, then apply exactly the same
+/// current authorization as GetTask, independently of pagination or retention.
+pub fn find_authorized_remote_task_by_idempotency_key(
+    conn: &Connection,
+    binding: &VerifiedAdmissionBinding,
+    access: &RemoteTaskAccess,
+    idempotency_key: &str,
+) -> Result<Option<RemoteTask>, MemoryError> {
+    require_mtls(binding)?;
+    let grants = validate_access(access)?;
+    with_current_verified_admission_write(conn, binding, |conn| {
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT envelope_id FROM a2a_envelopes INDEXED BY idx_a2a_remote_sender_key
+             WHERE kind IN ('tachi.remote_job/v1','tachi.remote_job/v2')
+               AND issuer_agent_identity_id=?1 AND idempotency_key=?2",
+                params![binding.agent_identity_id, idempotency_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => read_in_scope(conn, binding, access, &grants, &id),
+            None => Ok(None),
+        }
+    })
+}
+
 /// Read the authorized snapshot and optional retained review under one current
 /// admission transaction. Historical completed tasks may have no review body.
 pub fn read_remote_task_with_review(
@@ -1826,7 +1894,7 @@ pub fn read_remote_task_with_review(
             .query_row(
                 "SELECT r.output FROM a2a_remote_review_results r
              JOIN a2a_envelopes e USING(envelope_id)
-             WHERE r.envelope_id=?1 AND e.body IS NOT NULL",
+             WHERE r.envelope_id=?1 AND e.kind='tachi.remote_job/v1' AND e.body IS NOT NULL",
                 [envelope_id],
                 |row| row.get(0),
             )

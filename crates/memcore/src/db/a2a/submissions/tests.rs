@@ -622,3 +622,64 @@ fn reconcile_remote_submission_advances_monotonically_without_resending_or_flipp
     assert_eq!(cleaned.current_state, "completed");
     assert_eq!(cleaned.remote_receipt, Some(cleaned_receipt));
 }
+
+#[test]
+fn offline_cancel_survives_reopen_and_fences_unsent_and_in_flight_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    let path = path.to_str().unwrap();
+    let store = MemoryStore::open(path).unwrap();
+    let (actor, binding, body) = fixture(&store);
+    let conn = store.connection();
+    let id = prepare_remote_submission(conn, &actor, &binding, &body)
+        .unwrap()
+        .submission_id;
+    let canceled = mark_remote_submission_cancel_requested(conn, &actor, &id).unwrap();
+    assert_eq!(canceled.attempts, 0);
+    assert_eq!(canceled.current_state, "pending");
+    assert!(canceled.remote_task_id.is_none());
+    assert!(canceled.cancel_requested_at.is_some());
+    drop(store);
+    let store = MemoryStore::open(path).unwrap();
+    let conn = store.connection();
+    let again = mark_remote_submission_cancel_requested(conn, &actor, &id).unwrap();
+    assert_eq!(again.cancel_requested_at, canceled.cancel_requested_at);
+    assert_eq!(again.state_version, canceled.state_version);
+    assert!(
+        reserve_remote_submission(conn, &actor, &binding, "owner:domain", &id)
+            .unwrap()
+            .is_none()
+    );
+
+    for (key, result) in [
+        ("uncertain", uncertain()),
+        (
+            "delivered",
+            RemoteSubmissionResult::Accepted {
+                state: "working",
+                task_id: "remote-id".into(),
+                receipt: json!({"id":"remote-id"}),
+            },
+        ),
+    ] {
+        let body = body.replace("frozen", key);
+        let id = prepare_remote_submission(conn, &actor, &binding, &body)
+            .unwrap()
+            .submission_id;
+        let attempt = reserve_remote_submission(conn, &actor, &binding, "owner:domain", &id)
+            .unwrap()
+            .unwrap();
+        assert!(remote_submission_attempt_is_current(conn, &actor, &attempt).unwrap());
+        let intent = mark_remote_submission_cancel_requested(conn, &actor, &id).unwrap();
+        assert!(!remote_submission_attempt_is_current(conn, &actor, &attempt).unwrap());
+        let finished = finish_remote_submission(conn, &actor, &attempt, &result).unwrap();
+        assert_eq!(finished.cancel_requested_at, intent.cancel_requested_at);
+        assert!(!finished.retry_allowed);
+        assert_eq!(finished.remote_task_id.is_some(), key == "delivered");
+        assert!(
+            reserve_remote_submission(conn, &actor, &binding, "owner:domain", &id)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

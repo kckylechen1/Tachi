@@ -188,7 +188,7 @@ fn snapshot_export_round_trips_portable_and_product_into_portable_only() {
     };
     for (profile, version) in [
         (StoreProfile::PortableKernel, 44),
-        (StoreProfile::TachiFull, 48),
+        (StoreProfile::TachiFull, 49),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.db");
@@ -211,7 +211,7 @@ fn snapshot_export_round_trips_portable_and_product_into_portable_only() {
         drop(store);
         assert_eq!(
             tables(&source).contains(&"foundry_jobs".into()),
-            version == 48
+            version == 49
         );
         let reader = SnapshotReader::open_strict(&source, ReadOnlyPolicy::Immutable).unwrap();
         assert!(reader.inspect().unwrap().has_typed_erasure);

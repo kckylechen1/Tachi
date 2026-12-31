@@ -3,6 +3,7 @@ use super::*;
 fn fixture() -> (RemoteSubmission, Value) {
     let now = jiff::Timestamp::now().to_string();
     let submission = RemoteSubmission {
+        cancel_requested_at: None,
         submission_id: "remote-submit-test".into(),
         origin: "origin".into(),
         origin_admission_id: "local-admission".into(),

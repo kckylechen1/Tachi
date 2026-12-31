@@ -1,5 +1,5 @@
 {
-  "48": {
+  "49": {
     "PortableKernel": {
       "classification": {
         "index:idx_access_hist_hash": {
@@ -5588,6 +5588,11 @@
           "owner": "a2a_remote_submissions",
           "reason": "table constraint"
         },
+        "index:sqlite_autoindex_a2a_remote_workspace_results_1": {
+          "class": "dependent",
+          "owner": "a2a_remote_workspace_results",
+          "reason": "table constraint"
+        },
         "index:sqlite_autoindex_account_custody_1": {
           "class": "dependent",
           "owner": "account_custody",
@@ -6031,6 +6036,11 @@
         "table:a2a_remote_submissions": {
           "class": "required",
           "owner": "a2a_remote_submissions",
+          "reason": "default deny"
+        },
+        "table:a2a_remote_workspace_results": {
+          "class": "required",
+          "owner": "a2a_remote_workspace_results",
           "reason": "default deny"
         },
         "table:access_history": {
@@ -6903,7 +6913,7 @@
             ]
           ],
           "owner": "a2a_envelopes",
-          "sql": "CREATE UNIQUE INDEX idx_a2a_remote_sender_key ON a2a_envelopes(issuer_agent_identity_id, idempotency_key) WHERE kind = 'tachi.remote_job/v1'"
+          "sql": "CREATE UNIQUE INDEX idx_a2a_remote_sender_key ON a2a_envelopes(issuer_agent_identity_id, idempotency_key) WHERE kind IN ('tachi.remote_job/v1','tachi.remote_job/v2')"
         },
         "index:idx_a2a_remote_sender_nonce": {
           "flags": [
@@ -6948,7 +6958,7 @@
             ]
           ],
           "owner": "a2a_envelopes",
-          "sql": "CREATE UNIQUE INDEX idx_a2a_remote_sender_nonce ON a2a_envelopes(issuer_agent_identity_id, issuer_trust_domain, remote_nonce) WHERE kind = 'tachi.remote_job/v1'"
+          "sql": "CREATE UNIQUE INDEX idx_a2a_remote_sender_nonce ON a2a_envelopes(issuer_agent_identity_id, issuer_trust_domain, remote_nonce) WHERE kind IN ('tachi.remote_job/v1','tachi.remote_job/v2')"
         },
         "index:idx_ct_assertions_predicate": {
           "flags": [
@@ -8288,7 +8298,7 @@
             ]
           },
           "owner": "a2a_envelopes",
-          "sql": "CREATE TABLE a2a_envelopes (\n    envelope_id TEXT PRIMARY KEY NOT NULL,\n    kind TEXT NOT NULL CHECK (kind IN ('turn_response/v1','coordination/v1','tachi.remote_job/v1')),\n    issuer_agent_identity_id TEXT NOT NULL,\n    issuer_admission_id TEXT NOT NULL,\n    recipient_agent_identity_id TEXT NOT NULL,\n    recipient_admission_id TEXT NOT NULL,\n    subject_ref TEXT NOT NULL,\n    body TEXT,\n    body_digest TEXT NOT NULL CHECK (length(body_digest) = 64 AND body_digest = lower(body_digest) AND body_digest NOT GLOB '*[^0-9a-f]*'),\n    issuer_identity_assurance TEXT NOT NULL CHECK ((kind IN ('turn_response/v1','coordination/v1') AND issuer_identity_assurance = 'self_asserted') OR (kind = 'tachi.remote_job/v1' AND issuer_identity_assurance = 'verified')),\n    recipient_identity_assurance TEXT NOT NULL CHECK (recipient_identity_assurance = 'self_asserted'),\n    issuer_trust_domain TEXT NOT NULL CHECK ((kind IN ('turn_response/v1','coordination/v1') AND issuer_trust_domain = 'same_host') OR (kind = 'tachi.remote_job/v1' AND length(trim(issuer_trust_domain)) > 0)),\n    recipient_trust_domain TEXT NOT NULL CHECK (recipient_trust_domain = 'same_host'),\n    issuer_trust_basis TEXT NOT NULL CHECK ((kind IN ('turn_response/v1','coordination/v1') AND issuer_trust_basis = 'current_local_connection') OR (kind = 'tachi.remote_job/v1' AND issuer_trust_basis = 'current_verified_mtls_peer')),\n    recipient_trust_basis TEXT NOT NULL CHECK ((kind IN ('turn_response/v1','coordination/v1') AND recipient_trust_basis = 'historical_local_admission') OR (kind = 'tachi.remote_job/v1' AND recipient_trust_basis = 'current_local_connection')),\n    idempotency_key TEXT NOT NULL,\n    created_at TEXT NOT NULL,\n    expires_at TEXT NOT NULL,\n    current_state TEXT NOT NULL CHECK ((kind IN ('turn_response/v1','coordination/v1') AND current_state IN ('received','accepted','consumed','expired')) OR (kind = 'tachi.remote_job/v1' AND current_state IN ('remote_received','remote_admitted','remote_rejected','remote_started','remote_cancel_requested','remote_completed','remote_failed','remote_canceled') AND state_version >= 1)),\n    state_version INTEGER NOT NULL CHECK (state_version > 0),\n    canonical_project TEXT NOT NULL DEFAULT '',\n    remote_nonce TEXT,\n    remote_metadata TEXT,\n    UNIQUE (issuer_agent_identity_id, canonical_project, idempotency_key),\n    CHECK (length(trim(subject_ref)) > 0),\n    CHECK (body IS NULL OR (kind IN ('turn_response/v1','coordination/v1') AND length(CAST(body AS BLOB)) BETWEEN 1 AND 4096) OR (kind = 'tachi.remote_job/v1' AND length(CAST(body AS BLOB)) BETWEEN 1 AND 32768)),\n    CHECK (expires_at > created_at),\n    CHECK ((kind = 'turn_response/v1' AND canonical_project = '') OR (kind = 'coordination/v1' AND length(canonical_project) = 64) OR (kind = 'tachi.remote_job/v1' AND substr(canonical_project,1,7) = 'remote:' AND length(canonical_project) > 7)),\n    CHECK ((kind IN ('turn_response/v1','coordination/v1') AND remote_nonce IS NULL AND remote_metadata IS NULL) OR (kind = 'tachi.remote_job/v1' AND remote_nonce IS NOT NULL AND length(trim(remote_nonce)) > 0 AND remote_metadata IS NOT NULL AND json_valid(remote_metadata) AND json_type(remote_metadata) = 'object' AND json_type(remote_metadata,'$.repository') IS 'text' AND canonical_project = 'remote:' || json_extract(remote_metadata,'$.repository'))),\n    FOREIGN KEY (issuer_agent_identity_id) REFERENCES agent_identities(agent_identity_id),\n    FOREIGN KEY (issuer_admission_id) REFERENCES identity_admissions(admission_id),\n    FOREIGN KEY (recipient_agent_identity_id) REFERENCES agent_identities(agent_identity_id),\n    FOREIGN KEY (recipient_admission_id) REFERENCES identity_admissions(admission_id)\n)"
+          "sql": "CREATE TABLE a2a_envelopes (\n    envelope_id TEXT PRIMARY KEY NOT NULL,\n    kind TEXT NOT NULL CHECK (kind IN ('turn_response/v1','coordination/v1','tachi.remote_job/v1','tachi.remote_job/v2')),\n    issuer_agent_identity_id TEXT NOT NULL,\n    issuer_admission_id TEXT NOT NULL,\n    recipient_agent_identity_id TEXT NOT NULL,\n    recipient_admission_id TEXT NOT NULL,\n    subject_ref TEXT NOT NULL,\n    body TEXT,\n    body_digest TEXT NOT NULL CHECK (length(body_digest) = 64 AND body_digest = lower(body_digest) AND body_digest NOT GLOB '*[^0-9a-f]*'),\n    issuer_identity_assurance TEXT NOT NULL CHECK ((kind IN ('turn_response/v1','coordination/v1') AND issuer_identity_assurance = 'self_asserted') OR (kind IN ('tachi.remote_job/v1','tachi.remote_job/v2') AND issuer_identity_assurance = 'verified')),\n    recipient_identity_assurance TEXT NOT NULL CHECK (recipient_identity_assurance = 'self_asserted'),\n    issuer_trust_domain TEXT NOT NULL CHECK ((kind IN ('turn_response/v1','coordination/v1') AND issuer_trust_domain = 'same_host') OR (kind IN ('tachi.remote_job/v1','tachi.remote_job/v2') AND length(trim(issuer_trust_domain)) > 0)),\n    recipient_trust_domain TEXT NOT NULL CHECK (recipient_trust_domain = 'same_host'),\n    issuer_trust_basis TEXT NOT NULL CHECK ((kind IN ('turn_response/v1','coordination/v1') AND issuer_trust_basis = 'current_local_connection') OR (kind IN ('tachi.remote_job/v1','tachi.remote_job/v2') AND issuer_trust_basis = 'current_verified_mtls_peer')),\n    recipient_trust_basis TEXT NOT NULL CHECK ((kind IN ('turn_response/v1','coordination/v1') AND recipient_trust_basis = 'historical_local_admission') OR (kind IN ('tachi.remote_job/v1','tachi.remote_job/v2') AND recipient_trust_basis = 'current_local_connection')),\n    idempotency_key TEXT NOT NULL,\n    created_at TEXT NOT NULL,\n    expires_at TEXT NOT NULL,\n    current_state TEXT NOT NULL CHECK ((kind IN ('turn_response/v1','coordination/v1') AND current_state IN ('received','accepted','consumed','expired')) OR (kind IN ('tachi.remote_job/v1','tachi.remote_job/v2') AND current_state IN ('remote_received','remote_admitted','remote_rejected','remote_started','remote_cancel_requested','remote_completed','remote_failed','remote_canceled') AND state_version >= 1)),\n    state_version INTEGER NOT NULL CHECK (state_version > 0),\n    canonical_project TEXT NOT NULL DEFAULT '',\n    remote_nonce TEXT,\n    remote_metadata TEXT,\n    UNIQUE (issuer_agent_identity_id, canonical_project, idempotency_key),\n    CHECK (length(trim(subject_ref)) > 0),\n    CHECK (body IS NULL OR (kind IN ('turn_response/v1','coordination/v1') AND length(CAST(body AS BLOB)) BETWEEN 1 AND 4096) OR (kind IN ('tachi.remote_job/v1','tachi.remote_job/v2') AND length(CAST(body AS BLOB)) BETWEEN 1 AND 32768)),\n    CHECK (expires_at > created_at),\n    CHECK ((kind = 'turn_response/v1' AND canonical_project = '') OR (kind = 'coordination/v1' AND length(canonical_project) = 64) OR (kind = 'tachi.remote_job/v1' AND substr(canonical_project,1,7) = 'remote:' AND length(canonical_project) > 7)\n        OR (kind = 'tachi.remote_job/v2' AND substr(canonical_project,1,17) = 'remote_workspace:' AND length(canonical_project) > 17)),\n    CHECK ((kind IN ('turn_response/v1','coordination/v1') AND remote_nonce IS NULL AND remote_metadata IS NULL) OR (kind = 'tachi.remote_job/v1' AND remote_nonce IS NOT NULL AND length(trim(remote_nonce)) > 0 AND remote_metadata IS NOT NULL AND json_valid(remote_metadata) AND json_type(remote_metadata) = 'object' AND json_type(remote_metadata,'$.repository') IS 'text' AND canonical_project = 'remote:' || json_extract(remote_metadata,'$.repository'))\n        OR (kind = 'tachi.remote_job/v2' AND remote_nonce IS NOT NULL AND length(trim(remote_nonce)) > 0 AND remote_metadata IS NOT NULL AND json_valid(remote_metadata) AND json_type(remote_metadata) = 'object' AND json_type(remote_metadata,'$.workspace_id') IS 'text' AND length(trim(json_extract(remote_metadata,'$.workspace_id'))) > 0 AND canonical_project = 'remote_workspace:' || json_extract(remote_metadata,'$.workspace_id'))),\n    FOREIGN KEY (issuer_agent_identity_id) REFERENCES agent_identities(agent_identity_id),\n    FOREIGN KEY (issuer_admission_id) REFERENCES identity_admissions(admission_id),\n    FOREIGN KEY (recipient_agent_identity_id) REFERENCES agent_identities(agent_identity_id),\n    FOREIGN KEY (recipient_admission_id) REFERENCES identity_admissions(admission_id)\n)"
         },
         "table:a2a_remote_review_results": {
           "columns": [
@@ -8418,10 +8428,55 @@
               "Integer(0)"
             ],
             [
+              "Integer(17)",
+              "Text([119, 111, 114, 107, 115, 112, 97, 99, 101, 95, 105, 100])",
+              "Text([84, 69, 88, 84])",
+              "Integer(0)",
+              "Null",
+              "Integer(0)",
+              "Integer(0)"
+            ],
+            [
+              "Integer(18)",
+              "Text([101, 110, 114, 111, 108, 108, 109, 101, 110, 116, 95, 114, 101, 118, 105, 115, 105, 111, 110])",
+              "Text([73, 78, 84, 69, 71, 69, 82])",
+              "Integer(0)",
+              "Null",
+              "Integer(0)",
+              "Integer(0)"
+            ],
+            [
+              "Integer(19)",
+              "Text([119, 111, 114, 107, 115, 112, 97, 99, 101, 95, 111, 112, 101, 114, 97, 116, 105, 111, 110])",
+              "Text([84, 69, 88, 84])",
+              "Integer(0)",
+              "Null",
+              "Integer(0)",
+              "Integer(0)"
+            ],
+            [
               "Integer(2)",
               "Text([99, 97, 110, 111, 110, 105, 99, 97, 108, 95, 112, 114, 111, 106, 101, 99, 116])",
               "Text([84, 69, 88, 84])",
               "Integer(1)",
+              "Null",
+              "Integer(0)",
+              "Integer(0)"
+            ],
+            [
+              "Integer(20)",
+              "Text([98, 97, 115, 101, 108, 105, 110, 101, 95, 100, 105, 103, 101, 115, 116])",
+              "Text([84, 69, 88, 84])",
+              "Integer(0)",
+              "Null",
+              "Integer(0)",
+              "Integer(0)"
+            ],
+            [
+              "Integer(21)",
+              "Text([97, 112, 112, 108, 121, 95, 115, 116, 97, 116, 101])",
+              "Text([84, 69, 88, 84])",
+              "Integer(0)",
               "Null",
               "Integer(0)",
               "Integer(0)"
@@ -8448,7 +8503,7 @@
               "Integer(5)",
               "Text([114, 101, 112, 111, 115, 105, 116, 111, 114, 121])",
               "Text([84, 69, 88, 84])",
-              "Integer(1)",
+              "Integer(0)",
               "Null",
               "Integer(0)",
               "Integer(0)"
@@ -8466,7 +8521,7 @@
               "Integer(7)",
               "Text([104, 101, 97, 100, 95, 115, 104, 97])",
               "Text([84, 69, 88, 84])",
-              "Integer(1)",
+              "Integer(0)",
               "Null",
               "Integer(0)",
               "Integer(0)"
@@ -8547,7 +8602,7 @@
             ]
           },
           "owner": "a2a_remote_runs",
-          "sql": "CREATE TABLE a2a_remote_runs (\n    envelope_id TEXT PRIMARY KEY NOT NULL,\n    local_run_id TEXT NOT NULL UNIQUE,\n    canonical_project TEXT NOT NULL CHECK (length(trim(canonical_project)) > 0),\n    local_claim_id TEXT NOT NULL UNIQUE CHECK (length(trim(local_claim_id)) > 0),\n    local_claim_version INTEGER NOT NULL CHECK (local_claim_version >= 0),\n    repository TEXT NOT NULL CHECK (length(trim(repository)) > 0),\n    job TEXT NOT NULL CHECK (job IN ('review_revision','verify_pr')),\n    head_sha TEXT NOT NULL CHECK (length(head_sha) IN (40,64) AND head_sha = lower(head_sha) AND head_sha NOT GLOB '*[^0-9a-f]*'),\n    pull_request INTEGER CHECK ((job = 'verify_pr' AND pull_request > 0) OR (job = 'review_revision' AND pull_request IS NULL)),\n    adapter_kind TEXT NOT NULL CHECK (adapter_kind IN ('native_review','dgx2_verify_pr')),\n    policy_profile TEXT NOT NULL CHECK (length(trim(policy_profile)) > 0),\n    resource_slot TEXT NOT NULL CHECK (length(trim(resource_slot)) > 0),\n    lifecycle_state TEXT NOT NULL CHECK (lifecycle_state IN ('admitted','started','cancel_requested','completed','failed','canceled')),\n    cleanup_state TEXT NOT NULL DEFAULT 'pending' CHECK (cleanup_state IN ('pending','cleaned','failed')),\n    external_ref TEXT,\n    admitted_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL,\n    FOREIGN KEY (envelope_id) REFERENCES a2a_envelopes(envelope_id)\n)"
+          "sql": "CREATE TABLE a2a_remote_runs (\n    envelope_id TEXT PRIMARY KEY NOT NULL,\n    local_run_id TEXT NOT NULL UNIQUE,\n    canonical_project TEXT NOT NULL CHECK (length(trim(canonical_project)) > 0),\n    local_claim_id TEXT NOT NULL UNIQUE CHECK (length(trim(local_claim_id)) > 0),\n    local_claim_version INTEGER NOT NULL CHECK (local_claim_version >= 0),\n    repository TEXT,\n    job TEXT NOT NULL CHECK (job IN ('review_revision','verify_pr','workspace_agent')),\n    head_sha TEXT,\n    pull_request INTEGER,\n    adapter_kind TEXT NOT NULL CHECK ((job IN ('review_revision','verify_pr') AND adapter_kind IN ('native_review','dgx2_verify_pr')) OR (job = 'workspace_agent' AND adapter_kind = 'native_workspace')),\n    policy_profile TEXT NOT NULL CHECK (length(trim(policy_profile)) > 0),\n    resource_slot TEXT NOT NULL CHECK (length(trim(resource_slot)) > 0),\n    lifecycle_state TEXT NOT NULL CHECK (lifecycle_state IN ('admitted','started','cancel_requested','completed','failed','canceled')),\n    cleanup_state TEXT NOT NULL DEFAULT 'pending' CHECK (cleanup_state IN ('pending','cleaned','failed')),\n    external_ref TEXT,\n    admitted_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL,\n    workspace_id TEXT,\n    enrollment_revision INTEGER,\n    workspace_operation TEXT,\n    baseline_digest TEXT,\n    apply_state TEXT,\n    CHECK ((job IN ('review_revision','verify_pr')\n            AND repository IS NOT NULL AND length(trim(repository)) > 0\n            AND head_sha IS NOT NULL AND length(head_sha) IN (40,64) AND head_sha = lower(head_sha) AND head_sha NOT GLOB '*[^0-9a-f]*'\n            AND workspace_id IS NULL AND enrollment_revision IS NULL AND workspace_operation IS NULL AND baseline_digest IS NULL AND apply_state IS NULL)\n        OR (job = 'workspace_agent' AND repository IS NULL AND head_sha IS NULL\n            AND workspace_id IS NOT NULL AND length(trim(workspace_id)) > 0\n            AND typeof(enrollment_revision) = 'integer' AND enrollment_revision > 0\n            AND workspace_operation IS NOT NULL\n            AND (baseline_digest IS NULL OR (length(baseline_digest) = 64 AND baseline_digest = lower(baseline_digest) AND baseline_digest NOT GLOB '*[^0-9a-f]*'))\n            AND ((workspace_operation = 'inspect' AND apply_state IS NULL)\n                OR (workspace_operation = 'prepare_edit' AND apply_state IS NOT NULL AND apply_state IN ('pending','prepared','failed'))\n                OR (workspace_operation = 'apply_edit' AND apply_state IS NOT NULL AND apply_state IN ('pending','prepared','applying','applied','conflict','failed'))))),\n    CHECK ((job = 'verify_pr' AND typeof(pull_request) = 'integer' AND pull_request > 0)\n        OR (job != 'verify_pr' AND pull_request IS NULL)),\n    FOREIGN KEY (envelope_id) REFERENCES a2a_envelopes(envelope_id)\n)"
         },
         "table:a2a_remote_submissions": {
           "columns": [
@@ -8673,6 +8728,15 @@
               "Text([117, 112, 100, 97, 116, 101, 100, 95, 97, 116])",
               "Text([84, 69, 88, 84])",
               "Integer(1)",
+              "Null",
+              "Integer(0)",
+              "Integer(0)"
+            ],
+            [
+              "Integer(21)",
+              "Text([99, 97, 110, 99, 101, 108, 95, 114, 101, 113, 117, 101, 115, 116, 101, 100, 95, 97, 116])",
+              "Text([84, 69, 88, 84])",
+              "Integer(0)",
               "Null",
               "Integer(0)",
               "Integer(0)"
@@ -8822,7 +8886,78 @@
             ]
           },
           "owner": "a2a_remote_submissions",
-          "sql": "CREATE TABLE a2a_remote_submissions (\n    submission_id TEXT PRIMARY KEY NOT NULL,\n    origin_agent_identity_id TEXT NOT NULL,\n    origin_admission_id TEXT NOT NULL,\n    binding TEXT NOT NULL CHECK (json_valid(binding) AND json_type(binding) = 'object'),\n    idempotency_key TEXT NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 128),\n    nonce TEXT NOT NULL CHECK (length(nonce) BETWEEN 1 AND 128 AND nonce != idempotency_key),\n    trust_domain TEXT NOT NULL,\n    body TEXT CHECK (body IS NULL OR length(CAST(body AS BLOB)) BETWEEN 1 AND 32768),\n    body_digest TEXT NOT NULL CHECK (length(body_digest) = 64 AND body_digest NOT GLOB '*[^0-9a-f]*'),\n    issued_at TEXT NOT NULL,\n    expires_at TEXT NOT NULL,\n    current_state TEXT NOT NULL CHECK (current_state IN ('pending','in_flight','unknown','submitted','working','completed','failed','canceled','refused','blocked')),\n    state_version INTEGER NOT NULL CHECK (state_version > 0),\n    attempts INTEGER NOT NULL CHECK (attempts BETWEEN 0 AND 3),\n    attempt_token TEXT,\n    attempt_until TEXT,\n    last_error TEXT,\n    retry_allowed INTEGER NOT NULL CHECK (retry_allowed IN (0,1)),\n    remote_task_id TEXT,\n    remote_receipt TEXT CHECK (remote_receipt IS NULL OR (json_valid(remote_receipt) AND length(CAST(remote_receipt AS BLOB)) <= 16384)),\n    updated_at TEXT NOT NULL,\n    UNIQUE (origin_agent_identity_id, idempotency_key),\n    UNIQUE (origin_agent_identity_id, trust_domain, nonce),\n    CHECK ((current_state = 'in_flight' AND attempt_token IS NOT NULL AND attempt_until IS NOT NULL AND attempts > 0) OR (current_state != 'in_flight' AND attempt_token IS NULL AND attempt_until IS NULL)),\n    CHECK ((current_state IN ('submitted','working','completed','failed','canceled','refused') AND remote_task_id IS NOT NULL AND remote_receipt IS NOT NULL) OR (current_state IN ('pending','blocked') AND remote_task_id IS NULL AND remote_receipt IS NULL) OR (current_state IN ('in_flight','unknown') AND ((remote_task_id IS NULL AND remote_receipt IS NULL) OR (remote_task_id IS NOT NULL AND remote_receipt IS NOT NULL)))),\n    CHECK (current_state NOT IN ('pending','blocked') OR attempts = 0),\n    CHECK (current_state NOT IN ('unknown','submitted','working','completed','failed','canceled','refused') OR attempts > 0),\n    FOREIGN KEY (origin_agent_identity_id) REFERENCES agent_identities(agent_identity_id),\n    FOREIGN KEY (origin_admission_id) REFERENCES identity_admissions(admission_id)\n)"
+          "sql": "CREATE TABLE a2a_remote_submissions (\n    submission_id TEXT PRIMARY KEY NOT NULL,\n    origin_agent_identity_id TEXT NOT NULL,\n    origin_admission_id TEXT NOT NULL,\n    binding TEXT NOT NULL CHECK (json_valid(binding) AND json_type(binding) = 'object'),\n    idempotency_key TEXT NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 128),\n    nonce TEXT NOT NULL CHECK (length(nonce) BETWEEN 1 AND 128 AND nonce != idempotency_key),\n    trust_domain TEXT NOT NULL,\n    body TEXT CHECK (body IS NULL OR length(CAST(body AS BLOB)) BETWEEN 1 AND 32768),\n    body_digest TEXT NOT NULL CHECK (length(body_digest) = 64 AND body_digest NOT GLOB '*[^0-9a-f]*'),\n    issued_at TEXT NOT NULL,\n    expires_at TEXT NOT NULL,\n    current_state TEXT NOT NULL CHECK (current_state IN ('pending','in_flight','unknown','submitted','working','completed','failed','canceled','refused','blocked')),\n    state_version INTEGER NOT NULL CHECK (state_version > 0),\n    attempts INTEGER NOT NULL CHECK (attempts BETWEEN 0 AND 3),\n    attempt_token TEXT,\n    attempt_until TEXT,\n    last_error TEXT,\n    retry_allowed INTEGER NOT NULL CHECK (retry_allowed IN (0,1)),\n    remote_task_id TEXT,\n    remote_receipt TEXT CHECK (remote_receipt IS NULL OR (json_valid(remote_receipt) AND length(CAST(remote_receipt AS BLOB)) <= 16384)),\n    updated_at TEXT NOT NULL,\n    cancel_requested_at TEXT,\n    UNIQUE (origin_agent_identity_id, idempotency_key),\n    UNIQUE (origin_agent_identity_id, trust_domain, nonce),\n    CHECK ((current_state = 'in_flight' AND attempt_token IS NOT NULL AND attempt_until IS NOT NULL AND attempts > 0) OR (current_state != 'in_flight' AND attempt_token IS NULL AND attempt_until IS NULL)),\n    CHECK ((current_state IN ('submitted','working','completed','failed','canceled','refused') AND remote_task_id IS NOT NULL AND remote_receipt IS NOT NULL) OR (current_state IN ('pending','blocked') AND remote_task_id IS NULL AND remote_receipt IS NULL) OR (current_state IN ('in_flight','unknown') AND ((remote_task_id IS NULL AND remote_receipt IS NULL) OR (remote_task_id IS NOT NULL AND remote_receipt IS NOT NULL)))),\n    CHECK (current_state NOT IN ('pending','blocked') OR attempts = 0),\n    CHECK (current_state NOT IN ('unknown','submitted','working','completed','failed','canceled','refused') OR attempts > 0),\n    FOREIGN KEY (origin_agent_identity_id) REFERENCES agent_identities(agent_identity_id),\n    FOREIGN KEY (origin_admission_id) REFERENCES identity_admissions(admission_id)\n)"
+        },
+        "table:a2a_remote_workspace_results": {
+          "columns": [
+            [
+              "Integer(0)",
+              "Text([101, 110, 118, 101, 108, 111, 112, 101, 95, 105, 100])",
+              "Text([84, 69, 88, 84])",
+              "Integer(1)",
+              "Null",
+              "Integer(1)",
+              "Integer(0)"
+            ],
+            [
+              "Integer(1)",
+              "Text([111, 117, 116, 112, 117, 116])",
+              "Text([84, 69, 88, 84])",
+              "Integer(1)",
+              "Null",
+              "Integer(0)",
+              "Integer(0)"
+            ],
+            [
+              "Integer(2)",
+              "Text([114, 101, 115, 117, 108, 116, 95, 100, 105, 103, 101, 115, 116])",
+              "Text([84, 69, 88, 84])",
+              "Integer(1)",
+              "Null",
+              "Integer(0)",
+              "Integer(0)"
+            ],
+            [
+              "Integer(3)",
+              "Text([112, 111, 115, 116, 95, 97, 112, 112, 108, 121, 95, 100, 105, 103, 101, 115, 116])",
+              "Text([84, 69, 88, 84])",
+              "Integer(0)",
+              "Null",
+              "Integer(0)",
+              "Integer(0)"
+            ],
+            [
+              "Integer(4)",
+              "Text([99, 104, 97, 110, 103, 101, 100, 95, 102, 105, 108, 101, 115, 95, 106, 115, 111, 110])",
+              "Text([84, 69, 88, 84])",
+              "Integer(1)",
+              "Text([39, 91, 93, 39])",
+              "Integer(0)",
+              "Integer(0)"
+            ]
+          ],
+          "constraint_indexes": {
+            "sqlite_autoindex_a2a_remote_workspace_results_1": [
+              [
+                "Integer(0)",
+                "Integer(0)",
+                "Text([101, 110, 118, 101, 108, 111, 112, 101, 95, 105, 100])",
+                "Integer(0)",
+                "Text([66, 73, 78, 65, 82, 89])",
+                "Integer(1)"
+              ],
+              [
+                "Integer(1)",
+                "Integer(-1)",
+                "Null",
+                "Integer(0)",
+                "Text([66, 73, 78, 65, 82, 89])",
+                "Integer(0)"
+              ]
+            ]
+          },
+          "owner": "a2a_remote_workspace_results",
+          "sql": "CREATE TABLE a2a_remote_workspace_results (\n    envelope_id TEXT PRIMARY KEY NOT NULL,\n    output TEXT NOT NULL CHECK (length(CAST(output AS BLOB)) <= 65536),\n    result_digest TEXT NOT NULL CHECK (length(result_digest) = 64 AND result_digest = lower(result_digest) AND result_digest NOT GLOB '*[^0-9a-f]*'),\n    post_apply_digest TEXT CHECK (post_apply_digest IS NULL OR (length(post_apply_digest) = 64 AND post_apply_digest = lower(post_apply_digest) AND post_apply_digest NOT GLOB '*[^0-9a-f]*')),\n    changed_files_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(changed_files_json) AND json_type(changed_files_json) = 'array' AND length(CAST(changed_files_json AS BLOB)) <= 16384),\n    FOREIGN KEY (envelope_id) REFERENCES a2a_envelopes(envelope_id)\n)"
         },
         "table:access_history": {
           "columns": [

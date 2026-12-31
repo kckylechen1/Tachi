@@ -506,7 +506,7 @@ pub(super) fn recover_orphaned_gateway_runs(
                     "SELECT r.envelope_id, r.local_run_id, r.repository, r.lifecycle_state, r.cleanup_state
                      FROM a2a_remote_runs r
                      JOIN a2a_envelopes e ON e.envelope_id = r.envelope_id
-                     WHERE e.recipient_agent_identity_id = ?1
+                     WHERE e.recipient_agent_identity_id = ?1 AND e.kind='tachi.remote_job/v1'
                        AND ((?2 IS NULL AND (r.lifecycle_state IN ('admitted', 'started', 'cancel_requested')
                             OR r.cleanup_state = 'pending'))
                             OR r.local_run_id IN (SELECT value FROM json_each(?2)))
@@ -2396,7 +2396,7 @@ mod tests {
         use memcore::db::a2a::{
             admit_remote_task, NewRemoteTask, RemoteAdapterKind, RemoteAdmissionDecision,
             RemoteJobGrant, RemoteLocalAdmissionSpec, RemoteTaskAccess, RemoteTaskHeader,
-            RemoteTaskInsertOutcome,
+            RemoteTaskInsertOutcome, RemoteTaskTarget,
         };
         use memcore::VerifiedAdmissionBinding;
         use rusqlite::params;
@@ -2422,6 +2422,7 @@ mod tests {
         };
         let access = RemoteTaskAccess {
             destination_agent_identity_id: "gateway".into(),
+            workspace_grants: vec![],
             destination_host_id: "destination".into(),
             grants: vec![RemoteJobGrant {
                 repository: "github.com/example/tachi".into(),
@@ -2492,7 +2493,7 @@ mod tests {
                         expires_at: expires_at.clone(),
                         recipient_agent_identity_id: "gateway".into(),
                         header: RemoteTaskHeader {
-                            repository, head_sha, job: "review_revision".into(), pull_request: None,
+                            target: RemoteTaskTarget::ReviewRevision { repository, head_sha },
                             origin_claim_id: "origin-claim".into(), origin_claim_version: 1,
                             destination_host_id: "destination".into(),
                         },

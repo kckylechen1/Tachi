@@ -749,7 +749,7 @@ fn collect_gc_candidates(
               WHERE e.body IS NOT NULL
                 AND ((e.current_state IN ('consumed','expired','remote_rejected','remote_completed','remote_failed','remote_canceled')
                       AND unixepoch(r.occurred_at,'+90 days') <= unixepoch(?1))
-                     OR (e.kind IN ('coordination/v1','tachi.remote_job/v1') AND unixepoch(e.expires_at,'+90 days') <= unixepoch(?1)))
+                     OR (e.kind IN ('coordination/v1','tachi.remote_job/v1','tachi.remote_job/v2') AND unixepoch(e.expires_at,'+90 days') <= unixepoch(?1)))
               ORDER BY r.occurred_at,e.envelope_id LIMIT ?2",
             vec![
                 Value::Text(as_of.to_string()),
@@ -902,6 +902,10 @@ fn apply_candidates(
                 for id in ids {
                     conn.execute(
                         "DELETE FROM a2a_remote_review_results WHERE envelope_id=?1",
+                        [id],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM a2a_remote_workspace_results WHERE envelope_id=?1",
                         [id],
                     )?;
                     conn.execute(

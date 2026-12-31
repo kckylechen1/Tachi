@@ -187,6 +187,13 @@ fn current_remote_schema_requires_both_replay_constraints_without_repair() {
     )
     .unwrap();
     for index in ["idx_a2a_remote_sender_key", "idx_a2a_remote_sender_nonce"] {
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='index' AND name=?1",
+                [index],
+                |row| row.get(0),
+            )
+            .unwrap();
         conn.execute_batch(&format!("DROP INDEX {index}")).unwrap();
         let before = schema_inventory(&conn);
         let error = run_data_migrations_with_profile(
@@ -202,7 +209,6 @@ fn current_remote_schema_requires_both_replay_constraints_without_repair() {
             before,
             "current-store admission must not repair missing uniqueness"
         );
-        let (_, _, sql) = OBJECTS.iter().find(|(_, name, _)| *name == index).unwrap();
-        conn.execute_batch(sql).unwrap();
+        conn.execute_batch(&sql).unwrap();
     }
 }

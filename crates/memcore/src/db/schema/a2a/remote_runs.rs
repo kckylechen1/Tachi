@@ -46,7 +46,7 @@ CREATE TABLE a2a_envelopes (
 )
 "#;
 
-const RECEIPTS: &str = r#"
+pub(super) const RECEIPTS: &str = r#"
 CREATE TABLE a2a_delivery_receipts (
     receipt_id TEXT PRIMARY KEY NOT NULL,
     envelope_id TEXT NOT NULL,
@@ -177,7 +177,16 @@ pub(crate) fn migrate_v47_remote_execution_runs(conn: &Connection) -> Result<(),
 }
 
 pub(super) fn validate(conn: &Connection) -> Result<(), MemoryError> {
-    for (kind, name, sql) in OBJECTS {
+    validate_objects(conn, 47, OBJECTS, BODY_CHECK)
+}
+
+pub(super) fn validate_objects(
+    conn: &Connection,
+    version: u32,
+    objects: &[(&str, &str, &str)],
+    body_check: &str,
+) -> Result<(), MemoryError> {
+    for (kind, name, sql) in objects {
         let actual: Option<String> = conn
             .query_row(
                 "SELECT sql FROM main.sqlite_schema WHERE type=?1 AND name=?2",
@@ -187,16 +196,16 @@ pub(super) fn validate(conn: &Connection) -> Result<(), MemoryError> {
             .optional()?;
         if *name == "a2a_envelopes"
             && actual.as_ref().is_some_and(|actual| {
-                !normalize_schema_sql(actual).contains(&normalize_schema_sql(BODY_CHECK))
+                !normalize_schema_sql(actual).contains(&normalize_schema_sql(body_check))
             })
         {
-            return Err(MemoryError::InvalidArg(
-                "incomplete current schema v47: incomplete v31 A2A mailbox: envelope body constraint drifted".into(),
-            ));
+            return Err(MemoryError::InvalidArg(format!(
+                "incomplete current schema v{version}: incomplete v31 A2A mailbox: envelope body constraint drifted"
+            )));
         }
         if actual.is_none_or(|actual| normalize_schema_sql(&actual) != normalize_schema_sql(sql)) {
             return Err(MemoryError::InvalidArg(format!(
-                "incomplete current schema v47: incomplete v31 A2A mailbox: {kind} '{name}' is missing or non-canonical"
+                "incomplete current schema v{version}: incomplete v31 A2A mailbox: {kind} '{name}' is missing or non-canonical"
             )));
         }
     }
@@ -234,6 +243,7 @@ mod tests {
     use crate::db::a2a::{
         insert_a2a_envelope, insert_remote_rejection, A2aTransitionActor, NewA2aEnvelope,
         NewRemoteTask, RemoteJobGrant, RemoteTaskAccess, RemoteTaskHeader, RemoteTaskInsertOutcome,
+        RemoteTaskTarget,
     };
     use crate::db::migrations::catalogue::test_support::with_prefix;
     use crate::db::schema::inventory::{query_rows, schema_inventory};
@@ -333,6 +343,7 @@ mod tests {
             };
             let access = RemoteTaskAccess {
                 destination_agent_identity_id: "gateway".into(),
+                workspace_grants: vec![],
                 destination_host_id: "dest-host".into(),
                 grants: vec![RemoteJobGrant {
                     repository: "owner/repo".into(),
@@ -364,10 +375,10 @@ mod tests {
                     canonical_body: body,
                     nonce: "hist-nonce".into(),
                     header: RemoteTaskHeader {
-                        repository: "owner/repo".into(),
-                        job: "review_revision".into(),
-                        head_sha: "a".repeat(40),
-                        pull_request: None,
+                        target: RemoteTaskTarget::ReviewRevision {
+                            repository: "owner/repo".into(),
+                            head_sha: "a".repeat(40),
+                        },
                         origin_claim_id: "oc-1".into(),
                         origin_claim_version: 1,
                         destination_host_id: "dest-host".into(),
@@ -449,16 +460,18 @@ mod tests {
         );
         drop(conn);
 
-        assert!(MemoryStore::open_with_context(
+        assert!(with_prefix(47, || MemoryStore::open_with_context(
             path.to_str().unwrap(),
             &DbOpenContext::open_existing_deny()
-        )
+        ))
         .is_err());
 
-        let store = MemoryStore::open_with_context(
-            path.to_str().unwrap(),
-            &DbOpenContext::open_existing_allow("v47 migration fixture"),
-        )
+        let store = with_prefix(47, || {
+            MemoryStore::open_with_context(
+                path.to_str().unwrap(),
+                &DbOpenContext::open_existing_allow("v47 migration fixture"),
+            )
+        })
         .unwrap();
         assert_eq!(
             query_rows(
@@ -476,6 +489,14 @@ mod tests {
         );
         assert!(query_rows(store.connection(), "PRAGMA foreign_key_check").is_empty());
         validate(store.connection()).unwrap();
+        drop(store);
+        // Replay the original v46 bytes against the shipped reader and schema.
+        let store = MemoryStore::open_with_context(
+            path.to_str().unwrap(),
+            &DbOpenContext::open_existing_allow("legacy refusal replay at head"),
+        )
+        .unwrap();
+        validate_a2a_mailbox_schema(store.connection()).unwrap();
 
         let binding = VerifiedAdmissionBinding {
             admission_id: "origin-adm".into(),
@@ -493,6 +514,7 @@ mod tests {
         };
         let access = RemoteTaskAccess {
             destination_agent_identity_id: "gateway".into(),
+            workspace_grants: vec![],
             destination_host_id: "dest-host".into(),
             grants: vec![
                 RemoteJobGrant {
@@ -530,10 +552,10 @@ mod tests {
                 canonical_body: body,
                 nonce: "hist-nonce".into(),
                 header: RemoteTaskHeader {
-                    repository: "owner/repo".into(),
-                    job: "review_revision".into(),
-                    head_sha: "a".repeat(40),
-                    pull_request: None,
+                    target: RemoteTaskTarget::ReviewRevision {
+                        repository: "owner/repo".into(),
+                        head_sha: "a".repeat(40),
+                    },
                     origin_claim_id: "oc-1".into(),
                     origin_claim_version: 1,
                     destination_host_id: "dest-host".into(),
@@ -572,10 +594,11 @@ mod tests {
                 canonical_body: verify_body,
                 nonce: "hist-verify-nonce".into(),
                 header: RemoteTaskHeader {
-                    repository: "owner/repo".into(),
-                    job: "verify_pr".into(),
-                    head_sha: "a".repeat(40),
-                    pull_request: Some(42),
+                    target: RemoteTaskTarget::VerifyPr {
+                        repository: "owner/repo".into(),
+                        head_sha: "a".repeat(40),
+                        pull_request: Some(42),
+                    },
                     origin_claim_id: "oc-1".into(),
                     origin_claim_version: 1,
                     destination_host_id: "dest-host".into(),
