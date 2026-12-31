@@ -29,6 +29,30 @@ Carrier-neutral rules for all contributors, sessions, and agent harnesses. Curre
 - Hand off at a Ready PR: report it as submitted, not accepted. A failed `acceptance` goes to the DGX2 repair sidecar (one attempt per PR, never merges; label `no-auto-repair` to opt out). Details: [`dispatch-lifecycle.md` §8](docs/engineering/architecture/dispatch-lifecycle.md#8-handoff-and-integration).
 - Refactors are verified by the existing test suite; add tests only for meaningful new behavior or regressions. Never write tautological wrapper/config-readback tests, census/prose-scanning tests, or mechanical `empty/zero/missing` permutations on ordinary paths. Flaky tests require an issue and root-cause fix; retries never constitute acceptance.
 
+### Local hooks and CI parity
+
+Install the tracked pre-commit hook once per clone (works across git worktrees too) by running `scripts/install-git-hooks.sh`. It configures `git config core.hooksPath .githooks` to run `gitleaks protect --staged --redact` (when `gitleaks` is installed), plus `cargo fmt --all --check`, `python3 scripts/check_clippy_allow_metadata.py`, and strict `cargo clippy` when Rust, `Cargo.toml`, or Clippy baseline files are staged.
+
+Before opening a PR, run the matching CI checks locally (pass `--target-dir "$CARGO_TARGET_DIR"` with `CARGO_TARGET_DIR` set per §2):
+
+```bash
+python3 scripts/check_clippy_allow_metadata.py
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo fmt --all --check
+cargo audit --deny warnings
+cargo nextest run --workspace --locked --profile ci
+```
+
+When touching feature boundaries (`portable-kernel` / `portable-server`), Rust doc comments, or repo scripts, also run the remaining CI commands from `.github/workflows/ci.yml`:
+
+```bash
+cargo test -p portable-kernel --features portable-contract-test --locked
+cargo test -p portable-kernel --features portable-contract-test,remote-retrieval --locked
+cargo test -p portable-server --features remote-retrieval --locked
+cargo test --workspace --locked --doc
+python3 -m unittest scripts.test_git_hooks
+```
+
 ## 4. Code health
 
 - Prefer deleting, merging, or extending existing modules over adding crates, modules, facades, or wrappers. Keep one implementation of each rule; add an abstraction only for an existing consumer or concrete invariant. New crates require owner approval.

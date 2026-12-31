@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Repository pre-commit hook: runs staged secret scanning and, when Rust or
+# Clippy baseline files are staged, formatting, Clippy allow metadata, and
+# strict Clippy checks.
+set -euo pipefail
+
+export RUSTUP_AUTO_INSTALL=0
+
+cargo_bin_dir="${CARGO_HOME:-${HOME:+${HOME}/.cargo}}/bin"
+if [[ -n "${cargo_bin_dir}" && "${cargo_bin_dir}" != "/bin" && -d "${cargo_bin_dir}" ]]; then
+  case ":${PATH}:" in
+    *":${cargo_bin_dir}:"*) ;;
+    *) export PATH="${PATH}:${cargo_bin_dir}" ;;
+  esac
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd -- "${REPO_ROOT}"
+
+fail() {
+  printf 'pre-commit: FAILED -- %s\n' "$1" >&2
+  if [[ -n "${2:-}" ]]; then
+    printf 'pre-commit: remediation: %s\n' "$2" >&2
+  fi
+  exit 1
+}
+
+# 1. Secret scan on staged changes (honors .gitleaksignore in REPO_ROOT).
+if command -v gitleaks >/dev/null 2>&1; then
+  if ! gitleaks protect --staged --redact; then
+    fail "gitleaks detected a potential secret in staged changes" \
+      "remove the secret or add a verified false positive to .gitleaksignore, then re-stage"
+  fi
+else
+  printf 'pre-commit: WARNING -- gitleaks not found in PATH; skipping local secret scan (remote CI still runs gitleaks)\n' >&2
+fi
+
+# 2. Classify staged files to keep non-Rust commits fast.
+has_rs_or_baseline=0
+has_rs_or_cargo_toml=0
+
+while IFS= read -r -d '' staged_file; do
+  case "${staged_file}" in
+    *.rs)
+      has_rs_or_baseline=1
+      has_rs_or_cargo_toml=1
+      ;;
+    scripts/clippy_allow_*_baseline.json)
+      has_rs_or_baseline=1
+      ;;
+    Cargo.toml | */Cargo.toml)
+      has_rs_or_cargo_toml=1
+      ;;
+  esac
+done < <(git diff --cached --name-only -z)
+
+# 3. Formatting and Clippy allow metadata checks for .rs or baseline changes.
+if ((has_rs_or_baseline)); then
+  if ! cargo fmt --all --check; then
+    fail "rustfmt check failed" "run 'cargo fmt --all', re-stage your changes, and retry commit"
+  fi
+
+  if ! python3 scripts/check_clippy_allow_metadata.py; then
+    fail "Clippy allow metadata check failed" \
+      "add '// reason=...; expires=YYYY-MM-DD; owner=<login>' to new #[allow(clippy::...)] attributes or fix the lint"
+  fi
+fi
+
+# 4. Strict Clippy check for .rs or Cargo.toml changes, honoring CARGO_TARGET_DIR.
+if ((has_rs_or_cargo_toml)); then
+  if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    target_dir="${CARGO_TARGET_DIR}"
+  elif [[ -n "${HOME:-}" ]]; then
+    target_dir="${HOME}/.cache/sigil-shared-target"
+  else
+    target_dir="${REPO_ROOT}/target"
+  fi
+  if [[ "${target_dir}" != /* ]]; then
+    target_dir="${REPO_ROOT}/${target_dir}"
+  fi
+
+  if ! CARGO_TARGET_DIR="${target_dir}" cargo clippy --workspace --all-targets --locked --target-dir "${target_dir}" -- -D warnings; then
+    fail "cargo clippy failed" \
+      "fix the reported Clippy warnings and re-stage before committing"
+  fi
+fi
