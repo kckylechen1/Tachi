@@ -1700,10 +1700,13 @@ def register_scenarios(scenario, Daemon, free_port, McpSession, make_fixture_rep
             del unrelated["peers"][0]["presence_import"]
             _private_text(receive, json.dumps(unrelated))
             _start_gateway(ctx, importer, receive)
+            ok, explicit, raw = reader.call("tachi_task", action="board", project=local, format="json")
+            peer_ok, _, peer_raw = peer()
             ctx.check("disabling the last import removes the prior socket and advisory",
-                      not (importer.app_home / "presence.sock").exists()
-                      and "remote_presence" not in board() and "remote_presence" not in peer()[2],
-                      "import disabled on restart")
+                      ok and explicit["work_read_model"]["scope"]["project"] == local
+                      and explicit["work_read_model"]["available"] and peer_ok
+                      and not (importer.app_home / "presence.sock").exists()
+                      and "remote_presence" not in raw and "remote_presence" not in peer_raw, raw[:140])
             importer.stop()
             _private_text(receive, json.dumps(original))
             _start_gateway(ctx, importer, receive)
