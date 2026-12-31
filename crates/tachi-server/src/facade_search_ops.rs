@@ -414,6 +414,7 @@ struct WeakPage<'q> {
     rejected: bool,
     missing_name: Option<&'q str>,
     translation_from_han: Option<bool>,
+    allow_hybrid_leader: bool,
 }
 
 fn unfiltered_memory_query(params: &TachiSearchParams, visible_limit: usize) -> bool {
@@ -511,7 +512,11 @@ fn weak_memory_page<'q>(
     let mut echoes = review && rows.len() > 1 && rejected_scores.is_some();
     let mut missing_name = review.then(|| subject_name(&params.query)).flatten();
     let mut comparable = review;
-    let mut translation = review && !full;
+    let spare_slot = review
+        && !full
+        && config.vector_only_similarity_floor
+            == memcore::RecallConfig::default().vector_only_similarity_floor;
+    let mut translation = spare_slot;
     for (_, section) in sections {
         for row in section.as_array()? {
             let fts = row["score"]["fts"].as_f64()?;
@@ -576,8 +581,6 @@ fn weak_memory_page<'q>(
     // keep a comparable translation from the other library as well.
     let translation_from_han = if translation
         && (config.vector_only_similarity_floor..MIN_GLOBAL_SIMILARITY).contains(&best_vector)
-        && config.vector_only_similarity_floor
-            == memcore::RecallConfig::default().vector_only_similarity_floor
         && rows[0]["graph_injected"] != true
         && rows[1..].iter().all(|r| r["graph_injected"] == true)
         && sections[1..]
@@ -595,6 +598,9 @@ fn weak_memory_page<'q>(
         lexical_only,
         missing_name,
         translation_from_han,
+        allow_hybrid_leader: spare_slot
+            && comparable
+            && best_vector < config.vector_only_similarity_floor,
     })
 }
 
@@ -690,7 +696,21 @@ impl WeakPage<'_> {
                     && row.get("recall_quality").is_none()
                     && complete_body(row).is_some_and(|body| translated_body(han, body))
             });
-            if stronger || close_translation {
+            // Below 0.50 require independent lexical support and a single
+            // qualifying vector at the head of the global hybrid results.
+            let corroborated = self.allow_hybrid_leader
+                && i == 0
+                && score < MIN_GLOBAL_SIMILARITY
+                && row["score"]["fts"].as_f64().is_some_and(|s| s > 0.0)
+                && row["score"]["symbolic"].as_f64().is_some_and(|s| s > 0.0)
+                && complete_body(row).is_some()
+                && rows.iter().all(|r| r.get("recall_quality").is_none())
+                && !rows[1..].iter().any(|other| {
+                    other["score"]["vector"]
+                        .as_f64()
+                        .is_some_and(|v| v >= floor)
+                });
+            if stronger || close_translation || corroborated {
                 best = score;
                 winner = Some(i);
             }
@@ -1010,6 +1030,38 @@ mod tests {
         pages[0].1[0]["rerank_score"] = json!(0.61);
         pages[0].1[2]["rerank_score"] = json!(0.58);
         assert!(!compare(&pages));
+    }
+
+    #[test]
+    fn global_hybrid_leader_needs_unambiguous_support_below_the_supplement_floor() {
+        let params = serde_json::from_value(json!({
+            "query":"where is the archive index rebuilt", "enable_rerank":true
+        }))
+        .unwrap();
+        let mut pages = vec![(
+            "Memory".into(),
+            json!([{"score":{"symbolic":0.2,"fts":0.31,"vector":0.38}}]),
+        )];
+        let shared = [
+            json!({"text":"Archive index rebuild schedule","score":{"symbolic":0.4,"fts":0.45,"vector":0.47}}),
+            json!({"text":"Other archives","score":{"symbolic":0.2,"fts":0.3,"vector":0.38}}),
+        ];
+        let choose = |pages: &[(String, Value)], rows: &[Value]| {
+            weak_memory_page(&params, pages, Some(vec![1.0]), 2)
+                .and_then(|page| page.global_vector_match(rows))
+        };
+        assert_eq!(choose(&pages, &shared), Some(0));
+        let mut similar = shared.clone();
+        similar[1]["score"]["vector"] = json!(0.46);
+        assert_eq!(choose(&pages, &similar), None);
+        let mut no_fts = shared.clone();
+        no_fts[0]["score"]["fts"] = json!(0.0);
+        assert_eq!(choose(&pages, &no_fts), None);
+        let mut reversed = shared.clone();
+        reversed.reverse();
+        assert_eq!(choose(&pages, &reversed), None);
+        pages[0].1[0]["recall_quality"] = json!({"degraded":"lexical_only"});
+        assert_eq!(choose(&pages, &shared), None);
     }
 
     #[test]
