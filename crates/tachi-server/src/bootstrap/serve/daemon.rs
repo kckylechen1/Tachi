@@ -705,6 +705,9 @@ pub(crate) fn daemon_http_router(
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HarnessActivityHttpQuery {
+    // Older daemons reject unknown fields before scanning. This is a capability
+    // requirement, never a switch to enable access to conversation content.
+    require_metadata_only: Option<bool>,
     harness: Option<String>,
     limit: Option<u8>,
     active_window_secs: Option<u64>,
@@ -752,6 +755,16 @@ async fn handle_harness_activity(
         Ok(q) => q,
         Err(_) => return err(StatusCode::BAD_REQUEST, "invalid query parameters"),
     };
+    if let Some(required) = params.require_metadata_only {
+        // An omitted filter selects all enabled readers. Only Claude supports
+        // this guarantee, so check the explicit filter before list expansion.
+        if !required || params.harness.as_deref() != Some("claude") {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "metadata-only requests require harness=claude and require_metadata_only=true",
+            );
+        }
+    }
     let raw_harnesses: Vec<String> = match params.harness {
         Some(raw) => {
             let parts: Vec<String> = raw.split(',').map(str::to_owned).collect();
@@ -2243,15 +2256,33 @@ mod tests {
         };
         crate::history::run_activity(&args).unwrap();
 
+        let query = |uri: &str| axum::extract::Query::try_from_uri(&uri.parse().unwrap());
+        let claude_uri = "/harness-activity?harness=claude&require_metadata_only=true";
+        for uri in [
+            "/harness-activity?require_metadata_only=false",
+            "/harness-activity?harness=claude&require_metadata_only=false",
+            "/harness-activity?require_metadata_only=true",
+            "/harness-activity?harness=dsh&require_metadata_only=true",
+            "/harness-activity?harness=claude,zcode&require_metadata_only=true",
+            "/harness-activity?harness=claude,claude&require_metadata_only=true",
+            "/harness-activity?unknown_requirement=true",
+        ] {
+            let (code, _) = handle_harness_activity(
+                server.clone(),
+                seats.clone(),
+                HeaderMap::new(),
+                query(uri),
+                Some(home.clone()),
+            )
+            .await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+        }
+
         let (code, _) = handle_harness_activity(
             server.clone(),
             seats.clone(),
             HeaderMap::new(),
-            Ok(axum::extract::Query(HarnessActivityHttpQuery {
-                harness: None,
-                limit: None,
-                active_window_secs: None,
-            })),
+            query("/harness-activity"),
             Some(home.clone()),
         )
         .await;
@@ -2285,11 +2316,7 @@ mod tests {
             server.clone(),
             seats.clone(),
             csrf_headers,
-            Ok(axum::extract::Query(HarnessActivityHttpQuery {
-                harness: None,
-                limit: None,
-                active_window_secs: None,
-            })),
+            query(claude_uri),
             Some(home.clone()),
         )
         .await;
@@ -2304,11 +2331,7 @@ mod tests {
             server.clone(),
             seats.clone(),
             auth_headers.clone(),
-            Ok(axum::extract::Query(HarnessActivityHttpQuery {
-                harness: None,
-                limit: None,
-                active_window_secs: None,
-            })),
+            query("/harness-activity"),
             Some(home.clone()),
         )
         .await;
@@ -2316,6 +2339,19 @@ mod tests {
         assert_eq!(body.0["contract"], "tachi.harness_activity.v1");
         assert_eq!(body.0["harnesses"]["codex"]["enabled"], true);
         assert_eq!(body.0["harnesses"]["claude"]["enabled"], false);
+
+        let (code, body) = handle_harness_activity(
+            server.clone(),
+            seats.clone(),
+            auth_headers.clone(),
+            query(claude_uri),
+            Some(home.clone()),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body.0["contract"], "tachi.harness_activity.v1");
+        assert_eq!(body.0["harnesses"]["claude"]["enabled"], false);
+        assert_eq!(body.0["harnesses"].as_object().unwrap().len(), 1);
 
         // Revoke client token and confirm immediate 401.
         let revoke = HarnessActivityArgs {
@@ -2325,18 +2361,9 @@ mod tests {
             ..Default::default()
         };
         crate::history::run_activity(&revoke).unwrap();
-        let (code, _) = handle_harness_activity(
-            server,
-            seats,
-            auth_headers,
-            Ok(axum::extract::Query(HarnessActivityHttpQuery {
-                harness: None,
-                limit: None,
-                active_window_secs: None,
-            })),
-            Some(home),
-        )
-        .await;
+        let (code, _) =
+            handle_harness_activity(server, seats, auth_headers, query(claude_uri), Some(home))
+                .await;
         assert_eq!(code, StatusCode::UNAUTHORIZED);
     }
 }
