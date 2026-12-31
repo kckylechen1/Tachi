@@ -90,6 +90,8 @@ pub(crate) async fn handle_tachi_search(
     if let Some(library) = params.read_library {
         library.validate_project(params.project.as_deref(), params.project_explicit)?;
     }
+    memcore::db::validate_iso_date_range(params.after.as_deref(), params.before.as_deref())
+        .map_err(|e| e.to_string())?;
     if let Some(body) =
         crate::cli_client::maybe_forward_server_read(server, "tachi_search", &params).await?
     {
@@ -109,6 +111,8 @@ pub(crate) async fn handle_tachi_search_with_resources(
     if let Some(library) = params.read_library {
         library.validate_project(params.project.as_deref(), params.project_explicit)?;
     }
+    memcore::db::validate_iso_date_range(params.after.as_deref(), params.before.as_deref())
+        .map_err(|e| e.to_string())?;
     let mut result = collect_tachi_search_sections_detailed(
         server,
         &params,
@@ -420,6 +424,7 @@ struct WeakPage<'q> {
 fn unfiltered_memory_query(params: &TachiSearchParams, visible_limit: usize) -> bool {
     let query = params.query.trim();
     !(visible_limit < 2
+        || query.is_empty()
         || (params.project.is_some() && params.project_explicit)
         || params.read_library.is_some()
         || !matches!(params.scope.to_ascii_lowercase().as_str(), "memory" | "all")
@@ -427,6 +432,10 @@ fn unfiltered_memory_query(params: &TachiSearchParams, visible_limit: usize) -> 
         || params.conversation_scope.is_some()
         || params.domain.is_some()
         || params.category.is_some()
+        || !params.keywords.is_empty()
+        || params.tag_match.is_some()
+        || params.after.is_some()
+        || params.before.is_some()
         || params.agent_role.is_some()
         || params.as_of.is_some()
         || params.include_archived
@@ -797,6 +806,13 @@ fn memory_params(
         as_of: params.as_of.clone(),
         include_superseded: params.include_superseded,
         include_test: params.include_test,
+        tags: params.keywords.clone(),
+        tag_match: params.tag_match,
+        category: params.category.clone(),
+        after: params.after.clone(),
+        before: params.before.clone(),
+        limit: params.limit,
+        offset: params.offset,
         include_metadata,
         // The facade formats the typed rows after library selection.
         format: Some("json".to_string()),
@@ -903,6 +919,9 @@ async fn collect_tachi_search_source(
         let wiki_params = SearchMemoryParams {
             top_k,
             path_prefix: Some(wiki_path_prefix),
+            // Wiki routes `category` via `/wiki/<category>` path prefix rather
+            // than the memory row's `category` column.
+            category: None,
             format: None,
             ..memory_params(params, top_k, false)
         };

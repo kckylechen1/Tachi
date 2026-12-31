@@ -163,6 +163,13 @@ fn json_search_params(query: &str) -> SearchMemoryParams {
         // Explicit JSON so assertions can index rows by id/text instead of
         // parsing the markdown digest (tachi#1201 k3 default).
         format: Some("json".to_string()),
+        tags: Vec::new(),
+        tag_match: None,
+        category: None,
+        after: None,
+        before: None,
+        limit: None,
+        offset: 0,
     }
 }
 

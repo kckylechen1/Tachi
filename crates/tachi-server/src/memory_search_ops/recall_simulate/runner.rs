@@ -496,6 +496,13 @@ fn build_search_params(
         as_of: case.as_of.clone().or_else(|| params.as_of.clone()),
         include_superseded: false,
         include_test: false,
+        tags: Vec::new(),
+        tag_match: None,
+        category: None,
+        after: None,
+        before: None,
+        limit: None,
+        offset: 0,
         include_metadata: false,
         format: None,
     })

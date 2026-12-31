@@ -96,6 +96,131 @@ pub fn normalize_utc_iso_or_now(ts: &str) -> String {
     normalize_utc_iso(ts).unwrap_or_else(|_| now_utc_iso())
 }
 
+/// Tag-matching mode for structured memory filtering (`any` = OR, `all` = AND).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TagMatch {
+    #[default]
+    Any,
+    All,
+}
+
+/// Structured filter options for path-based visible memory listing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryListFilter {
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    pub tag_match: TagMatch,
+    pub after: Option<String>,
+    pub before: Option<String>,
+    pub offset: usize,
+    pub domain: Option<String>,
+}
+
+/// Parse an ISO-8601 timestamp or `YYYY-MM-DD` calendar date into canonical
+/// UTC millis format (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+///
+/// Date-only inputs expand to `00:00:00.000Z` when `is_upper` is false (`after`)
+/// and `23:59:59.999Z` when `is_upper` is true (`before`).
+pub fn parse_iso_bound(raw: &str, is_upper: bool) -> Result<String, MemoryError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MemoryError::InvalidArg("empty timestamp".to_string()));
+    }
+    if trimmed.len() == 10
+        && trimmed.as_bytes()[4] == b'-'
+        && trimmed.as_bytes()[7] == b'-'
+        && jiff::civil::Date::from_str(trimmed).is_ok()
+    {
+        return Ok(if is_upper {
+            format!("{trimmed}T23:59:59.999Z")
+        } else {
+            format!("{trimmed}T00:00:00.000Z")
+        });
+    }
+    normalize_utc_iso(trimmed)
+}
+
+/// Validate optional ISO-8601 `after` and `before` bounds and reject inverted
+/// ranges (`after > before`).
+pub fn validate_iso_date_range(
+    after: Option<&str>,
+    before: Option<&str>,
+) -> Result<(Option<String>, Option<String>), MemoryError> {
+    let after_utc = after
+        .map(|value| parse_iso_bound(value, false))
+        .transpose()?;
+    let before_utc = before
+        .map(|value| parse_iso_bound(value, true))
+        .transpose()?;
+    if let (Some(a), Some(b)) = (after_utc.as_deref(), before_utc.as_deref()) {
+        if a > b {
+            return Err(MemoryError::InvalidArg(format!(
+                "invalid date range: after ({}) must not be later than before ({})",
+                after.unwrap_or_default(),
+                before.unwrap_or_default()
+            )));
+        }
+    }
+    Ok((after_utc, before_utc))
+}
+
+pub fn matches_category_filter(entry_category: &str, filter_category: Option<&str>) -> bool {
+    let Some(wanted) = filter_category.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    entry_category.trim().eq_ignore_ascii_case(wanted)
+}
+
+pub fn matches_tag_filter(
+    entry_keywords: &[String],
+    filter_tags: &[String],
+    tag_match: TagMatch,
+) -> bool {
+    let wanted: Vec<&str> = filter_tags
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return true;
+    }
+    let has_tag = |tag: &str| {
+        entry_keywords
+            .iter()
+            .any(|kw| kw.trim().eq_ignore_ascii_case(tag))
+    };
+    match tag_match {
+        TagMatch::Any => wanted.iter().any(|tag| has_tag(tag)),
+        TagMatch::All => wanted.iter().all(|tag| has_tag(tag)),
+    }
+}
+
+pub fn matches_date_range(
+    entry_timestamp: &str,
+    after_utc: Option<&str>,
+    before_utc: Option<&str>,
+) -> bool {
+    if after_utc.is_none() && before_utc.is_none() {
+        return true;
+    }
+    let normalized = normalize_utc_iso(entry_timestamp);
+    let ts = normalized.as_deref().unwrap_or(entry_timestamp);
+    if let Some(after) = after_utc {
+        if ts < after {
+            return false;
+        }
+    }
+    if let Some(before) = before_utc {
+        if ts > before {
+            return false;
+        }
+    }
+    true
+}
+
 /// Run one write atomically, composing with a transaction the caller already
 /// owns. A top-level call takes the SQLite write lock before its first read;
 /// a nested call uses a savepoint and leaves the caller's transaction open.

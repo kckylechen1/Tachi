@@ -99,6 +99,33 @@ pub(crate) async fn handle_tachi_memory(
             }
             Ok(body)
         }
+        "list" => {
+            let body = crate::memory_ops::handle_list_memories(
+                server,
+                crate::tool_params::ListMemoriesParams {
+                    path_prefix: params
+                        .path_prefix
+                        .clone()
+                        .unwrap_or_else(|| "/".to_string()),
+                    limit: params.limit.unwrap_or(20),
+                    offset: params.offset,
+                    include_archived: params.include_archived,
+                    project: params.project.clone(),
+                    category: params.category.clone(),
+                    tags: params.keywords.clone(),
+                    tag_match: params.tag_match,
+                    after: params.after.clone(),
+                    before: params.before.clone(),
+                    agent_role: params.agent_role.clone(),
+                    domain: params.domain.clone(),
+                },
+            )
+            .await?;
+            if wants_json(params.format.as_deref()) {
+                return json_string(&parse_json_or_empty(body));
+            }
+            Ok(body)
+        }
         "save" => {
             if let Some(body) =
                 crate::cli_client::maybe_forward_server_write(server, "tachi_memory", &params)
@@ -234,17 +261,27 @@ async fn search_facade(
     bound_project: Option<&str>,
     context_symbols: Vec<String>,
 ) -> Result<(String, Vec<rmcp::model::Resource>), String> {
-    let query = params
-        .query
-        .clone()
-        .ok_or_else(|| "query is required when action='search'".to_string())?;
+    memcore::db::validate_iso_date_range(params.after.as_deref(), params.before.as_deref())
+        .map_err(|e| e.to_string())?;
+    let has_structured_filters = params.keywords.iter().any(|t| !t.trim().is_empty())
+        || params
+            .category
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty())
+        || params.after.is_some()
+        || params.before.is_some();
+    let query = match params.query.clone() {
+        Some(q) => q,
+        None if has_structured_filters => String::new(),
+        None => return Err("query is required when action='search'".to_string()),
+    };
     let search_params = TachiSearchParams {
         conversation_scope: params.conversation_scope.clone(),
         auto_conversation_scope: params.auto_conversation_scope,
         multi_evidence_pack: params.multi_evidence_pack,
         query,
         scope: params.scope.clone().unwrap_or_else(|| "all".to_string()),
-        top_k: crate::clamp_facade_top_k(params.top_k),
+        top_k: crate::clamp_facade_top_k(params.limit.unwrap_or(params.top_k)),
         path_prefix: params.path_prefix.clone(),
         project: params.project.clone(),
         read_library: params.read_library,
@@ -255,6 +292,12 @@ async fn search_facade(
         context_symbols,
         agent_role: params.agent_role.clone(),
         category: params.category.clone(),
+        keywords: params.keywords.clone(),
+        tag_match: params.tag_match,
+        after: params.after.clone(),
+        before: params.before.clone(),
+        limit: params.limit,
+        offset: params.offset,
         include_archived: params.include_archived,
         include_training: params.include_training,
         enable_rerank: params.enable_rerank,
@@ -346,7 +389,10 @@ async fn search_facade(
 }
 
 fn should_forward_facade_read(action: &str) -> bool {
-    matches!(action, "search" | "get" | "briefing" | "alerts" | "ask")
+    matches!(
+        action,
+        "search" | "get" | "list" | "briefing" | "alerts" | "ask"
+    )
 }
 
 /// Build the same atomization payload as standalone extraction. Public facade

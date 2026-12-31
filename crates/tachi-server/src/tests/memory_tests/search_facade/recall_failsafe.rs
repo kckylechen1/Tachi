@@ -110,6 +110,13 @@ async fn search_falls_back_to_lexical_with_degraded_marker_when_embed_provider_b
             // tachi#1201 k3: search_memory now defaults to markdown; this
             // test parses the response as JSON, so opt in explicitly.
             format: Some("json".to_string()),
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("search should succeed despite a dead embedding provider");

@@ -57,6 +57,13 @@ async fn search_memory_project_wiki_excludes_pending_review_draft_by_default() {
             include_test: false,
             include_metadata: false,
             format: None,
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("search_memory(project=\"wiki\") should succeed");

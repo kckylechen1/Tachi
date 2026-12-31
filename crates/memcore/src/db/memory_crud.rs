@@ -51,6 +51,7 @@ pub(crate) use read::{
 };
 pub(crate) use read::{
     get_active_resource_entry, list_by_path_recent_for_recall, list_visible_by_path,
+    list_visible_by_path_filtered,
 };
 #[cfg(test)]
 pub(crate) use search::search_fts_raw_match;

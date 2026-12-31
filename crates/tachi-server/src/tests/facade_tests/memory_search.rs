@@ -157,6 +157,13 @@ fn search_memory_params(query: &str) -> crate::tool_params::SearchMemoryParams {
         include_test: false,
         include_metadata: false,
         format: None,
+        tags: Vec::new(),
+        tag_match: None,
+        category: None,
+        after: None,
+        before: None,
+        limit: None,
+        offset: 0,
     }
 }
 
@@ -196,6 +203,12 @@ fn tachi_search_params(query: &str, scope: &str) -> crate::tool_params::TachiSea
         as_of: None,
         include_superseded: false,
         include_test: false,
+        keywords: Vec::new(),
+        tag_match: None,
+        after: None,
+        before: None,
+        limit: None,
+        offset: 0,
     }
 }
 

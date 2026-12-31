@@ -104,6 +104,11 @@ fn memory_save_params(text: String, path: &str, format: Option<&str>) -> TachiMe
         notes: None,
         confirm: false,
         state_filter: None,
+        tag_match: None,
+        after: None,
+        before: None,
+        limit: None,
+        offset: 0,
     }
 }
 
@@ -381,6 +386,11 @@ async fn g5_checkpoint_receipt_default_under_500_bytes() {
             notes: None,
             confirm: false,
             state_filter: None,
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         },
     )
     .await

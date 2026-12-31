@@ -845,6 +845,25 @@ impl MemoryStore {
         )
     }
 
+    /// User-visible rows under a prefix with structured filters (`category`,
+    /// `tags`, `tag_match`, `after`, `before`, `domain`) and pagination.
+    pub fn list_visible_by_path_filtered(
+        &self,
+        path_prefix: &str,
+        limit: usize,
+        include_archived: bool,
+        filter: &db::MemoryListFilter,
+    ) -> Result<Vec<MemoryEntry>, MemoryError> {
+        db::list_visible_by_path_filtered(
+            &self.conn,
+            path_prefix,
+            limit,
+            include_archived,
+            self.is_wiki_corpus_store(),
+            filter,
+        )
+    }
+
     /// List active, unsuperseded entries under a path (exact + descendants).
     pub fn list_by_path_active_unsuperseded(
         &self,

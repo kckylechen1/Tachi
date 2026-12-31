@@ -39,6 +39,7 @@ fn tachi_memory_action_schema(
 pub enum TachiMemoryAction {
     Search,
     Get,
+    List,
     Save,
     Briefing,
     Checkpoint,
@@ -52,6 +53,7 @@ impl TachiMemoryAction {
     pub const ALL: &'static [Self] = &[
         Self::Search,
         Self::Get,
+        Self::List,
         Self::Save,
         Self::Briefing,
         Self::Checkpoint,
@@ -65,6 +67,7 @@ impl TachiMemoryAction {
         match self {
             Self::Search => "search",
             Self::Get => "get",
+            Self::List => "list",
             Self::Save => "save",
             Self::Briefing => "briefing",
             Self::Checkpoint => "checkpoint",
@@ -89,6 +92,7 @@ impl FromStr for TachiMemoryAction {
         match value {
             "search" => Ok(Self::Search),
             "get" => Ok(Self::Get),
+            "list" => Ok(Self::List),
             "save" => Ok(Self::Save),
             "briefing" => Ok(Self::Briefing),
             "checkpoint" => Ok(Self::Checkpoint),
@@ -108,7 +112,7 @@ impl FromStr for TachiMemoryAction {
             // surfaces the owner guidance.
             "recall_simulate" => Err("Invalid tachi_memory action 'recall_simulate'. Recall tuning left Memory in #1426 and was removed together with tachi_tune; replay labeled recall cases with the local `tachi eval recall` CLI.".to_string()),
             "recall_proposals" | "review_recall_proposal" | "apply_recall_proposals" => Err(format!("Invalid tachi_memory action '{value}'. Recall tuning left Memory in #1426 and was removed together with tachi_tune; recall config proposals are no longer available.")),
-            other => Err(format!("invalid tachi_memory action '{other}'; use search, get, save, briefing, checkpoint, alerts, ask, extract_facts, or consolidate")),
+            other => Err(format!("invalid tachi_memory action '{other}'; use search, get, list, save, briefing, checkpoint, alerts, ask, extract_facts, or consolidate")),
         }
     }
 }
@@ -147,8 +151,9 @@ impl ReadLibrary {
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize, JsonSchema)]
 pub struct TachiSearchParams {
-    /// Search query text. tachi_search is the human-readable/markdown alias of
-    /// tachi_memory(action=search) (which defaults to JSON); same retrieval, formatted output.
+    /// Search query text (optional when structured filters such as tags, category, after, or before are set).
+    /// tachi_search is the human-readable/markdown alias of tachi_memory(action=search) (which defaults to JSON).
+    #[serde(default)]
     pub query: String,
 
     /// Scope: "wiki" searches wiki entries, "memory" searches general memory, "patterns" searches projected pattern memory, "all" searches both memory/wiki (default), "sft" searches training/distillation corpus.
@@ -218,9 +223,33 @@ pub struct TachiSearchParams {
     #[serde(default)]
     pub agent_role: Option<String>,
 
-    /// Wiki category filter (only used when scope includes wiki)
+    /// Category filter (memory category filter, or wiki path prefix when scope includes wiki)
     #[serde(default)]
     pub category: Option<String>,
+
+    /// Tags filter matched against stored keywords (alias: tags, indexed_tags)
+    #[serde(default, alias = "indexed_tags", alias = "tags")]
+    pub keywords: Vec<String>,
+
+    /// Tag matching mode when `keywords`/`tags` is non-empty: "any" (default) or "all"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_match: Option<crate::TagMatchMode>,
+
+    /// Inclusive lower bound on memory timestamp (ISO-8601 date or timestamp)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+
+    /// Inclusive upper bound on memory timestamp (ISO-8601 date or timestamp)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+
+    /// Optional pagination limit override
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+
+    /// Optional zero-based pagination offset
+    #[serde(default)]
+    pub offset: usize,
 
     /// Whether to include archived entries
     #[serde(default)]
@@ -388,7 +417,9 @@ pub struct TachiMemoryParams {
 
     // --- search fields ---
     #[serde(default)]
-    #[schemars(description = "[search|ask] Required query.")]
+    #[schemars(
+        description = "[search|ask] Query text (optional for search when filters such as tags/keywords, category, after, or before are set)."
+    )]
     pub query: Option<String>,
     #[serde(default)]
     #[schemars(
@@ -410,7 +441,7 @@ pub struct TachiMemoryParams {
     #[schemars(description = "[search|ask] Result limit (default 6, max 100).")]
     pub top_k: usize,
     #[serde(default)]
-    #[schemars(description = "[search|ask] Path prefix, e.g. /scratch/sigil/.")]
+    #[schemars(description = "[search|ask|list] Path prefix, e.g. /scratch/sigil/.")]
     pub path_prefix: Option<String>,
 
     /// Optional conversation directory boundary, independent of path_prefix.
@@ -432,12 +463,33 @@ pub struct TachiMemoryParams {
     #[serde(default)]
     #[schemars(
         schema_with = "super::memory_category_schema",
-        description = "[search|ask] Wiki filter. [save|checkpoint] Entry category."
+        description = "[search|ask|list] Category filter (and wiki prefix). [save|checkpoint] Entry category."
     )]
     pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "[search|list] Tag matching mode when keywords/tags is set: any (default) or all."
+    )]
+    pub tag_match: Option<crate::TagMatchMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "[search|list] Inclusive lower bound on memory timestamp (ISO-8601 date or timestamp)."
+    )]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "[search|list] Inclusive upper bound on memory timestamp (ISO-8601 date or timestamp)."
+    )]
+    pub before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "[list|search] Page size limit (list default 20, max 100).")]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "[list|search] Zero-based pagination offset (default 0).")]
+    pub offset: usize,
     #[serde(default)]
     #[schemars(
-        description = "[action=search|ask|get|briefing] Include archived memory/wiki items."
+        description = "[action=search|ask|get|list|briefing] Include archived memory/wiki items."
     )]
     pub include_archived: bool,
     #[serde(default)]
@@ -472,7 +524,7 @@ pub struct TachiMemoryParams {
     #[schemars(skip)]
     pub model: Option<String>,
     #[serde(default)]
-    #[schemars(description = "[search|ask] Sandbox role. Denied rows are omitted.")]
+    #[schemars(description = "[search|ask|list] Sandbox role. Denied rows are omitted.")]
     pub agent_role: Option<String>,
 
     // --- save fields ---
@@ -491,7 +543,9 @@ pub struct TachiMemoryParams {
     #[schemars(description = "[action=save] Topic label for the entry.")]
     pub topic: Option<String>,
     #[serde(default, alias = "indexed_tags", alias = "tags")]
-    #[schemars(description = "[action=save] Tags for recall/FTS, e.g. rust, mcp, refactor.")]
+    #[schemars(
+        description = "[save] Tags for recall/FTS. [search|list] Filter by tags (alias: tags), e.g. rust, mcp, refactor."
+    )]
     pub keywords: Vec<String>,
     #[serde(default)]
     #[schemars(description = "[action=save] Named entities, e.g. sigil, tachi-server, postgres.")]

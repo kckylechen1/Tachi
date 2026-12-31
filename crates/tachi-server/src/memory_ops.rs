@@ -182,8 +182,43 @@ pub(crate) async fn handle_list_memories(
     server: &MemoryServer,
     params: ListMemoriesParams,
 ) -> Result<String, String> {
+    memcore::validate_iso_date_range(params.after.as_deref(), params.before.as_deref())
+        .map_err(|e| e.to_string())?;
+    let limit = crate::clamp_facade_top_k(params.limit);
+    let offset = params.offset;
+    let filter = memcore::MemoryListFilter {
+        category: params.category.clone(),
+        tags: params.tags.clone(),
+        tag_match: params.tag_match.map(Into::into).unwrap_or_default(),
+        after: params.after.clone(),
+        before: params.before.clone(),
+        offset: 0,
+        domain: params.domain.clone(),
+    };
+    let sandbox_rules = match params
+        .agent_role
+        .as_deref()
+        .map(str::trim)
+        .filter(|role| !role.is_empty())
+    {
+        Some(role) => Some((
+            role.to_string(),
+            server.with_global_store_read(|store| {
+                store
+                    .list_sandbox_rules_for_role(role)
+                    .map_err(|e| format!("sandbox rules load failed for role '{role}': {e}"))
+            })?,
+        )),
+        None => None,
+    };
+
     let visible = |store: &memcore::MemoryStore| {
-        store.list_visible_by_path(&params.path_prefix, params.limit, params.include_archived)
+        store.list_visible_by_path_filtered(
+            &params.path_prefix,
+            usize::MAX,
+            params.include_archived,
+            &filter,
+        )
     };
     let global_entries = server.with_global_store_read(|store| {
         visible(store).map_err(|e| format!("Failed to list memories from global DB: {e}"))
@@ -210,14 +245,32 @@ pub(crate) async fn handle_list_memories(
                 .map(|entry| (entry, DbScope::Project)),
         )
         .collect();
+    if let Some((role, rules)) = sandbox_rules.as_ref() {
+        combined_entries.retain(|(entry, _)| {
+            memcore::db::evaluate_sandbox_access(rules, role, &entry.path, "read").0
+        });
+    }
     combined_entries.sort_by(|a, b| b.0.timestamp.cmp(&a.0.timestamp));
-    combined_entries.truncate(params.limit);
 
-    let slim: Vec<serde_json::Value> = combined_entries
+    let total = combined_entries.len();
+    let page: Vec<_> = combined_entries
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect();
+    let has_more = offset.saturating_add(page.len()) < total;
+    let rows: Vec<serde_json::Value> = page
         .iter()
         .map(|(e, db_scope)| slim_entry(e, *db_scope))
         .collect();
-    serde_json::to_string(&slim).map_err(|e| format!("Failed to serialize: {}", e))
+    serde_json::to_string(&json!({
+        "rows": rows,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": has_more,
+    }))
+    .map_err(|e| format!("Failed to serialize: {}", e))
 }
 
 pub(crate) async fn handle_memory_stats(server: &MemoryServer) -> Result<String, String> {

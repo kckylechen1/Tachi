@@ -59,6 +59,11 @@ async fn tachi_memory_save_with_title_stays_memory() {
             notes: None,
             confirm: false,
             state_filter: None,
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("tachi_memory save should succeed");

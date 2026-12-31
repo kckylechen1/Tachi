@@ -283,11 +283,22 @@ async fn list_memories_drops_internal_rows_unless_the_prefix_opts_in() {
             limit: 50,
             include_archived: false,
             project: None,
+            offset: 0,
+            category: None,
+            tags: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            agent_role: None,
+            domain: None,
         },
     )
     .await
     .expect("list under the shared prefix");
-    let unscoped: Vec<Value> = serde_json::from_str(&unscoped).expect("list JSON");
+    let unscoped_payload: Value = serde_json::from_str(&unscoped).expect("list JSON");
+    let unscoped = unscoped_payload["rows"]
+        .as_array()
+        .expect("list rows array");
     let ids = unscoped
         .iter()
         .map(|row| row["id"].as_str().unwrap_or_default().to_string())
@@ -308,11 +319,22 @@ async fn list_memories_drops_internal_rows_unless_the_prefix_opts_in() {
             limit: 50,
             include_archived: false,
             project: None,
+            offset: 0,
+            category: None,
+            tags: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            agent_role: None,
+            domain: None,
         },
     )
     .await
     .expect("list scoped into the recall-cache namespace");
-    let opted_in: Vec<Value> = serde_json::from_str(&opted_in).expect("list JSON");
+    let opted_in_payload: Value = serde_json::from_str(&opted_in).expect("list JSON");
+    let opted_in = opted_in_payload["rows"]
+        .as_array()
+        .expect("list rows array");
     assert!(
         opted_in
             .iter()
@@ -394,11 +416,20 @@ async fn visible_list_merges_per_store_recency_and_preserves_ties() {
                 limit: 2,
                 include_archived: false,
                 project,
+                offset: 0,
+                category: None,
+                tags: Vec::new(),
+                tag_match: None,
+                after: None,
+                before: None,
+                agent_role: None,
+                domain: None,
             },
         )
         .await
         .unwrap();
-        let rows: Vec<Value> = serde_json::from_str(&raw).unwrap();
+        let payload: Value = serde_json::from_str(&raw).unwrap();
+        let rows = payload["rows"].as_array().expect("list rows array");
         assert_eq!(
             rows.iter()
                 .map(|r| r["id"].as_str().unwrap())

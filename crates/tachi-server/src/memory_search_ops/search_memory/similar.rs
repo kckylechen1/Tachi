@@ -60,6 +60,11 @@ pub(crate) async fn handle_find_similar_memory(
         precision_matchers: Vec::new(),
         recall_config: None,
         decay_policy: None,
+        tags: Vec::new(),
+        tag_match: memcore::TagMatch::Any,
+        category: None,
+        after: None,
+        before: None,
     };
 
     if let Some(ref project_name) = params.project {
@@ -99,6 +104,11 @@ pub(crate) async fn handle_find_similar_memory(
             precision_matchers: Vec::new(),
             recall_config: None,
             decay_policy: None,
+            tags: Vec::new(),
+            tag_match: memcore::TagMatch::Any,
+            category: None,
+            after: None,
+            before: None,
         };
         let project_results = server.with_named_project_store_read(project_name, |store| {
             store
@@ -142,6 +152,11 @@ pub(crate) async fn handle_find_similar_memory(
             precision_matchers: Vec::new(),
             recall_config: None,
             decay_policy: None,
+            tags: Vec::new(),
+            tag_match: memcore::TagMatch::Any,
+            category: None,
+            after: None,
+            before: None,
         };
 
         let project_results = server.with_project_store_read(|store| {

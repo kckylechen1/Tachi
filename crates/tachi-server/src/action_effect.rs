@@ -193,7 +193,7 @@ pub(crate) fn facade_action_effect(
         // `handle_search_memory_with_access(..., true)` and is therefore not
         // replay-safe. The remaining classifications are preserved.
         "tachi_memory" => (
-            &["get", "briefing", "alerts", "ask"],
+            &["get", "list", "briefing", "alerts", "ask"],
             &[],
             &[
                 "search",

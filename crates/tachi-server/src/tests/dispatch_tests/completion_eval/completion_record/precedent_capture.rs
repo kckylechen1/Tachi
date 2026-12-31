@@ -276,10 +276,19 @@ async fn retrying_same_ruling_dedupes_to_one_precedent_row() {
             limit: 50,
             include_archived: false,
             project: None,
+            offset: 0,
+            category: None,
+            tags: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            agent_role: None,
+            domain: None,
         }))
         .await
         .expect("list_memories should succeed");
-    let rows: Vec<Value> = serde_json::from_str(&listing).expect("list JSON");
+    let payload: Value = serde_json::from_str(&listing).expect("list JSON");
+    let rows = payload["rows"].as_array().expect("list rows array");
     assert_eq!(
         rows.iter()
             .filter(|row| row["path"] == json!(first_path))
@@ -470,10 +479,19 @@ async fn same_ruling_different_dispatch_still_dedupes_to_one_row() {
             limit: 50,
             include_archived: false,
             project: None,
+            offset: 0,
+            category: None,
+            tags: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            agent_role: None,
+            domain: None,
         }))
         .await
         .expect("list_memories should succeed");
-    let rows: Vec<Value> = serde_json::from_str(&listing).expect("list JSON");
+    let payload: Value = serde_json::from_str(&listing).expect("list JSON");
+    let rows = payload["rows"].as_array().expect("list rows array");
     assert_eq!(
         rows.iter()
             .filter(|row| row["path"] == json!(first_path))

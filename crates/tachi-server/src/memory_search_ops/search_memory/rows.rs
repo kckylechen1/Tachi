@@ -335,6 +335,9 @@ pub(crate) fn memory_query_skip_reason(params: &SearchMemoryParams) -> Option<&'
         .as_deref()
         .is_some_and(|prefix| prefix == "/wiki" || prefix.starts_with("/wiki/"));
     let query = query_with_context_symbols(&params.query, &params.context_symbols);
+    if query.trim().is_empty() && params.has_structured_filters() {
+        return None;
+    }
     (!wiki_path_prefix && !literal_reference(params) && memcore::should_skip_query(&query))
         .then_some("noise_query")
 }
@@ -350,6 +353,7 @@ pub(super) fn auto_query_embedding_would_run_with_named_project_reads(
     mut named_project_reads: Option<&mut RequestScopedNamedProjectReads>,
 ) -> bool {
     if literal_reference(params)
+        || params.query.trim().is_empty()
         || params.query_vec.is_some()
         || parse_env_bool("TACHI_SEARCH_DISABLE_QUERY_EMBEDDING").unwrap_or(false)
     {
@@ -555,7 +559,10 @@ async fn search_memory_rows_inner(
 
     let only_store = source.as_ref().map(|source| &source.store);
     let local_only = source.as_ref().is_some_and(|s| s.local_only);
-    let embed_query = if literal_reference(&params) || local_only {
+    let embed_query = if literal_reference(&params)
+        || original_query.trim().is_empty()
+        || local_only
+    {
         false
     } else if let Some(store) = only_store {
         if params.query_vec.is_some()
@@ -1429,6 +1436,13 @@ mod receipt_assembly_tests {
             include_test: false,
             include_metadata: false,
             format: None,
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }
     }
 

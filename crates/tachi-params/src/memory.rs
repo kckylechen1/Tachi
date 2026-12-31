@@ -10,7 +10,7 @@ mod search;
 mod wiki;
 pub use ingest::{ExtractFactsParams, IngestEventParams, IngestSourceParams, Message};
 pub use search::{
-    FindSimilarMemoryParams, HybridWeightsParam, SearchMemoryParams,
+    FindSimilarMemoryParams, HybridWeightsParam, SearchMemoryParams, TagMatchMode,
     MAX_SEARCH_CANDIDATES_PER_CHANNEL, MAX_SEARCH_TOP_K,
 };
 pub use wiki::{
@@ -295,6 +295,10 @@ pub struct ListMemoriesParams {
     #[serde(default = "default_limit")]
     pub limit: usize,
 
+    /// Zero-based pagination offset
+    #[serde(default)]
+    pub offset: usize,
+
     /// Whether to include archived entries
     #[serde(default)]
     pub include_archived: bool,
@@ -302,6 +306,53 @@ pub struct ListMemoriesParams {
     /// Optional project name to list a specific project DB.
     #[serde(default)]
     pub project: Option<String>,
+
+    /// Optional category filter (case-insensitive exact match).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+
+    /// Optional tag filter matched against stored keywords (alias: keywords, indexed_tags).
+    #[serde(default, alias = "keywords", alias = "indexed_tags")]
+    pub tags: Vec<String>,
+
+    /// Tag matching mode when `tags` is non-empty: "any" (default) or "all".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_match: Option<TagMatchMode>,
+
+    /// Inclusive lower bound on memory timestamp (ISO-8601 date or timestamp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+
+    /// Inclusive upper bound on memory timestamp (ISO-8601 date or timestamp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+
+    /// Optional agent role for sandbox filtering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_role: Option<String>,
+
+    /// Optional domain filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+}
+
+impl Default for ListMemoriesParams {
+    fn default() -> Self {
+        Self {
+            path_prefix: default_path(),
+            limit: default_limit(),
+            offset: 0,
+            include_archived: false,
+            project: None,
+            category: None,
+            tags: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            agent_role: None,
+            domain: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]

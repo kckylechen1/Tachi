@@ -45,11 +45,20 @@ async fn list_memories_wiki_prefix_excludes_pending_review_draft_by_default() {
             limit: 50,
             include_archived: false,
             project: None,
+            offset: 0,
+            category: None,
+            tags: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            agent_role: None,
+            domain: None,
         },
     )
     .await
     .expect("list under /wiki");
-    let rows: Vec<Value> = serde_json::from_str(&response).expect("list JSON");
+    let payload: Value = serde_json::from_str(&response).expect("list JSON");
+    let rows = payload["rows"].as_array().expect("list rows array");
     let ids = rows
         .iter()
         .map(|row| row["id"].as_str().unwrap_or_default().to_string())
@@ -127,6 +136,13 @@ async fn wiki_lifecycle_gate_leaves_non_wiki_and_active_rows_unaffected_across_s
             include_test: false,
             include_metadata: false,
             format: Some("json".to_string()),
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("search_memory over the mixed population");
@@ -153,11 +169,20 @@ async fn wiki_lifecycle_gate_leaves_non_wiki_and_active_rows_unaffected_across_s
             limit: 50,
             include_archived: false,
             project: None,
+            offset: 0,
+            category: None,
+            tags: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            agent_role: None,
+            domain: None,
         },
     )
     .await
     .expect("list_memories over the mixed population");
-    let list_rows: Vec<Value> = serde_json::from_str(&list_response).expect("list JSON");
+    let list_payload: Value = serde_json::from_str(&list_response).expect("list JSON");
+    let list_rows = list_payload["rows"].as_array().expect("list rows array");
     let list_ids: std::collections::BTreeSet<String> = list_rows
         .iter()
         .map(|row| row["id"].as_str().unwrap_or_default().to_string())

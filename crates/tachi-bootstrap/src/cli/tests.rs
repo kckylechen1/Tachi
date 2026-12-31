@@ -1884,3 +1884,57 @@ fn remember_parses_tags_and_references_flags() {
             ]
     ));
 }
+
+#[test]
+fn search_parses_structured_filter_flags_and_allows_filter_only_search() {
+    let parsed = Cli::try_parse_from([
+        "tachi",
+        "search",
+        "routing",
+        "--tag",
+        "rust",
+        "--tag",
+        "mcp",
+        "--tag-match",
+        "all",
+        "--category",
+        "decision",
+        "--after",
+        "2026-06-01",
+        "--before",
+        "2026-06-30",
+    ])
+    .expect("search with structured filter flags should parse");
+    assert!(matches!(
+        parsed.command,
+        Some(Commands::Search {
+            ref query,
+            ref tag,
+            ref tag_match,
+            ref category,
+            ref after,
+            ref before,
+            ..
+        }) if query == "routing"
+            && tag == &vec!["rust".to_string(), "mcp".to_string()]
+            && tag_match.as_deref() == Some("all")
+            && category.as_deref() == Some("decision")
+            && after.as_deref() == Some("2026-06-01")
+            && before.as_deref() == Some("2026-06-30")
+    ));
+
+    let filter_only =
+        Cli::try_parse_from(["tachi", "search", "--tag", "rust", "--category", "fact"])
+            .expect("filter-only search without positional query should parse");
+    assert!(matches!(
+        filter_only.command,
+        Some(Commands::Search {
+            ref query,
+            ref tag,
+            ref category,
+            ..
+        }) if query.is_empty()
+            && tag == &vec!["rust".to_string()]
+            && category.as_deref() == Some("fact")
+    ));
+}

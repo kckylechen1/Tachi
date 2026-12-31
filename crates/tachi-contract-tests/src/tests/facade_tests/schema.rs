@@ -29,6 +29,7 @@ fn tachi_memory_action_schema_declares_enum_values() {
         &vec![
             json!("search"),
             json!("get"),
+            json!("list"),
             json!("save"),
             json!("briefing"),
             json!("checkpoint"),
@@ -37,7 +38,7 @@ fn tachi_memory_action_schema_declares_enum_values() {
             json!("extract_facts"),
             json!("consolidate"),
         ],
-        "#1689 must pin the literal final nine-action Memory schema",
+        "must pin the literal ten-action Memory schema including list",
     );
 
     assert_eq!(action["type"], json!("string"));

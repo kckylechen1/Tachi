@@ -67,6 +67,11 @@ async fn tachi_memory_briefing_defaults_to_named_wiki_project_hits() {
             notes: None,
             confirm: false,
             state_filter: None,
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         },
     )
     .await

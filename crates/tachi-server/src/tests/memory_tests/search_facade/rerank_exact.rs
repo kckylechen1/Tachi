@@ -67,6 +67,13 @@ async fn search_memory_keeps_exact_token_top_when_rerank_enabled() {
             // tachi#1201 k3: search_memory now defaults to markdown; this
             // test parses the response as JSON, so opt in explicitly.
             format: Some("json".to_string()),
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("exact probe search should succeed");

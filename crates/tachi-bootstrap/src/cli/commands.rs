@@ -107,6 +107,7 @@ pub enum Commands {
     },
     /// Search memories
     Search {
+        #[arg(default_value = "")]
         query: String,
         #[arg(long)]
         path: Option<String>,
@@ -115,6 +116,21 @@ pub enum Commands {
         /// Optional named project DB.
         #[arg(long)]
         project: Option<String>,
+        /// Filter by tag (repeatable, e.g. --tag rust --tag mcp).
+        #[arg(long = "tag")]
+        tag: Vec<String>,
+        /// Tag matching mode: any (default) or all.
+        #[arg(long, value_parser = ["any", "all"])]
+        tag_match: Option<String>,
+        /// Filter by memory category (e.g. decision, fact, experience).
+        #[arg(long)]
+        category: Option<String>,
+        /// Inclusive lower bound on memory timestamp (ISO-8601 date or timestamp).
+        #[arg(long)]
+        after: Option<String>,
+        /// Inclusive upper bound on memory timestamp (ISO-8601 date or timestamp).
+        #[arg(long)]
+        before: Option<String>,
     },
     // Save is now an alias of `remember` — see `Remember` below, which carries
     // `#[command(visible_alias = "save")]` (visible so `tachi remember --help`

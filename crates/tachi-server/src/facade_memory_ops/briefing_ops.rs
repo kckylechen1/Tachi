@@ -522,6 +522,13 @@ async fn handle_memory_briefing_inner(
         as_of: params.as_of.clone(),
         include_superseded: params.include_superseded,
         include_test: params.include_test,
+        tags: Vec::new(),
+        tag_match: None,
+        category: None,
+        after: None,
+        before: None,
+        limit: None,
+        offset: 0,
         include_metadata: false,
         // tachi#1201 k3: search_memory now defaults to markdown when `format`
         // is omitted; this internal consumer parses the body as JSON via
@@ -569,6 +576,13 @@ async fn handle_memory_briefing_inner(
             as_of: knowledge_now.clone().or_else(|| params.as_of.clone()),
             include_superseded: params.include_superseded,
             include_test: params.include_test,
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
             include_metadata: false,
             // Goes through the typed Wiki row planner below, so format is
             // compile-only here.

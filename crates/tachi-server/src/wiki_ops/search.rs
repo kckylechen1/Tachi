@@ -174,6 +174,13 @@ pub(crate) async fn collect_wiki_search_value(
         as_of: None,
         include_superseded: false,
         include_test: false,
+        tags: Vec::new(),
+        tag_match: None,
+        category: None,
+        after: None,
+        before: None,
+        limit: None,
+        offset: 0,
         include_metadata: false,
         format: None,
     };

@@ -420,6 +420,31 @@ pub(crate) fn list_visible_by_path(
     include_archived: bool,
     wiki_corpus_store: bool,
 ) -> Result<Vec<MemoryEntry>, MemoryError> {
+    list_visible_by_path_filtered(
+        conn,
+        path_prefix,
+        limit,
+        include_archived,
+        wiki_corpus_store,
+        &crate::db::common::MemoryListFilter::default(),
+    )
+}
+
+/// Scan classification and filter fields in recency order, apply structured
+/// filters (`category`, `tags`, `tag_match`, `after`, `before`, `domain`) and
+/// `offset`/`limit` pagination, then hydrate only the returned page.
+pub(crate) fn list_visible_by_path_filtered(
+    conn: &Connection,
+    path_prefix: &str,
+    limit: usize,
+    include_archived: bool,
+    wiki_corpus_store: bool,
+    filter: &crate::db::common::MemoryListFilter,
+) -> Result<Vec<MemoryEntry>, MemoryError> {
+    let (after_utc, before_utc) = crate::db::common::validate_iso_date_range(
+        filter.after.as_deref(),
+        filter.before.as_deref(),
+    )?;
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -431,10 +456,17 @@ pub(crate) fn list_visible_by_path(
         " AND archived = 0"
     };
     let sql = format!(
-        "SELECT id, path, source, category, topic, domain, metadata FROM memories
+        "SELECT id, path, source, category, topic, domain, metadata, keywords, timestamp FROM memories
          WHERE (path = ?1 OR path LIKE ?2 ESCAPE '\\'){wiki}{active}
          ORDER BY timestamp DESC, path ASC, rowid ASC"
     );
+
+    let has_tag_filter = filter.tags.iter().any(|t| !t.trim().is_empty());
+    let wanted_domain = filter
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     // The ID scan and the batched body fetch must observe the same revisions.
     let _snapshot = conn
@@ -444,11 +476,42 @@ pub(crate) fn list_visible_by_path(
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params![normalized, like_prefix])?;
     let mut ids = Vec::new();
+    let mut skipped = 0usize;
     while ids.len() < limit {
         let Some(row) = rows.next()? else { break };
-        if let Some(id) = visible_list_id(row, path_prefix)? {
-            ids.push(id);
+        let Some(id) = visible_list_id(row, path_prefix)? else {
+            continue;
+        };
+        let category = row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
+        if !crate::db::common::matches_category_filter(category, filter.category.as_deref()) {
+            continue;
         }
+        if let Some(domain) = wanted_domain {
+            let row_domain = row.get_ref(5)?.as_str().ok();
+            if row_domain.is_none_or(|d| !d.trim().eq_ignore_ascii_case(domain)) {
+                continue;
+            }
+        }
+        let timestamp = row.get_ref(8)?.as_str().map_err(rusqlite::Error::from)?;
+        if !crate::db::common::matches_date_range(
+            timestamp,
+            after_utc.as_deref(),
+            before_utc.as_deref(),
+        ) {
+            continue;
+        }
+        if has_tag_filter {
+            let keywords_json = row.get_ref(7)?.as_str().map_err(rusqlite::Error::from)?;
+            let keywords: Vec<String> = serde_json::from_str(keywords_json).unwrap_or_default();
+            if !crate::db::common::matches_tag_filter(&keywords, &filter.tags, filter.tag_match) {
+                continue;
+            }
+        }
+        if skipped < filter.offset {
+            skipped += 1;
+            continue;
+        }
+        ids.push(id);
     }
     let mut entries =
         fetch_by_ids_with_vector_table(conn, &ids, include_archived, false, false, None)?;

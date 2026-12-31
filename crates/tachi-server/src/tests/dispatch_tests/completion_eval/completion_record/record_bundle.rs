@@ -186,6 +186,13 @@ async fn tachi_complete_writes_eval_ledger_and_returns_review_bundle() {
             // tachi#1201 k3: search_memory now defaults to markdown; this
             // test parses the response as JSON, so opt in explicitly.
             format: Some("json".to_string()),
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("default search should succeed");
@@ -226,6 +233,13 @@ async fn tachi_complete_writes_eval_ledger_and_returns_review_bundle() {
             // tachi#1201 k3: search_memory now defaults to markdown; this
             // test parses the response as JSON, so opt in explicitly.
             format: Some("json".to_string()),
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("eval search should succeed");

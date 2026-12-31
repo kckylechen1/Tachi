@@ -120,6 +120,11 @@ async fn tachi_memory_briefing_includes_health_wiki_and_kanban_sections() {
             notes: None,
             confirm: false,
             state_filter: None,
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         },
     )
     .await

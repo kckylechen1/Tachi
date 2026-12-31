@@ -195,6 +195,11 @@ fn memory_params(action: &str) -> TachiMemoryParams {
         notes: None,
         confirm: false,
         state_filter: None,
+        tag_match: None,
+        after: None,
+        before: None,
+        limit: None,
+        offset: 0,
     }
 }
 

@@ -3,9 +3,27 @@ use crate::portable::{
     DEFAULT_MMR_THRESHOLD, DEFAULT_SEARCH_CANDIDATES_PER_CHANNEL, DEFAULT_SEARCH_TOP_K,
 };
 pub use crate::portable::{MAX_SEARCH_CANDIDATES_PER_CHANNEL, MAX_SEARCH_TOP_K};
-use memcore::{HybridWeights, RecallConfig, SearchOptions};
+use memcore::{HybridWeights, RecallConfig, SearchOptions, TagMatch};
 use rmcp::schemars::{self, JsonSchema};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+/// Tag matching mode for structured search and list filters (`any` = OR, `all` = AND).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TagMatchMode {
+    #[default]
+    Any,
+    All,
+}
+
+impl From<TagMatchMode> for TagMatch {
+    fn from(mode: TagMatchMode) -> Self {
+        match mode {
+            TagMatchMode::Any => TagMatch::Any,
+            TagMatchMode::All => TagMatch::All,
+        }
+    }
+}
 
 fn default_top_k() -> usize {
     DEFAULT_SEARCH_TOP_K
@@ -74,7 +92,8 @@ pub struct HybridWeightsParam {
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize, JsonSchema)]
 pub struct SearchMemoryParams {
-    /// Search query text
+    /// Search query text (optional when structured filters such as tags, category, after, or before are set)
+    #[serde(default)]
     pub query: String,
 
     /// Optional query embedding vector; when provided, enables vector channel
@@ -188,6 +207,34 @@ pub struct SearchMemoryParams {
     #[serde(default)]
     pub include_test: bool,
 
+    /// Optional tag filter matched against stored keywords (alias: keywords, indexed_tags).
+    #[serde(default, alias = "keywords", alias = "indexed_tags")]
+    pub tags: Vec<String>,
+
+    /// Tag matching mode when `tags` is non-empty: "any" (default) or "all".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_match: Option<TagMatchMode>,
+
+    /// Optional category filter (case-insensitive exact match).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+
+    /// Inclusive lower bound on memory timestamp (ISO-8601 date or timestamp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+
+    /// Inclusive upper bound on memory timestamp (ISO-8601 date or timestamp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+
+    /// Optional pagination limit override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+
+    /// Optional zero-based pagination offset.
+    #[serde(default)]
+    pub offset: usize,
+
     /// When true, include the full `metadata` blob on each result row. Off by
     /// default to keep token usage tight; the kanban board sets this so it can
     /// surface `a2a_state`, `eval_ledger_id`, `agent`, etc.
@@ -207,8 +254,18 @@ pub struct SearchMemoryParams {
 }
 
 impl SearchMemoryParams {
+    pub fn has_structured_filters(&self) -> bool {
+        self.tags.iter().any(|t| !t.trim().is_empty())
+            || self
+                .category
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty())
+            || self.after.is_some()
+            || self.before.is_some()
+    }
+
     pub fn normalized_top_k(&self) -> usize {
-        normalized_top_k(Some(self.top_k))
+        normalized_top_k(Some(self.limit.unwrap_or(self.top_k)))
     }
 
     pub fn normalized_candidates_per_channel(&self) -> usize {
@@ -253,6 +310,11 @@ impl SearchMemoryParams {
             record_access: false,
             domain: self.domain.clone(),
             as_of: self.as_of.clone(),
+            tags: self.tags.clone(),
+            tag_match: self.tag_match.map(Into::into).unwrap_or_default(),
+            category: self.category.clone(),
+            after: self.after.clone(),
+            before: self.before.clone(),
             include_superseded: self.include_superseded,
             include_test: self.include_test,
             recall_config,
@@ -386,6 +448,13 @@ mod tests {
             as_of: None,
             include_superseded: false,
             include_test: false,
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
             include_metadata: false,
             format: None,
         }

@@ -60,6 +60,11 @@ async fn tachi_memory_checkpoint_saves_agent_checkpoint() {
             notes: None,
             confirm: false,
             state_filter: None,
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         },
     )
     .await

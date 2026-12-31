@@ -30,6 +30,12 @@ async fn tachi_search_markdown_includes_library_binding_receipt() {
             as_of: None,
             include_superseded: false,
             include_test: false,
+            keywords: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("tachi_search should succeed");

@@ -754,6 +754,13 @@ mod tests {
             include_test: false,
             include_metadata: false,
             format: Some("json".to_string()),
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }
     }
 

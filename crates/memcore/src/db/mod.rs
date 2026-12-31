@@ -120,7 +120,11 @@ pub use anchor::{anchor_id, anchor_path, ensure_anchor, AnchorKind};
 pub use audit::{audit_log_insert, audit_log_list};
 pub(crate) use common::row_to_entry_indexed;
 pub(crate) use common::{escape_like_pattern, normalize_sqlite_as_of};
-pub use common::{normalize_utc_iso, normalize_utc_iso_or_now, now_utc_iso, row_to_entry};
+pub use common::{
+    matches_category_filter, matches_date_range, matches_tag_filter, normalize_utc_iso,
+    normalize_utc_iso_or_now, now_utc_iso, parse_iso_bound, row_to_entry, validate_iso_date_range,
+    MemoryListFilter, TagMatch,
+};
 pub use daily_pipeline::{
     collect_daily_health_snapshot, count_active_memories, count_consolidated_active_memories,
     count_distinct_access_days, count_distinct_promotion_days, list_eval_evidence,
@@ -293,7 +297,9 @@ pub(crate) use memory_crud::{
     insert_if_absent, insert_if_absent_within_tx, insert_rem_operation_if_absent_within_tx, upsert,
     upsert_idless, upsert_within_tx, upsert_within_tx_allowing_reserved_anchor_ids,
 };
-pub(crate) use memory_crud::{list_by_path_recent_for_recall, list_visible_by_path};
+pub(crate) use memory_crud::{
+    list_by_path_recent_for_recall, list_visible_by_path, list_visible_by_path_filtered,
+};
 pub(crate) use memory_crud::{refuse_retired_projection_write, MEMORY_SELECT_COLUMNS};
 #[cfg(any(test, feature = "test-support"))]
 pub use memory_crud::{supersede_memory, supersede_memory_if_revision};

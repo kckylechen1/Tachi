@@ -3,6 +3,7 @@
   "active_examples": [
     { "action": "search", "query": "deployment decision" },
     { "action": "get", "id": "memory-id" },
+    { "action": "list", "path_prefix": "/project", "limit": 20 },
     { "action": "save", "text": "A reviewed decision", "path": "/project/decisions/example" },
     { "action": "briefing" },
     { "action": "checkpoint", "summary": "Completed the bounded slice" },

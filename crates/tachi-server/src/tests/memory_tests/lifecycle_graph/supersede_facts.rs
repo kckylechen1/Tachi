@@ -145,6 +145,13 @@ async fn save_memory_supersedes_closes_validity_and_hides_from_search() {
             include_test: false,
             include_metadata: false,
             format: Some("json".to_string()),
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("search");
@@ -193,6 +200,13 @@ async fn save_memory_supersedes_closes_validity_and_hides_from_search() {
             include_test: false,
             include_metadata: false,
             format: Some("json".to_string()),
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("search with history");
@@ -495,6 +509,13 @@ async fn search_include_superseded_surfaces_history() {
             include_test: false,
             include_metadata: false,
             format: Some("json".to_string()),
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("search");

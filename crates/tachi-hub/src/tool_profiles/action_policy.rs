@@ -223,6 +223,7 @@ fn delegate_facade_action_allowed(tool_name: &str, action: &str) -> bool {
             action,
             "search"
                 | "get"
+                | "list"
                 | "save"
                 | "extract_facts"
                 | "briefing"
@@ -265,7 +266,7 @@ pub fn facade_action_required_bundle(tool_name: &str, action: &str) -> Option<To
             _ => None,
         },
         "tachi_memory" => match action.as_str() {
-            "search" | "get" | "briefing" | "alerts" | "ask" => Some(ToolBundle::Observe),
+            "search" | "get" | "list" | "briefing" | "alerts" | "ask" => Some(ToolBundle::Observe),
             "save" | "update" | "forget" | "extract_facts" | "checkpoint" => {
                 Some(ToolBundle::Remember)
             }

@@ -60,6 +60,11 @@ async fn tachi_memory_ask_returns_evidence_contract() {
             notes: None,
             confirm: false,
             state_filter: None,
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         },
     )
     .await

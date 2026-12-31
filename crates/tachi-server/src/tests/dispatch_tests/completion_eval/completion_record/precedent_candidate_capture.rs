@@ -416,10 +416,19 @@ async fn same_source_replay_idempotent_edited_comment_appends_revision() {
             limit: 50,
             include_archived: false,
             project: None,
+            offset: 0,
+            category: None,
+            tags: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            agent_role: None,
+            domain: None,
         }))
         .await
         .expect("list_memories should succeed");
-    let rows: Vec<Value> = serde_json::from_str(&listing).expect("list JSON");
+    let payload: Value = serde_json::from_str(&listing).expect("list JSON");
+    let rows = payload["rows"].as_array().expect("list rows array");
     let matching_count = rows
         .iter()
         .filter(|row| row["path"] == json!(first_path) || row["path"] == json!(edited_path))
@@ -1033,10 +1042,19 @@ async fn legacy_candidate_authority_is_capped_on_get_list_and_search_without_rew
             limit: 10,
             include_archived: false,
             project: None,
+            offset: 0,
+            category: None,
+            tags: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            agent_role: None,
+            domain: None,
         }))
         .await
         .unwrap();
-    let listed: Vec<Value> = serde_json::from_str(&listed).unwrap();
+    let listed_payload: Value = serde_json::from_str(&listed).unwrap();
+    let listed = listed_payload["rows"].as_array().expect("list rows array");
     let listed = listed.iter().find(|row| row["id"] == legacy.id).unwrap();
     assert_eq!(listed["effective_authority_complete"], json!(false));
     assert_eq!(

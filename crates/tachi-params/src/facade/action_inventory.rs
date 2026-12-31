@@ -62,6 +62,7 @@ const TACHI_TASK_WORKCLAIM_ACTIONS: &[&str] = &["claim", "release", "heartbeat",
 pub const TACHI_MEMORY_ACTIONS: &[&str] = &[
     "search",
     "get",
+    "list",
     "save",
     "briefing",
     "checkpoint",
@@ -297,6 +298,23 @@ pub const TACHI_MEMORY_ACTION_NOTES: &[ActionParamNote] = &[
         note: None,
     },
     ActionParamNote {
+        action: "list",
+        required: &[],
+        optional: &[
+            "path_prefix",
+            "category",
+            "keywords",
+            "tag_match",
+            "after",
+            "before",
+            "limit",
+            "offset",
+        ],
+        defaults: &[("limit", "20"), ("offset", "0")],
+        example: r#"{"action":"list","path_prefix":"/project","limit":20,"offset":0}"#,
+        note: None,
+    },
+    ActionParamNote {
         action: "consolidate",
         required: &[],
         optional: &["proposal_id", "review_status", "confirm", "state_filter"],
@@ -455,7 +473,7 @@ mod tests {
 
     #[test]
     fn f0_memory_and_verify_counts() {
-        assert_eq!(TACHI_MEMORY_ACTIONS.len(), 9);
+        assert_eq!(TACHI_MEMORY_ACTIONS.len(), 10);
         assert!(TACHI_MEMORY_ACTIONS.len() <= TACHI_MEMORY_ACTION_SOFT_MAX);
         assert_eq!(TachiVerifyAction::ALL.len(), 5);
     }
@@ -467,6 +485,7 @@ mod tests {
             &[
                 "search",
                 "get",
+                "list",
                 "save",
                 "briefing",
                 "checkpoint",
@@ -475,7 +494,7 @@ mod tests {
                 "extract_facts",
                 "consolidate",
             ],
-            "#1689 must pin the literal final nine-action Memory inventory",
+            "must pin the literal Memory inventory",
         );
 
         assert_eq!(

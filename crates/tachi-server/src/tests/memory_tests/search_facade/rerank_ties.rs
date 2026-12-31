@@ -42,6 +42,13 @@ fn tie_params(query: &str) -> SearchMemoryParams {
         include_test: false,
         include_metadata: true,
         format: Some("json".to_string()),
+        tags: Vec::new(),
+        tag_match: None,
+        category: None,
+        after: None,
+        before: None,
+        limit: None,
+        offset: 0,
     }
 }
 

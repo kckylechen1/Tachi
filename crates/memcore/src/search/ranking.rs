@@ -835,6 +835,7 @@ fn passes_non_test_candidate_eligibility(
             .as_ref()
             .is_some_and(|prefix| !entry.path.starts_with(prefix))
         || !opts.allows_domain(entry.domain.as_deref())
+        || !opts.matches_structured_filters(entry)
     {
         return false;
     }

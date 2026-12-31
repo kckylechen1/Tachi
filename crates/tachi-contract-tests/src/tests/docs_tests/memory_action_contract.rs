@@ -92,8 +92,8 @@ fn active_contract_corpus_includes_all_retirement_surfaces_and_pins_nine_action_
         .expect("Memory action-count column")
         .trim();
     assert_eq!(
-        documented_count, "9",
-        "active facade inventory must advertise the final nine-action Memory contract",
+        documented_count, "10",
+        "active facade inventory must advertise the 10-action Memory contract",
     );
 }
 

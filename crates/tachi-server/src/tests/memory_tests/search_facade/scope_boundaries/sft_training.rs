@@ -44,6 +44,12 @@ async fn tachi_search_excludes_sft_training_rows_by_default() {
             as_of: None,
             include_superseded: false,
             include_test: false,
+            keywords: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("memory scoped search");
@@ -95,6 +101,12 @@ async fn tachi_search_scope_sft_opts_into_training_rows() {
             as_of: None,
             include_superseded: false,
             include_test: false,
+            keywords: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("sft scoped search");

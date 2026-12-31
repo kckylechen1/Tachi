@@ -154,6 +154,11 @@ fn memory_params(action: &str) -> TachiMemoryParams {
         notes: None,
         confirm: false,
         state_filter: None,
+        tag_match: None,
+        after: None,
+        before: None,
+        limit: None,
+        offset: 0,
     }
 }
 
@@ -202,6 +207,12 @@ async fn tachi_search_memory_scope_excludes_wiki_rows() {
             as_of: None,
             include_superseded: false,
             include_test: false,
+            keywords: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("memory scoped search");
@@ -264,6 +275,12 @@ async fn tachi_search_patterns_scope_is_read_only_pattern_evidence() {
                 as_of: None,
                 include_superseded: false,
                 include_test: false,
+                keywords: Vec::new(),
+                tag_match: None,
+                after: None,
+                before: None,
+                limit: None,
+                offset: 0,
             }))
             .await
             .expect("patterns scoped search")
@@ -348,6 +365,12 @@ async fn tachi_search_patterns_scope_is_explicit() {
             as_of: None,
             include_superseded: false,
             include_test: false,
+            keywords: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("memory scoped search");
@@ -379,6 +402,12 @@ async fn tachi_search_patterns_scope_is_explicit() {
             as_of: None,
             include_superseded: false,
             include_test: false,
+            keywords: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("patterns scoped search");

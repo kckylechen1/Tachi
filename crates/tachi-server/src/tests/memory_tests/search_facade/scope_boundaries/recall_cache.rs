@@ -46,6 +46,12 @@ async fn tachi_search_excludes_recall_cache_rows_by_default() {
             as_of: None,
             include_superseded: false,
             include_test: false,
+            keywords: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("memory scoped search");
@@ -84,6 +90,13 @@ async fn tachi_search_excludes_recall_cache_rows_by_default() {
             // response, unaffected by the search_memory markdown/JSON
             // default (tachi#1201 k3); left unset intentionally.
             format: None,
+            tags: Vec::new(),
+            tag_match: None,
+            category: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("recall-cache scoped search");

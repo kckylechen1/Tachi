@@ -46,6 +46,11 @@ pub(super) async fn run_cli_command(
             path,
             top_k,
             project,
+            tag,
+            tag_match,
+            category,
+            after,
+            before,
         } => {
             let mut args = serde_json::Map::new();
             args.insert("query".into(), json!(query));
@@ -55,6 +60,21 @@ pub(super) async fn run_cli_command(
             args.insert("top_k".into(), json!(top_k));
             if let Some(v) = &project {
                 args.insert("project".into(), json!(v));
+            }
+            if !tag.is_empty() {
+                args.insert("tags".into(), json!(tag));
+            }
+            if let Some(v) = &tag_match {
+                args.insert("tag_match".into(), json!(v));
+            }
+            if let Some(v) = &category {
+                args.insert("category".into(), json!(v));
+            }
+            if let Some(v) = &after {
+                args.insert("after".into(), json!(v));
+            }
+            if let Some(v) = &before {
+                args.insert("before".into(), json!(v));
             }
             // tachi#1201 k3 flipped search_memory's *tool-default* format to
             // markdown, but the `tachi search-memory` CLI subcommand is a

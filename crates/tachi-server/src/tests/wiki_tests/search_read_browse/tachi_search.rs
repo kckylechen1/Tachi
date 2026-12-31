@@ -34,6 +34,12 @@ async fn tachi_search_wiki_scope_honors_explicit_project() {
             as_of: None,
             include_superseded: false,
             include_test: false,
+            keywords: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("tachi_search wiki scope should succeed");
@@ -91,6 +97,12 @@ async fn tachi_search_wiki_scope_excludes_pending_review_drafts_by_default() {
             as_of: None,
             include_superseded: false,
             include_test: false,
+            keywords: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("tachi_search wiki scope should succeed");
@@ -162,6 +174,12 @@ async fn tachi_search_scope_all_memory_leg_and_wiki_leg_both_exclude_pending_rev
             as_of: None,
             include_superseded: false,
             include_test: false,
+            keywords: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         },
     )
     .await;
@@ -240,6 +258,12 @@ async fn tachi_search_explicit_project_cannot_relabel_same_id_global_row() {
             as_of: None,
             include_superseded: false,
             include_test: false,
+            keywords: Vec::new(),
+            tag_match: None,
+            after: None,
+            before: None,
+            limit: None,
+            offset: 0,
         }))
         .await
         .expect("strict tachi_search");

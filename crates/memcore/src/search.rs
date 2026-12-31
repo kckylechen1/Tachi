@@ -114,6 +114,43 @@ impl SearchOptions {
                 .as_ref()
                 .is_none_or(|name| Some(name.as_str()) == domain)
     }
+
+    pub fn has_structured_filters(&self) -> bool {
+        self.tags.iter().any(|t| !t.trim().is_empty())
+            || self
+                .category
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty())
+            || self.after.is_some()
+            || self.before.is_some()
+    }
+
+    pub(crate) fn matches_structured_filters(&self, entry: &crate::types::MemoryEntry) -> bool {
+        if !crate::db::matches_category_filter(&entry.category, self.category.as_deref()) {
+            return false;
+        }
+        if !crate::db::matches_tag_filter(&entry.keywords, &self.tags, self.tag_match) {
+            return false;
+        }
+        if self.after.is_some() || self.before.is_some() {
+            let after_utc = self
+                .after
+                .as_deref()
+                .and_then(|v| crate::db::parse_iso_bound(v, false).ok());
+            let before_utc = self
+                .before
+                .as_deref()
+                .and_then(|v| crate::db::parse_iso_bound(v, true).ok());
+            if !crate::db::matches_date_range(
+                &entry.timestamp,
+                after_utc.as_deref(),
+                before_utc.as_deref(),
+            ) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Options for a hybrid search query.
@@ -205,6 +242,16 @@ pub struct SearchOptions {
     /// Point-in-time validity filter. When set, only memories valid at this ISO
     /// timestamp are returned.
     pub as_of: Option<String>,
+    /// Optional tags filter matched against `MemoryEntry::keywords`.
+    pub tags: Vec<String>,
+    /// Matching mode when `tags` is non-empty: `Any` (OR, default) or `All` (AND).
+    pub tag_match: crate::TagMatch,
+    /// Optional category filter (case-insensitive exact match on `MemoryEntry::category`).
+    pub category: Option<String>,
+    /// Optional inclusive lower bound on `MemoryEntry::timestamp` (ISO-8601 date or timestamp).
+    pub after: Option<String>,
+    /// Optional inclusive upper bound on `MemoryEntry::timestamp` (ISO-8601 date or timestamp).
+    pub before: Option<String>,
     /// Domain-specific precision boosters injected by the caller. The generic
     /// engine applies only `generic_precision_multiplier`; each matcher here can
     /// additionally multiply an entry's score when it judges the (query, entry)
@@ -242,6 +289,11 @@ impl Default for SearchOptions {
             graph_expand_hops: 0,
             graph_relation_filter: None,
             as_of: None,
+            tags: Vec::new(),
+            tag_match: crate::TagMatch::Any,
+            category: None,
+            after: None,
+            before: None,
             precision_matchers: Vec::new(),
             recall_config: None,
             decay_policy: None,
@@ -899,9 +951,91 @@ fn hybrid_search_inner(
         .as_deref()
         .map(|instant| crate::db::normalize_sqlite_as_of(conn, instant))
         .transpose()?;
+    crate::db::validate_iso_date_range(opts.after.as_deref(), opts.before.as_deref())?;
     // History is an explicit opt-in; a deep path_prefix never implies it (#2235).
     let include_superseded = opts.include_superseded
         || (allow_env_superseded_override && include_superseded_env_override_active());
+
+    if query.trim().is_empty() && opts.has_structured_filters() {
+        let prefix = opts.path_prefix.as_deref().unwrap_or("/");
+        let filter = crate::MemoryListFilter {
+            category: opts.category.clone(),
+            tags: opts.tags.clone(),
+            tag_match: opts.tag_match,
+            after: opts.after.clone(),
+            before: opts.before.clone(),
+            offset: 0,
+            domain: opts.domain.clone(),
+        };
+        let mut entries = crate::db::list_visible_by_path_filtered(
+            conn,
+            prefix,
+            usize::MAX,
+            opts.include_archived,
+            opts.wiki_corpus_store,
+            &filter,
+        )?;
+        let candidate_ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+        let superseded_ids = if include_superseded {
+            HashSet::new()
+        } else {
+            crate::db::get_superseded_ids(conn, &candidate_ids)?
+        };
+        entries.retain(|entry| {
+            !crate::is_test_memory_excluded(entry, opts.path_prefix.as_deref(), opts.include_test)
+                && filtering::valid_at(entry, as_of_utc.as_deref())
+                && (include_superseded || !superseded_ids.contains(&entry.id))
+                && opts.allows_domain(entry.domain.as_deref())
+                && !filtering::is_search_noise_entry(
+                    entry,
+                    opts.path_prefix.as_deref(),
+                    opts.bypass_wiki_lifecycle_gate,
+                    true,
+                )
+        });
+        entries.truncate(opts.top_k);
+        let mut results: Vec<SearchResult> = entries
+            .into_iter()
+            .map(|entry| SearchResult {
+                entry,
+                score: crate::types::HybridScore {
+                    vector: 0.0,
+                    fts: 0.0,
+                    symbolic: 0.0,
+                    decay: 1.0,
+                    final_score: 1.0,
+                },
+                superseded_by: None,
+                graph_injected: false,
+                graph_provenance: None,
+            })
+            .collect();
+        if include_superseded && !results.is_empty() {
+            let ids = results
+                .iter()
+                .map(|r| r.entry.id.clone())
+                .collect::<Vec<_>>();
+            let mut targets = crate::db::get_supersession_targets(conn, &ids)?;
+            for result in &mut results {
+                result.superseded_by = targets.remove(&result.entry.id);
+            }
+        }
+        let receipt = finish_receipt(sample, total_start, |_| {});
+        let plan = defer_access.then(|| SearchAccessPlan {
+            store_instance_id: 0,
+            physical_db_identity: None,
+            writable: false,
+            query: query.to_string(),
+            local_display_ids: results.iter().map(|r| r.entry.id.clone()).collect(),
+            prepared_identities: None,
+            domains: opts.domain_names().map(<[String]>::to_vec),
+            scored_ids: Vec::new(),
+            fts_hit_ids: Vec::new(),
+            recall_config: recall_config(opts).clone(),
+            impression: None,
+        });
+        return Ok((results, receipt, HashMap::new(), plan));
+    }
 
     let mut symbolic = ranking::SymbolicEvidenceQuery::new(query, opts);
     let embed_rows = ranking_reads_entry_vectors(opts);

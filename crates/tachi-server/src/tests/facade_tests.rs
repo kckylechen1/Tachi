@@ -67,6 +67,11 @@ fn tachi_memory_params(action: &str) -> TachiMemoryParams {
         notes: None,
         confirm: false,
         state_filter: None,
+        tag_match: None,
+        after: None,
+        before: None,
+        limit: None,
+        offset: 0,
     }
 }
 
@@ -178,7 +183,7 @@ async fn retired_memory_claim_release_are_rejected_without_mutating_workclaim_ro
         assert_eq!(
             error,
             format!(
-                "invalid tachi_memory action '{action}'; use search, get, save, briefing, checkpoint, alerts, ask, extract_facts, or consolidate"
+                "invalid tachi_memory action '{action}'; use search, get, list, save, briefing, checkpoint, alerts, ask, extract_facts, or consolidate"
             ),
             "retired Memory action={action} must carry exact typed-boundary guidance",
         );
