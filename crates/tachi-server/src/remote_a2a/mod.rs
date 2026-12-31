@@ -6,6 +6,7 @@ mod executor;
 mod presence;
 #[cfg(unix)]
 pub(crate) use presence::local::observation;
+pub(crate) use presence::PendingObservation;
 mod profile;
 mod rpc;
 mod submissions;
@@ -30,7 +31,7 @@ pub(crate) fn run(
                 .enable_all()
                 .build()?
                 .block_on(presence::pull_presence(&config, Some(peer), project))?
-                .and_then(presence::Observation::render)
+                .and_then(|s| s.render(jiff::Timestamp::now()))
                 .ok_or("remote presence unavailable")?;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
             return Ok(());

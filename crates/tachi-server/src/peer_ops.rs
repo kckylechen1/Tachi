@@ -112,7 +112,6 @@ pub(crate) struct PeerPublicationRead {
 }
 
 impl PeerPublicationRead {
-    #[cfg(unix)]
     pub(crate) fn current(
         server: &MemoryServer,
         local: &crate::claims_ops::project_ownership::LocalProject,
@@ -504,7 +503,7 @@ fn handle_peer_query(server: &MemoryServer, params: PeerQueryParams) -> Result<S
 pub(crate) fn render_peer_query(
     server: &MemoryServer,
     params: PeerQueryParams,
-    remote_presence: Option<serde_json::Value>,
+    remote_presence: Option<crate::remote_a2a::PendingObservation>,
 ) -> Result<String, String> {
     let now_query = jiff::Timestamp::now();
     let snapshot_at = memcore::time_compat::rfc3339_compat(now_query);
@@ -541,8 +540,9 @@ pub(crate) fn render_peer_query(
             };
             let mut envelope =
                 presence_envelope(target.as_deref(), &snapshot_at, &answered_at, outcome);
-            if let Some(value) =
-                remote_presence.filter(|_| target.is_none() && envelope["status"] == "ok")
+            if let Some(value) = remote_presence
+                .filter(|_| target.is_none() && envelope["status"] == "ok")
+                .and_then(|pending| pending.render(server))
             {
                 envelope["result"]["remote_presence"] = value;
             }

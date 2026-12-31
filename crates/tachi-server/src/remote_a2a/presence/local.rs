@@ -1,7 +1,6 @@
 //! Only the operator gateway can translate a local project key into a pinned
 //! destination. The MCP process never opens an enrollment file or private key.
-use super::{pull_presence, GatewayConfig, Observation, MAX_BYTES};
-use serde_json::{json, Value};
+use super::{pull_presence, GatewayConfig, Observation, PendingObservation, MAX_BYTES};
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -26,18 +25,20 @@ fn operator(stream: &UnixStream) -> bool {
 /// Called with the gateway supervisor lock held in a private operator home.
 pub(in crate::remote_a2a) async fn listen(config: Arc<GatewayConfig>) -> io::Result<JoinSet<()>> {
     let mut service = JoinSet::new();
-    if config.peers.iter().all(|p| p.presence_import.is_empty()) {
-        return Ok(service);
-    }
+    let importing = config.peers.iter().any(|p| !p.presence_import.is_empty());
     let path = config.canonical_home.join(SOCKET);
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if !meta.file_type().is_socket()
-            || meta.uid() != unsafe { libc::geteuid() }
-            || !matches!(UnixStream::connect(&path).await, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused)
+        if meta.file_type().is_socket()
+            && meta.uid() == unsafe { libc::geteuid() }
+            && matches!(UnixStream::connect(&path).await, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused)
         {
+            std::fs::remove_file(&path)?;
+        } else if importing {
             return Err(io::ErrorKind::AddrInUse.into());
         }
-        std::fs::remove_file(&path)?;
+    }
+    if !importing {
+        return Ok(service);
     }
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
@@ -99,7 +100,7 @@ async fn query(path: &Path, project: &str) -> io::Result<Option<Observation>> {
 pub(crate) async fn observation(
     server: &crate::MemoryServer,
     project: Option<&str>,
-) -> Option<Value> {
+) -> Option<PendingObservation> {
     use crate::claims_ops::project_ownership::LocalProject;
     use crate::peer_ops::PeerPublicationRead;
     let path = server.tachi_home_dir().join(SOCKET);
@@ -119,15 +120,5 @@ pub(crate) async fn observation(
         Ok(Ok(value)) => Some(value?),
         _ => None,
     };
-    if LocalProject::capture(server).as_ref() != Some(&local)
-        || !PeerPublicationRead::current(server, &local)
-    {
-        return None;
-    }
-    Some(
-        snapshot
-            .filter(|s| s.local_project == local.project)
-            .and_then(Observation::render)
-            .unwrap_or_else(|| json!({"advisory":true,"status":"unknown"})),
-    )
+    Some(PendingObservation { local, snapshot })
 }

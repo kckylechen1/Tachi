@@ -3,6 +3,7 @@
 use super::admission::Connection;
 use super::config::{identifier, public_key_digest, GatewayConfig, Peer};
 use super::transport;
+use crate::claims_ops::project_ownership::LocalProject;
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
@@ -228,9 +229,9 @@ pub(super) struct Observation {
 }
 
 impl Observation {
-    pub(super) fn render(self) -> Option<Value> {
+    pub(super) fn render(self, now: Timestamp) -> Option<Value> {
         let row = self.snapshot;
-        if !row.current(Timestamp::now()) {
+        if !row.current(now) {
             return None;
         }
         let source = row.challenge.source;
@@ -241,6 +242,29 @@ impl Observation {
             "issued_at": row.issued_at, "expires_at": row.expires_at,
             "truncated": row.truncated, "claims": row.claims
         }))
+    }
+}
+
+/// Keep the typed response until local board assembly has finished. Both
+/// the reader's admission and the remote lease can expire during that read.
+pub(crate) struct PendingObservation {
+    local: LocalProject,
+    snapshot: Option<Observation>,
+}
+
+impl PendingObservation {
+    pub(crate) fn render(self, server: &crate::MemoryServer) -> Option<Value> {
+        if LocalProject::capture(server).as_ref() != Some(&self.local)
+            || !crate::peer_ops::PeerPublicationRead::current(server, &self.local)
+        {
+            return None;
+        }
+        Some(
+            self.snapshot
+                .filter(|s| s.local_project == self.local.project)
+                .and_then(|s| s.render(Timestamp::now()))
+                .unwrap_or_else(|| json!({"advisory":true,"status":"unknown"})),
+        )
     }
 }
 
@@ -461,7 +485,7 @@ mod tests {
                 local_project: "local".into(),
                 snapshot,
             }
-            .render()
+            .render(at)
         };
         let advisory = read(snapshot.clone(), now).unwrap();
         assert_eq!(advisory["claims"][0]["agent_identity_id"], "owner");
@@ -477,6 +501,16 @@ mod tests {
             assert!(read(near_expiry.clone(), now).is_none());
             near_expiry["expires_at"] = json!(now + SKEW);
             assert!(read(near_expiry.clone(), now).is_some());
+            // Valid on receipt, expired when the local publication is ready.
+            let received = serde_json::from_value::<Snapshot>(near_expiry.clone())
+                .unwrap()
+                .accept(&expected, now)
+                .unwrap();
+            let delayed = Observation {
+                local_project: "local".into(),
+                snapshot: received,
+            };
+            assert!(delayed.render(now + SKEW).is_none());
             assert!(read(near_expiry, now + SKEW).is_none());
         }
         let mut repeated = snapshot.clone();

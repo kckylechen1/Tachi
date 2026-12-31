@@ -1632,6 +1632,10 @@ def register_scenarios(scenario, Daemon, free_port, McpSession, make_fixture_rep
             ok, _, raw = reader.call("tachi_task", action="board", issue_ref="example/repo#7", format="json")
             ctx.require("filtered boards do not broaden a query to all remote work",
                         ok and "remote_presence" not in raw, raw[:140])
+            ok, filtered, raw = reader.call("tachi_task", action="board", pr_ref="example/repo#7", format="json")
+            ctx.check("a PR selector without matches cannot expose a project-wide observation",
+                      ok and filtered["work_read_model"]["scope"]["selection"] == "unavailable"
+                      and "remote_presence" not in raw, raw[:140])
             ok, _, raw = reader.call("tachi_task", action="board", format="markdown")
             ctx.require("the human-readable board labels the advisory separately", ok
                         and "remote_presence" in raw and claim["claim_id"] in raw, raw[:140])
@@ -1692,6 +1696,14 @@ def register_scenarios(scenario, Daemon, free_port, McpSession, make_fixture_rep
             _start_gateway(ctx, importer, receive)
             ctx.require("unmapped projects keep their original response shape",
                         "remote_presence" not in board(), "different grant")
+            importer.stop()
+            del unrelated["peers"][0]["presence_import"]
+            _private_text(receive, json.dumps(unrelated))
+            _start_gateway(ctx, importer, receive)
+            ctx.check("disabling the last import removes the prior socket and advisory",
+                      not (importer.app_home / "presence.sock").exists()
+                      and "remote_presence" not in board() and "remote_presence" not in peer()[2],
+                      "import disabled on restart")
             importer.stop()
             _private_text(receive, json.dumps(original))
             _start_gateway(ctx, importer, receive)
