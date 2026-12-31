@@ -464,6 +464,11 @@ class ActionPolicy
     raise PolicyError, "#{path}: unaudited cargo install command: #{value.inspect}" if cargo_install_occurrence?(value)
 
     validate_bound_tool_use(value, path)
+
+    if value.match?(/\$\{\{.*?\}\}/m)
+      raise PolicyError, "#{path}: GitHub Actions expression interpolation (${{ ... }}) is forbidden in run: blocks; " \
+                         "pass values via env: instead: #{value.inspect}"
+    end
   end
 
   # Reserved words that may precede the program word of a simple command.
@@ -883,6 +888,7 @@ end
 
 UNAUDITED_CARGO = /unaudited cargo install command/
 DYNAMIC_INSTALLER = %r{no known dynamic/encoded installer or transformer-to-shell construction}
+RUN_INTERPOLATION = /GitHub Actions expression interpolation \(\$\{\{ \.\.\. \}\}\) is forbidden in run: blocks; pass values via env: instead/
 NOT_AUDITED_ACTION = /remote action is not in the audited mapping/
 YAML_ALIAS = /YAML aliases are forbidden/
 
@@ -1283,6 +1289,42 @@ def self_test!
   valid.finish!
   raise PolicyError, "valid fixture inventory mismatch" unless valid.uses_count == 1 && valid.run_count == 2
   puts "fixture ACCEPTED complete-roots nested-local exact-cargo-install yaml-1.1-on"
+
+  run_interpolation_fixtures = {
+    "run-expr-inputs" => "run: echo \"${{ inputs.version }}\"\n",
+    "run-expr-needs-output" => "run: |\n  scripts/promote.sh \"${{ needs.resolve-version.outputs.version }}\"\n",
+    "run-expr-github-sha" => "run: gh release create v1.0.0 --target \"${{ github.sha }}\"\n",
+    "run-expr-env" => "run: echo \"${{ env.TAP_REPO }}\"\n",
+    "run-expr-multiline" => "run: |\n  echo \"${{\n    inputs.version\n  }}\"\n"
+  }
+  run_interpolation_fixtures.each do |name, source|
+    expect_rejected(name, RUN_INTERPOLATION) do
+      validate_virtual({root => source})
+    end
+  end
+  expect_rejected("run-expr-nested-local", RUN_INTERPOLATION) do
+    sources = {
+      root => "uses: ./custom/action\n",
+      action => "runs:\n  using: composite\n  steps:\n    - run: echo \"${{ inputs.version }}\"\n"
+    }
+    validate_virtual(sources)
+  end
+  env_bound_workflow = <<~YAML
+    jobs:
+      release:
+        steps:
+          - env:
+              INPUT_VERSION: ${{ inputs.version }}
+              VERSION: ${{ needs.resolve-version.outputs.version }}
+              TAP_REPO: ${{ env.TAP_REPO }}
+            run: |
+              echo "$INPUT_VERSION"
+              echo "$VERSION"
+              echo "$TAP_REPO"
+              echo "$GITHUB_SHA"
+  YAML
+  validate_virtual({root => env_bound_workflow}).finish!
+  puts "fixture ACCEPTED run-env-bound-variables"
 end
 
 run_self_test = ARGV.delete("--self-test")
