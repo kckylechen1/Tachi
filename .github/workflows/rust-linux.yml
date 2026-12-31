@@ -50,7 +50,7 @@ jobs:
 
   rust-linux:
     name: Rust workspace (Linux, observational)
-    # Standalone observational Linux Rust workflow: runs workspace tests,
+    # Standalone observational Linux Rust workflow: runs clippy, workspace tests,
     # portable-kernel checks, and doc tests on ubuntu-24.04 under the same
     # owner admission and applicability as Full CI's macOS `rust` gate, without
     # delaying `acceptance`.
@@ -112,6 +112,15 @@ jobs:
           key: rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_cache_image.outputs.os }}-${{ steps.rust_cache_image.outputs.version }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', '.github/workflows/rust-linux.yml', '.github/actions/setup-rust/**') }}-${{ github.sha }}
           restore-keys: |
             rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_cache_image.outputs.os }}-${{ steps.rust_cache_image.outputs.version }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', '.github/workflows/rust-linux.yml', '.github/actions/setup-rust/**') }}-
+
+      - name: Run clippy
+        id: clippy
+        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' }}
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p portable-kernel --all-targets --features remote-retrieval,portable-contract-test --locked -- -D warnings
+          cargo clippy -p portable-server --all-targets --features remote-retrieval --locked -- -D warnings
+          cargo clippy -p memcore --all-targets --features broker-fixtures --locked -- -D warnings
 
       - name: Mark cargo-nextest install
         id: nextest_mark

@@ -436,7 +436,11 @@ jobs:
       - name: Run clippy
         id: clippy
         if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' }}
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p portable-kernel --all-targets --features remote-retrieval,portable-contract-test --locked -- -D warnings
+          cargo clippy -p portable-server --all-targets --features remote-retrieval --locked -- -D warnings
+          cargo clippy -p memcore --all-targets --features broker-fixtures --locked -- -D warnings
 
       - name: Check formatting
         id: fmt

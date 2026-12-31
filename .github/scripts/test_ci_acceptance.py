@@ -247,6 +247,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("timeout-minutes: 50", self.rust)
         commands = [line.strip().removeprefix("run: ") for line in self.rust.splitlines()]
         for command in ("cargo clippy --workspace --all-targets --locked -- -D warnings",
+                        "cargo clippy -p portable-kernel --all-targets --features remote-retrieval,portable-contract-test --locked -- -D warnings",
+                        "cargo clippy -p portable-server --all-targets --features remote-retrieval --locked -- -D warnings",
+                        "cargo clippy -p memcore --all-targets --features broker-fixtures --locked -- -D warnings",
                         '"${AUDITED_NEXTEST:?}" nextest run --workspace --locked --profile ci',
                         "cargo test -p portable-kernel --features portable-contract-test --locked",
                         "cargo test --workspace --locked --doc"):
@@ -284,11 +287,16 @@ class WorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(linux_jobs["rust-linux"]["timeout-minutes"], jobs["rust"]["timeout-minutes"])
         linux = linux_workflow_text.split("  rust-linux:\n", 1)[1]
         commands = [line.strip().removeprefix("run: ") for line in linux.splitlines()]
-        for command in ('"${AUDITED_NEXTEST:?}" nextest run "${scope_args[@]}" --locked --profile ci',
+        for command in ("cargo clippy --workspace --all-targets --locked -- -D warnings",
+                        "cargo clippy -p portable-kernel --all-targets --features remote-retrieval,portable-contract-test --locked -- -D warnings",
+                        "cargo clippy -p portable-server --all-targets --features remote-retrieval --locked -- -D warnings",
+                        "cargo clippy -p memcore --all-targets --features broker-fixtures --locked -- -D warnings",
+                        '"${AUDITED_NEXTEST:?}" nextest run "${scope_args[@]}" --locked --profile ci',
                         '"${AUDITED_NEXTEST:?}" nextest run --workspace --locked --profile ci',
                         "cargo test --workspace --locked --doc"):
             self.assertEqual(commands.count(command), 1, command)
-        self.assertLess(linux.index("Setup Rust"), linux.index("Run workspace tests"))
+        self.assertLess(linux.index("Setup Rust"), linux.index("Run clippy"))
+        self.assertLess(linux.index("Run clippy"), linux.index("Run workspace tests"))
 
     def test_macos_rust_cache_skips_local_vm_runner(self):
         steps = {
