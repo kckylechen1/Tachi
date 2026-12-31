@@ -367,28 +367,6 @@ impl MemoryStore {
         )
     }
 
-    pub fn clear_embedding_if_revision(
-        &mut self,
-        id: &str,
-        expected_revision: i64,
-    ) -> Result<bool, MemoryError> {
-        let _authorization =
-            db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1 AND revision = ?2)",
-            params![id, expected_revision],
-            |row| row.get(0),
-        )?;
-        if current {
-            clear_embedding(&tx, id)?;
-        }
-        tx.commit()?;
-        Ok(current)
-    }
-
     pub fn update_embedding_with_generation_if_current(
         &mut self,
         entry: &crate::MemoryEntry,
@@ -1088,7 +1066,17 @@ mod tests {
             count(db, "SELECT count(*) FROM hard_state WHERE namespace='portable_embedding_gen' AND json_extract(value_json,'$.revision')=1")
         };
         assert_eq!(stamp_count(&store), 4);
-        assert!(!store.clear_embedding_if_revision("clear", 2).unwrap());
+        let mut clear_row = test_entry("clear");
+        clear_row.domain = Some("clear".into());
+        clear_row.topic = "metadata-only".into();
+        assert_eq!(
+            store
+                .upsert_scoped_for_embedding(&clear_row, &all, true)
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(stamp_count(&store), 4);
+        assert_eq!(store.vector_stats().unwrap(), (5, 5));
         assert_eq!(
             store
                 .count_mismatched_embedding_generations_scoped(scope, &all, &generation)
@@ -1115,7 +1103,15 @@ mod tests {
             .unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].id, "clear");
-        assert!(store.clear_embedding_if_revision("clear", 1).unwrap());
+        clear_row.summary = "changed summary".into();
+        assert_eq!(
+            store
+                .upsert_scoped_for_embedding(&clear_row, &all, true)
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(stamp_count(&store), 3);
+        assert_eq!(store.vector_stats().unwrap(), (5, 4));
         assert!(store.delete("delete").unwrap());
         assert_eq!(
             store.delete_if_revision("lifecycle", 1, None).unwrap(),
