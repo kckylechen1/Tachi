@@ -3,6 +3,8 @@ mod file;
 mod locks;
 mod text;
 mod validation;
+#[cfg(windows)]
+pub(crate) mod windows_private_acl;
 mod workspace;
 
 #[cfg(test)]

@@ -205,105 +205,32 @@ mod unix_dir {
 #[cfg(windows)]
 mod windows {
     use super::{io, File, Path};
+    use crate::utils::windows_private_acl::{validate_private, PrivateSecurity};
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::io::FromRawHandle;
     use std::ptr::null_mut;
     use windows_sys::Win32::{
-        Foundation::{LocalFree, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
-        Security::{
-            Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                GetSecurityInfo, SE_FILE_OBJECT,
-            },
-            EqualSid, GetAce, GetTokenInformation, IsValidAcl, IsValidSid, TokenUser,
-            ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-            SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-        },
+        Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Security::SECURITY_ATTRIBUTES,
         Storage::FileSystem::{
-            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, CREATE_NEW,
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            CreateFileW, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
             FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING,
-        },
-        System::{
-            SystemServices::ACCESS_ALLOWED_ACE_TYPE,
-            Threading::{GetCurrentProcess, OpenProcessToken},
         },
     };
 
-    struct Local(*mut std::ffi::c_void);
-    impl Drop for Local {
-        fn drop(&mut self) {
-            // SAFETY: these allocations come from LocalAlloc-based Windows APIs.
-            unsafe {
-                LocalFree(self.0);
-            }
-        }
-    }
-
     pub(super) fn open(path: &Path, write: bool, exclusive: bool) -> io::Result<File> {
-        let mut token = null_mut();
-        // SAFETY: the current process handle is valid and token is writable.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: OpenProcessToken returned a new owned handle.
-        let token = unsafe { OwnedHandle::from_raw_handle(token) };
-        let mut buffer = [0usize; 128];
-        let mut len = 0;
-        // SAFETY: buffer is aligned for TOKEN_USER and the supplied size is in bytes.
-        if unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                buffer.as_mut_ptr().cast(),
-                std::mem::size_of_val(&buffer) as u32,
-                &mut len,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the successful query initialized an aligned TOKEN_USER in buffer.
-        let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-        let mut attributes = SECURITY_ATTRIBUTES {
+        let security = if write {
+            Some(PrivateSecurity::current().map_err(io::Error::other)?)
+        } else {
+            None
+        };
+        let attributes = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: null_mut(),
+            lpSecurityDescriptor: security
+                .as_ref()
+                .map_or(null_mut(), PrivateSecurity::descriptor_ptr),
             bInheritHandle: 0,
         };
-        let _security;
-        if write {
-            let mut text = null_mut();
-            // SAFETY: the token buffer retains the SID and text is writable.
-            if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let _text = Local(text.cast());
-            let mut length = 0;
-            // SAFETY: Windows returned a terminated UTF-16 SID.
-            let user = unsafe {
-                while *text.add(length) != 0 {
-                    length += 1;
-                }
-                String::from_utf16_lossy(std::slice::from_raw_parts(text, length))
-            };
-            let sddl: Vec<u16> = format!("O:{user}D:P(A;;FA;;;{user})")
-                .encode_utf16()
-                .chain([0])
-                .collect();
-            // SAFETY: sddl is terminated and attributes retains the descriptor through creation.
-            if unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    sddl.as_ptr(),
-                    1,
-                    &mut attributes.lpSecurityDescriptor,
-                    null_mut(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            _security = Local(attributes.lpSecurityDescriptor);
-        }
         let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let disposition = if exclusive {
             CREATE_NEW
@@ -333,60 +260,7 @@ mod windows {
         }
         // SAFETY: CreateFileW returned a fresh owned handle.
         let file = unsafe { File::from_raw_handle(handle) };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the descriptor stays open and the output buffer has the required type.
-        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::other("invalid settlement file links"));
-        }
-        let mut owner = null_mut();
-        let mut acl: *mut ACL = null_mut();
-        let mut descriptor = null_mut();
-        // SAFETY: file retains the handle and all requested output pointers are valid.
-        let status = unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
-                null_mut(),
-                &mut acl,
-                null_mut(),
-                &mut descriptor,
-            )
-        };
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status as i32));
-        }
-        let _descriptor = Local(descriptor);
-        let mut ace = null_mut();
-        // SAFETY: the retained descriptor owns the SID and ACL. Check the type and
-        // minimum extent of the sole ACE before comparing its embedded SID.
-        let private = unsafe {
-            !owner.is_null()
-                && EqualSid(owner, sid) != 0
-                && !acl.is_null()
-                && IsValidAcl(acl) != 0
-                && (*acl).AceCount == 1
-                && GetAce(acl, 0, &mut ace) != 0
-                && !ace.is_null()
-                && {
-                    let header = &*ace.cast::<windows_sys::Win32::Security::ACE_HEADER>();
-                    let offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
-                    let size = usize::from(header.AceSize);
-                    u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE && size >= offset + 8 && {
-                        let allowed = ace.cast::<u8>().add(offset);
-                        size >= offset + 8 + 4 * usize::from(*allowed.add(1))
-                            && IsValidSid(allowed.cast()) != 0
-                            && EqualSid(allowed.cast(), sid) != 0
-                    }
-                }
-        };
-        if !private {
-            return Err(io::Error::other("expected owner-only settlement file"));
-        }
+        validate_private(&file, "settlement file").map_err(io::Error::other)?;
         Ok(file)
     }
 }
