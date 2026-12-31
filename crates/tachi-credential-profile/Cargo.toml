@@ -1,6 +1,6 @@
 [package]
 name = "tachi-credential-profile"
-version = "1.9.2"
+version = "2.3.0"
 edition = "2021"
 rust-version = { workspace = true }
 license = "AGPL-3.0-only"

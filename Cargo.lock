@@ -2753,7 +2753,7 @@ dependencies = [
 
 [[package]]
 name = "tachi-build-broker"
-version = "1.9.2"
+version = "2.3.0"
 dependencies = [
  "dirs",
  "jiff",
@@ -2768,7 +2768,7 @@ dependencies = [
 
 [[package]]
 name = "tachi-clean"
-version = "0.1.0"
+version = "2.3.0"
 dependencies = [
  "jiff",
  "memcore",
@@ -2791,7 +2791,7 @@ dependencies = [
 
 [[package]]
 name = "tachi-credential-profile"
-version = "1.9.2"
+version = "2.3.0"
 dependencies = [
  "dirs",
  "jiff",
@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "tachi-exec-env-reaper"
-version = "1.9.2"
+version = "2.3.0"
 dependencies = [
  "libc",
  "memcore",
@@ -2943,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "tachi-runtime-core"
-version = "0.1.0"
+version = "2.3.0"
 dependencies = [
  "dirs",
  "libc",
@@ -3372,7 +3372,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vault-kit"
-version = "0.1.0"
+version = "2.3.0"
 dependencies = [
  "aes-gcm",
  "argon2",
