@@ -432,7 +432,7 @@ impl AnchoredRunStatus {
         })();
         if result.is_err() && !renamed {
             // Cleanup targets the created file handle, never a substituted name.
-            mark_delete(&file);
+            let _ = delete_by_handle(&file);
         }
         result
     }
@@ -855,7 +855,15 @@ impl PrivateSecurity {
         Self::from_sddl(&format!("O:{owner}D:P(A;;FA;;;{owner})"))
     }
 
-    fn from_sddl(text: &str) -> Result<Self, String> {
+    pub(crate) fn attributes(&self) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            nLength: size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.descriptor.0,
+            bInheritHandle: 0,
+        }
+    }
+
+    pub(crate) fn from_sddl(text: &str) -> Result<Self, String> {
         let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let mut descriptor = null_mut();
         // SAFETY: the input is terminated and descriptor is an output pointer.
@@ -1013,18 +1021,22 @@ fn rename_relative(file: &File, directory: &File, name: &str) -> Result<(), Stri
     Ok(())
 }
 
-fn mark_delete(file: &File) {
+pub(crate) fn delete_by_handle(file: &File) -> io::Result<()> {
     let information = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: the source file has DELETE access and this fixed-size buffer lives
     // through the call. Failure leaves only the private temp, not a target write.
-    unsafe {
+    if unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
             FileDispositionInfo,
             (&information as *const FILE_DISPOSITION_INFO).cast(),
             size_of::<FILE_DISPOSITION_INFO>() as u32,
-        );
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 #[cfg(test)]

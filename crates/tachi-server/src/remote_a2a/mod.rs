@@ -9,6 +9,8 @@ mod submissions;
 mod transport;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::JobChild;
 
 use config::GatewayConfig;
 use std::error::Error;
@@ -67,6 +69,10 @@ pub(crate) fn run(
             _ => config.home.join("global.db"),
         };
         let supervisor_lock = if matches!(action, RemoteA2aAction::Serve { .. }) {
+            #[cfg(windows)]
+            if config.execution_mode == config::DestinationExecutionMode::Execute {
+                windows::protect_gateway_process()?;
+            }
             Some(
                 transport::acquire_gateway_supervisor_lock(&config.canonical_home).map_err(
                     |err| format!("cannot acquire remote gateway supervisor lock: {err}"),

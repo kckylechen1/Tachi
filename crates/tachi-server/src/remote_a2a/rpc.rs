@@ -312,14 +312,27 @@ pub(super) fn pinned_git_command(
     Some(cmd)
 }
 
+pub(super) fn git_output(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    #[cfg(windows)]
+    {
+        let child = {
+            let _guard = super::windows::SPAWN_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?
+        };
+        child.wait_with_output()
+    }
+    #[cfg(not(windows))]
+    cmd.output()
+}
+
 fn verify_exact_git_commit(dest: &super::config::DestinationPolicy, head_sha: &str) -> bool {
     let Some(mut cmd) = pinned_git_command(dest) else {
         return false;
     };
     let target = format!("{head_sha}^{{commit}}");
-    let output = cmd
-        .args(["rev-parse", "--verify", "--quiet", &target])
-        .output();
+    let output = git_output(cmd.args(["rev-parse", "--verify", "--quiet", &target]));
     matches!(
         output,
         Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == head_sha
@@ -336,15 +349,12 @@ fn verify_trusted_pr_head(
     let Some(mut cmd) = pinned_git_command(dest) else {
         return false;
     };
-    let Ok(out) = cmd
-        .args([
-            "for-each-ref",
-            "--format=%(refname) %(objectname)",
-            &local_ref,
-            &remote_ref,
-        ])
-        .output()
-    else {
+    let Ok(out) = git_output(cmd.args([
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        &local_ref,
+        &remote_ref,
+    ])) else {
         return false;
     };
     if !out.status.success() {

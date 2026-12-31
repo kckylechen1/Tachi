@@ -2,7 +2,6 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tokio::io::{BufReader, Lines};
-use tokio::process::{ChildStdin, ChildStdout};
 
 #[cfg(any(unix, windows))]
 pub(crate) mod approval;
@@ -97,13 +96,16 @@ pub(in crate::dispatch_ops) struct NativeAcpDeferredArtifacts {
     pub process_exit_code: Option<i32>,
 }
 
+type AdapterInput = Box<dyn tokio::io::AsyncWrite + Send + Sync + Unpin>;
+type AdapterOutput = Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>;
+
 struct NativeAcpConnection {
     #[cfg(any(unix, windows))]
     approval: Option<std::sync::Arc<approval::NativeAcpApprovalContext>>,
     #[cfg(any(unix, windows))]
     run_dir: PathBuf,
-    stdin: Option<ChildStdin>,
-    stdout_lines: Lines<BufReader<ChildStdout>>,
+    stdin: Option<AdapterInput>,
+    stdout_lines: Lines<BufReader<AdapterOutput>>,
     raw_messages: Vec<Value>,
     final_text_parts: Vec<String>,
     mapped_events: usize,

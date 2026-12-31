@@ -112,6 +112,10 @@ pub(super) struct GatewayConfig {
     pub canonical_worker_runs_dir: Option<PathBuf>,
     #[cfg(windows)]
     #[serde(skip)]
+    runs_anchor:
+        Option<std::sync::Arc<crate::managed_run_control::windows_status::DirectoryAuthority>>,
+    #[cfg(windows)]
+    #[serde(skip)]
     home_anchor:
         Option<std::sync::Arc<crate::managed_run_control::windows_status::DirectoryAuthority>>,
     #[cfg(windows)]
@@ -129,6 +133,13 @@ pub(super) fn identifier(value: &str) -> bool {
         && !tachi_runtime_core::secret_scan::contains_secret_like(value)
 }
 
+fn paths_overlap(first: &Path, second: &Path) -> bool {
+    #[cfg(windows)]
+    let (first, second) = (super::windows::fold(first), super::windows::fold(second));
+    !second.as_os_str().is_empty()
+        && (first.starts_with(second.as_os_str()) || second.starts_with(first.as_os_str()))
+}
+
 impl GatewayConfig {
     pub fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
         #[cfg(windows)]
@@ -140,10 +151,6 @@ impl GatewayConfig {
         #[cfg(not(windows))]
         let bytes = read_operator_file(path, true)?;
         let mut config: Self = serde_json::from_slice(&bytes)?;
-        #[cfg(windows)]
-        if config.execution_mode == DestinationExecutionMode::Execute {
-            return Err("remote gateway execute mode is not supported on Windows yet".into());
-        }
         if config.schema_version != "tachi.remote_gateway.v1"
             || ![
                 &config.agent_identity_id,
@@ -163,11 +170,6 @@ impl GatewayConfig {
         {
             use super::windows;
             use crate::managed_run_control::windows_status::handle_path;
-            if config.worker_runs_dir.is_some() {
-                return Err(
-                    "remote gateway worker_runs_dir is not supported on Windows yet".into(),
-                );
-            }
             let home = windows::home(&config.home)?;
             config.canonical_config_path = config_path;
             config.canonical_home = handle_path(home.directory())?;
@@ -280,22 +282,27 @@ impl GatewayConfig {
             }
         }
         validate_destinations(&mut config.destinations, config.execution_mode)?;
-        #[cfg(not(windows))]
         if let Some(runs_dir) = &config.worker_runs_dir {
-            protected_path(runs_dir, true)?;
-            let canon_runs = std::fs::canonicalize(runs_dir)?;
-            let overlaps = |other: &Path| {
-                !other.as_os_str().is_empty()
-                    && (canon_runs.starts_with(other) || other.starts_with(&canon_runs))
+            #[cfg(windows)]
+            let canon_runs = {
+                let anchor = super::windows::home(runs_dir)?;
+                let runs = super::windows::git_path(anchor.directory())?;
+                config.runs_anchor = Some(std::sync::Arc::new(anchor));
+                runs
             };
+            #[cfg(not(windows))]
+            let canon_runs = {
+                protected_path(runs_dir, true)?;
+                std::fs::canonicalize(runs_dir)?
+            };
+            let overlaps = |other: &Path| paths_overlap(&canon_runs, other);
             if overlaps(&config.canonical_home)
                 || overlaps(&config.canonical_private_key)
                 || overlaps(&config.canonical_config_path)
                 || config.canonical_origin_db.as_deref().is_some_and(overlaps)
-                || config
-                    .destinations
-                    .iter()
-                    .any(|dest| overlaps(&dest.canonical_repo_root))
+                || config.destinations.iter().any(|dest| {
+                    overlaps(&dest.canonical_repo_root) || overlaps(&dest.canonical_git_dir)
+                })
             {
                 return Err(
                     "worker_runs_dir must be disjoint from gateway home, private key, config, origin_database, and destination repos"
@@ -326,7 +333,10 @@ impl GatewayConfig {
         ];
         let mut paths = Vec::new();
         let mut provider_dirs = Vec::new();
-        if let Some(home) = std::env::var_os("HOME") {
+        for home in std::iter::once(std::env::var_os("HOME"))
+            .chain(cfg!(windows).then(|| std::env::var_os("USERPROFILE")))
+            .flatten()
+        {
             let home = PathBuf::from(home);
             paths.extend(
                 [
@@ -347,6 +357,10 @@ impl GatewayConfig {
             provider_dirs.push((home.join(".local/share/opencode"), OPENCODE_AUTH));
         }
         for (name, append_opencode, auth_files) in [
+            #[cfg(windows)]
+            ("APPDATA", true, OPENCODE_AUTH),
+            #[cfg(windows)]
+            ("LOCALAPPDATA", true, OPENCODE_AUTH),
             ("CODEX_HOME", false, CODEX_AUTH),
             ("OPENCODE_DATA_DIR", false, OPENCODE_AUTH),
             ("XDG_DATA_HOME", true, OPENCODE_AUTH),
@@ -361,6 +375,10 @@ impl GatewayConfig {
             }
         }
         for (dir, auth_files) in provider_dirs {
+            #[cfg(windows)]
+            if !auth_files.is_empty() {
+                super::windows::check_provider_store(&dir, auth_files)?;
+            }
             // A provider may follow a credential symlink outside its data directory.
             paths.extend(auth_files.iter().map(|file| (dir.join(file), false)));
             paths.push((dir, true));
@@ -380,11 +398,11 @@ impl GatewayConfig {
                 Err(err) => return Err(err),
             }
         }
-        if self.canonical_worker_runs_dir.as_ref().is_some_and(|runs| {
-            protected
-                .keys()
-                .any(|path| runs.starts_with(path) || path.starts_with(runs))
-        }) {
+        if self
+            .canonical_worker_runs_dir
+            .as_ref()
+            .is_some_and(|runs| protected.keys().any(|path| paths_overlap(runs, path)))
+        {
             return Err(std::io::Error::other(
                 "worker_runs_dir must be disjoint from host operator credential paths",
             ));
@@ -608,16 +626,31 @@ pub(super) fn open_verified_command_file(
             );
         }
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options
-        .open(exe)
-        .map_err(|_| "remote verify_command executable is unavailable or a symlink")?;
+    #[cfg(windows)]
+    let file = {
+        let extension = exe
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(extension.as_str(), "exe" | "cmd" | "bat" | "ps1") {
+            return Err("unsupported Windows verify_command extension".into());
+        }
+        super::windows::operator(exe, false)?.file
+    };
+    #[cfg(not(windows))]
+    let file = {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        options
+            .open(exe)
+            .map_err(|_| "remote verify_command executable is unavailable or a symlink")?
+    };
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err("remote verify_command executable must be a regular file".into());
@@ -636,7 +669,15 @@ pub(super) fn open_verified_command_file(
         }
         Some((meta.dev(), meta.ino()))
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let identity = {
+        let info = crate::managed_run_control::windows_status::validate_regular(&file)?;
+        Some((
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ))
+    };
+    #[cfg(not(any(unix, windows)))]
     let identity = None;
     Ok((file, identity))
 }

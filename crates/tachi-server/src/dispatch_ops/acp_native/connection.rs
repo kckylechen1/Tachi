@@ -2,7 +2,6 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout};
 
 use super::super::dispatch_v2::append_trajectory_event;
 use super::permission::{native_permission_decision, AcpPermissionDecision};
@@ -20,8 +19,8 @@ use super::{
 
 impl NativeAcpConnection {
     pub(super) fn new(
-        stdin: ChildStdin,
-        stdout: ChildStdout,
+        stdin: super::AdapterInput,
+        stdout: super::AdapterOutput,
         spec: &NativeAcpRunSpec,
         dispatch_id: &str,
         agent: &str,

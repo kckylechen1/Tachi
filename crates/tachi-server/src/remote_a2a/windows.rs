@@ -20,8 +20,7 @@ use windows_sys::Win32::Foundation::{
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Foundation::{GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE};
-use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{
     EqualSid, GetAce, IsValidSid, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     ACCESS_ALLOWED_ACE, ACE_HEADER, PSID, SE_DACL_PROTECTED,
@@ -41,15 +40,19 @@ use windows_sys::Win32::System::SystemServices::{
     JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, GetProcessTimes,
-    InitializeProcThreadAttributeList, OpenProcess, ResumeThread, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    GetProcessTimes, InitializeProcThreadAttributeList, OpenProcess, ResumeThread,
+    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
 fn check_access(file: &File, private: bool) -> io::Result<()> {
+    check_acl(file, private, private)
+}
+
+fn check_acl(file: &File, private: bool, protected: bool) -> io::Result<()> {
     let user = UserSid::process().map_err(io::Error::other)?;
     let security = file_security(file).map_err(io::Error::other)?;
     let dacl = security.dacl;
@@ -69,7 +72,7 @@ fn check_access(file: &File, private: bool) -> io::Result<()> {
                 || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
         }
     };
-    if !trusted(security.owner) || (private && security.control & SE_DACL_PROTECTED == 0) {
+    if !trusted(security.owner) || (protected && security.control & SE_DACL_PROTECTED == 0) {
         return Err(denied());
     }
     let public_read = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
@@ -206,6 +209,11 @@ pub(super) fn read_marker(path: &Path) -> Result<Vec<u8>, String> {
     super::config::read_bounded(file.file).map_err(|e| e.to_string())
 }
 
+pub(super) fn fold(path: &Path) -> PathBuf {
+    let path = path.to_string_lossy();
+    PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(&path).to_lowercase())
+}
+
 pub(super) fn validate_recovery_run_root(
     config: &super::config::GatewayConfig,
     id: &str,
@@ -225,11 +233,6 @@ pub(super) fn validate_recovery_run_root(
     let parent = root.parent().ok_or_else(invalid)?;
     let anchor = directory(parent, 0).map_err(|_| invalid())?;
     let canonical = handle_path(anchor.directory())?.join(id);
-    // Compare long handle names, with DOS and verbatim drive spellings unified.
-    let fold = |path: &Path| {
-        let path = path.to_string_lossy();
-        PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(&path).to_lowercase())
-    };
     let target = fold(&canonical);
     if fold(root) != target
         || config
@@ -294,6 +297,34 @@ fn regular(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+// A profile normally inherits its private user ACL. Do not launch a worker
+// if a provider store instead grants access to one of its broad restricting SIDs.
+pub(super) fn check_provider_store(path: &Path, names: &[&str]) -> io::Result<()> {
+    use crate::managed_run_control::windows_status::AnchoredRunStatusOpenError;
+    let parent = match DirectoryAuthority::open(path, 0) {
+        Ok(parent) => parent,
+        Err(AnchoredRunStatusOpenError::Absent) => return Ok(()),
+        Err(e) => return Err(io::Error::other(e.to_string())),
+    };
+    for &name in names {
+        let file = match open_relative(
+            parent.directory(),
+            name.as_ref(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            None,
+        ) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        regular(&file)?;
+        check_acl(&file, true, false)?;
+    }
+    Ok(())
+}
+
 pub(super) fn operator(path: &Path, private: bool) -> io::Result<PinnedFile> {
     open(path, private, false, false)
 }
@@ -339,13 +370,20 @@ fn open(path: &Path, private: bool, writable: bool, create: bool) -> io::Result<
 
 // Git for Windows expects drive paths. Normalize the spelling only after
 // obtaining the local DOS name from the validated NTFS handle.
-fn git_path(file: &File) -> Result<PathBuf, Box<dyn std::error::Error>> {
+pub(super) fn git_path(file: &File) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let path = handle_path(file)?;
     let dos = path
         .to_str()
         .and_then(|p| p.strip_prefix(r"\\?\"))
         .ok_or("invalid local Git path")?;
+    if dos.split('\\').any(|name| name.ends_with(['.', ' '])) {
+        return Err("ambiguous Windows drive path".into());
+    }
     Ok(PathBuf::from(dos))
+}
+
+pub(super) fn checked_dir_path(path: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    git_path(directory(path, 0)?.directory())
 }
 
 pub(super) fn resolve_pinned_git_dir(
@@ -447,6 +485,251 @@ fn open_process(pid: u32) -> io::Result<Option<OwnedHandle>> {
     Ok(Some(unsafe { OwnedHandle::from_raw_handle(raw) }))
 }
 
+pub(super) fn protect_gateway_process() -> io::Result<()> {
+    use windows_sys::Win32::Security::{SetKernelObjectSecurity, DACL_SECURITY_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let security = private_security("GA")?;
+    // SAFETY: only change this dedicated gateway's process DACL. A launcher
+    // may have granted access to the logon SID in its default descriptor.
+    unsafe {
+        checked(SetKernelObjectSecurity(
+            GetCurrentProcess(),
+            DACL_SECURITY_INFORMATION,
+            security.attributes().lpSecurityDescriptor,
+        ))
+    }
+}
+
+fn private_security(rights: &str) -> io::Result<PrivateSecurity> {
+    let sid = UserSid::process()
+        .and_then(|s| s.text())
+        .map_err(io::Error::other)?;
+    PrivateSecurity::from_sddl(&format!("O:{sid}D:P(A;;{rights};;;{sid})"))
+        .map_err(io::Error::other)
+}
+
+// The key goes away with the user hive. Never mint a replacement value in an
+// existing key: a partial initialization must not authorize stale-job cleanup.
+pub(super) fn boot_id() -> io::Result<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegQueryValueExW, RegSetValueExW, HKEY_CURRENT_USER,
+        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_CREATED_NEW_KEY, REG_OPTION_VOLATILE,
+    };
+    static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let security = private_security("KA")?;
+    let path = wide(r"Volatile Environment\TachiRemoteBootV1".as_ref())?;
+    let (mut key, mut disposition) = (null_mut(), 0);
+    let mut data = [0u8; 16];
+    let mut length = data.len() as u32;
+    let mut kind = REG_BINARY;
+    // SAFETY: the descriptor and path live through creation, the binary value
+    // fits the buffer, and the only owned key is closed on both paths.
+    unsafe {
+        let status = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_VOLATILE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &security.attributes(),
+            &mut key,
+            &mut disposition,
+        );
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let status = if disposition == REG_CREATED_NEW_KEY {
+            data = *uuid::Uuid::new_v4().as_bytes();
+            RegSetValueExW(key, null(), 0, REG_BINARY, data.as_ptr(), length)
+        } else {
+            RegQueryValueExW(
+                key,
+                null(),
+                null(),
+                &mut kind,
+                data.as_mut_ptr(),
+                &mut length,
+            )
+        };
+        RegCloseKey(key);
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+    }
+    if kind != REG_BINARY || length != 16 || data == [0; 16] {
+        return Err(io::Error::other("invalid Windows remote boot epoch"));
+    }
+    Ok(uuid::Uuid::from_bytes(data).to_string())
+}
+
+struct LocalSid(PSID);
+
+impl LocalSid {
+    fn parse(text: &str) -> io::Result<Self> {
+        let text = wide(text.as_ref())?;
+        let mut sid = null_mut();
+        // SAFETY: the input is terminated and the output allocation is owned.
+        unsafe { checked(ConvertStringSidToSidW(text.as_ptr(), &mut sid))? };
+        Ok(Self(sid))
+    }
+}
+
+impl Drop for LocalSid {
+    fn drop(&mut self) {
+        // SAFETY: ConvertStringSidToSidW returned this allocation.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+fn restricted_token(run: &str) -> io::Result<OwnedHandle> {
+    use windows_sys::Win32::Security::{
+        CreateRestrictedToken, GetTokenInformation, TokenGroups, DISABLE_MAX_PRIVILEGE,
+        SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::SystemServices::SE_GROUP_LOGON_ID;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let sids = [
+        LocalSid::parse(run)?,
+        LocalSid::parse("S-1-1-0")?,
+        LocalSid::parse("S-1-5-32-545")?,
+    ];
+    let entry = |sid| SID_AND_ATTRIBUTES {
+        Sid: sid,
+        Attributes: 0,
+    };
+    let mut allow: Vec<_> = sids.iter().map(|s| entry(s.0)).collect();
+    let mut disable = Vec::new();
+    let mut token = null_mut();
+    // SAFETY: the process pseudo-handle is valid. The aligned variable length
+    // TokenGroups buffer and all pointed-to SIDs outlive CreateRestrictedToken.
+    unsafe {
+        checked(OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut token,
+        ))?;
+        let source = OwnedHandle::from_raw_handle(token);
+        let mut bytes = 0;
+        GetTokenInformation(
+            source.as_raw_handle(),
+            TokenGroups,
+            null_mut(),
+            0,
+            &mut bytes,
+        );
+        if (bytes as usize) < size_of::<TOKEN_GROUPS>() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut storage = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        let groups = storage.as_mut_ptr().cast::<TOKEN_GROUPS>();
+        checked(GetTokenInformation(
+            source.as_raw_handle(),
+            TokenGroups,
+            groups.cast(),
+            bytes,
+            &mut bytes,
+        ))?;
+        let count = (*groups).GroupCount as usize;
+        if count
+            > (size_of_val(storage.as_slice()) - offset_of!(TOKEN_GROUPS, Groups))
+                / size_of::<SID_AND_ATTRIBUTES>()
+        {
+            return Err(io::Error::other("invalid token group count"));
+        }
+        for group in std::slice::from_raw_parts(
+            (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>(),
+            count,
+        ) {
+            if IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) != 0 {
+                disable.push(entry(group.Sid));
+            } else if group.Attributes & SE_GROUP_LOGON_ID as u32 == SE_GROUP_LOGON_ID as u32 {
+                allow.push(entry(group.Sid));
+            }
+        }
+        let mut restricted = null_mut();
+        checked(CreateRestrictedToken(
+            source.as_raw_handle(),
+            DISABLE_MAX_PRIVILEGE,
+            disable.len() as u32,
+            disable.as_ptr(),
+            0,
+            null(),
+            allow.len() as u32,
+            allow.as_ptr(),
+            &mut restricted,
+        ))?;
+        Ok(OwnedHandle::from_raw_handle(restricted))
+    }
+}
+
+pub(super) struct Worker(OwnedHandle);
+
+impl Worker {
+    // Install inheritable grants at creation, before Git or the credential
+    // writer populates the tree. Never propagate ACLs down a checkout by name.
+    pub(super) fn prepare(root: &Path) -> io::Result<Self> {
+        use crate::managed_run_control::windows_status::validate_directory;
+        use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_DIRECTORY_FILE};
+        let random = uuid::Uuid::new_v4().as_u128();
+        let sid = format!(
+            "S-1-9-{}-{}-{}-{}",
+            random as u32,
+            (random >> 32) as u32,
+            (random >> 64) as u32,
+            (random >> 96) as u32
+        );
+        let token = restricted_token(&sid)?;
+        let user = UserSid::process()
+            .and_then(|s| s.text())
+            .map_err(io::Error::other)?;
+        let create = |parent: &File, name: &OsStr, grant: &str| {
+            // OWNER RIGHTS suppresses implicit owner WRITE_DAC on RX objects.
+            let security = PrivateSecurity::from_sddl(&format!(
+                "O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;RC;;;OW){grant}"
+            ))
+            .map_err(io::Error::other)?;
+            let file = open_relative(
+                parent,
+                name,
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_CREATE,
+                FILE_DIRECTORY_FILE,
+                Some(&security),
+            )?;
+            validate_directory(&file).map_err(|e| io::Error::other(e.to_string()))?;
+            Ok::<_, io::Error>(file)
+        };
+        let parent = home(
+            root.parent()
+                .ok_or_else(|| io::Error::other("missing worker root"))?,
+        )?;
+        let run = create(
+            parent.directory(),
+            root.file_name()
+                .ok_or_else(|| io::Error::other("missing run ID"))?,
+            "",
+        )?;
+        create(&run, "runtime".as_ref(), &format!("(A;OICI;FA;;;{sid})"))?;
+        for name in ["worktree", "verified-bin"] {
+            create(&run, name.as_ref(), &format!("(A;OICI;FRFX;;;{sid})"))?;
+        }
+        Ok(Self(token))
+    }
+}
+
+pub(super) enum Launch<'a> {
+    Preparation,
+    Verify(&'a Worker),
+    Review(&'a Worker),
+}
+
+// All gateway Command spawns acquire this lock too. On any early return the
+// inheritable pipe ends must be dropped before releasing it.
+pub(super) static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(super) struct Job(OwnedHandle);
 
 impl Job {
@@ -456,28 +739,12 @@ impl Job {
             uuid::Uuid::new_v4().simple()
         );
         let encoded = wide(name.as_ref())?;
-        let sid = UserSid::process()
-            .and_then(|user| user.text())
-            .map_err(io::Error::other)?;
-        let sddl = wide(format!("O:{sid}D:P(A;;GA;;;{sid})").as_ref())?;
-        let mut attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: both strings are terminated. The private descriptor lives
-        // through CreateJobObjectW, which copies it. Capture last error before free.
+        let security = private_security("GA")?;
+        // SAFETY: the name and descriptor are retained through job creation.
         let (raw, error) = unsafe {
-            checked(ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                1,
-                &mut attributes.lpSecurityDescriptor,
-                null_mut(),
-            ))?;
             SetLastError(0);
-            let raw = CreateJobObjectW(&attributes, encoded.as_ptr());
-            let error = GetLastError();
-            LocalFree(attributes.lpSecurityDescriptor);
-            (raw, error)
+            let raw = CreateJobObjectW(&security.attributes(), encoded.as_ptr());
+            (raw, GetLastError())
         };
         if raw.is_null() {
             return Err(io::Error::from_raw_os_error(error as i32));
@@ -521,28 +788,12 @@ impl Job {
         unsafe { checked(TerminateJobObject(self.0.as_raw_handle(), 1)) }
     }
 
-    pub(super) fn spawn_suspended(self, cmd: &std::process::Command) -> io::Result<JobChild> {
-        let program = Path::new(cmd.get_program());
-        let program = if program == Path::new("git") {
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join("git.exe"))
-                .find(|exe| exe.is_file())
-                .ok_or_else(|| io::Error::other("git.exe not found on PATH"))?
-        } else if program.is_absolute() {
-            program.to_path_buf()
-        } else {
-            return Err(io::Error::other("expected absolute Windows executable"));
-        };
-        let application = wide(program.as_os_str())?;
-        let mut line = Vec::new();
-        for arg in std::iter::once(program.as_os_str()).chain(cmd.get_args()) {
-            if !line.is_empty() {
-                line.push(32);
-            }
-            append_arg(&mut line, arg)?;
-        }
-        line.push(0);
+    pub(super) fn spawn_suspended(
+        self,
+        cmd: &std::process::Command,
+        launch: Launch<'_>,
+    ) -> io::Result<JobChild> {
+        let (application, mut line) = command_line(cmd)?;
         let cwd = cmd
             .get_current_dir()
             .map(|dir| wide(dir.as_os_str()))
@@ -572,10 +823,11 @@ impl Job {
         }
         env.push(0);
 
+        let guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (stdin, input) = pipe()?;
         let (stdout, output) = pipe()?;
         let (stderr, error) = pipe()?;
-        drop(input); // EOF on stdin
+
         let handles = [
             stdin.as_raw_handle(),
             output.as_raw_handle(),
@@ -634,25 +886,45 @@ impl Job {
                     },
                     lpAttributeList: list,
                 };
-                checked(CreateProcessW(
-                    application.as_ptr(),
-                    line.as_mut_ptr(),
-                    null(),
-                    null(),
-                    1,
-                    EXTENDED_STARTUPINFO_PRESENT
-                        | CREATE_UNICODE_ENVIRONMENT
-                        | CREATE_NO_WINDOW
-                        | CREATE_SUSPENDED,
-                    env.as_ptr().cast(),
-                    cwd.as_ref().map_or(null(), |p| p.as_ptr()),
-                    (&raw const startup).cast(),
-                    &mut info,
-                ))
+                let flags = EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | CREATE_NO_WINDOW
+                    | CREATE_SUSPENDED;
+                let dir = cwd.as_ref().map_or(null(), |p| p.as_ptr());
+                let startup = (&raw const startup).cast();
+                checked(match launch {
+                    Launch::Preparation => CreateProcessW(
+                        application.as_ptr(),
+                        line.as_mut_ptr(),
+                        null(),
+                        null(),
+                        1,
+                        flags,
+                        env.as_ptr().cast(),
+                        dir,
+                        startup,
+                        &mut info,
+                    ),
+                    Launch::Verify(worker) | Launch::Review(worker) => CreateProcessAsUserW(
+                        worker.0.as_raw_handle(),
+                        application.as_ptr(),
+                        line.as_mut_ptr(),
+                        null(),
+                        null(),
+                        1,
+                        flags,
+                        env.as_ptr().cast(),
+                        dir,
+                        startup,
+                        &mut info,
+                    ),
+                })
             })();
             DeleteProcThreadAttributeList(list);
             result
         };
+        drop((stdin, output, error));
+        drop(guard);
         result?;
         // SAFETY: successful creation transfers both handles to this supervisor.
         let (process, thread) = unsafe {
@@ -661,15 +933,96 @@ impl Job {
                 OwnedHandle::from_raw_handle(info.hThread),
             )
         };
+        let (native, stdout) = if matches!(launch, Launch::Review(_)) {
+            (
+                Some((
+                    tokio::fs::File::from_std(input),
+                    tokio::fs::File::from_std(stdout),
+                )),
+                None,
+            )
+        } else {
+            drop(input);
+            (None, Some(capture(stdout)))
+        };
         Ok(JobChild {
             job: self,
             process,
             thread,
             pid: info.dwProcessId,
-            stdout: capture(stdout),
+            native,
+            stdout,
             _stderr: capture(stderr),
         })
     }
+}
+
+fn command_line(cmd: &std::process::Command) -> io::Result<(Vec<u16>, Vec<u16>)> {
+    let name = Path::new(cmd.get_program());
+    let program = if name.is_absolute() {
+        name.to_owned()
+    } else if name.file_name() == Some(name.as_os_str()) {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name).with_extension("exe"))
+            .find(|exe| exe.is_file())
+            .ok_or_else(|| io::Error::other("Windows executable unavailable"))?
+    } else {
+        return Err(io::Error::other("ambiguous Windows executable"));
+    };
+    let system = PathBuf::from(
+        std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("missing SystemRoot"))?,
+    )
+    .join("System32");
+    let ext = program
+        .extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut line = Vec::new();
+    let application = match ext.as_str() {
+        "cmd" | "bat" => {
+            let shell = system.join("cmd.exe");
+            append_arg(&mut line, shell.as_os_str())?;
+            line.extend(" /d /v:off /s /c \"".encode_utf16());
+            for (index, arg) in std::iter::once(program.as_os_str())
+                .chain(cmd.get_args())
+                .enumerate()
+            {
+                let arg = arg
+                    .to_str()
+                    .filter(|arg| !arg.contains(['"', '%', '\r', '\n', '\0']))
+                    .ok_or_else(|| io::Error::other("unsafe Windows batch argument"))?;
+                if index > 0 {
+                    line.push(32);
+                }
+                line.push(34);
+                line.extend(arg.encode_utf16());
+                line.push(34);
+            }
+            line.push(34);
+            shell
+        }
+        "exe" | "ps1" => {
+            let app = if ext == "ps1" {
+                let shell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
+                append_arg(&mut line, shell.as_os_str())?;
+                line.extend(" -NoLogo -NoProfile -NonInteractive -File ".encode_utf16());
+                shell
+            } else {
+                program.clone()
+            };
+            append_arg(&mut line, program.as_os_str())?;
+            for arg in cmd.get_args() {
+                line.push(32);
+                append_arg(&mut line, arg)?;
+            }
+            app
+        }
+        _ => return Err(io::Error::other("unsupported Windows executable")),
+    };
+    line.push(0);
+    Ok((wide(application.as_os_str())?, line))
 }
 
 // Quote arguments according to Windows CRT rules, doubling trailing slashes
@@ -727,12 +1080,13 @@ fn capture(mut file: File) -> tokio::task::JoinHandle<io::Result<Vec<u8>>> {
     })
 }
 
-pub(super) struct JobChild {
+pub(crate) struct JobChild {
     job: Job,
     process: OwnedHandle,
     thread: OwnedHandle,
     pub pid: u32,
-    pub stdout: tokio::task::JoinHandle<io::Result<Vec<u8>>>,
+    pub native: Option<(tokio::fs::File, tokio::fs::File)>,
+    pub stdout: Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>,
     _stderr: tokio::task::JoinHandle<io::Result<Vec<u8>>>,
 }
 
@@ -759,7 +1113,7 @@ impl JobChild {
         Ok(std::process::ExitStatus::from_raw(code))
     }
 
-    pub(super) async fn reap(&self) -> io::Result<()> {
+    pub(crate) async fn reap(&self) -> io::Result<()> {
         self.job.terminate()?;
         let end = Instant::now() + DRAIN_TIMEOUT;
         while self.job.active()? != 0 || !exited(&self.process)? {
@@ -839,7 +1193,7 @@ mod tests {
         cmd.args(["/d", "/c"])
             .args(args)
             .env("PATH", std::env::var_os("PATH").unwrap());
-        let child = job.spawn_suspended(&cmd).unwrap();
+        let child = job.spawn_suspended(&cmd, Launch::Preparation).unwrap();
         assert_eq!(child.job.active().unwrap(), 1);
         assert!(!exited(&child.process).unwrap());
         child.resume().unwrap();
@@ -904,7 +1258,7 @@ mod tests {
         assert_eq!(status.code(), Some(17));
         child.reap().await.unwrap();
         assert_eq!(child.job.active().unwrap(), 0);
-        let stdout = child.stdout.await.unwrap().unwrap();
+        let stdout = child.stdout.unwrap().await.unwrap().unwrap();
         let stderr = child._stderr.await.unwrap().unwrap();
         assert_eq!(String::from_utf8(stdout).unwrap().trim(), "hello");
         assert_eq!(String::from_utf8(stderr).unwrap().trim(), "diagnostic");
@@ -926,7 +1280,7 @@ mod tests {
             .success());
         child.reap().await.unwrap();
         assert_eq!(
-            child.stdout.await.unwrap().unwrap().len(),
+            child.stdout.unwrap().await.unwrap().unwrap().len(),
             super::super::executor::MAX_ADAPTER_OUTPUT_BYTES + 1
         );
     }
@@ -1048,8 +1402,143 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn restricted_review_keeps_bidirectional_pipes_inside_job() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let temp = tempfile::tempdir().unwrap();
+        let root = checked_dir_path(temp.path()).unwrap();
+        permissions(&root, "");
+        let run = root.join("review");
+        let worker = Worker::prepare(&run).unwrap();
+        let mut cmd = std::process::Command::new(std::env::var_os("ComSpec").unwrap());
+        cmd.current_dir(run.join("worktree")).args([
+            "/d", "/q", "/v:on", "/c", "set", "/p", "line=", "&", "echo", "!line!",
+        ]);
+        let mut child = Job::create("review")
+            .unwrap()
+            .0
+            .spawn_suspended(&cmd, Launch::Review(&worker))
+            .unwrap();
+        let (mut input, mut output) = child.native.take().unwrap();
+        child.resume().unwrap();
+        let mut text = String::new();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            input.write_all(b"turn-response\r\n").await.unwrap();
+            input.flush().await.unwrap();
+            drop(input);
+            output.read_to_string(&mut text).await.unwrap();
+            assert!(child.wait().await.unwrap().success());
+        })
+        .await
+        .unwrap();
+        child.reap().await.unwrap();
+        assert_eq!(text.trim(), "turn-response");
+    }
+
     #[test]
-    fn gateway_rejects_exposed_inputs_and_execution_before_startup() {
+    fn restricted_worker_probe() {
+        let Some(root) = std::env::var_os("TACHI_TEST_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let restricted = std::env::var("TACHI_TEST_RESTRICTED").unwrap() == "yes";
+        let access = |result: io::Result<()>| {
+            if restricted {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
+            } else {
+                result.unwrap();
+            }
+        };
+        for name in ["home/key", "sibling/runtime/secret.txt"] {
+            access(fs::read(root.join(name)).map(|_| ()));
+        }
+        let tracked = root.join("run/worktree/tracked.txt");
+        assert_eq!(fs::read(&tracked).unwrap(), b"tracked");
+        for path in [tracked, root.join("run/verified-bin/fixed.txt")] {
+            access(fs::OpenOptions::new().write(true).open(path).map(|_| ()));
+        }
+        access(File::create(root.join("run/worktree/new.txt")).map(|_| ()));
+        let local = root.join("run/runtime/local.txt");
+        fs::write(&local, b"ok").unwrap();
+        assert_eq!(fs::read(&local).unwrap(), b"ok");
+        let pid = std::env::var("TACHI_TEST_PID").unwrap().parse().unwrap();
+        access(open_process(pid).map(|process| assert!(process.is_some())));
+        println!("kernel-probe-ok");
+    }
+
+    #[tokio::test]
+    async fn restricted_job_denies_gateway_sibling_and_checkout_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = checked_dir_path(temp.path()).unwrap();
+        permissions(&root, "");
+        fs::create_dir(root.join("home")).unwrap();
+        fs::write(root.join("home/key"), b"gateway").unwrap();
+        permissions(&root.join("home/key"), "");
+        let _other = Worker::prepare(&root.join("sibling")).unwrap();
+        fs::write(root.join("sibling/runtime/secret.txt"), b"other").unwrap();
+        let run = root.join("run");
+        let worker = Worker::prepare(&run).unwrap();
+        fs::write(run.join("worktree/tracked.txt"), b"tracked").unwrap();
+        let bin = run.join("verified-bin");
+        fs::write(bin.join("fixed.txt"), b"fixed").unwrap();
+        // Copy bytes only, so the probe executable inherits this run's RX grant.
+        io::copy(
+            &mut File::open(std::env::current_exe().unwrap()).unwrap(),
+            &mut File::create(bin.join("probe.exe")).unwrap(),
+        )
+        .unwrap();
+        let script = bin.join("probe.cmd");
+        fs::write(
+            &script,
+            "@echo off\r\n\"%~dp0probe.exe\" restricted_worker_probe --nocapture\r\n",
+        )
+        .unwrap();
+        // Same binary, Job Object and ACLs with and without the second access check.
+        for restricted in [false, true] {
+            let mut cmd = std::process::Command::new(&script);
+            cmd.current_dir(run.join("worktree"))
+                .env("TACHI_TEST_ROOT", &root)
+                .env("TACHI_TEST_PID", std::process::id().to_string())
+                .env(
+                    "TACHI_TEST_RESTRICTED",
+                    if restricted { "yes" } else { "no" },
+                )
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("TEMP", run.join("runtime"))
+                .env("TMP", run.join("runtime"));
+            let launch = if restricted {
+                Launch::Verify(&worker)
+            } else {
+                Launch::Preparation
+            };
+            let child = Job::create("probe")
+                .unwrap()
+                .0
+                .spawn_suspended(&cmd, launch)
+                .unwrap();
+            child.resume().unwrap();
+            let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            child.reap().await.unwrap();
+            let stdout = child.stdout.unwrap().await.unwrap().unwrap();
+            let stderr = child._stderr.await.unwrap().unwrap();
+            let text = String::from_utf8_lossy(&stdout);
+            assert!(
+                status.success() && text.contains("kernel-probe-ok"),
+                "{status}: {text} {}",
+                String::from_utf8_lossy(&stderr)
+            );
+            if !restricted {
+                fs::remove_file(run.join("worktree/new.txt")).unwrap();
+                fs::remove_file(run.join("runtime/local.txt")).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_rejects_exposed_inputs_and_requires_disjoint_protected_runs() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let path = home.join("gateway.json");
@@ -1107,10 +1596,32 @@ mod tests {
             .contains("worker_runs_dir"));
         config["execution_mode"] = serde_json::json!("execute");
         fs::write(&path, config.to_string()).unwrap();
+        assert!(GatewayConfig::load(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("disjoint"));
+        config["worker_runs_dir"] = serde_json::Value::Null;
+        fs::write(&path, config.to_string()).unwrap();
+        assert!(GatewayConfig::load(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("requires"));
+        let runs = tempfile::tempdir().unwrap();
+        config["worker_runs_dir"] = serde_json::json!(runs.path().canonicalize().unwrap());
+        fs::write(&path, config.to_string()).unwrap();
+        permissions(runs.path(), "(A;;FR;;;WD)");
+        assert!(GatewayConfig::load(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("DACL"));
+        permissions(runs.path(), "");
+        let accepted = GatewayConfig::load(&path).unwrap();
         assert_eq!(
-            GatewayConfig::load(&path).unwrap_err().to_string(),
-            "remote gateway execute mode is not supported on Windows yet"
+            accepted.canonical_worker_runs_dir,
+            Some(checked_dir_path(runs.path()).unwrap())
         );
+        assert!(fs::rename(runs.path(), home.join("moved-runs")).is_err());
+        drop(accepted);
     }
 
     #[test]

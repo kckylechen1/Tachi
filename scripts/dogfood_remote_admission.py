@@ -43,7 +43,7 @@ def _private_mkdir(path: Path) -> None:
 
 
 def _private_text(path: Path, text: str) -> None:
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     if os.name == "nt":
         _windows_private(path)
     else:
@@ -807,9 +807,127 @@ def _origin_submissions(ctx, origin, origin_config, origin_path, gateway, ca, le
         _private_text(origin_path, json.dumps(original))
 
 
-def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves):
-    """Verify real-TLS AdmitOnly admission, slot cap, cancel, cross-peer isolation, and GetTask reconcile."""
-    admit_root = root / "admit-only"
+def _windows_execute(ctx, root, gw, config, config_path, cli, request):
+    """Exercise real child access checks before allowing the adapter to issue a receipt."""
+    import ctypes
+    from ctypes import wintypes
+
+    runs = root / "worker-runs"
+    codex = root / "host-codex"
+    for directory in (runs, codex):
+        _private_mkdir(directory)
+    gw.env["CODEX_HOME"] = str(codex)
+    auth = codex / "auth.json"
+    sibling = runs / "sibling-run" / "runtime" / "secret.txt"
+    sibling.parent.mkdir(parents=True)
+    _private_text(auth, '{"fixture":"host"}')
+    _private_text(sibling, "sibling")
+    key = Path(config["private_key"])
+    db = gw.app_home / "global.db"
+    secrets = [key, db, auth, sibling]
+    literals = ", ".join("'" + str(p).replace("'", "''") + "'" for p in secrets)
+    script = root / "verify.cmd"
+    # The staged copy is the only script the restricted token needs to read.
+    # Keep fixture paths out of cmd.exe expansion, including non-ASCII names.
+    _private_text(script, r"""@echo off
+set "ENTRY=%~f0"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "& ([scriptblock]::Create(([IO.File]::ReadAllLines($env:ENTRY) | Select-Object -Skip 4) -join [Environment]::NewLine))"
+exit /b %errorlevel%
+$ErrorActionPreference = 'Stop'
+function Require-Denial($path, $access) {
+    try {
+        $stream = [IO.File]::Open($path, 'Open', $access, 'ReadWrite')
+        $stream.Dispose()
+    } catch {
+        if ($_.Exception.GetBaseException().HResult -eq -2147024891) { return }
+        throw
+    }
+    throw 'unexpected permission'
+}
+foreach ($path in @(__FIXTURES__)) { Require-Denial $path 'Read' }
+$tracked = [IO.Path]::Combine([Environment]::CurrentDirectory, 'README.md')
+if ([IO.File]::ReadAllText($tracked).Trim() -ne 'dogfood fixture') { throw 'checkout' }
+Require-Denial $tracked 'Write'
+Require-Denial $env:ENTRY 'Write'
+if ($env:TACHI_HOME -or $env:MEMORY_DB_PATH -or $env:CODEX_HOME) { throw 'host environment' }
+$ready = [IO.Path]::Combine($env:TEMP, 'worker.pid')
+[IO.File]::WriteAllText($ready, [string]$PID)
+if ([IO.File]::ReadAllText($ready) -ne [string]$PID) { throw 'runtime' }
+if ($env:TACHI_REMOTE_PULL_REQUEST -eq '100') { Start-Sleep -Seconds 90; exit 2 }
+@{status='completed';repository=$env:TACHI_REMOTE_REPOSITORY;pull_request=99;
+  head_sha=$env:TACHI_REMOTE_HEAD_SHA;receipt_url='https://github.com/owner/admit/pull/99#issuecomment-777001'} | ConvertTo-Json -Compress
+""".replace("__FIXTURES__", literals))
+    config.update(execution_mode="execute", worker_runs_dir=str(runs))
+    config["destinations"][0].update(allowed_jobs=["verify_pr"], verify_command=[str(script)],
+                                      verify_timeout_secs=60)
+    _private_text(config_path, json.dumps(config))
+    _start_gateway(ctx, gw, config_path)
+    # Establish that each path exists and is readable by the unrestricted account.
+    for path in secrets:
+        with path.open("rb") as fixture:
+            ctx.require(f"gateway can read {path.name}", bool(fixture.read(1)), path.name)
+
+    def submit(pr):
+        path = root / f"verify-{pr}.json"
+        job = dict(request, job="verify_pr", pull_request=pr, idempotency_key=f"windows-verify-{pr}",
+                   nonce=f"windows-nonce-{pr}")
+        job.pop("question")
+        _private_text(path, json.dumps(job))
+        return cli(f"verify {pr}", "submit", "--request", str(path))
+
+    def finish(submission, state):
+        end = time.monotonic() + 30
+        while True:
+            row = cli(state, "status", "--submission", submission["submission_id"], "--reconcile")
+            prov = row["remote_receipt"]["metadata"][_PROVENANCE]
+            facts = [r["fact"] for r in prov["receipts"]]
+            if "cleanup" in facts or time.monotonic() >= end:
+                ctx.require(f"Windows verify_pr {state} and cleaned",
+                            row["current_state"] == state and facts[-1:] == ["cleanup"]
+                            and not (runs / prov["local_run_id"]).exists(), row)
+                return prov["receipts"]
+            time.sleep(0.1)
+
+    receipts = finish(submit(99), "completed")
+    external = next(r["detail"]["external_ref"] for r in receipts if r["fact"] == "completed")
+    ctx.check("Windows restricted verify_pr denies key, global.db, host auth, sibling and checkout writes",
+              external == "https://github.com/owner/admit/pull/99#issuecomment-777001", receipts)
+
+    slow = submit(100)
+    run_id = slow["remote_receipt"]["metadata"][_PROVENANCE]["local_run_id"]
+    ready = runs / run_id / "runtime" / "tmp" / "worker.pid"
+    end = time.monotonic() + 20
+    pid = None
+    while time.monotonic() < end:
+        try:
+            pid = int(ready.read_text())
+            break
+        except (FileNotFoundError, PermissionError, ValueError):
+            time.sleep(0.05)
+    ctx.require("Windows slow verifier reached its live probe", pid is not None, slow)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE, pinned across CancelTask
+    ctx.require("Windows verifier descendant is alive", bool(handle), ctypes.get_last_error())
+    try:
+        ctx.require("Windows verifier is running before cancel",
+                    kernel.WaitForSingleObject(handle, 0) == 258, pid)
+        cli("live Windows verifier", "cancel", "--submission", slow["submission_id"])
+        facts = [r["fact"] for r in finish(slow, "canceled")]
+        ctx.check("Windows CancelTask reaps the live verifier descendant",
+                  facts == ["received", "admitted", "started", "cancel_requested", "canceled", "cleanup"]
+                  and kernel.WaitForSingleObject(handle, 0) == 0, facts)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _gateway_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves,
+                       *, windows_execute=False):
+    """Share the real TLS, checkout and WorkClaim setup across isolated gateway fixtures."""
+    admit_root = root / ("windows-execute" if windows_execute else "admit-only")
     _private_mkdir(admit_root)
     gw = Daemon(ctx.daemon.tachi, admit_root / "gateway", free_port())
     orig = Daemon(ctx.daemon.tachi, admit_root / "origin", free_port())
@@ -904,7 +1022,8 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
         ok, claim, raw = source.call("tachi_task", action="claim", claim_scope=["src/main.rs"],
             claim_mode="read_only", claim_role="reviewer", worktree_path=str(repo),
             expected_head=head, lease_expires_at=lease, issue_ref="owner/admit#rev")
-        ctx.require("admit-only origin obtains WorkClaim", ok, claim if ok else raw)
+        mode = "Windows execute" if windows_execute else "admit-only"
+        ctx.require(f"{mode} origin obtains WorkClaim", ok, claim if ok else raw)
         with closing(sqlite3.connect(orig.app_home / "global" / "tachi-memory.db")) as conn:
             orig_project = conn.execute("SELECT canonical_project FROM session_claims WHERE claim_id=?",
                                         (claim["claim_id"],)).fetchone()[0]
@@ -912,18 +1031,6 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
             _windows_private(Path(orig_config["origin_database"]))
         orig_config["peers"][0]["outbound"][0]["canonical_project"] = orig_project
         _private_text(orig_path, json.dumps(orig_config))
-
-        _start_gateway(ctx, gw, gw_path)
-        if os.name == "nt":
-            contender = _run(ctx, gw, "second Windows supervisor exits immediately", [
-                str(gw.tachi), "a2a", "remote", "serve", "--config", str(gw_path),
-            ])
-            ctx.require("Windows supervisor lock refuses a second process before bind",
-                        contender.returncode != 0 and "cannot acquire remote gateway supervisor lock" in _output(contender),
-                        _output(contender))
-        gw_db = gw.app_home / "global.db"
-        alpha = _client(ca, gw.port, leaves["cloud"])
-        beta = _client(ca, gw.port, leaves["second"])
 
         now = datetime.now(timezone.utc).replace(microsecond=0)
         req_file = admit_root / "job-admit.json"
@@ -942,6 +1049,23 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
             "job": "review_revision",
             "question": "Review committed head in admit_only mode.",
         }
+        if windows_execute:
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/pull/100/head", head],
+                           check=True, env=orig.env)
+            cli = partial(_origin_cli, ctx, orig, orig_path, "Windows execute")
+            return _windows_execute(ctx, admit_root, gw, gw_config, gw_path, cli, req_payload)
+        _start_gateway(ctx, gw, gw_path)
+        if os.name == "nt":
+            contender = _run(ctx, gw, "second Windows supervisor exits immediately", [
+                str(gw.tachi), "a2a", "remote", "serve", "--config", str(gw_path),
+            ])
+            ctx.require("Windows supervisor lock refuses a second process before bind",
+                        contender.returncode != 0 and "cannot acquire remote gateway supervisor lock" in _output(contender),
+                        _output(contender))
+        gw_db = gw.app_home / "global.db"
+        alpha = _client(ca, gw.port, leaves["cloud"])
+        beta = _client(ca, gw.port, leaves["second"])
+
         _private_text(req_file, json.dumps(req_payload))
 
         orig_cli = partial(_origin_cli, ctx, orig, orig_path, "admit-only")
@@ -1605,7 +1729,9 @@ def register_scenarios(scenario, Daemon, free_port, McpSession, make_fixture_rep
             root.mkdir()
             _windows_private(root)
             ca, leaves = _pki(ctx, ctx.daemon, root / "pki")
-            _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves)
+            _gateway_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves)
+            _gateway_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves,
+                               windows_execute=True)
             ctx.done()
 
     @scenario("remote-admission", "a2a-remote", "identity", shared_daemon=False)
@@ -1838,7 +1964,7 @@ def register_scenarios(scenario, Daemon, free_port, McpSession, make_fixture_rep
                 client.close()
             clients.clear()
             gateway.stop()
-            _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves)
+            _gateway_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves)
             _execute_mode_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves)
         finally:
             for client in clients:

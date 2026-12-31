@@ -6,7 +6,7 @@ use super::admission::Connection;
 use super::config::{open_verified_command_file, DestinationPolicy, GatewayConfig};
 use super::profile::{JobKind, RemoteJob, StaticContext};
 #[cfg(windows)]
-use super::windows::{validate_recovery_run_root, JobChild as Child};
+use super::windows::{validate_recovery_run_root, JobChild as Child, Launch, Worker};
 use crate::dispatch_ops::{run_remote_native_review, RemoteNativeReviewOutcome};
 use crate::MemoryServer;
 use memcore::db::a2a::{
@@ -211,7 +211,7 @@ fn current_boot_id() -> Result<String, String> {
     Ok(boot.to_owned())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn current_boot_id() -> Result<String, String> {
     Err("kernel boot identity is unavailable".into())
 }
@@ -245,6 +245,7 @@ fn process_start_token(_pid: libc::pid_t) -> Option<String> {
     None
 }
 
+#[cfg(not(windows))]
 fn mark_spawning(
     config: &GatewayConfig,
     run_id: &str,
@@ -259,6 +260,7 @@ fn mark_spawning(
     )
 }
 
+#[cfg(not(windows))]
 fn mark_running(
     config: &GatewayConfig,
     run_id: &str,
@@ -334,7 +336,6 @@ struct RunPgidMarker {
     creation_filetime: Option<u64>,
     #[cfg(not(windows))]
     pgid: Option<i32>,
-    #[cfg(not(windows))]
     boot_id: Option<String>,
     #[cfg(unix)]
     leader_start_token: Option<String>,
@@ -417,6 +418,32 @@ fn validate_recovery_run_root(
         return Err(invalid());
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn recover_windows_job(run_id: &str, marker: &RunPgidMarker) -> Result<(), String> {
+    if let Some(epoch) = marker.boot_id.as_deref() {
+        let parsed = uuid::Uuid::parse_str(epoch).map_err(|_| "invalid Windows boot epoch")?;
+        if parsed.is_nil() || parsed.to_string() != epoch {
+            return Err("invalid Windows boot epoch".into());
+        }
+        if epoch != super::windows::boot_id().map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+    }
+    if marker.state == "running" && (marker.pid.is_none() || marker.creation_filetime.is_none()) {
+        return Err(format!("missing process identity for {run_id}"));
+    }
+    super::windows::recover_job(
+        run_id,
+        marker
+            .job_name
+            .as_deref()
+            .ok_or("missing remote job name")?,
+        marker.pid,
+        marker.creation_filetime,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
@@ -542,23 +569,7 @@ pub(super) fn recover_orphaned_gateway_runs(
                 "admitted_for_execution" | "reaped" | "terminal_persist_failed" => {}
                 "spawning" | "running" => {
                     #[cfg(windows)]
-                    let result = {
-                        if marker.state == "running"
-                            && (marker.pid.is_none() || marker.creation_filetime.is_none())
-                        {
-                            return Err(format!("missing process identity for {local_run_id}"));
-                        }
-                        super::windows::recover_job(
-                            &local_run_id,
-                            marker
-                                .job_name
-                                .as_deref()
-                                .ok_or("missing remote job name")?,
-                            marker.pid,
-                            marker.creation_filetime,
-                        )
-                        .map_err(|e| e.to_string())
-                    };
+                    let result = recover_windows_job(&local_run_id, &marker);
                     #[cfg(not(windows))]
                     let result = current_boot_id()
                         .and_then(|boot_id| recover_process_group(&marker, &boot_id));
@@ -798,6 +809,13 @@ impl ExecutionDeadline {
     }
 }
 
+struct Workspace {
+    worktree: PathBuf,
+    runtime_dir: PathBuf,
+    #[cfg(windows)]
+    worker: Worker,
+}
+
 async fn prepare_isolated_worktree(
     config: &GatewayConfig,
     run_id: &str,
@@ -806,15 +824,30 @@ async fn prepare_isolated_worktree(
     head_sha: &str,
     deadline: ExecutionDeadline,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(PathBuf, PathBuf), (&'static str, bool)> {
+) -> Result<Workspace, (&'static str, bool)> {
     const PREPARE_FAILED: (&str, bool) = ("workspace_prepare_failed", true);
+    #[cfg(windows)]
+    let worker = Worker::prepare(run_root).map_err(|_| PREPARE_FAILED)?;
+    #[cfg(not(windows))]
     if let Some(parent) = run_root.parent() {
         create_private_dir(parent).map_err(|_| PREPARE_FAILED)?;
     }
+    #[cfg(not(windows))]
     create_private_dir(run_root).map_err(|_| PREPARE_FAILED)?;
     let runtime_dir = run_root.join("runtime");
+    #[cfg(not(windows))]
     create_private_dir(&runtime_dir).map_err(|_| PREPARE_FAILED)?;
-    for sub in ["home", "tmp", "config", "cache", "data"] {
+    for sub in [
+        "home",
+        "tmp",
+        "config",
+        "cache",
+        "data",
+        #[cfg(windows)]
+        "appdata",
+        #[cfg(windows)]
+        "localappdata",
+    ] {
         create_private_dir(&runtime_dir.join(sub)).map_err(|_| PREPARE_FAILED)?;
     }
     let worktree = run_root.join("worktree");
@@ -860,19 +893,27 @@ async fn prepare_isolated_worktree(
     cmd.process_group(0);
 
     let git_deadline = deadline.cap(WORKTREE_ADD_TIMEOUT_SECS);
-    let (mut child, pgid) =
-        spawn_marked(config, run_id, run_root, &mut cmd, git_deadline, cancel_rx)
-            .await
-            .map_err(|(reason, reaped)| {
-                (
-                    match reason {
-                        "spawn_failed" => "workspace_prepare_failed",
-                        "execution_timeout" => "workspace_prepare_timeout",
-                        other => other,
-                    },
-                    reaped,
-                )
-            })?;
+    let (mut child, pgid) = spawn_marked(
+        config,
+        run_id,
+        run_root,
+        &mut cmd,
+        git_deadline,
+        cancel_rx,
+        #[cfg(windows)]
+        Launch::Preparation,
+    )
+    .await
+    .map_err(|(reason, reaped)| {
+        (
+            match reason {
+                "spawn_failed" => "workspace_prepare_failed",
+                "execution_timeout" => "workspace_prepare_timeout",
+                other => other,
+            },
+            reaped,
+        )
+    })?;
     let (exit, reaped) = supervise_child(&mut child, pgid, git_deadline, cancel_rx).await;
     if !reaped {
         return Err(("process_group_still_alive", false));
@@ -885,9 +926,16 @@ async fn prepare_isolated_worktree(
         Ok(status) if status.success() => {}
         _ => return Err(PREPARE_FAILED),
     }
-    let canon_worktree = std::fs::canonicalize(&worktree).map_err(|_| PREPARE_FAILED)?;
-    let canon_runtime = std::fs::canonicalize(&runtime_dir).map_err(|_| PREPARE_FAILED)?;
-    Ok((canon_worktree, canon_runtime))
+    #[cfg(windows)]
+    use super::windows::checked_dir_path as checked_path;
+    #[cfg(not(windows))]
+    use std::fs::canonicalize as checked_path;
+    Ok(Workspace {
+        worktree: checked_path(&worktree).map_err(|_| PREPARE_FAILED)?,
+        runtime_dir: checked_path(&runtime_dir).map_err(|_| PREPARE_FAILED)?,
+        #[cfg(windows)]
+        worker,
+    })
 }
 
 fn cleanup_run_workspace(
@@ -896,27 +944,30 @@ fn cleanup_run_workspace(
 ) -> Result<(), &'static str> {
     let worktree = run_root.join("worktree");
     if worktree.exists() {
+        #[cfg(windows)]
+        let worktree =
+            super::windows::checked_dir_path(&worktree).map_err(|_| "workspace_cleanup_failed")?;
         if let Some(dest) = dest {
             if let Some(mut git) = super::rpc::pinned_git_command(dest) {
-                let _ = git
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .args([
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "worktree",
-                        "remove",
-                        "--force",
-                    ])
-                    .arg(&worktree)
-                    .output();
+                let _ = super::rpc::git_output(
+                    git.env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .args([
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "worktree",
+                            "remove",
+                            "--force",
+                        ])
+                        .arg(&worktree),
+                );
             }
             if let Some(mut git) = super::rpc::pinned_git_command(dest) {
-                let _ = git
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .args(["-c", "core.hooksPath=/dev/null", "worktree", "prune"])
-                    .output();
+                let _ = super::rpc::git_output(
+                    git.env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .args(["-c", "core.hooksPath=/dev/null", "worktree", "prune"]),
+                );
             }
         }
     }
@@ -1098,10 +1149,8 @@ fn gateway_authority_files(config: &GatewayConfig) -> Vec<PathBuf> {
 }
 
 /// Wraps a remote worker invocation (`review_revision` or `verify_pr`) in the
-/// host kernel sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) denying all
-/// writes outside `runtime_dir` AND denying all reads/writes to gateway
-/// authority files (`canonical_home`, `canonical_private_key`,
-/// `canonical_config_path`, `canonical_origin_db`).
+/// host kernel sandbox. Windows installs the per-run DACLs before checkout
+/// and supplies the restricted primary token at spawn.
 fn build_sandboxed_worker_command(
     config: &GatewayConfig,
     program: &OsStr,
@@ -1110,7 +1159,7 @@ fn build_sandboxed_worker_command(
     runtime_dir: &Path,
     verified_bin_dir: Option<&Path>,
 ) -> Result<Command, &'static str> {
-    if !tachi_dispatch::native_sandbox_available() {
+    if !cfg!(windows) && !tachi_dispatch::native_sandbox_available() {
         return Err("sandbox_unavailable");
     }
     let worker_runs_dir = config
@@ -1128,6 +1177,12 @@ fn build_sandboxed_worker_command(
         .map_err(|_| "sandbox_unavailable")?;
     let authority_files = gateway_authority_files(config);
     let mut cmd = match std::env::consts::OS {
+        #[cfg(windows)]
+        "windows" => {
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd
+        }
         "macos" => {
             let mut operator_clauses = String::new();
             for (path, is_dir) in operator_paths {
@@ -1239,6 +1294,12 @@ fn build_sandboxed_worker_command(
         .env("XDG_DATA_HOME", &xdg_data)
         .env("LANG", "C.UTF-8")
         .env("NO_COLOR", "1");
+    #[cfg(windows)]
+    cmd.env("USERPROFILE", &home)
+        .env("TEMP", &tmp)
+        .env("TMP", &tmp)
+        .env("APPDATA", runtime_dir.join("appdata"))
+        .env("LOCALAPPDATA", runtime_dir.join("localappdata"));
     for key in [
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
@@ -1337,7 +1398,7 @@ async fn execute_supervised_run(
                         external_ref: None,
                         reaped,
                     },
-                    Ok((worktree, runtime_dir)) => {
+                    Ok(workspace) => {
                         if *cancel_rx.borrow() {
                             TerminalVerdict {
                                 outcome: RemoteTerminalOutcome::Canceled,
@@ -1355,8 +1416,7 @@ async fn execute_supervised_run(
                                         &gateway_actor,
                                         &job,
                                         &run_root,
-                                        &worktree,
-                                        &runtime_dir,
+                                        &workspace,
                                         deadline,
                                         &mut cancel_rx,
                                     )
@@ -1370,8 +1430,7 @@ async fn execute_supervised_run(
                                         &dest,
                                         &job,
                                         &run_root,
-                                        &worktree,
-                                        &runtime_dir,
+                                        &workspace,
                                         deadline,
                                         &mut cancel_rx,
                                     )
@@ -1512,6 +1571,7 @@ async fn spawn_marked(
     cmd: &mut Command,
     deadline: ExecutionDeadline,
     cancel_rx: &watch::Receiver<bool>,
+    #[cfg(windows)] launch: Launch<'_>,
 ) -> Result<(Child, Option<ProcessGroupId>), (&'static str, bool)> {
     let check = || {
         if *cancel_rx.borrow() {
@@ -1525,17 +1585,18 @@ async fn spawn_marked(
     check().map_err(|reason| (reason, true))?;
     #[cfg(windows)]
     {
+        let boot_id = super::windows::boot_id().map_err(|_| ("spawn_failed", true))?;
         let (job, name) =
             super::windows::Job::create(run_id).map_err(|_| ("spawn_failed", true))?;
         write_pgid_marker(
             config,
             run_id,
             run_root,
-            json!({"state":"spawning","job_name":name}),
+            json!({"state":"spawning","job_name":name,"boot_id":boot_id}),
         )
         .map_err(|_| ("spawn_failed", true))?;
         let child = job
-            .spawn_suspended(cmd.as_std())
+            .spawn_suspended(cmd.as_std(), launch)
             .map_err(|_| ("spawn_failed", true))?;
         // No user code can run until a durable identity is available for restart.
         let start = (|| {
@@ -1543,7 +1604,7 @@ async fn spawn_marked(
                 .creation_time()
                 .map_err(|_| "process_identity_unavailable")?;
             write_pgid_marker(config, run_id, run_root, json!({
-                "state":"running", "job_name":name, "pid":child.pid, "creation_filetime":creation
+                "state":"running", "job_name":name, "boot_id":boot_id, "pid":child.pid, "creation_filetime":creation
             })).map_err(|_| "process_identity_unavailable")?;
             check()?;
             child.resume().map_err(|_| "spawn_failed")
@@ -1719,8 +1780,7 @@ async fn run_native_review(
     gateway_actor: &A2aTransitionActor,
     job: &AdmittedJobSnapshot,
     run_root: &Path,
-    worktree: &Path,
-    runtime_dir: &Path,
+    workspace: &Workspace,
     deadline: ExecutionDeadline,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> TerminalVerdict {
@@ -1757,8 +1817,8 @@ async fn run_native_review(
         config,
         OsStr::new(&program),
         &args,
-        worktree,
-        runtime_dir,
+        &workspace.worktree,
+        &workspace.runtime_dir,
         None,
     ) {
         Ok(cmd) => cmd,
@@ -1777,46 +1837,38 @@ async fn run_native_review(
         .env("TACHI_REMOTE_HEAD_SHA", &job.head_sha)
         .env("TACHI_REMOTE_LOCAL_RUN_ID", &job.local_run_id);
 
-    let Ok(boot_id) = current_boot_id() else {
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Failed,
-            summary: None,
-            error_class: Some("spawn_failed"),
-            external_ref: None,
-            reaped: true,
-        };
-    };
     let ext_ref = format!("native:{}:{}", profile.backend, job.local_run_id);
-
-    let spawn_boot_id = boot_id.as_str();
     let spawn_ext_ref = ext_ref.as_str();
+    let spawn_cancel = cancel_rx.clone();
     let outcome = run_remote_native_review(
         &job.policy_profile,
         cmd,
-        worktree,
+        &workspace.worktree,
         run_root,
-        runtime_dir,
+        &workspace.runtime_dir,
         &job.local_run_id,
         build_review_prompt(job),
         deadline.wait(),
+        deadline.wall_deadline,
         cancel_rx,
-        || async {
-            authorize_worker_start(server, gateway_actor, &job.envelope_id).await?;
-            mark_spawning(config, &job.local_run_id, run_root, &boot_id)
-                .map_err(|_| "spawn_failed")?;
-            if deadline.expired() {
-                return Err("execution_timeout");
-            }
-            Ok(())
-        },
-        |pid| async move {
-            mark_running(
+        |mut command| async move {
+            authorize_worker_start(server, gateway_actor, &job.envelope_id)
+                .await
+                .map_err(|e| (e, true))?;
+            spawn_marked(
                 config,
                 &job.local_run_id,
                 run_root,
-                Some(pid),
-                spawn_boot_id,
-            )?;
+                &mut command,
+                deadline,
+                &spawn_cancel,
+                #[cfg(windows)]
+                Launch::Review(&workspace.worker),
+            )
+            .await
+            .map(|(child, _)| child)
+        },
+        || async move {
             record_spawned_worker_start(
                 server,
                 gateway_actor,
@@ -1987,6 +2039,7 @@ fn stage_verify_entrypoint(
     run_root: &Path,
 ) -> std::io::Result<PathBuf> {
     let verified_bin = run_root.join("verified-bin");
+    #[cfg(not(windows))]
     let mut dir = std::fs::DirBuilder::new();
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -1996,8 +2049,18 @@ fn stage_verify_entrypoint(
         dir.mode(0o700);
         options.mode(0o500).custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(not(windows))]
     dir.create(&verified_bin)?;
     let entrypoint = verified_bin.join("verify-entrypoint");
+    #[cfg(windows)]
+    let entrypoint = {
+        let path = super::windows::git_path(&pinned_exe_file)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        entrypoint.with_extension(
+            path.extension()
+                .ok_or_else(|| std::io::Error::other("missing executable extension"))?,
+        )
+    };
     let mut destination = options.open(&entrypoint)?;
     std::io::copy(
         &mut (&mut pinned_exe_file).take(MAX_VERIFY_ENTRYPOINT_BYTES),
@@ -2019,8 +2082,7 @@ async fn run_verify_pr(
     dest: &DestinationPolicy,
     job: &AdmittedJobSnapshot,
     run_root: &Path,
-    worktree: &Path,
-    runtime_dir: &Path,
+    workspace: &Workspace,
     deadline: ExecutionDeadline,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> TerminalVerdict {
@@ -2079,8 +2141,8 @@ async fn run_verify_pr(
         config,
         entrypoint.as_os_str(),
         &args,
-        worktree,
-        runtime_dir,
+        &workspace.worktree,
+        &workspace.runtime_dir,
         entrypoint.parent(),
     ) {
         Ok(cmd) => cmd,
@@ -2136,6 +2198,8 @@ async fn run_verify_pr(
         &mut cmd,
         deadline,
         cancel_rx,
+        #[cfg(windows)]
+        Launch::Verify(&workspace.worker),
     )
     .await
     {
@@ -2193,7 +2257,7 @@ async fn run_verify_pr(
 
     let (exit, reaped) = supervise_child(&mut child, pgid, deadline, cancel_rx).await;
     #[cfg(windows)]
-    let mut read_stdout = child.stdout;
+    let mut read_stdout = child.stdout.expect("verify_pr captures stdout");
     let exit_status = match exit {
         Ok(status) => status,
         Err(reason) => {
@@ -2524,6 +2588,27 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn recovery_skips_only_previous_epochs_before_opening_reused_pids() {
+        let epoch = super::super::windows::boot_id().unwrap();
+        let (job, name) = super::super::windows::Job::create("test").unwrap();
+        drop(job);
+        let mut marker: RunPgidMarker = serde_json::from_value(json!({
+            "state":"spawning", "job_name":name, "boot_id":epoch
+        }))
+        .unwrap();
+        assert!(recover_windows_job("test", &marker).is_err());
+        marker.boot_id = Some(uuid::Uuid::new_v4().to_string());
+        recover_windows_job("test", &marker).unwrap();
+        marker.state = "running".into();
+        marker.pid = Some(4);
+        marker.creation_filetime = Some(1);
+        recover_windows_job("test", &marker).unwrap();
+        marker.boot_id = Some("corrupt".into());
+        assert!(recover_windows_job("test", &marker).is_err());
+    }
+
+    #[cfg(windows)]
     fn exercise_windows_recovery(
         server: &MemoryServer,
         config: &mut GatewayConfig,
@@ -2574,7 +2659,15 @@ mod tests {
         );
         let (cancel, mut rx) = watch::channel(false);
         let (child, _) = runtime
-            .block_on(spawn_marked(config, id, &run, &mut cmd, deadline, &rx))
+            .block_on(spawn_marked(
+                config,
+                id,
+                &run,
+                &mut cmd,
+                deadline,
+                &rx,
+                Launch::Preparation,
+            ))
             .unwrap();
         let marker: RunPgidMarker =
             serde_json::from_slice(&std::fs::read(pgid_file(config, id)).unwrap()).unwrap();
@@ -2595,7 +2688,15 @@ mod tests {
         let run = runs.join(id);
         std::fs::create_dir(&run).unwrap();
         let (mut child, pgid) = runtime
-            .block_on(spawn_marked(config, id, &run, &mut cmd, deadline, &rx))
+            .block_on(spawn_marked(
+                config,
+                id,
+                &run,
+                &mut cmd,
+                deadline,
+                &rx,
+                Launch::Preparation,
+            ))
             .unwrap();
         server
             .with_global_store(|store| {
