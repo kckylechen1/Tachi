@@ -12,12 +12,13 @@ on:
         description: "Version to promote (without leading v); must already have private release assets"
         required: true
 
+permissions:
+  contents: read
+
 jobs:
   promote-public-binary:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    permissions:
-      contents: read
     env:
       SOURCE_REPO: kckylechen1/tachi
       TAP_REPO: kckylechen1/homebrew-tachi

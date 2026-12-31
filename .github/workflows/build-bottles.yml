@@ -8,6 +8,9 @@ on:
         description: "Version (without leading v)"
         required: false
 
+permissions:
+  contents: read
+
 jobs:
   resolve-version:
     runs-on: ubuntu-24.04
@@ -133,8 +136,6 @@ jobs:
     needs: [resolve-version, build-bottle]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    permissions:
-      contents: write
 
     env:
       TAP_REPO: kckylechen1/homebrew-tachi
