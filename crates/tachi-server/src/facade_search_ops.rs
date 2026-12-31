@@ -517,6 +517,7 @@ fn weak_memory_page<'q>(
         && config.vector_only_similarity_floor
             == memcore::RecallConfig::default().vector_only_similarity_floor;
     let mut translation = spare_slot;
+    let mut allow_hybrid_leader = spare_slot;
     for (_, section) in sections {
         for row in section.as_array()? {
             let fts = row["score"]["fts"].as_f64()?;
@@ -527,11 +528,12 @@ fn weak_memory_page<'q>(
             }
             let graph = row["graph_injected"] == true;
             let degraded = row.get("recall_quality").is_some();
+            let confirmed = rerank_supports(row);
             // An edge cannot vouch for a seed that didn't survive selection.
             let can_reject = (echoes || missing_name.is_some())
                 && !degraded
                 && symbolic < 0.75
-                && !rerank_supports(row)
+                && !confirmed
                 && (!graph
                     || row["graph_provenance"]["from_id"]
                         .as_str()
@@ -548,6 +550,7 @@ fn weak_memory_page<'q>(
                     && !mentions(row, name)
             });
             translation &= !degraded && symbolic == 0.0 && fts == 0.0;
+            allow_hybrid_leader &= !confirmed;
             let lexical = !weak_lexical_match(row);
             let supported = lexical && !low_rerank_score(row);
             comparable &= !degraded && !graph && !supported;
@@ -598,7 +601,7 @@ fn weak_memory_page<'q>(
         lexical_only,
         missing_name,
         translation_from_han,
-        allow_hybrid_leader: spare_slot
+        allow_hybrid_leader: allow_hybrid_leader
             && comparable
             && best_vector < config.vector_only_similarity_floor,
     })
@@ -1060,6 +1063,11 @@ mod tests {
         let mut reversed = shared.clone();
         reversed.reverse();
         assert_eq!(choose(&pages, &reversed), None);
+        // Reranking can establish a translated project answer even with
+        // limited keyword overlap and a vector below the default floor.
+        let mut confirmed = pages.clone();
+        confirmed[0].1[0]["rerank_score"] = json!(0.99);
+        assert_eq!(choose(&confirmed, &shared), None);
         pages[0].1[0]["recall_quality"] = json!({"degraded":"lexical_only"});
         assert_eq!(choose(&pages, &shared), None);
     }

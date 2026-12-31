@@ -133,7 +133,8 @@ results and a complete global body.
 - If no workspace vector reaches the floor, the first global hybrid hit
   must be the only global candidate in the window to reach it. It must
   also have both full-text and symbolic matches. A workspace graph
-  expansion or supported keyword match prevents this exception.
+  expansion, supported keyword match or positive rerank decision prevents
+  this exception.
 - With no keyword or Wiki hits and one direct project match in another
   script, a second cross-script match above 95% of its similarity can
   qualify. The project match needs a complete body, similarity from the
