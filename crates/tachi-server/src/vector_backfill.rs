@@ -775,6 +775,8 @@ mod tests {
         for (id, metadata) in [
             ("ordinary", json!({})),
             ("chunk", json!({"auto_chunked":true})),
+            ("legacy", json!({"auto_chunked":1})),
+            ("string", json!({"auto_chunked":"1"})),
             ("tiny-chunk", json!({"auto_chunked":true})),
             (
                 "edited",
@@ -802,6 +804,8 @@ mod tests {
         let context = "parent\nfirst, second\nentity";
         assert_eq!(inputs["ordinary"], context);
         assert_eq!(inputs["chunk"], format!("{body}\n{context}"));
+        assert_eq!(inputs["legacy"], inputs["chunk"]);
+        assert_eq!(inputs["string"], context);
         assert_eq!(inputs["tiny-chunk"], "子");
         assert_eq!(inputs["edited"], body);
 
@@ -812,7 +816,7 @@ mod tests {
             super::PreparedBatchVectors::Real(vectors),
         )
         .unwrap();
-        assert_eq!(result.written_count, 4);
+        assert_eq!(result.written_count, 6);
         assert!(list_missing_vector_entries(&store, true, None)
             .unwrap()
             .is_empty());

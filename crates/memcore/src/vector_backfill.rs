@@ -144,7 +144,8 @@ impl MemoryStore {
             limit,
             domains,
             ", m.keywords, m.entities,
-               json_type(CASE WHEN json_valid(m.metadata) THEN m.metadata ELSE '{}' END, '$.auto_chunked') IS 'true',
+               COALESCE(json_extract(CASE WHEN json_valid(m.metadata) THEN m.metadata ELSE '{}' END,
+                                     '$.auto_chunked') = 1, 0),
                json_type(CASE WHEN json_valid(m.metadata) THEN m.metadata ELSE '{}' END, '$.provenance.summary_predates_body') IS 'true'",
             |entry, row| {
                 Ok(VectorBackfillDocument {

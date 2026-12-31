@@ -691,7 +691,7 @@ impl MemoryStore {
                      COALESCE(json_extract(metadata, '$.enrichment.failed_stage'), ''),
                      COALESCE(CAST(json_extract(metadata, '$.enrichment.retry.attempts') AS INTEGER), 0),
                      COALESCE(CAST(json_extract(metadata, '$.enrichment.retry.max_attempts') AS INTEGER), ?1),
-                     json_type(metadata, '$.auto_chunked') IS 'true',
+                     COALESCE(json_extract(metadata, '$.auto_chunked') = 1, 0),
                      {EMBEDDING_ONLY_SQL},
                      json_type(metadata, '$.provenance.summary_predates_body') IS 'true'
                    FROM memories

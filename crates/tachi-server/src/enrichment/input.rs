@@ -125,6 +125,30 @@ mod tests {
     }
 
     #[test]
+    fn legacy_chunk_keeps_child_facts_on_enqueue_and_retry() {
+        for (id, marker, chunk) in [
+            ("numeric", serde_json::json!(1), true),
+            ("string", serde_json::json!("1"), false),
+        ] {
+            let mut entry = crate::tests::make_entry(id);
+            entry.source = "manual".into();
+            entry.text = "子".repeat(501);
+            entry.summary = "parent".into();
+            entry.metadata = serde_json::json!({"auto_chunked": marker});
+            let input = embedding_input_for_item(&queued(&entry), None, None, None);
+            assert_eq!(input.starts_with(&entry.text), chunk);
+            let mut store = memcore::MemoryStore::open_in_memory().unwrap();
+            store.upsert(&entry).unwrap();
+            store
+                .record_enrichment_failure(id, "embedding", "auth_failed: 401")
+                .unwrap();
+            let retries = store.claim_auth_failed_enrichment_retries(1).unwrap();
+            assert_eq!(retries[0].id, id);
+            assert_eq!(retries[0].auto_chunked, chunk);
+        }
+    }
+
+    #[test]
     fn evidence_repair_ordinary_long_records_keep_condensed_input() {
         let mut entry = crate::tests::make_entry("ordinary-long");
         entry.text = "ordinary source ".repeat(10000);

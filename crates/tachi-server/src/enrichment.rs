@@ -324,11 +324,11 @@ pub(crate) fn build_enrichment_item(
     EnrichmentItem {
         id: entry.id.clone(),
         text: entry.text.clone(),
+        // Match retry and backfill SQL for the legacy numeric chunk flag.
         auto_chunked: entry
             .metadata
             .get("auto_chunked")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
+            .is_some_and(|value| value.as_bool() == Some(true) || value.as_f64() == Some(1.0)),
         summary_predates_body: entry
             .metadata
             .pointer("/provenance/summary_predates_body")
