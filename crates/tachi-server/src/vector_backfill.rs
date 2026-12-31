@@ -767,13 +767,65 @@ mod tests {
     }
 
     #[test]
+    fn accepted_summary_after_embedding_failure_reaches_retry_and_backfill() {
+        let mut store = MemoryStore::open_in_memory().unwrap();
+        let mut entry = crate::tests::make_entry("partial");
+        entry.source = "manual".into();
+        entry.text = "updated body ".repeat(60);
+        entry.summary = "obsolete".into();
+        entry.metadata = json!({"provenance":{"summary_predates_body":true, "owner":"kept"}});
+        store.upsert(&entry).unwrap();
+        store
+            .record_enrichment_failure(&entry.id, "embedding", "auth_failed: 401")
+            .unwrap();
+
+        assert!(store
+            .update_enrichment_fields(
+                &entry.id,
+                Some("<think>draft</think>"),
+                None,
+                Some(&["tag".into()]),
+                None,
+                entry.revision
+            )
+            .unwrap());
+        let docs = list_missing_vector_entries(&store, true, None).unwrap();
+        assert!(docs[0].summary_predates_body);
+        assert_eq!(super::backfill_input(&docs[0]), entry.text.trim());
+
+        assert!(store
+            .update_enrichment_fields(
+                &entry.id,
+                Some("<think>draft</think> current"),
+                None,
+                None,
+                None,
+                entry.revision
+            )
+            .unwrap());
+        let docs = list_missing_vector_entries(&store, true, None).unwrap();
+        assert_eq!(super::backfill_input(&docs[0]), "current\ntag");
+        let retries = store
+            .claim_auth_failed_enrichment_retries_with_provenance(1)
+            .unwrap();
+        let (candidate, stale) = &retries[0];
+        assert!(!stale);
+        assert_eq!(candidate.summary, "current");
+        assert!(candidate.needs_embedding && !candidate.needs_summary);
+        let saved = store.get(&entry.id).unwrap().unwrap();
+        assert_eq!(saved.revision, entry.revision);
+        assert_eq!(saved.metadata["provenance"], json!({"owner":"kept"}));
+    }
+
+    #[test]
     fn missing_vector_documents_preserve_chunk_facts_and_current_context() {
         let dir = tempfile::tempdir().unwrap();
         let mut store =
             MemoryStore::open(dir.path().join("documents.db").to_str().unwrap()).unwrap();
-        let body = "新".repeat(501);
+        let body = format!("{}abc", "新".repeat(166));
         for (id, metadata) in [
             ("ordinary", json!({})),
+            ("boundary", json!({})),
             ("chunk", json!({"auto_chunked":true})),
             ("legacy", json!({"auto_chunked":1})),
             ("string", json!({"auto_chunked":"1"})),
@@ -785,10 +837,10 @@ mod tests {
         ] {
             let mut entry = crate::tests::make_entry(id);
             entry.source = "manual".into();
-            entry.text = if id == "tiny-chunk" {
-                "子".into()
-            } else {
-                body.clone()
+            entry.text = match id {
+                "tiny-chunk" => "子".into(),
+                "boundary" => format!(" {} ", &body[..500]),
+                _ => body.clone(),
             };
             entry.summary = "parent".into();
             entry.keywords = vec!["first".into(), "second".into()];
@@ -802,6 +854,7 @@ mod tests {
             .map(|doc| (doc.entry.id.as_str(), super::backfill_input(doc)))
             .collect();
         let context = "parent\nfirst, second\nentity";
+        assert_eq!(inputs["boundary"], &body[..500]);
         assert_eq!(inputs["ordinary"], context);
         assert_eq!(inputs["chunk"], format!("{body}\n{context}"));
         assert_eq!(inputs["legacy"], inputs["chunk"]);
@@ -816,7 +869,7 @@ mod tests {
             super::PreparedBatchVectors::Real(vectors),
         )
         .unwrap();
-        assert_eq!(result.written_count, 6);
+        assert_eq!(result.written_count, 7);
         assert!(list_missing_vector_entries(&store, true, None)
             .unwrap()
             .is_empty());

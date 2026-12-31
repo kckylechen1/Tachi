@@ -183,7 +183,7 @@ impl EnrichmentItem {
     }
 }
 
-pub(crate) const EMBEDDING_ONLY_MAX_BYTES: usize = 500;
+pub(crate) const FULL_TEXT_EMBEDDING_BYTES: usize = 500;
 
 /// Stamped by save_memory after resolving the target and scrubbing the body.
 /// A policy skip is neither a model invocation nor an extraction attempt.

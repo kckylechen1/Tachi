@@ -1,6 +1,5 @@
 use super::EnrichmentItem;
 
-const FULL_TEXT_CHARS: usize = 500;
 const DOCUMENT_CHARS: usize = 8000;
 
 pub(super) fn embedding_input_for_item(
@@ -9,12 +8,19 @@ pub(super) fn embedding_input_for_item(
     keywords: Option<&[String]>,
     entities: Option<&[String]>,
 ) -> String {
-    let generated = generated_summary.filter(|s| !s.trim().is_empty());
+    // Mirror update_enrichment_checked without consuming its raw field/receipt pair.
+    let generated = generated_summary
+        .map(memcore::noise::scrub_think_tags)
+        .filter(|s| !s.is_empty());
     embedding_input(
         &item.text,
-        generated.unwrap_or(&item.summary),
-        keywords.unwrap_or(&item.keywords),
-        entities.unwrap_or(&item.entities),
+        generated.as_deref().unwrap_or(&item.summary),
+        keywords
+            .filter(|values| !values.is_empty())
+            .unwrap_or(&item.keywords),
+        entities
+            .filter(|values| !values.is_empty())
+            .unwrap_or(&item.entities),
         item.auto_chunked,
         item.summary_predates_body && generated.is_none(),
     )
@@ -33,7 +39,7 @@ pub(crate) fn embedding_input(
     if summary_predates_body {
         return scrub_document(text);
     }
-    if text.chars().nth(FULL_TEXT_CHARS).is_none() {
+    if text.len() <= super::FULL_TEXT_EMBEDDING_BYTES {
         // Preserve the legacy tiny-body byte threshold, never replace child facts.
         if text.len() < 10 && !summary.is_empty() && (!auto_chunked || text.is_empty()) {
             return scrub_document(summary);
@@ -84,9 +90,10 @@ mod tests {
     }
 
     #[test]
-    fn unicode_boundary_and_generated_fields_follow_the_current_body() {
+    fn utf8_byte_boundary_and_generated_fields_follow_the_current_body() {
         let mut entry = crate::tests::make_entry("unicode");
-        entry.text = "界".repeat(500);
+        entry.text = format!("{}ab", "界".repeat(166));
+        assert_eq!(entry.text.len(), 500);
         entry.summary = "old summary".into();
         entry.keywords = vec!["old keyword".into()];
         let item = queued(&entry);
@@ -94,7 +101,11 @@ mod tests {
             embedding_input_for_item(&item, None, None, None),
             entry.text
         );
-        entry.text.push('🌊');
+        entry.text.push('c');
+        assert_eq!(
+            embedding_input_for_item(&queued(&entry), None, None, None),
+            "old summary\nold keyword"
+        );
         entry.metadata = serde_json::json!({"provenance":{"summary_predates_body":true}});
         let item = queued(&entry);
         assert_eq!(
@@ -109,6 +120,41 @@ mod tests {
                 Some(&["new entity".into()])
             ),
             "new summary\nnew keyword\nnew entity"
+        );
+    }
+
+    #[test]
+    fn generated_summary_embeds_only_content_accepted_by_storage() {
+        let mut entry = crate::tests::make_entry("generated");
+        entry.text = "TTL=3d".into();
+        let draft = "<think>private draft</think>";
+        let mixed = "<think>private draft</think> current";
+        assert_eq!(
+            embedding_input_for_item(&queued(&entry), Some(draft), None, None),
+            "TTL=3d"
+        );
+        assert_eq!(
+            embedding_input_for_item(&queued(&entry), Some(mixed), None, None),
+            "current"
+        );
+
+        entry.text = "long body ".repeat(60);
+        entry.summary = "old".into();
+        entry.keywords = vec!["tag".into()];
+        entry.entities = vec!["entity".into()];
+        assert_eq!(
+            embedding_input_for_item(&queued(&entry), Some(draft), Some(&[]), Some(&[])),
+            "old\ntag\nentity"
+        );
+        entry.metadata = serde_json::json!({"provenance":{"summary_predates_body":true}});
+        let item = queued(&entry);
+        assert_eq!(
+            embedding_input_for_item(&item, Some(draft), None, None),
+            entry.text.trim()
+        );
+        assert_eq!(
+            embedding_input_for_item(&item, Some(mixed), None, None),
+            "current\ntag\nentity"
         );
     }
 

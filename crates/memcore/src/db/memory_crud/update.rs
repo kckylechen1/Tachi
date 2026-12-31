@@ -632,6 +632,14 @@ pub(crate) fn update_enrichment_checked(
         );
     }
     merge_enrichment_receipts(enrichment, receipts);
+    if clean_summary.is_some() {
+        if let Some(provenance) = metadata
+            .get_mut("provenance")
+            .and_then(Value::as_object_mut)
+        {
+            provenance.remove("summary_predates_body");
+        }
+    }
     let metadata_json = serde_json::to_string(&metadata)?;
 
     // One revision-checked update owns generated fields and their receipt
