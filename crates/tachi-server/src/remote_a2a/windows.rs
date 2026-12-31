@@ -687,8 +687,15 @@ fn restricted_token(run: &str, security: &PrivateSecurity) -> io::Result<OwnedHa
 
 pub(super) struct Worker {
     token: OwnedHandle,
-    security: PrivateSecurity,
+    sddl: String,
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Worker>();
+    assert_send_sync::<Job>();
+    assert_send_sync::<JobChild>();
+};
 
 impl Worker {
     // Install inheritable grants at creation, before Git or the credential
@@ -710,10 +717,8 @@ impl Worker {
         // Grant generic access on worker kernel objects (processes, threads,
         // unnamed pipes) only to the gateway user, SYSTEM, and this run's SID,
         // excluding the shared logon SID so concurrent workers stay isolated.
-        let kernel_security = PrivateSecurity::from_sddl(&format!(
-            "O:{user}D:P(A;;GA;;;{user})(A;;GA;;;SY)(A;;GA;;;{sid})"
-        ))
-        .map_err(io::Error::other)?;
+        let sddl = format!("O:{user}D:P(A;;GA;;;{user})(A;;GA;;;SY)(A;;GA;;;{sid})");
+        let kernel_security = PrivateSecurity::from_sddl(&sddl).map_err(io::Error::other)?;
         let token = restricted_token(&sid, &kernel_security)?;
         let create = |parent: &File, name: &OsStr, grant: &str| {
             // OWNER RIGHTS suppresses implicit owner WRITE_DAC on RX objects.
@@ -747,10 +752,7 @@ impl Worker {
         for name in ["worktree", "verified-bin"] {
             create(&run, name.as_ref(), &format!("(A;OICI;FRFX;;;{sid})"))?;
         }
-        Ok(Self {
-            token,
-            security: kernel_security,
-        })
+        Ok(Self { token, sddl })
     }
 }
 
@@ -926,54 +928,47 @@ impl Job {
                     | CREATE_SUSPENDED;
                 let dir = cwd.as_ref().map_or(null(), |p| p.as_ptr());
                 let startup = (&raw const startup).cast();
-                let prep_security = if matches!(launch, Launch::Preparation) {
-                    let user = UserSid::process()
-                        .and_then(|s| s.text())
-                        .map_err(io::Error::other)?;
-                    Some(
+                let process_security = match launch {
+                    Launch::Preparation => {
+                        let user = UserSid::process()
+                            .and_then(|s| s.text())
+                            .map_err(io::Error::other)?;
                         PrivateSecurity::from_sddl(&format!(
                             "O:{user}D:P(A;;GA;;;{user})(A;;GA;;;SY)"
                         ))
-                        .map_err(io::Error::other)?,
-                    )
-                } else {
-                    None
-                };
-                checked(match launch {
-                    Launch::Preparation => {
-                        let attributes = prep_security
-                            .as_ref()
-                            .expect("preparation security")
-                            .attributes();
-                        CreateProcessW(
-                            application.as_ptr(),
-                            line.as_mut_ptr(),
-                            &attributes,
-                            &attributes,
-                            1,
-                            flags,
-                            env.as_ptr().cast(),
-                            dir,
-                            startup,
-                            &mut info,
-                        )
+                        .map_err(io::Error::other)?
                     }
                     Launch::Verify(worker) | Launch::Review(worker) => {
-                        let attributes = worker.security.attributes();
-                        CreateProcessAsUserW(
-                            worker.token.as_raw_handle(),
-                            application.as_ptr(),
-                            line.as_mut_ptr(),
-                            &attributes,
-                            &attributes,
-                            1,
-                            flags,
-                            env.as_ptr().cast(),
-                            dir,
-                            startup,
-                            &mut info,
-                        )
+                        PrivateSecurity::from_sddl(&worker.sddl).map_err(io::Error::other)?
                     }
+                };
+                let attributes = process_security.attributes();
+                checked(match launch {
+                    Launch::Preparation => CreateProcessW(
+                        application.as_ptr(),
+                        line.as_mut_ptr(),
+                        &attributes,
+                        &attributes,
+                        1,
+                        flags,
+                        env.as_ptr().cast(),
+                        dir,
+                        startup,
+                        &mut info,
+                    ),
+                    Launch::Verify(worker) | Launch::Review(worker) => CreateProcessAsUserW(
+                        worker.token.as_raw_handle(),
+                        application.as_ptr(),
+                        line.as_mut_ptr(),
+                        &attributes,
+                        &attributes,
+                        1,
+                        flags,
+                        env.as_ptr().cast(),
+                        dir,
+                        startup,
+                        &mut info,
+                    ),
                 })
             })();
             DeleteProcThreadAttributeList(list);
