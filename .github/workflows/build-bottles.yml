@@ -8,6 +8,9 @@ on:
         description: "Version (without leading v)"
         required: false
 
+permissions:
+  contents: read
+
 jobs:
   resolve-version:
     runs-on: ubuntu-24.04
@@ -135,6 +138,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     env:
       TAP_REPO: kckylechen1/homebrew-tachi
@@ -153,6 +158,30 @@ jobs:
           echo "=== Merged bottle manifest ==="
           cat bottle-manifest.json
 
+      - name: Generate bottle checksum manifest
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          MANIFEST="tachi-v${VERSION}-bottles-SHASUMS256.txt"
+          : > "$MANIFEST"
+          for f in bottles/*/tachi--*.tar.gz; do
+            [ -f "$f" ] || continue
+            echo "$(sha256sum "$f" | awk '{print $1}')  $(basename "$f")" >> "$MANIFEST"
+          done
+          if [ ! -s "$MANIFEST" ]; then
+            echo "error: no bottle tarballs found to checksum" >&2
+            exit 1
+          fi
+          LC_ALL=C sort -k2,2 "$MANIFEST" -o "$MANIFEST"
+          echo "=== Bottle checksums ($MANIFEST) ==="
+          cat "$MANIFEST"
+
+      - name: Attest bottle build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: bottles/*/tachi--*.tar.gz
+
       - name: Upload bottles to GitHub Release (tap repo)
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
@@ -161,7 +190,11 @@ jobs:
           TAG="tachi-${VERSION}"
           gh release view "$TAG" --repo "$TAP_REPO" >/dev/null 2>&1 || \
             gh release create "$TAG" --repo "$TAP_REPO" --title "$TAG" --notes ""
-          gh release upload "$TAG" bottles/*/tachi--*.tar.gz --repo "$TAP_REPO" --clobber
+          gh release upload "$TAG" \
+            bottles/*/tachi--*.tar.gz \
+            "tachi-v${VERSION}-bottles-SHASUMS256.txt" \
+            --repo "$TAP_REPO" \
+            --clobber
 
       - name: Check out tap repo
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5

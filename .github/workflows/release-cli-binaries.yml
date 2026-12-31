@@ -123,10 +123,12 @@ jobs:
     needs: [resolve-version, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    # Only this job creates/uploads the private GitHub Release, so only it
-    # needs contents:write (#911 follow-up to #907).
+    # Only this job creates/uploads the GitHub Release and attests build
+    # provenance, so only it receives write permissions.
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
@@ -157,6 +159,11 @@ jobs:
           echo "=== assets ==="
           ls -la tachi-v${VERSION}-*
           cat "tachi-v${VERSION}-SHASUMS256.txt"
+
+      - name: Attest CLI build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/tachi-v${{ needs.resolve-version.outputs.version }}-*.tar.gz
 
       - name: Ensure private GitHub Release and upload assets
         env:

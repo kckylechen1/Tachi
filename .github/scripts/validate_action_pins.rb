@@ -33,6 +33,7 @@ class PolicyError < StandardError; end
 Pin = Struct.new(:value, :label)
 
 AUDITED_PINS = [
+  Pin.new("actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8", "v4.2.2"),
   Pin.new("actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", "v6.1.0"),
   Pin.new("actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", "v6.1.0"),
   Pin.new("actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8", "v5.0.0"),

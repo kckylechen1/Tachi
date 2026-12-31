@@ -53,13 +53,21 @@ less tachi-install.sh
 bash tachi-install.sh
 ```
 
-For **exactly v2.3.0**, download the archive and checksum manifest from the [v2.3.0 release](https://github.com/kckylechen1/Tachi/releases/tag/v2.3.0) into one directory. Check both the archive checksum and the extracted binary's ad-hoc signature before installing it:
+For **exactly v2.3.0**, download the archive and `tachi-v2.3.0-SHASUMS256.txt` from either the [v2.3.0 release](https://github.com/kckylechen1/Tachi/releases/tag/v2.3.0) or the public tap's [`tachi-2.3.0` release](https://github.com/kckylechen1/homebrew-tachi/releases/tag/tachi-2.3.0) into one directory. Verify the archive checksum, its GitHub build provenance attestation (bound to `kckylechen1/Tachi`), and the extracted binary's ad-hoc signature before installing it:
 
 ```bash
 shasum -a 256 -c tachi-v2.3.0-SHASUMS256.txt &&
+  gh attestation verify tachi-v2.3.0-aarch64-apple-darwin.tar.gz --repo kckylechen1/Tachi &&
   tar -xzf tachi-v2.3.0-aarch64-apple-darwin.tar.gz &&
   codesign --verify --strict tachi-v2.3.0-aarch64-apple-darwin/tachi &&
   ./tachi-v2.3.0-aarch64-apple-darwin/tachi --version
+```
+
+When Homebrew bottles are published to the public tap release (`tachi-2.3.0`), download the bottle archive and `tachi-v2.3.0-bottles-SHASUMS256.txt` and verify both the checksum and build provenance:
+
+```bash
+shasum -a 256 -c --ignore-missing tachi-v2.3.0-bottles-SHASUMS256.txt &&
+  gh attestation verify tachi--2.3.0.<platform>.bottle.tar.gz --repo kckylechen1/Tachi
 ```
 
 The tag workflow builds this one archive. Intel macOS, Linux and Windows users need a source build. For an existing installation, follow the offline procedure in Step 1b before replacing the binary at the path used by your service.

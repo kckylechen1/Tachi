@@ -95,6 +95,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo ">> dry-run: skip upload / formula push"
   echo "   would ensure release $ASSET_TAG on $TAP_REPO"
   echo "   would upload $ASSET_NAME"
+  echo "   would upload $SHASUMS_NAME"
   exit 0
 fi
 
@@ -106,8 +107,12 @@ if ! gh_tap release view "$ASSET_TAG" --repo "$TAP_REPO" >/dev/null 2>&1; then
     --notes "Public binary distribution for Tachi v${VERSION} (arm64 macOS). Source remains private; this release is install-only (#874)."
 fi
 
-echo ">> upload binary asset (clobber)"
-gh_tap release upload "$ASSET_TAG" "$WORK/$ASSET_NAME" --repo "$TAP_REPO" --clobber
+echo ">> upload binary asset and checksum manifest (clobber)"
+gh_tap release upload "$ASSET_TAG" \
+  "$WORK/$ASSET_NAME" \
+  "$WORK/$SHASUMS_NAME" \
+  --repo "$TAP_REPO" \
+  --clobber
 
 echo ">> checkout tap and rewrite formula"
 TAP_DIR="$WORK/tap"
@@ -151,6 +156,26 @@ After upgrade, verify the **running** binary / daemon identity:
 \`\`\`bash
 tachi --version
 tachi status   # runtime.build.git_sha / runtime.binary
+\`\`\`
+
+## Verify downloads
+
+Every \`tachi-X.Y.Z\` release publishes SHA-256 checksums (\`tachi-vX.Y.Z-SHASUMS256.txt\`
+for CLI tarballs, and \`tachi-vX.Y.Z-bottles-SHASUMS256.txt\` when Homebrew bottles are
+built) alongside GitHub build provenance attestations bound to \`kckylechen1/Tachi\`.
+
+Verify a downloaded CLI tarball:
+
+\`\`\`bash
+shasum -a 256 -c tachi-vX.Y.Z-SHASUMS256.txt
+gh attestation verify tachi-vX.Y.Z-aarch64-apple-darwin.tar.gz --repo kckylechen1/Tachi
+\`\`\`
+
+Verify a downloaded Homebrew bottle:
+
+\`\`\`bash
+shasum -a 256 -c --ignore-missing tachi-vX.Y.Z-bottles-SHASUMS256.txt
+gh attestation verify tachi--X.Y.Z.<platform>.bottle.tar.gz --repo kckylechen1/Tachi
 \`\`\`
 
 ## What this tap may contain
