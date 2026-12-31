@@ -20,6 +20,12 @@ permissions:
   contents: read
   actions: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Supersede stale PR runs only. On main every merge must finish its own
+  # measurement (and is the only run that saves the Rust release cache).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   timings:
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner)
@@ -29,21 +35,73 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/setup-rust
+      - name: Setup Rust
+        id: rust_setup
+        uses: ./.github/actions/setup-rust
+      - name: Identify runner image for Rust cache
+        id: rust_cache_image
+        if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' }}
+        shell: bash
+        run: |
+          : "${ImageOS:?runner image OS is required}"
+          : "${ImageVersion:?runner image version is required}"
+          printf 'os=%s\nversion=%s\n' "$ImageOS" "$ImageVersion" >> "$GITHUB_OUTPUT"
+      # Restore-only here. Only main pushes save (see "Save Rust release cache" at job end).
+      - name: Restore Rust release dependencies and build outputs
+        id: rust_cache
+        if: ${{ !cancelled() && steps.rust_cache_image.outcome == 'success' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target/release
+            !target/release/incremental
+          key: memcore-timings-release-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_cache_image.outputs.os }}-${{ steps.rust_cache_image.outputs.version }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/memcore/Cargo.toml', '.cargo/**', '.github/workflows/memcore-timings.yml', '.github/actions/setup-rust/**') }}-${{ github.sha }}
+          restore-keys: |
+            memcore-timings-release-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_cache_image.outputs.os }}-${{ steps.rust_cache_image.outputs.version }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/memcore/Cargo.toml', '.cargo/**', '.github/workflows/memcore-timings.yml', '.github/actions/setup-rust/**') }}-
       - name: Find the previous main measurements
-        continue-on-error: true
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           gh run list --workflow memcore-timings.yml --branch main --event push --status success \
             --limit 100 --json databaseId,headSha --jq '.[] | [.headSha, .databaseId] | @tsv' > "$RUNNER_TEMP/timing-runs"
           head=$(git rev-parse HEAD)
-          while read -r sha run_id; do
-            if [[ "$sha" != "$head" ]] && git merge-base --is-ancestor "$sha" HEAD; then
-              gh run download "$run_id" --name memcore-timings --dir "$RUNNER_TEMP/prior-timings"
-              break
+          found_baseline=0
+          checked_ancestors=0
+          err_file="$RUNNER_TEMP/gh-download.err"
+          while IFS=$'\t' read -r sha run_id || [[ -n "${sha:-}" ]]; do
+            [[ -n "$sha" && -n "${run_id:-}" ]] || continue
+            if [[ "$sha" != "$head" ]] && git merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then
+              checked_ancestors=$((checked_ancestors + 1))
+              rm -rf "$RUNNER_TEMP/prior-timings"
+              if gh run download "$run_id" --name memcore-timings --dir "$RUNNER_TEMP/prior-timings" 2>"$err_file"; then
+                found_baseline=1
+                break
+              fi
+              err_msg=$(tr '\r\n' ' ' < "$err_file" | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')
+              if grep -Eqi 'no valid artifacts found|artifact.*(expired|not found)|no artifacts? (found|to download)|has expired|HTTP 410' "$err_file"; then
+                echo "::warning::Prior memcore-timings artifact for run $run_id ($sha) is unavailable or expired; trying older runs: $err_msg"
+                rm -rf "$RUNNER_TEMP/prior-timings"
+                continue
+              fi
+              cat "$err_file" >&2
+              echo "::error::Failed to download memcore-timings artifact for run $run_id ($sha): $err_msg" >&2
+              exit 1
             fi
           done < "$RUNNER_TEMP/timing-runs"
+          if ((found_baseline == 0)); then
+            if ((checked_ancestors == 0)); then
+              echo "::notice::No prior successful main memcore-timings run found as an ancestor of $head; continuing without baseline comparison."
+            else
+              echo "::notice::No downloadable memcore-timings baseline artifact found across $checked_ancestors ancestor main run(s); continuing without baseline comparison."
+            fi
+          fi
       - name: Measure the three release workloads
         run: |
           python3 scripts/memcore_timing_report.py "$RUNNER_TEMP/timings" \
@@ -54,3 +112,19 @@ jobs:
           name: memcore-timings
           path: ${{ runner.temp }}/timings/
           if-no-files-found: error
+      - name: Save Rust release cache
+        if: >-
+          ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+              steps.rust_cache.outputs.cache-hit != 'true' &&
+              steps.rust_cache.outputs.cache-primary-key != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target/release
+            !target/release/incremental
+          key: ${{ steps.rust_cache.outputs.cache-primary-key }}
