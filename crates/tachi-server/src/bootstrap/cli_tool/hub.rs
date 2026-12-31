@@ -8,6 +8,10 @@ use tachi_bootstrap::cli::{Cli, Commands, HubAction, McpAction};
 
 use super::super::{open_cli_store, print_pretty_json};
 
+#[path = "mcp_install.rs"]
+mod mcp_install;
+pub(crate) use mcp_install::run_mcp_install_command;
+
 #[path = "mcp_tasks.rs"]
 mod mcp_tasks;
 pub(crate) use mcp_tasks::run_mcp_task_command;
@@ -363,6 +367,7 @@ pub(super) async fn run_mcp_command(
     _app_home: &PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match action {
+        McpAction::Install(args) => run_mcp_install_command(&args),
         McpAction::Task(args) => run_mcp_task_command(&args).await,
     }
 }

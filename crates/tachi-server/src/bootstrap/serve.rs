@@ -1467,6 +1467,14 @@ pub(super) fn tokio_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         return Err("Tachi MCP stdio has been retired. Start the resident HTTP server with `tachi --daemon --port 6919 serve`, then configure a native Streamable HTTP client at http://127.0.0.1:6919/mcp. Existing command/args MCP entries must be replaced with an HTTP URL; no stdin proxy or automatic daemon fallback is available.".into());
     }
     if let Some(Commands::Mcp {
+        action: tachi_bootstrap::cli::McpAction::Install(args),
+    }) = cli.command.as_ref()
+    {
+        // Native host MCP config installation edits local client configs only;
+        // keep it before tracing, dotenv, and SQLite store initialization.
+        return super::cli_tool::run_mcp_install_command(args);
+    }
+    if let Some(Commands::Mcp {
         action: tachi_bootstrap::cli::McpAction::Task(args),
     }) = cli.command.as_ref()
     {

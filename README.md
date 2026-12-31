@@ -92,10 +92,10 @@ First-party Tachi MCP is served **only over HTTP**. Clients never spawn or repla
 }
 ```
 
-The setup helper writes the right schema for each host. Preview first, then add `--apply` to write a backed-up config:
+The built-in `tachi mcp install` command writes the right schema for each host (defaulting to `http://127.0.0.1:6919/mcp`). Preview first, then add `--apply` to write a backed-up config:
 
 ```bash
-python3 scripts/setup_agent_mcp.py --agent claude-code --url http://127.0.0.1:6919/mcp
+tachi mcp install --agent claude-code
 ```
 
 If a host cannot send the workspace header, Tachi can still bind the right library from per-call workspace metadata or MCP Roots. Antigravity uses its native `serverUrl` configuration. Details are in the [HTTP cookbook](docs/engineering/architecture/http-direct-connect.md).

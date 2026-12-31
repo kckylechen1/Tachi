@@ -1,4 +1,4 @@
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 pub const DEFAULT_WORKTREE_SWEEP_MAX_AGE_DAYS: u64 = 7;
@@ -1098,10 +1098,81 @@ pub enum HubAction {
     },
 }
 
+pub const DEFAULT_MCP_INSTALL_URL: &str = "http://127.0.0.1:6919/mcp";
+
 #[derive(Subcommand, Debug, Clone)]
 pub enum McpAction {
+    /// Configure a supported agent host to connect to the resident HTTP MCP daemon.
+    Install(Box<McpInstallArgs>),
     /// Read or control an existing result task through the local MCP daemon.
     Task(McpTaskArgs),
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum McpInstallAgent {
+    Antigravity,
+    ClaudeCode,
+    Codex,
+    Cursor,
+    GeminiCli,
+    Zcode,
+    All,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpInstallScope {
+    Project,
+    User,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpInstallTransport {
+    Http,
+    Stdio,
+}
+
+/// Configure a supported MCP host for the resident Streamable HTTP daemon.
+#[derive(Args, Debug, Clone)]
+pub struct McpInstallArgs {
+    /// Target agent host(s). Repeatable; pass `all` to target all supported hosts.
+    #[arg(long, required = true, value_enum, value_name = "AGENT")]
+    pub agent: Vec<McpInstallAgent>,
+    /// Write updates in place with a timestamped backup (default: dry-run preview).
+    #[arg(long)]
+    pub apply: bool,
+    /// MCP transport (HTTP only; `stdio` is retired and rejected).
+    #[arg(long, value_enum, default_value_t = McpInstallTransport::Http)]
+    pub transport: McpInstallTransport,
+    /// Fixed resident daemon Streamable HTTP endpoint.
+    #[arg(long, default_value = DEFAULT_MCP_INSTALL_URL, value_name = "URL")]
+    pub url: String,
+    /// Host config scope (default: project, bound to the current workspace).
+    #[arg(long, value_enum, default_value_t = McpInstallScope::Project)]
+    pub config_scope: McpInstallScope,
+    /// Absolute workspace directory on the daemon host (project scope defaults to enclosing checkout).
+    #[arg(long, value_name = "PATH")]
+    pub workspace_root: Option<PathBuf>,
+    /// Registered HTTP project identity instead of a workspace-root binding.
+    #[arg(long, value_name = "PROJECT")]
+    pub project: Option<String>,
+    /// Optional stable X-Tachi-Agent-Identity header for local multi-workspace HTTP admission.
+    #[arg(long, value_name = "ID")]
+    pub agent_identity: Option<String>,
+    /// Remove an unrelated MCP server key from the host config (repeatable).
+    #[arg(long, value_name = "KEY")]
+    pub remove_server: Vec<String>,
+    /// Retired process-launch option (refused).
+    #[arg(long, hide = true)]
+    pub command: Option<String>,
+    /// Retired process-launch argument (refused).
+    #[arg(long = "arg", hide = true)]
+    pub retired_args: Vec<String>,
+    /// Retired process-local DB option (refused).
+    #[arg(long, hide = true)]
+    pub memory_db_path: Option<String>,
+    /// Retired process environment option (refused).
+    #[arg(long, hide = true)]
+    pub enable_pipeline: Option<String>,
 }
 
 /// Explicit local identity and project for each stateless MCP task request.

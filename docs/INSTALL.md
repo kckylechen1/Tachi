@@ -360,13 +360,13 @@ If a store was `skipped_locked`, stop its remaining writer, then rerun the same 
 
 Start the resident HTTP service with `tachi --daemon --port 6919 serve`, or use the installer-managed service. First-party Tachi MCP is HTTP-only; clients must support MCP Streamable HTTP.
 
-Generate a native HTTP entry for a supported host:
+Generate a native HTTP entry for a supported host (preview first, then add `--apply` to write a backed-up config):
 
 ```bash
-python3 scripts/setup_agent_mcp.py --agent claude-code --project Sigil-433b921b
+tachi mcp install --agent claude-code
 ```
 
-Use `--agent cursor` or `--agent gemini-cli` for those hosts. The helper refuses hosts whose configured schema cannot represent native HTTP. It never falls back to a command/args entry. Review `--help` for explicit URL and workspace options; 6919 is the default service port.
+Use `--agent cursor`, `--agent gemini-cli`, `--agent antigravity`, `--agent codex`, or `--agent zcode` for those hosts (or `--agent all`). `tachi mcp install` only generates verified native HTTP configurations and never falls back to a command/args entry. Run `tachi mcp install --help` for explicit `--url`, `--workspace-root`, `--project`, and `--config-scope` options; `http://127.0.0.1:6919/mcp` is the default endpoint.
 
 A host using an `mcpServers` map can use:
 
@@ -377,8 +377,8 @@ A host using an `mcpServers` map can use:
       "type": "http",
       "url": "http://127.0.0.1:6919/mcp",
       "headers": {
-        "X-Tachi-Client": "claude-code",
-        "X-Tachi-Project": "Sigil-433b921b"
+        "x-tachi-client": "claude-code",
+        "x-tachi-workspace-root": "/absolute/workspace"
       }
     }
   }
@@ -857,7 +857,7 @@ host's native HTTP configuration without a profile selector:
 
 ```bash
 tachi --daemon --port 6919 serve
-python3 scripts/setup_agent_mcp.py --agent claude-code --url http://127.0.0.1:6919/mcp
+tachi mcp install --agent claude-code
 ```
 
 The five default tools are `tachi_memory`, `tachi_task`,

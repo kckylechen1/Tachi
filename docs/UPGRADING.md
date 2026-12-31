@@ -64,12 +64,12 @@ To update an existing setup:
    ```sh
    tachi --daemon --no-project-db --port 6919 serve
    ```
-2. Replace any client entry that uses a command and args with a native HTTP entry. The setup helper generates it and backs up the old file:
+2. Replace any client entry that uses a command and args with a native HTTP entry. `tachi mcp install` generates it and backs up the old file:
    ```bash
-   python3 scripts/setup_agent_mcp.py --agent claude-code --url http://127.0.0.1:6919/mcp
+   tachi mcp install --agent claude-code
    # review the preview, then re-run with --apply
    ```
-   The helper supports `antigravity`, `claude-code`, `cursor`, and `gemini-cli`. For Codex and ZCode, edit their MCP configuration by hand to point at the same URL.
+   `tachi mcp install` supports `antigravity`, `claude-code`, `codex`, `cursor`, `gemini-cli`, and `zcode` (defaulting to `http://127.0.0.1:6919/mcp`).
 
    By default it writes a project-level file. For `claude-code` that file is `.mcp.json` in the repository, which shows up as untracked. Commit it or add it to `.gitignore`, or pass `--config-scope user` to write `~/.claude.json` instead.
 3. Check with `tachi daemon status`.

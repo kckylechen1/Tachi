@@ -99,14 +99,14 @@ fn inspect_antigravity_mcp_binding(home: &Path) -> Option<(bool, String, Option<
         McpBindingState::UnexpandedPlaceholder => gap(
             "unexpanded x-tachi-workspace-root placeholder",
             format!(
-                "Replace the unexpanded X-Tachi-Workspace-Root placeholder in {} with a literal absolute workspace path (or configure `--agent-identity antigravity` via `scripts/setup_agent_mcp.py`)",
+                "Replace the unexpanded X-Tachi-Workspace-Root placeholder in {} with a literal absolute workspace path (or configure `--agent-identity antigravity` via `tachi mcp install --agent antigravity --config-scope user --agent-identity antigravity --apply`)",
                 active_path.display()
             ),
         ),
         McpBindingState::Unbound => gap(
             "missing x-tachi-workspace-root and x-tachi-agent-identity",
             format!(
-                "Bind Antigravity MCP in {}: run `python3 scripts/setup_agent_mcp.py --agent antigravity --config-scope user --url http://127.0.0.1:6919/mcp --workspace-root <repo> --apply` (single repo) or `--agent-identity antigravity --apply` (multi-repo per-call admission)",
+                "Bind Antigravity MCP in {}: run `tachi mcp install --agent antigravity --config-scope user --workspace-root <repo> --apply` (single repo) or `tachi mcp install --agent antigravity --config-scope user --agent-identity antigravity --apply` (multi-repo per-call admission)",
                 active_path.display()
             ),
         ),

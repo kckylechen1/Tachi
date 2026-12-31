@@ -2531,7 +2531,7 @@ fn setup_report_flags_unscoped_antigravity_mcp_config() {
     assert!(report
         .next_steps
         .iter()
-        .any(|s| s.contains("setup_agent_mcp.py")));
+        .any(|s| s.contains("tachi mcp install")));
 }
 
 #[cfg(unix)]

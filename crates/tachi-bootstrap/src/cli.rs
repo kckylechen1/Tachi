@@ -103,8 +103,9 @@ pub use maintenance_actions::{
     BuildAction, CardAction, CardsAction, CleanAction, DaemonAction, DedupeAction, DeleteAction,
     DistillAction, EvalAction, FoundryAction, GcAction, HarnessAction, HarnessActivityArgs,
     HostAction, HubAction, InjectionSurfaceAction, LifecycleConsistencyAction, ManifestAction,
-    McpAction, McpTaskAction, McpTaskArgs, PokeAction, QuarantineAction, RepairAction,
-    RescueAction, WatcherAction, WikiAction, WorktreeAction, WorktreeOpenArgs,
+    McpAction, McpInstallAgent, McpInstallArgs, McpInstallScope, McpInstallTransport,
+    McpTaskAction, McpTaskArgs, PokeAction, QuarantineAction, RepairAction, RescueAction,
+    WatcherAction, WikiAction, WorktreeAction, WorktreeOpenArgs, DEFAULT_MCP_INSTALL_URL,
     DEFAULT_ORPHAN_REAP_MAX_AGE_DAYS, DEFAULT_WORKTREE_SWEEP_MAX_AGE_DAYS,
 };
 pub use vault_actions::{
