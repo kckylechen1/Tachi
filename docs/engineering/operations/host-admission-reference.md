@@ -7,8 +7,10 @@ After MCP initialization, read the existing Task board on that same connection:
 ```
 
 An active Host admission adds `admission_receipt_ref` to the board response.
-The Markdown response exposes the same field. Treat its value as opaque and
-pass it unchanged to `tachi_agent_eval(action="attach_session")`, with the
+The Markdown response exposes the same field. `tachi_agent_eval` is retired from
+standard Agent sessions and restricted to admin profiles; admin-profile callers
+with an admitted profile exposing `tachi_agent_eval` treat the value as opaque
+and pass it unchanged to `tachi_agent_eval(action="attach_session")`, with the
 Host identity asserted during initialization. The client needs no database
 access. No new action, input field or ledger is introduced (#1961).
 

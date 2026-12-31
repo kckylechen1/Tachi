@@ -537,6 +537,12 @@ async fn session_spine_mutation_profile_gate_runs_at_real_tools_call_boundary() 
         denied_message.contains("tool not found"),
         "{denied_message}"
     );
+    assert!(
+        denied_message.contains("retired")
+            && denied_message.contains("tachi_task(action=\"complete\")")
+            && denied_message.contains("tools/list"),
+        "non-admin tachi_agent_eval error should include migration hint: {denied_message}"
+    );
 
     let admitted = call("admin").await;
     let admitted_message = admitted

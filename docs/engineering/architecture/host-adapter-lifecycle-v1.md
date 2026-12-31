@@ -38,10 +38,11 @@ other host systems without installing another control plane inside Tachi.
 
 ### Attached-session evidence reads
 
-`tachi_agent_eval(action="get_session_state")` returns the canonical session
-state together with a bounded recent `events` tail from the existing
-attached-session journal. This applies to an already admitted attachment;
-it does not provision admission or launch a worker.
+`tachi_agent_eval(action="get_session_state")` (restricted to admin profiles;
+`tachi_agent_eval` is retired from standard Agent sessions) returns the
+canonical session state together with a bounded recent `events` tail from the
+existing attached-session journal. This applies to an already admitted
+attachment; it does not provision admission or launch a worker.
 
 The existing optional `limit` selects how many recent receipts to include:
 20 by default, capped at 100 (provisional per-action limits). `limit=0`
