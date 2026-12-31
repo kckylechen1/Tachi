@@ -1,5 +1,4 @@
 //! Authenticated inbound tasks, destination-local admission and lifecycle receipts.
-//! Only Git jobs can enter supervised execution.
 
 use super::admission::Connection;
 use super::config::{DestinationExecutionMode, GatewayConfig};
@@ -26,7 +25,7 @@ use std::time::Duration;
 const LOG_TARGET: &str = "tachi::remote_a2a";
 
 #[derive(Clone, Copy, Debug)]
-struct RpcError {
+pub(super) struct RpcError {
     code: i32,
     message: &'static str,
 }
@@ -407,7 +406,7 @@ fn workspace_decision(
     job: &profile::WorkspaceJob,
 ) -> RemoteAdmissionDecision {
     use RemoteAdmissionDecision::{Admit, Reject};
-    if config.execution_mode != DestinationExecutionMode::AdmitOnly {
+    if config.execution_mode == DestinationExecutionMode::RefusalOnly {
         return Reject(RemoteRejectionReason::ExecutionUnavailable);
     }
     let op = job.workspace_operation;
@@ -430,7 +429,7 @@ fn workspace_decision(
     {
         return Reject(RemoteRejectionReason::PolicyDenied);
     }
-    Admit(RemoteLocalAdmissionSpec {
+    let spec = RemoteLocalAdmissionSpec {
         canonical_project: workspace.canonical_project.clone(),
         adapter_kind: RemoteAdapterKind::NativeWorkspace,
         policy_profile: workspace.adapter_profile.clone(),
@@ -440,7 +439,12 @@ fn workspace_decision(
         issue_ref: format!("remote_workspace:{}:{op:?}", workspace.workspace_id),
         worktree_path: workspace.canonical_root.to_string_lossy().into_owned(),
         writable: op == RemoteWorkspaceOperation::ApplyEdit,
-    })
+    };
+    if config.execution_mode == DestinationExecutionMode::Execute {
+        RemoteAdmissionDecision::AdmitSupervised(spec)
+    } else {
+        Admit(spec)
+    }
 }
 
 fn admission_decision(
@@ -605,8 +609,15 @@ fn dispatch(
                     if connection.config.execution_mode == DestinationExecutionMode::Execute
                         && task.envelope.current_state == "remote_admitted"
                     {
-                        if let RemoteJobPayload::Git(git) = &job.payload {
-                            super::executor::spawn_admitted_run(connection, &task, git);
+                        match &job.payload {
+                            RemoteJobPayload::Git(git) => {
+                                super::executor::spawn_admitted_run(connection, &task, git)
+                            }
+                            RemoteJobPayload::Workspace(job) => {
+                                super::executor::spawn_admitted_workspace_run(
+                                    connection, &task, job,
+                                )
+                            }
                         }
                     }
                     task
@@ -803,7 +814,7 @@ fn dispatch(
     }
 }
 
-fn task_value(task: &RemoteTask) -> Result<Value, RpcError> {
+pub(super) fn task_value(task: &RemoteTask) -> Result<Value, RpcError> {
     let envelope = &task.envelope;
     let status_state = match envelope.current_state.as_str() {
         "remote_rejected" => "TASK_STATE_REJECTED",
@@ -889,7 +900,13 @@ fn task_value(task: &RemoteTask) -> Result<Value, RpcError> {
             provenance["enrollment_revision"] = json!(enrollment_revision);
             provenance["workspace_operation"] = json!(workspace_operation);
             provenance["baseline_digest"] = json!(baseline_digest);
-            provenance["apply_state"] = json!(task.run.as_ref().and_then(|run| run.apply_state));
+            // Private recovery stages do not advance the envelope revision.
+            provenance["apply_state"] = match status_state {
+                "TASK_STATE_SUBMITTED" | "TASK_STATE_WORKING" => json!((*workspace_operation
+                    != RemoteWorkspaceOperation::Inspect)
+                    .then_some("pending")),
+                _ => json!(task.run.as_ref().and_then(|run| run.apply_state)),
+            };
             PROVENANCE_V2
         }
         target => {
@@ -1016,13 +1033,14 @@ mod tests {
         job.target_paths = Some(vec!["b.MAN".into()]);
         assert_eq!(workspace_decision(&config, &job), denied);
         job.target_paths = None;
+        config.execution_mode = DestinationExecutionMode::Execute;
+        assert!(
+            matches!(workspace_decision(&config, &job), RemoteAdmissionDecision::AdmitSupervised(spec) if spec.writable)
+        );
         drop(root);
         assert_eq!(workspace_decision(&config, &job), denied);
-        for mode in [
-            DestinationExecutionMode::Execute,
-            DestinationExecutionMode::RefusalOnly,
-        ] {
-            config.execution_mode = mode;
+        {
+            config.execution_mode = DestinationExecutionMode::RefusalOnly;
             assert_eq!(
                 workspace_decision(&config, &job),
                 RemoteAdmissionDecision::Reject(RemoteRejectionReason::ExecutionUnavailable)

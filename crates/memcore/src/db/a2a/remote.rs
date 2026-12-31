@@ -1455,7 +1455,15 @@ fn record_terminal(
         ) {
             return Ok(RemoteTerminalTransition::AlreadyTerminal(run));
         }
-        if workspace_result.is_some() || outcome == RemoteTerminalOutcome::Completed {
+        // A supplied baseline can conflict before any worker exists. Never
+        // synthesize a started receipt for this destination-side refusal.
+        let baseline_conflict = matches!(workspace_result, Some((RemoteWorkspaceOutcome::Conflict, result))
+            if result.changed_files.is_empty() && result.post_apply_digest.is_none()
+                && matches!(run.target, RemoteTaskTarget::WorkspaceAgent { baseline_digest: Some(_), .. })
+                && run.lifecycle_state == RemoteRunLifecycleState::Admitted);
+        if !baseline_conflict
+            && (workspace_result.is_some() || outcome == RemoteTerminalOutcome::Completed)
+        {
             let has_started: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM a2a_delivery_receipts
                  WHERE envelope_id=?1 AND state='remote_started')",
@@ -1480,10 +1488,10 @@ fn record_terminal(
                 return Err(invalid("completed workspace requires its result"));
             }
             // Generic cancellation and lease recovery have no output to publish.
-            // Preserve an interrupted apply marker for local recovery.
+            // Supervised recovery must restore the journal before this transition.
             conn.execute(
                 "UPDATE a2a_remote_runs SET apply_state='failed'
-                          WHERE envelope_id=?1 AND apply_state IN ('pending','prepared')",
+                          WHERE envelope_id=?1 AND apply_state IS NOT NULL",
                 [envelope_id],
             )?;
         }

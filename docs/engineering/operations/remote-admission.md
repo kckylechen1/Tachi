@@ -39,7 +39,7 @@ The configured home is the explicit Product runtime home; the existing store
 is `home/global.db`. No project or implicit default store is selected. An older
 store still requires the existing explicit `--allow-schema-migration` flag.
 The original admission method changed no schema. The Product store now uses
-v48, including review results. Portable remains at v44. Test against an
+v49, including review and workspace results. Portable remains at v44. Test against an
 isolated home or an authorized stopped copy, never an incidental live user store.
 
 On Unix, the home, config and private key must belong to the gateway OS
@@ -48,12 +48,20 @@ files may be readable but must be owned by that account and not group/other
 writable. Operator files are bounded to 64 KiB and opened without following a
 final symlink. Unknown fields and ambiguous key/identity enrollments are refused.
 
-On Windows, `serve` supports `refusal_only` (default) and `admit_only`. Use
-`probe`, `submit`, `resume`, `status --reconcile`, `cancel` and `revoke` with
-the same mTLS enrollment, including over Tailscale. Omit `worker_runs_dir`.
-Windows refuses startup with execution markers or unresolved started runs.
-`execute` remains Unix-only pending Job Object supervision and worker token
-isolation.
+Windows supports `refusal_only` (default), `admit_only` and `execute`.
+For execution, provision a private local NTFS `worker_runs_dir` separate from
+the gateway home, credentials, repositories and enrolled workspaces. Give it a
+protected DACL with an inheritable full-control grant for the gateway account.
+Keep live workspace directories and files private to that account, SYSTEM and
+Administrators. Remove public and Users grants before enrollment. The gateway
+checks access and refuses unsafe files.
+
+Workers run with a restricted token (`CreateRestrictedToken`) in a kill-on-close
+Job Object. The per-run SID gets full control of `runtime`, read/execute on
+`verified-bin` and read/execute on the snapshot unless an edit was authorized.
+Edits grant full control of the snapshot. Keep the original run directory and
+execution markers available across restarts. Startup stops if it cannot prove
+the old job is gone or restore an interrupted apply.
 
 Use absolute paths on local NTFS without junctions, reparse points or hard
 links. The account must have access. Only that account, SYSTEM and built-in
@@ -79,6 +87,39 @@ the endpoint DNS/IP in their certificate; peers need client-auth usage. The
 chain must cover the entire fifteen-minute admission window. Connections use
 TLS 1.3, with session resumption disabled so a new admission has a fresh proof
 of key possession. Identity headers and model/carrier labels have no effect.
+
+## Pair over Tailscale
+
+Set `bind` to the listening host's tailnet address and `public_endpoint` to
+its HTTPS origin, for example `https://desk.example.ts.net:6920`. Include that
+name in the leaf certificate. Both operators must have the same trust domain
+and byte-identical `peer_ca` PEM. The pairing commands accept an initial
+`"peers": []`. A serving gateway requires at least one peer.
+
+On the exporting host, use a fresh absolute output path. Omitting `--output`
+prints the invitation on stdout. The default lifetime is 300 seconds.
+
+```bash
+tachi a2a remote pair-export --config /absolute/gateway.json --ttl-secs 300 --output /absolute/desk.invite
+```
+
+Transfer the invitation over an authenticated operator channel. Independently
+confirm the sender and SPKI fingerprint before enrolling, especially for key
+rotation. The unkeyed invitation digest detects corruption. Anyone able to
+replace the invitation can recompute it. Keep the received file private
+(`0600` on Unix or a protected private NTFS DACL) and run on the receiving host.
+
+```bash
+tachi a2a remote pair-enroll --config /absolute/origin.json --invite /absolute/desk.invite
+```
+
+Enrollment validates the closed `tachi.remote_pair_invite.v1` bundle, lifetime,
+digest, domain and CA pin. It atomically updates the peer by identity and
+prints its host, endpoint and SPKI pin. Existing task grants stay in place.
+New peers start without grants. Repeat in reverse for reciprocal enrollment,
+configure grants separately, restart serving gateways and probe both directions.
+The helper runs offline and never transfers a private key or changes Tailscale
+settings.
 
 ## Serve and probe
 

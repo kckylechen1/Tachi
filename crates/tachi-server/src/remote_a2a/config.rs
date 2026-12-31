@@ -63,15 +63,12 @@ enum WorkspaceKind {
 #[serde(deny_unknown_fields)]
 pub(super) struct WorkspaceWritePolicy {
     pub allowed_files: Vec<String>,
-    // Stored for staged apply. Admission alone cannot create or delete files.
     #[serde(default)]
-    #[allow(dead_code)]
     pub allow_create: bool,
     #[serde(default)]
-    #[allow(dead_code)]
     pub allow_delete: bool,
     #[serde(default = "default_max_file_bytes")]
-    max_file_bytes: u64,
+    pub max_file_bytes: u64,
 }
 
 fn default_max_file_bytes() -> u64 {
@@ -91,7 +88,7 @@ pub(super) struct WorkspacePolicy {
     workspace_kind: WorkspaceKind,
     pub allowed_operations: Vec<RemoteWorkspaceOperation>,
     pub adapter_profile: String,
-    timeout_secs: Option<u32>,
+    pub timeout_secs: Option<u32>,
     pub write_policy: Option<WorkspaceWritePolicy>,
     pub resource_slot: String,
     pub max_concurrent_runs: u32,
@@ -265,6 +262,13 @@ fn paths_overlap(first: &Path, second: &Path) -> bool {
 
 impl GatewayConfig {
     pub fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
+        Self::load_source(path, false).map(|(config, _)| config)
+    }
+
+    pub(super) fn load_source(
+        path: &Path,
+        pairing: bool,
+    ) -> Result<(Self, Vec<u8>), Box<dyn Error>> {
         #[cfg(windows)]
         let (bytes, config_path) = {
             let input = super::windows::operator(path, true)?;
@@ -273,7 +277,21 @@ impl GatewayConfig {
         };
         #[cfg(not(windows))]
         let bytes = read_operator_file(path, true)?;
-        let mut config: Self = serde_json::from_slice(&bytes)?;
+        #[cfg(not(windows))]
+        let config_path = path.to_owned();
+        let config = Self::validate_source(&config_path, &bytes, pairing)?;
+        Ok((config, bytes))
+    }
+
+    pub(super) fn validate_source(
+        path: &Path,
+        bytes: &[u8],
+        pairing: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        if bytes.len() > 64 * 1024 {
+            return Err("remote configuration exceeds 64 KiB".into());
+        }
+        let mut config: Self = serde_json::from_slice(bytes)?;
         if config.schema_version != "tachi.remote_gateway.v1"
             || ![
                 &config.agent_identity_id,
@@ -284,7 +302,7 @@ impl GatewayConfig {
             .into_iter()
             .all(|s| identifier(s))
             || !crate::session_identity::valid_agent_identity_assertion(&config.agent_identity_id)
-            || config.peers.is_empty()
+            || (!pairing && config.peers.is_empty())
             || config.peers.len() > 64
         {
             return Err("invalid remote gateway identity, schema or enrollment count".into());
@@ -294,7 +312,7 @@ impl GatewayConfig {
             use super::windows;
             use crate::managed_run_control::windows_status::handle_path;
             let home = windows::home(&config.home)?;
-            config.canonical_config_path = config_path;
+            config.canonical_config_path = path.to_owned();
             config.canonical_home = handle_path(home.directory())?;
             config.home = config.canonical_home.clone();
             config.home_anchor = Some(std::sync::Arc::new(home));
@@ -426,6 +444,7 @@ impl GatewayConfig {
             }
         }
         validate_destinations(&mut config.destinations, config.execution_mode)?;
+        let mut credential_paths = BTreeMap::new();
         if let Some(runs_dir) = &config.worker_runs_dir {
             #[cfg(windows)]
             let canon_runs = {
@@ -455,7 +474,7 @@ impl GatewayConfig {
             }
             config.canonical_worker_runs_dir = Some(canon_runs);
             if config.execution_mode == DestinationExecutionMode::Execute {
-                config.worker_credential_paths()?;
+                credential_paths = config.worker_credential_paths()?;
             }
         } else if config.execution_mode == DestinationExecutionMode::Execute {
             return Err(
@@ -475,6 +494,7 @@ impl GatewayConfig {
             workspace.validate(config.execution_mode)?;
             let overlaps = |other: &Path| paths_overlap(&workspace.canonical_root, other);
             if !enrolled.insert(&workspace.workspace_id)
+                || credential_paths.keys().any(|path| overlaps(path))
                 || overlaps(&config.canonical_home)
                 || overlaps(&config.canonical_config_path)
                 || overlaps(&config.canonical_private_key)

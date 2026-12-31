@@ -129,7 +129,7 @@ pub(super) struct OriginClaim {
     pub transition_version: u64,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StaticContext {
     pub source_ref: String,
@@ -188,7 +188,7 @@ pub(super) struct GitJob {
     pub context: Option<StaticContext>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WorkspaceJob {
     job: String,

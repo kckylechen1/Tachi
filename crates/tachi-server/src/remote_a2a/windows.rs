@@ -52,7 +52,7 @@ fn check_access(file: &File, private: bool) -> io::Result<()> {
     check_acl(file, private, private)
 }
 
-fn check_acl(file: &File, private: bool, protected: bool) -> io::Result<()> {
+pub(super) fn check_acl(file: &File, private: bool, protected: bool) -> io::Result<()> {
     let user = UserSid::process().map_err(io::Error::other)?;
     let security = file_security(file).map_err(io::Error::other)?;
     let dacl = security.dacl;
@@ -290,7 +290,7 @@ impl PinnedFile {
     }
 }
 
-fn regular(file: &File) -> io::Result<()> {
+pub(super) fn regular(file: &File) -> io::Result<()> {
     if validate_regular(file)
         .map_err(io::Error::other)?
         .nNumberOfLinks
@@ -704,7 +704,7 @@ const _: fn() = || {
 impl Worker {
     // Install inheritable grants at creation, before Git or the credential
     // writer populates the tree. Never propagate ACLs down a checkout by name.
-    pub(super) fn prepare(root: &Path) -> io::Result<Self> {
+    pub(super) fn prepare(root: &Path, writable_worktree: bool) -> io::Result<Self> {
         use crate::managed_run_control::windows_status::validate_directory;
         use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_DIRECTORY_FILE};
         let random = uuid::Uuid::new_v4().as_u128();
@@ -753,9 +753,17 @@ impl Worker {
             "",
         )?;
         create(&run, "runtime".as_ref(), &format!("(A;OICI;FA;;;{sid})"))?;
-        for name in ["worktree", "verified-bin"] {
-            create(&run, name.as_ref(), &format!("(A;OICI;FRFX;;;{sid})"))?;
-        }
+        let access = if writable_worktree { "FA" } else { "FRFX" };
+        create(
+            &run,
+            "worktree".as_ref(),
+            &format!("(A;OICI;{access};;;{sid})"),
+        )?;
+        create(
+            &run,
+            "verified-bin".as_ref(),
+            &format!("(A;OICI;FRFX;;;{sid})"),
+        )?;
         Ok(Self { token, sddl })
     }
 }
@@ -1464,7 +1472,7 @@ mod tests {
         let root = checked_dir_path(temp.path()).unwrap();
         permissions(&root, "");
         let run = root.join("review");
-        let worker = Worker::prepare(&run).unwrap();
+        let worker = Worker::prepare(&run, false).unwrap();
         let mut cmd = std::process::Command::new(std::env::var_os("ComSpec").unwrap());
         cmd.current_dir(run.join("worktree")).args([
             "/d", "/q", "/v:on", "/c", "set", "/p", "line=", "&", "echo", "!line!",
@@ -1544,7 +1552,7 @@ mod tests {
         fs::write(root.join("home/key"), b"gateway").unwrap();
         permissions(&root.join("home/key"), "");
         let other_root = root.join("sibling");
-        let other = Worker::prepare(&other_root).unwrap();
+        let other = Worker::prepare(&other_root, false).unwrap();
         fs::write(other_root.join("runtime/secret.txt"), b"other").unwrap();
         let mut sibling_cmd = std::process::Command::new(std::env::var_os("ComSpec").unwrap());
         sibling_cmd
@@ -1560,7 +1568,7 @@ mod tests {
             .unwrap();
         sibling_child.resume().unwrap();
         let run = root.join("run");
-        let worker = Worker::prepare(&run).unwrap();
+        let worker = Worker::prepare(&run, false).unwrap();
         fs::write(run.join("worktree/tracked.txt"), b"tracked").unwrap();
         let bin = run.join("verified-bin");
         fs::write(bin.join("fixed.txt"), b"fixed").unwrap();

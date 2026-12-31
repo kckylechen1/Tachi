@@ -986,6 +986,23 @@ fn rename_relative(file: &File, directory: &File, name: &str) -> Result<(), Stri
     if !matches!(name, "status.json" | "mcp-tasks.json") {
         return Err("replace anchored run artifact: invalid fixed basename".into());
     }
+    rename_child(file, directory, name, true)
+}
+
+/// Publish a file relative to an already pinned directory.
+pub(crate) fn rename_child(
+    file: &File,
+    directory: &File,
+    name: &str,
+    replace: bool,
+) -> Result<(), String> {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.contains(['/', '\\', ':', '\0'])
+        || name.encode_utf16().count() > 255
+    {
+        return Err("invalid rename basename".into());
+    }
     let name: Vec<u16> = name.encode_utf16().collect();
     // The NT contract requires sizeof(struct) plus the counted filename bytes,
     // including space beyond FileName's field offset. The unused tail stays zero.
@@ -997,7 +1014,7 @@ fn rename_relative(file: &File, directory: &File, name: &str) -> Result<(), Stri
     // and both handles remain live for this synchronous NT rename. The source
     // has DELETE access; the fixed basename is relative to the retained directory.
     let result = unsafe {
-        (*information).Anonymous.ReplaceIfExists = true;
+        (*information).Anonymous.ReplaceIfExists = replace;
         (*information).RootDirectory = directory.as_raw_handle();
         (*information).FileNameLength = (name.len() * size_of::<u16>()) as u32;
         std::ptr::copy_nonoverlapping(

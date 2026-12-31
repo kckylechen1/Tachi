@@ -1,6 +1,6 @@
 # Remote task admission, execution and receipts
 
-An origin submits a bounded `review_revision` or `verify_pr` job through the
+An origin submits a bounded `review_revision`, `verify_pr` or `workspace_agent` job through the
 [mutual-TLS gateway](remote-admission.md). The destination's operator selects
 how it handles eligible jobs. The origin uses authenticated receipts to track
 admission, worker start, terminal outcome and cleanup.
@@ -28,7 +28,7 @@ tasks:
 ```
 
 This fragment extends the complete gateway configuration; it is not a standalone
-file. Missing `repositories` means no remote task grant. A repository identifier
+file. Missing `repositories` means no Git job grant. A repository identifier
 is an exact, case-sensitive `owner/name`, not a clone URL or filesystem path.
 These peer grants control access to requests and receipts. For local admission,
 the gateway also checks its own repository and job policy. Select the top-level
@@ -37,10 +37,10 @@ the gateway also checks its own repository and job policy. Select the top-level
 | `execution_mode` | Effect on an eligible new request |
 | --- | --- |
 | `refusal_only` (default) | Returns a durable `execution_unavailable` refusal. No local claim, run or worker is created. |
-| `admit_only` | Checks the destination policy, local Git revision and resource slot. Success creates a local WorkClaim and run, and returns `TASK_STATE_SUBMITTED`. No worker starts. |
-| `execute` | Performs the same admission checks, then supervises the configured read-only native reviewer or the installed PR verifier. Its receipts distinguish start, cancellation request, terminal result and cleanup. |
+| `admit_only` | Checks the destination policy, Git or enrollment revision and resource slot. Success creates a local WorkClaim and run, and returns `TASK_STATE_SUBMITTED`. No worker starts. |
+| `execute` | Performs the same admission checks, then supervises the native reviewer, installed PR verifier or workspace agent. Its receipts distinguish start, cancellation request, terminal result and cleanup. |
 
-For either admission mode, configure `destinations` with the local
+For Git jobs in either admission mode, configure `destinations` with the local
 repository-to-project mapping, allowed jobs, adapter policy, slot, concurrency
 limit and lease. For `verify_pr`, the requested commit must match the local
 `refs/pull/<N>/head`. In `execute` mode, supply a protected, disjoint
@@ -53,15 +53,109 @@ restart the gateway. Removing a grant hides historical tasks from that peer as
 well as refusing new submissions and replays. Key revocation remains the existing
 live, durable `a2a remote revoke` operation and does not wait for restart.
 
-The store is Product schema **48**. Portable remains **44**. An older Product
+The store is Product schema **49**. Portable remains **44**. An older Product
 store must cross the normal explicit migration gate. Use
 `tachi --allow-schema-migration a2a remote serve --config /absolute/gateway.json`
 only for the operator-selected store after normal backup/deployment preparation.
 Ordinary startup still denies implicit migrations. V45 extended the existing
 A2A envelope/receipt pair. V46 added `a2a_remote_submissions` for origin intent,
-v47 added durable destination runs, and v48 added bounded remote review results.
+v47 added durable destination runs, v48 added bounded review results and v49 added workspace targets and results.
 The origin table does not claim a destination admission or receipt before a
 verified response exists. Existing local/inbound rows and constraints remain.
+
+## Enroll a workspace and run a v2 task
+
+Use [paired gateway identities](remote-admission.md#pair-over-tailscale).
+A workspace can be a plain directory or a Git checkout. The operator chooses
+the root and bumps `enrollment_revision` when changing the enrollment.
+For example, add this top-level destination policy and select `execute`.
+
+```json
+{
+  "workspaces": [{
+    "workspace_id": "ncsexper",
+    "enrollment_revision": 7,
+    "canonical_project": "ncsexper",
+    "root": "/absolute/ncsexper-work",
+    "workspace_kind": "directory",
+    "allowed_operations": ["inspect", "prepare_edit", "apply_edit"],
+    "adapter_profile": "codex_terra_write",
+    "write_policy": {
+      "allowed_files": ["FSW_PSW.MAN"],
+      "allow_create": false,
+      "allow_delete": false,
+      "max_file_bytes": 1048576
+    },
+    "resource_slot": "ncs",
+    "max_concurrent_runs": 1,
+    "lease_ttl_secs": 600
+  }]
+}
+```
+
+Grant the origin peer `workspaces` entries containing `workspace_id` and
+`operations`. Give the destination peer in the origin config matching
+`outbound_workspaces` entries with the revision and origin WorkClaim's
+`canonical_project`. Set that claim's expected head to
+`workspace:ncsexper@rev:7`. The request uses the same sender, recipient,
+trust domain, distinct nonce and idempotency key, timestamps and origin claim
+as v1. Replace the Git fields with the following job fields.
+
+```json
+{
+  "kind": "tachi.remote_job/v2",
+  "job": "workspace_agent",
+  "workspace_id": "ncsexper",
+  "enrollment_revision": 7,
+  "workspace_operation": "prepare_edit",
+  "target_paths": ["FSW_PSW.MAN"],
+  "prompt": "Compare the trace and prepare the requested manual change."
+}
+```
+
+The request can also include static `context` and a lowercase SHA-256
+`baseline_digest`. A mismatch returns `workspace_conflict` before launch.
+Workers receive a plain snapshot with the top-level `.git` omitted. Use
+ordinary, single-link files only. The walk allows 4,096 entries and 64 MiB
+of file contents. macOS Seatbelt and Linux bubblewrap deny or mask the live
+roots. Windows uses restricted tokens and per-run NTFS grants.
+
+| Operation | Effect and terminal receipt |
+| --- | --- |
+| `inspect` | Read-only snapshot, even with a writable profile. Any file change fails. The apply state stays null. |
+| `prepare_edit` | Returns a staged summary and sorted changes. The live tree stays unchanged. Success reports `prepared`. |
+| `apply_edit` | Runs a new edit with a writable claim. The `staged_apply` policy checks the live baseline again and reports `applied` with a whole-tree digest, or `conflict` on drift. |
+
+Both edits require a writable native profile. Each changed path must be in
+`allowed_files` and, when supplied, `target_paths`. Creation and deletion
+require separate opt-ins. Compute the baseline and post-apply digest by sorting
+relative POSIX paths by UTF-8 bytes. For each file concatenate the path byte
+length (u64 big-endian), path bytes, content length (u64 big-endian) and raw
+32-byte SHA-256 of the contents. Hash the concatenated records with SHA-256
+and encode as lowercase hex.
+
+After worker reaping and credential cleanup the supervisor syncs backups and
+`apply-journal/journal.json` before entering `applying`. Each replacement
+is an atomic sibling rename. Multi-file changes may be briefly visible during
+publication. On failure or restart the gateway restores backups and removes
+new files before releasing the claim. If a backup is missing or a target now
+has a third version, preserve the whole run directory and resolve the conflict
+before restarting. The gateway holds the claim and refuses unsafe recovery.
+
+Negotiate both v2 extension URIs (`urn:tachi:a2a:ext:delegation:v2` and
+`urn:tachi:a2a:ext:provenance-receipt:v2`) alongside v1. The
+`tachi.remote_receipt.v2` provenance includes the enrollment and operation.
+Non-terminal edits report `pending` throughout internal staging so the same
+revision always reconciles identically. Use `status --reconcile` for
+`workspace_output` with at most 64 KiB of text, its result digest,
+`changed_files` and optional `post_apply_digest`.
+
+After a lost acknowledgement, v2 uses one authorized `GetTask` by
+`idempotencyKey` (O(1) RPCs). Offline `cancel` records local intent and
+disables resending. An unsent request becomes blocked with
+`canceled_before_send`. For a possibly delivered job, reconnect and run
+`status --reconcile` to forward the request. Only a terminal destination
+receipt confirms cancellation. An apply already in progress may finish.
 
 ## Configure and submit from the origin
 
@@ -121,7 +215,7 @@ tachi a2a remote status --config /absolute/origin.json \
   --submission remote-submit-EXACT-ID --reconcile
 ```
 
-With a known task ID, the origin calls `GetTask` directly. If a send attempt
+With a known task ID, the origin calls `GetTask` directly. For Git v1, if a send attempt
 left the submission `unknown` without an ID, the same command first searches
 authorized `ListTasks` pages for the frozen input digest. Discovery requests
 no artifacts and stops after 5,000 tasks or 15 seconds. Only a validated
@@ -130,7 +224,7 @@ If the task is absent, the lookup is interrupted or the receipts disagree,
 the command fails and the submission stays unresolved. Older tasks may fall
 outside the search window. Keep the original submission ID for investigation.
 
-Cancellation requires a known task ID. Use `tachi a2a remote cancel --config
+Git v1 cancellation requires a known task ID. Use `tachi a2a remote cancel --config
 /absolute/origin.json --submission remote-submit-EXACT-ID` and reconcile to
 observe the outcome.
 

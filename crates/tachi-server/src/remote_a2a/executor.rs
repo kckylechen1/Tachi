@@ -1,6 +1,8 @@
 //! Destination-local execution supervision and truthful lifecycle receipts
-//! for Remote Execution v1 (A3 `review_revision` native review, A4 lifecycle &
-//! cleanup facts, A5 `verify_pr` external acceptance adapter).
+//! for v1 Git jobs and v2 workspace snapshots.
+
+mod workspace;
+pub(super) use workspace::spawn_admitted_workspace_run;
 
 use super::admission::Connection;
 use super::config::{open_verified_command_file, DestinationPolicy, GatewayConfig};
@@ -502,15 +504,28 @@ pub(super) fn recover_orphaned_gateway_runs(
     let markers = Some(serde_json::to_string(&ids).map_err(|e| e.to_string())?);
     #[cfg(not(windows))]
     let markers: Option<String> = None;
-    let candidates: Vec<(String, String, String, String, String)> =
+    struct Orphan {
+        envelope_id: String,
+        local_run_id: String,
+        repository: Option<String>,
+        lifecycle_state: String,
+        cleanup_state: String,
+        workspace_id: Option<String>,
+        enrollment_revision: Option<i64>,
+        applying: bool,
+        started: bool,
+    }
+    let candidates =
         server.with_global_store_read(|store| {
             let mut stmt = store
                 .connection()
                 .prepare(
-                    "SELECT r.envelope_id, r.local_run_id, r.repository, r.lifecycle_state, r.cleanup_state
+                    "SELECT r.envelope_id, r.local_run_id, r.repository, r.lifecycle_state, r.cleanup_state,
+                            r.workspace_id, r.enrollment_revision, r.apply_state IS 'applying',
+                            EXISTS(SELECT 1 FROM a2a_delivery_receipts d WHERE d.envelope_id=r.envelope_id AND d.state='remote_started')
                      FROM a2a_remote_runs r
                      JOIN a2a_envelopes e ON e.envelope_id = r.envelope_id
-                     WHERE e.recipient_agent_identity_id = ?1 AND e.kind='tachi.remote_job/v1'
+                     WHERE e.recipient_agent_identity_id = ?1 AND e.kind IN ('tachi.remote_job/v1','tachi.remote_job/v2')
                        AND ((?2 IS NULL AND (r.lifecycle_state IN ('admitted', 'started', 'cancel_requested')
                             OR r.cleanup_state = 'pending'))
                             OR r.local_run_id IN (SELECT value FROM json_each(?2)))
@@ -519,13 +534,11 @@ pub(super) fn recover_orphaned_gateway_runs(
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(rusqlite::params![gateway_actor.agent_identity_id, markers], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
+                    Ok(Orphan {
+                        envelope_id: row.get(0)?, local_run_id: row.get(1)?, repository: row.get(2)?,
+                        lifecycle_state: row.get(3)?, cleanup_state: row.get(4)?, workspace_id:row.get(5)?,
+                        enrollment_revision:row.get(6)?, applying:row.get(7)?, started:row.get(8)?,
+                    })
                 })
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
@@ -537,7 +550,18 @@ pub(super) fn recover_orphaned_gateway_runs(
     if candidates.len() != ids.len() {
         return Err("orphaned execution marker without matching gateway run".into());
     }
-    for (envelope_id, local_run_id, repository, lifecycle_state, cleanup_state) in candidates {
+    for Orphan {
+        envelope_id,
+        local_run_id,
+        repository,
+        lifecycle_state,
+        cleanup_state,
+        workspace_id,
+        enrollment_revision,
+        applying,
+        started,
+    } in candidates
+    {
         let marker_path = pgid_file(config, &local_run_id);
         #[cfg(windows)]
         let raw = super::windows::read_marker(&marker_path)?;
@@ -545,7 +569,10 @@ pub(super) fn recover_orphaned_gateway_runs(
         let raw = match std::fs::read(&marker_path) {
             Ok(raw) => raw,
             Err(err)
-                if err.kind() == std::io::ErrorKind::NotFound && lifecycle_state != "started" =>
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && !started
+                    && !applying
+                    && lifecycle_state != "started" =>
             {
                 continue
             }
@@ -564,8 +591,7 @@ pub(super) fn recover_orphaned_gateway_runs(
                 .ok_or_else(|| format!("missing recovery run_root for {local_run_id}"))?;
             validate_recovery_run_root(config, &local_run_id, run_root)?;
             match marker.state.as_str() {
-                #[cfg(windows)]
-                "admitted_for_execution" if lifecycle_state == "started" => {
+                "admitted_for_execution" if started || lifecycle_state == "started" => {
                     return Err(format!(
                         "started run {local_run_id} has no process identity"
                     ));
@@ -595,6 +621,19 @@ pub(super) fn recover_orphaned_gateway_runs(
             lifecycle_state.as_str(),
             "admitted" | "started" | "cancel_requested"
         ) {
+            if applying {
+                let policy = config
+                    .workspaces
+                    .iter()
+                    .find(|policy| {
+                        Some(policy.workspace_id.as_str()) == workspace_id.as_deref()
+                            && Some(policy.enrollment_revision as i64) == enrollment_revision
+                    })
+                    .ok_or("missing original workspace enrollment during apply recovery")?;
+                workspace::rollback(policy, &run_root).map_err(|e| {
+                    format!("cannot restore interrupted workspace run {local_run_id}: {e}")
+                })?;
+            }
             server.with_global_store(|store| {
                 record_remote_task_terminal(
                     store.connection(),
@@ -613,7 +652,7 @@ pub(super) fn recover_orphaned_gateway_runs(
             let dest = config
                 .destinations
                 .iter()
-                .find(|d| d.repository == repository);
+                .find(|d| Some(&d.repository) == repository.as_ref());
             let cleanup_err = cleanup_run_workspace(dest, &run_root).err();
             server.with_global_store(|store| {
                 record_remote_task_cleanup(
@@ -718,12 +757,7 @@ pub(super) fn spawn_admitted_run(connection: &Connection, task: &RemoteTask, job
         job: job.job,
         pull_request: job.pull_request,
         question: job.question.clone(),
-        context: job.context.as_ref().map(|c| StaticContext {
-            source_ref: c.source_ref.clone(),
-            source_revision: c.source_revision.clone(),
-            text: c.text.clone(),
-            sha256: c.sha256.clone(),
-        }),
+        context: job.context.clone(),
         policy_profile: run.policy_profile.clone(),
     };
     let cancel_rx = connection.run_registry.register(&snapshot.envelope_id);
@@ -820,24 +854,27 @@ struct Workspace {
     worker: Worker,
 }
 
-async fn prepare_isolated_worktree(
-    config: &GatewayConfig,
-    run_id: &str,
-    dest: &DestinationPolicy,
+fn prepare_run_dirs(
     run_root: &Path,
-    head_sha: &str,
-    deadline: ExecutionDeadline,
-    cancel_rx: &mut watch::Receiver<bool>,
+    writable_worktree: bool,
 ) -> Result<Workspace, (&'static str, bool)> {
     const PREPARE_FAILED: (&str, bool) = ("workspace_prepare_failed", true);
+    #[cfg(not(windows))]
+    let _ = writable_worktree;
     #[cfg(windows)]
-    let worker = Worker::prepare(run_root).map_err(|_| PREPARE_FAILED)?;
+    let worker = Worker::prepare(run_root, writable_worktree).map_err(|_| PREPARE_FAILED)?;
     #[cfg(not(windows))]
     if let Some(parent) = run_root.parent() {
         create_private_dir(parent).map_err(|_| PREPARE_FAILED)?;
     }
-    #[cfg(not(windows))]
-    create_private_dir(run_root).map_err(|_| PREPARE_FAILED)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(run_root)
+            .map_err(|_| PREPARE_FAILED)?;
+    }
     let runtime_dir = run_root.join("runtime");
     #[cfg(not(windows))]
     create_private_dir(&runtime_dir).map_err(|_| PREPARE_FAILED)?;
@@ -855,6 +892,30 @@ async fn prepare_isolated_worktree(
         create_private_dir(&runtime_dir.join(sub)).map_err(|_| PREPARE_FAILED)?;
     }
     let worktree = run_root.join("worktree");
+    Ok(Workspace {
+        worktree,
+        runtime_dir,
+        #[cfg(windows)]
+        worker,
+    })
+}
+
+async fn prepare_isolated_worktree(
+    config: &GatewayConfig,
+    run_id: &str,
+    dest: &DestinationPolicy,
+    run_root: &Path,
+    head_sha: &str,
+    deadline: ExecutionDeadline,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<Workspace, (&'static str, bool)> {
+    const PREPARE_FAILED: (&str, bool) = ("workspace_prepare_failed", true);
+    let Workspace {
+        worktree,
+        runtime_dir,
+        #[cfg(windows)]
+        worker,
+    } = prepare_run_dirs(run_root, false)?;
     let (canonical_root, canonical_git_dir) =
         super::config::resolve_pinned_git_dir(&dest.repo_root).map_err(|_| PREPARE_FAILED)?;
     if canonical_root != dest.canonical_repo_root || canonical_git_dir != dest.canonical_git_dir {
@@ -1015,7 +1076,7 @@ fn precheck_launch_authority(
                         r.canonical_project, e.recipient_agent_identity_id
                  FROM a2a_envelopes e
                  JOIN a2a_remote_runs r ON r.envelope_id = e.envelope_id
-                 WHERE e.envelope_id = ?1 AND e.kind = 'tachi.remote_job/v1'",
+                 WHERE e.envelope_id = ?1 AND e.kind IN ('tachi.remote_job/v1','tachi.remote_job/v2')",
                 [envelope_id],
                 |row| {
                     Ok(LaunchAuthorityRow {
@@ -1152,7 +1213,7 @@ fn gateway_authority_files(config: &GatewayConfig) -> Vec<PathBuf> {
     files
 }
 
-/// Wraps a remote worker invocation (`review_revision` or `verify_pr`) in the
+/// Wraps a remote worker invocation in the
 /// host kernel sandbox. Windows installs the per-run DACLs before checkout
 /// and supplies the restricted primary token at spawn.
 fn build_sandboxed_worker_command(
@@ -1162,6 +1223,7 @@ fn build_sandboxed_worker_command(
     worktree: &Path,
     runtime_dir: &Path,
     verified_bin_dir: Option<&Path>,
+    workspace_write: Option<bool>,
 ) -> Result<Command, &'static str> {
     if !cfg!(windows) && !tachi_dispatch::native_sandbox_available() {
         return Err("sandbox_unavailable");
@@ -1180,6 +1242,16 @@ fn build_sandboxed_worker_command(
         .worker_credential_paths()
         .map_err(|_| "sandbox_unavailable")?;
     let authority_files = gateway_authority_files(config);
+    let writable_worktree = workspace_write == Some(true);
+    for policy in &config.workspaces {
+        operator_paths.insert(policy.canonical_root.clone(), true);
+    }
+    if workspace_write.is_some() {
+        for dest in &config.destinations {
+            operator_paths.insert(dest.canonical_repo_root.clone(), true);
+            operator_paths.insert(dest.canonical_git_dir.clone(), true);
+        }
+    }
     let mut cmd = match std::env::consts::OS {
         #[cfg(windows)]
         "windows" => {
@@ -1206,6 +1278,11 @@ fn build_sandboxed_worker_command(
             // Seatbelt applies the final matching rule.
             let runtime_scope = sbpl_escape(runtime_dir)?;
             let worker_runs_scope = sbpl_escape(worker_runs_dir)?;
+            let worktree_access = if writable_worktree {
+                "file-read* file-write*"
+            } else {
+                "file-read*"
+            };
             let mut read_scopes = format!("(subpath {})", sbpl_escape(worktree)?);
             if let Some(dir) = verified_bin_dir {
                 read_scopes.push_str(&format!(" (subpath {})", sbpl_escape(dir)?));
@@ -1213,11 +1290,11 @@ fn build_sandboxed_worker_command(
             let policy = format!(
                 r#"(version 1)(allow default)(deny file-write*)(deny process-info-setcontrol)
                  (allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd") (literal "/dev/dtracehelper"))
-                 {MACOS_IPC_BROKERS}{operator_denial}
+                 {MACOS_IPC_BROKERS}
                  (deny file-read* (subpath {worker_runs_scope}))
-                 (allow file-read* {read_scopes})
+                 (allow {worktree_access} {read_scopes})
                  (allow file-read* file-write* (subpath {runtime_scope}))
-                 (deny file-read* file-write* {authority_clauses})"#,
+                 {operator_denial}(deny file-read* file-write* {authority_clauses})"#,
             );
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(policy).arg(program).args(args);
@@ -1272,7 +1349,11 @@ fn build_sandboxed_worker_command(
             c.arg("--bind")
                 .arg(runtime_dir)
                 .arg(runtime_dir)
-                .arg("--ro-bind")
+                .arg(if writable_worktree {
+                    "--bind"
+                } else {
+                    "--ro-bind"
+                })
                 .arg(worktree)
                 .arg(worktree);
             if let Some(dir) = verified_bin_dir {
@@ -1320,6 +1401,10 @@ fn build_sandboxed_worker_command(
 
 enum TerminalSummary {
     Review(String),
+    Workspace(
+        memcore::db::a2a::RemoteWorkspaceOutcome,
+        memcore::db::a2a::RemoteWorkspaceOutput,
+    ),
     VerifyDigest(String),
 }
 
@@ -1414,11 +1499,11 @@ async fn execute_supervised_run(
                         } else {
                             match job.job {
                                 JobKind::ReviewRevision => {
-                                    run_native_review(
+                                    run_native_turn(
                                         &server,
                                         &config,
                                         &gateway_actor,
-                                        &job,
+                                        NativeTurn::Review(&job),
                                         &run_root,
                                         &workspace,
                                         deadline,
@@ -1448,10 +1533,32 @@ async fn execute_supervised_run(
         }
     };
 
+    finish_run(
+        server,
+        config,
+        gateway_actor,
+        Some(dest),
+        job.envelope_id,
+        job.local_run_id,
+        verdict,
+    )
+    .await;
+}
+
+async fn finish_run(
+    server: MemoryServer,
+    config: Arc<GatewayConfig>,
+    gateway_actor: A2aTransitionActor,
+    dest: Option<DestinationPolicy>,
+    envelope_id: String,
+    local_run_id: String,
+    verdict: TerminalVerdict,
+) {
+    let run_root = remote_run_root(&config, &local_run_id);
     if !verdict.reaped {
         tracing::error!(
             target: LOG_TARGET,
-            run_id = %job.local_run_id,
+            run_id = %local_run_id,
             error_class = ?verdict.error_class,
             "remote run process group was not confirmed reaped"
         );
@@ -1459,14 +1566,14 @@ async fn execute_supervised_run(
     }
     if let Err(error) = write_pgid_marker(
         &config,
-        &job.local_run_id,
+        &local_run_id,
         &run_root,
         json!({"state": "reaped"}),
     ) {
-        tracing::error!(target: LOG_TARGET, run_id = %job.local_run_id, %error, "cannot persist process reaping marker");
+        tracing::error!(target: LOG_TARGET, run_id = %local_run_id, %error, "cannot persist process reaping marker");
     }
 
-    let envelope_id = job.envelope_id.clone();
+    let id = envelope_id.clone();
     let actor_clone = gateway_actor.clone();
     let server_clone = server.clone();
     let terminal = tokio::task::spawn_blocking(move || {
@@ -1474,6 +1581,8 @@ async fn execute_supervised_run(
         loop {
             let result = server_clone.with_global_store(|store| {
                 Ok(match &verdict.summary {
+                    Some(TerminalSummary::Workspace(outcome, output)) =>
+                        memcore::db::a2a::complete_remote_workspace_task(store.connection(), &actor_clone, &envelope_id, *outcome, output),
                     Some(TerminalSummary::Review(text)) => memcore::db::a2a::record_completed_remote_review(
                         store.connection(), &actor_clone, &envelope_id, text,
                         verdict.external_ref.as_deref(),
@@ -1509,25 +1618,25 @@ async fn execute_supervised_run(
     .and_then(|result| result);
 
     if let Err(error) = terminal {
-        tracing::error!(target: LOG_TARGET, run_id = %job.local_run_id, %error, "remote terminal receipt could not be persisted");
+        tracing::error!(target: LOG_TARGET, run_id = %local_run_id, %error, "remote terminal receipt could not be persisted");
         if let Err(error) = write_pgid_marker(
             &config,
-            &job.local_run_id,
+            &local_run_id,
             &run_root,
             json!({"state": "terminal_persist_failed"}),
         ) {
-            tracing::error!(target: LOG_TARGET, run_id = %job.local_run_id, %error, "cannot update terminal failure marker");
+            tracing::error!(target: LOG_TARGET, run_id = %local_run_id, %error, "cannot update terminal failure marker");
         }
         return;
     }
 
     let cleanup = tokio::task::spawn_blocking(move || {
-        let cleanup_err = cleanup_run_workspace(Some(&dest), &run_root).err();
+        let cleanup_err = cleanup_run_workspace(dest.as_ref(), &run_root).err();
         server.with_global_store(|store| {
             record_remote_task_cleanup(
                 store.connection(),
                 &gateway_actor,
-                &job.envelope_id,
+                &id,
                 cleanup_err.is_none(),
                 cleanup_err,
             )
@@ -1777,36 +1886,61 @@ async fn authorize_worker_start(
     .map_err(|_| "start_boundary_rejected")?
 }
 
+impl TerminalVerdict {
+    fn failed(reason: &'static str) -> Self {
+        Self {
+            outcome: RemoteTerminalOutcome::Failed,
+            summary: None,
+            error_class: Some(reason),
+            external_ref: None,
+            reaped: true,
+        }
+    }
+}
+
+enum NativeTurn<'a> {
+    Review(&'a AdmittedJobSnapshot),
+    Workspace(&'a workspace::Run),
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn run_native_review(
+async fn run_native_turn(
     server: &MemoryServer,
     config: &Arc<GatewayConfig>,
     gateway_actor: &A2aTransitionActor,
-    job: &AdmittedJobSnapshot,
+    turn: NativeTurn<'_>,
     run_root: &Path,
     workspace: &Workspace,
     deadline: ExecutionDeadline,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> TerminalVerdict {
-    let Some(profile) = tachi_dispatch::native_session_profile(&job.policy_profile) else {
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Failed,
-            summary: None,
-            error_class: Some("invalid_review_profile"),
-            external_ref: None,
-            reaped: true,
-        };
+    let (profile_name, local_run_id, envelope_id, workspace_write) = match &turn {
+        NativeTurn::Review(job) => (
+            &job.policy_profile,
+            &job.local_run_id,
+            &job.envelope_id,
+            None,
+        ),
+        NativeTurn::Workspace(job) => (
+            &job.policy.adapter_profile,
+            &job.local_run_id,
+            &job.envelope_id,
+            Some(job.writable()),
+        ),
     };
-    if profile.writable {
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Failed,
-            summary: None,
-            error_class: Some("invalid_review_profile"),
-            external_ref: None,
-            reaped: true,
-        };
-    }
-    let Ok(mut invocation) = tachi_dispatch::native_session_command(&job.policy_profile) else {
+    let Some(profile) =
+        tachi_dispatch::native_session_profile(profile_name).filter(|p| match workspace_write {
+            None => !p.writable,
+            Some(write) => !write || p.writable,
+        })
+    else {
+        return TerminalVerdict::failed(if workspace_write.is_some() {
+            "invalid_workspace_profile"
+        } else {
+            "invalid_review_profile"
+        });
+    };
+    let Ok(mut invocation) = tachi_dispatch::native_session_command(profile_name) else {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
             summary: None,
@@ -1824,6 +1958,7 @@ async fn run_native_review(
         &workspace.worktree,
         &workspace.runtime_dir,
         None,
+        workspace_write,
     ) {
         Ok(cmd) => cmd,
         Err(err_class) => {
@@ -1836,32 +1971,39 @@ async fn run_native_review(
             };
         }
     };
-    cmd.env("TACHI_REMOTE_JOB", "review_revision")
-        .env("TACHI_REMOTE_REPOSITORY", &job.repository)
-        .env("TACHI_REMOTE_HEAD_SHA", &job.head_sha)
-        .env("TACHI_REMOTE_LOCAL_RUN_ID", &job.local_run_id);
+    cmd.env("TACHI_REMOTE_LOCAL_RUN_ID", local_run_id);
+    let prompt = match &turn {
+        NativeTurn::Review(job) => {
+            cmd.env("TACHI_REMOTE_JOB", "review_revision")
+                .env("TACHI_REMOTE_REPOSITORY", &job.repository)
+                .env("TACHI_REMOTE_HEAD_SHA", &job.head_sha);
+            build_review_prompt(job)
+        }
+        NativeTurn::Workspace(job) => job.configure(&mut cmd),
+    };
 
-    let ext_ref = format!("native:{}:{}", profile.backend, job.local_run_id);
+    let ext_ref = format!("native:{}:{}", profile.backend, local_run_id);
     let spawn_ext_ref = ext_ref.as_str();
     let spawn_cancel = cancel_rx.clone();
     let outcome = run_remote_native_review(
-        &job.policy_profile,
+        profile_name,
+        workspace_write,
         cmd,
         &workspace.worktree,
         run_root,
         &workspace.runtime_dir,
-        &job.local_run_id,
-        build_review_prompt(job),
+        local_run_id,
+        prompt,
         deadline.wait(),
         deadline.wall_deadline,
         cancel_rx,
         |mut command| async move {
-            authorize_worker_start(server, gateway_actor, &job.envelope_id)
+            authorize_worker_start(server, gateway_actor, envelope_id)
                 .await
                 .map_err(|e| (e, true))?;
             spawn_marked(
                 config,
-                &job.local_run_id,
+                local_run_id,
                 run_root,
                 &mut command,
                 deadline,
@@ -1876,7 +2018,7 @@ async fn run_native_review(
             record_spawned_worker_start(
                 server,
                 gateway_actor,
-                &job.envelope_id,
+                envelope_id,
                 Some(spawn_ext_ref.to_owned()),
             )
             .await
@@ -1886,6 +2028,18 @@ async fn run_native_review(
 
     match outcome {
         RemoteNativeReviewOutcome::Completed { output, reaped } => {
+            if workspace_write.is_some() {
+                return TerminalVerdict {
+                    outcome: RemoteTerminalOutcome::Completed,
+                    summary: Some(TerminalSummary::Workspace(
+                        memcore::db::a2a::RemoteWorkspaceOutcome::Completed,
+                        memcore::db::a2a::RemoteWorkspaceOutput::new(output, None, vec![]),
+                    )),
+                    error_class: None,
+                    external_ref: Some(ext_ref),
+                    reaped,
+                };
+            }
             let error = if output.len() > memcore::db::a2a::MAX_REMOTE_REVIEW_BYTES {
                 Some("review_output_too_large")
             } else if !super::profile::safe_text(&output) {
@@ -2148,6 +2302,7 @@ async fn run_verify_pr(
         &workspace.worktree,
         &workspace.runtime_dir,
         entrypoint.parent(),
+        None,
     ) {
         Ok(cmd) => cmd,
         Err(err_class) => {
@@ -2395,18 +2550,16 @@ mod tests {
         assert!(observed.try_recv().unwrap());
     }
 
-    #[test]
-    fn recovery_preserves_unmarked_admission_and_cleans_marked_runs_at_their_original_root() {
-        use memcore::db::a2a::{
-            admit_remote_task, NewRemoteTask, RemoteAdapterKind, RemoteAdmissionDecision,
-            RemoteJobGrant, RemoteLocalAdmissionSpec, RemoteTaskAccess, RemoteTaskHeader,
-            RemoteTaskInsertOutcome, RemoteTaskTarget,
-        };
+    pub(super) fn test_gateway(
+        root: &Path,
+    ) -> (
+        MemoryServer,
+        A2aTransitionActor,
+        memcore::VerifiedAdmissionBinding,
+        GatewayConfig,
+    ) {
         use memcore::VerifiedAdmissionBinding;
         use rusqlite::params;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
         let home = root.join("gateway");
         create_private_dir(&home).unwrap();
         let server = MemoryServer::new_without_background_workers(
@@ -2424,27 +2577,7 @@ mod tests {
             agent_identity_id: identity.unwrap(),
             connection_id,
         };
-        let access = RemoteTaskAccess {
-            destination_agent_identity_id: "gateway".into(),
-            workspace_grants: vec![],
-            destination_host_id: "destination".into(),
-            grants: vec![RemoteJobGrant {
-                repository: "github.com/example/tachi".into(),
-                job: "review_revision".into(),
-            }],
-        };
-        let spec = RemoteLocalAdmissionSpec {
-            canonical_project: "d".repeat(64),
-            adapter_kind: RemoteAdapterKind::NativeReview,
-            policy_profile: "codex_sol_review".into(),
-            resource_slot: "review".into(),
-            max_concurrent_runs: 2,
-            lease_ttl_secs: 600,
-            issue_ref: "example/tachi#review_revision".into(),
-            worktree_path: "/fixture/repo".into(),
-            writable: false,
-        };
-        let run_ids = server.with_global_store(|store| {
+        let binding = server.with_global_store(|store| {
             let conn = store.connection();
             let now = memcore::now_utc_iso();
             let binding = VerifiedAdmissionBinding {
@@ -2473,6 +2606,52 @@ mod tests {
                          strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'),'origin-nonce','origin-key',?2,'verified',?4)",
                 params![binding.verification_method, "a".repeat(64), format!("attestation:mtls-peer:{}", "b".repeat(64)), now],
             ).unwrap();
+            Ok(binding)
+        }).unwrap();
+        let mut config: GatewayConfig = serde_json::from_value(json!({
+            "schema_version": "tachi.remote_gateway.v1", "agent_identity_id": "gateway",
+            "host_id": "destination", "issuer_id": "gateway-issuer", "trust_domain": "workspace:test",
+            "home": home, "bind": "127.0.0.1:0", "certificate": home.join("certificate"),
+            "private_key": home.join("key"), "peer_ca": home.join("ca"), "peers": [],
+        })).unwrap();
+        config.canonical_home = home;
+        (server, actor, binding, config)
+    }
+
+    #[test]
+    fn recovery_preserves_unmarked_admission_and_cleans_marked_runs_at_their_original_root() {
+        use memcore::db::a2a::{
+            admit_remote_task, NewRemoteTask, RemoteAdapterKind, RemoteAdmissionDecision,
+            RemoteJobGrant, RemoteLocalAdmissionSpec, RemoteTaskAccess, RemoteTaskHeader,
+            RemoteTaskInsertOutcome, RemoteTaskTarget,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (server, actor, binding, mut config) = test_gateway(&root);
+        let access = RemoteTaskAccess {
+            destination_agent_identity_id: "gateway".into(),
+            workspace_grants: vec![],
+            destination_host_id: "destination".into(),
+            grants: vec![RemoteJobGrant {
+                repository: "github.com/example/tachi".into(),
+                job: "review_revision".into(),
+            }],
+        };
+        let spec = RemoteLocalAdmissionSpec {
+            canonical_project: "d".repeat(64),
+            adapter_kind: RemoteAdapterKind::NativeReview,
+            policy_profile: "codex_sol_review".into(),
+            resource_slot: "review".into(),
+            max_concurrent_runs: 2,
+            lease_ttl_secs: 600,
+            issue_ref: "example/tachi#review_revision".into(),
+            worktree_path: "/fixture/repo".into(),
+            writable: false,
+        };
+        let run_ids = server.with_global_store(|store| {
+            let conn = store.connection();
+            let now = memcore::now_utc_iso();
             let expires_at: String = conn.query_row(
                 "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes')", [], |row| row.get(0),
             ).unwrap();
@@ -2508,13 +2687,6 @@ mod tests {
                 task.run.unwrap().local_run_id
             }))
         }).unwrap();
-        let mut config: GatewayConfig = serde_json::from_value(json!({
-            "schema_version": "tachi.remote_gateway.v1", "agent_identity_id": "gateway",
-            "host_id": "destination", "issuer_id": "gateway-issuer", "trust_domain": "workspace:test",
-            "home": home, "bind": "127.0.0.1:0", "certificate": home.join("certificate"),
-            "private_key": home.join("key"), "peer_ca": home.join("ca"), "peers": [],
-        })).unwrap();
-        config.canonical_home = home;
         #[cfg(windows)]
         {
             recover_orphaned_gateway_runs(&server, &config, &actor).unwrap();

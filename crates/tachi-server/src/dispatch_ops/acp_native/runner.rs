@@ -1487,13 +1487,14 @@ use crate::remote_a2a::JobChild as RemoteChild;
 #[cfg(not(windows))]
 use tokio::process::Child as RemoteChild;
 
-/// Runs a single bounded read-only native review turn for `remote_a2a` using
+/// Runs a single bounded native turn for `remote_a2a` using
 /// the canonical `NativeDriver` (`CodexAppServerConnection` / `NativeAcpConnection`),
 /// provider credential snapshotting (`snapshot_provider_auth` + `NativeAuthCleanup`),
 /// and full process-group reap verification.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_remote_native_review<F, Fut, G, SpawnedFut>(
     profile_name: &str,
+    workspace_write: Option<bool>,
     mut cmd: Command,
     worktree: &Path,
     run_root: &Path,
@@ -1514,13 +1515,22 @@ where
 {
     let Some(profile) = tachi_dispatch::native_session_profile(profile_name) else {
         return RemoteNativeReviewOutcome::Failed {
-            error_class: "invalid_review_profile",
+            error_class: if workspace_write.is_some() {
+                "invalid_workspace_profile"
+            } else {
+                "invalid_review_profile"
+            },
             reaped: true,
         };
     };
-    if profile.writable {
+    let writable = workspace_write.unwrap_or(false);
+    if (workspace_write.is_none() && profile.writable) || (writable && !profile.writable) {
         return RemoteNativeReviewOutcome::Failed {
-            error_class: "invalid_review_profile",
+            error_class: if workspace_write.is_some() {
+                "invalid_workspace_profile"
+            } else {
+                "invalid_review_profile"
+            },
             reaped: true,
         };
     }
@@ -1536,7 +1546,12 @@ where
         cwd_authority: None,
         prompt,
         mode: super::NativeAcpRunMode::Session,
-        permission_label: "server-read-only".to_string(),
+        permission_label: if writable {
+            "server-workspace-write"
+        } else {
+            "server-read-only"
+        }
+        .to_owned(),
         session: None,
         session_record_path: None,
         session_distill_path: None,
@@ -1546,7 +1561,7 @@ where
                 "backend": profile.backend,
                 "dialect": profile.dialect,
                 "model": profile.model,
-                "writable": false,
+                "writable": writable,
                 "max_turns": 1,
                 "lifetime_timeout_secs": profile.lifetime_timeout_secs,
             }

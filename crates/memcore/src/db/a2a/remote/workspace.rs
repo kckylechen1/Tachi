@@ -158,7 +158,10 @@ pub(super) fn finish(
         return Err(invalid("workspace output requires workspace_agent"));
     };
     let next = match (*workspace_operation, run.apply_state, outcome) {
-        (Inspect, None, RemoteWorkspaceOutcome::Completed | RemoteWorkspaceOutcome::Failed) => None,
+        // v49 reserves the conflict state for apply_edit. The terminal
+        // receipt carries workspace_conflict for all baseline mismatches.
+        (Inspect, None, _) => None,
+        (PrepareEdit, Some(Pending), RemoteWorkspaceOutcome::Conflict) => Some(Failed),
         (PrepareEdit, Some(Prepared), RemoteWorkspaceOutcome::Completed) => Some(Prepared),
         (ApplyEdit, Some(Applying), RemoteWorkspaceOutcome::Completed) => Some(Applied),
         (ApplyEdit, Some(Pending | Prepared | Applying), RemoteWorkspaceOutcome::Conflict) => {

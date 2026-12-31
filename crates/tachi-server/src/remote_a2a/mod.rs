@@ -3,6 +3,7 @@
 mod admission;
 mod config;
 mod executor;
+mod pairing;
 mod profile;
 mod rpc;
 mod submissions;
@@ -21,6 +22,12 @@ pub(crate) fn run(
     allow_schema_migration: bool,
 ) -> Result<(), Box<dyn Error>> {
     let path = match action {
+        RemoteA2aAction::PairExport {
+            config,
+            ttl_secs,
+            output,
+        } => return pairing::export(config, *ttl_secs, output.as_deref()),
+        RemoteA2aAction::PairEnroll { config, invite } => return pairing::enroll(config, invite),
         RemoteA2aAction::Serve { config }
         | RemoteA2aAction::Submit { config, .. }
         | RemoteA2aAction::Resume { config, .. }
@@ -106,7 +113,9 @@ pub(crate) fn run(
                 Ok(())
             }
             // A probe returned above, before any store was opened.
-            RemoteA2aAction::Probe { .. } => unreachable!("probe returned before the store"),
+            RemoteA2aAction::PairExport { .. }
+            | RemoteA2aAction::PairEnroll { .. }
+            | RemoteA2aAction::Probe { .. } => unreachable!("probe returned before the store"),
             RemoteA2aAction::Submit { .. }
             | RemoteA2aAction::Resume { .. }
             | RemoteA2aAction::Status { .. }

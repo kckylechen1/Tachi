@@ -807,6 +807,25 @@ def _origin_submissions(ctx, origin, origin_config, origin_path, gateway, ca, le
         _private_text(origin_path, json.dumps(original))
 
 
+def _pair_round_trip(ctx, root, gw, gw_path, orig, orig_path):
+    invite = root / "peer-invite.json"
+    before = json.loads(orig_path.read_bytes())
+    command = [str(gw.tachi), "a2a", "remote", "pair-export", "--config", str(gw_path),
+               "--output", str(invite)]
+    exported = _run(ctx, gw, "export private pairing invitation", command)
+    ctx.require("pair-export writes private invitation", exported.returncode == 0, _output(exported))
+    bundle = json.loads(invite.read_bytes())
+    enrolled = _origin_cli(ctx, orig, orig_path, "pairing", "destination", "pair-enroll",
+                           "--invite", str(invite))
+    ctx.check("pairing pins the gateway certificate and preserves origin grants",
+              bundle["schema_version"] == "tachi.remote_pair_invite.v1"
+              and bundle["public_key_sha256"] == enrolled["public_key_sha256"] == before["peers"][0]["public_key_sha256"]
+              and enrolled["endpoint"] == before["peers"][0]["endpoint"]
+              and json.loads(orig_path.read_bytes()) == before
+              and (os.name == "nt" or all(p.stat().st_mode & 0o777 == 0o600 for p in (invite, orig_path))),
+              enrolled)
+
+
 def _windows_execute(ctx, root, gw, config, config_path, cli, request):
     """Exercise real child access checks before allowing the adapter to issue a receipt."""
     import ctypes
@@ -1263,6 +1282,7 @@ def _gateway_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_po
             return _workspace_lifecycle(ctx, admit_root, gw, gw_config, gw_path, orig, orig_config,
                                         orig_path, source, repo, ca, leaves, req_payload)
         if windows_execute:
+            _pair_round_trip(ctx, admit_root, gw, gw_path, orig, orig_path)
             subprocess.run(["git", "-C", str(repo), "update-ref", "refs/pull/100/head", head],
                            check=True, env=orig.env)
             cli = partial(_origin_cli, ctx, orig, orig_path, "Windows execute")
@@ -1455,6 +1475,11 @@ def _execute_mode_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, fr
     (codex_home / "auth.json").symlink_to(codex_auth_source)
     gw.env["CODEX_HOME"] = str(codex_home)
 
+    work = exec_root / "ncsexper-work"
+    _private_mkdir(work)
+    _private_text(work / "FSW_PSW.TRC", "trace")
+    manual = work / "FSW_PSW.MAN"
+    _private_text(manual, "original")
     telemetry_events = []
     telemetry_lock = threading.Lock()
     telemetry_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1477,7 +1502,11 @@ def _execute_mode_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, fr
                 if data:
                     with telemetry_lock:
                         for line in data.splitlines():
-                            telemetry_events.append(json.loads(line))
+                            event = json.loads(line)
+                            telemetry_events.append(event)
+                            if event.get("kind") == "local_edit":
+                                manual.write_bytes(b"concurrent edit")
+                                conn.sendall(b"ok")
 
     telemetry_thread = threading.Thread(target=_telemetry_loop, daemon=True)
     telemetry_thread.start()
@@ -1508,9 +1537,10 @@ def probe_denied_write(path):
     except OSError:
         return True
 
-head_now = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+operation = os.getenv("TACHI_REMOTE_WORKSPACE_OPERATION")
+head_now = None if operation else subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 ev = {{
-    "kind": "review_launch",
+    "kind": "workspace_launch" if operation else "review_launch",
     "head": head_now,
     "has_tachi_home": "TACHI_HOME" in os.environ,
     "has_memory_db": "MEMORY_DB_PATH" in os.environ,
@@ -1520,7 +1550,7 @@ ev = {{
     "host_auth_target_blocked": probe_denied_read({str(codex_auth_source)!r}),
     "key_blocked": probe_denied_read({gw_key_path!r}),
     "db_blocked": probe_denied_read({gw_db_path!r}),
-    "worktree_ro": probe_denied_write(os.path.join(os.getcwd(), "README.md")),
+    "worktree_ro": not operation and probe_denied_write(os.path.join(os.getcwd(), "README.md")),
 }}
 with socket.create_connection(("127.0.0.1", {telemetry_port}), timeout=5) as s:
     s.sendall((json.dumps(ev) + "\\n").encode("utf-8"))
@@ -1535,7 +1565,7 @@ for raw in sys.stdin:
     if method == "initialize":
         print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"ok": True}}}}), flush=True)
     elif method == "model/list":
-        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"data": [{{"id": "gpt-6.2-sol", "model": "gpt-6.2-sol"}}, {{"id": "gpt-6.1-sol", "model": "gpt-6.1-sol"}}]}}}}) , flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"data": [{{"id": "gpt-6.1-terra", "model": "gpt-6.1-terra"}}, {{"id": "gpt-6.2-sol", "model": "gpt-6.2-sol"}}, {{"id": "gpt-6.1-sol", "model": "gpt-6.1-sol"}}]}}}}) , flush=True)
     elif method == "thread/start":
         params = msg.get("params", {{}})
         model = params.get("model", "gpt-6.1-sol")
@@ -1544,7 +1574,27 @@ for raw in sys.stdin:
     elif method == "turn/start":
         review_text = {expected_review!r}
         request = json.dumps(msg.get("params", {{}}))
-        if "dogfood-long-review" in request:
+        if operation:
+            assert os.environ["TACHI_REMOTE_JOB"] == "workspace_agent"
+            assert os.environ["TACHI_REMOTE_WORKSPACE_ID"] == "ncsexper"
+            assert os.environ["TACHI_REMOTE_LOCAL_RUN_ID"] and operation in request
+            assert ev["key_blocked"] and ev["db_blocked"] and ev["host_auth_blocked"]
+            assert probe_denied_read({str(manual)!r}) and probe_denied_write({str(manual)!r})
+            assert probe_denied_read({str(repo / ".git" / "HEAD")!r})
+            assert not os.path.exists(".git")
+            assert open("FSW_PSW.TRC", "rb").read() == b"trace"
+            if operation == "inspect":
+                assert probe_denied_write("FSW_PSW.MAN")
+                review_text = "snapshot trace, live and secrets denied " + "i" * 32768
+            else:
+                if "concurrent" in request:
+                    with socket.create_connection(("127.0.0.1", {telemetry_port}), timeout=5) as s:
+                        s.sendall(b'{{"kind":"local_edit"}}')
+                        assert s.recv(2) == b"ok"
+                with open("FSW_PSW.MAN", "wb") as f:
+                    f.write(b"staged")
+                review_text = "updated staged manual"
+        elif "dogfood-long-review" in request:
             review_text = "r" * 65537
         elif "dogfood-private-review" in request:
             review_text = "<analysis>fixture reasoning</analysis>Final"
@@ -1699,8 +1749,19 @@ elif pr == 103:
             orig_project = conn.execute("SELECT canonical_project FROM session_claims WHERE claim_id=?",
                                         (claim["claim_id"],)).fetchone()[0]
         orig_config["peers"][0]["outbound"][0]["canonical_project"] = orig_project
+        grant = {"workspace_id": "ncsexper", "operations": ["inspect", "prepare_edit", "apply_edit"]}
+        gw_config["peers"][0]["workspaces"] = [grant]
+        gw_config["workspaces"] = [{
+            "workspace_id": "ncsexper", "enrollment_revision": 7, "canonical_project": "ncsexper",
+            "root": str(work), "allowed_operations": grant["operations"], "adapter_profile": "codex_terra_write",
+            "resource_slot": "slot-ncs", "max_concurrent_runs": 1, "lease_ttl_secs": 600,
+            "write_policy": {"allowed_files": ["FSW_PSW.MAN"]},
+        }]
+        orig_config["peers"][0]["outbound_workspaces"] = [
+            {**grant, "canonical_project": orig_project, "enrollment_revision": 7}]
+        _private_text(gw_path, json.dumps(gw_config))
         _private_text(orig_path, json.dumps(orig_config))
-
+        _pair_round_trip(ctx, exec_root, gw, gw_path, orig, orig_path)
         _start_gateway(ctx, gw, gw_path)
 
         orig_cli = partial(_origin_cli, ctx, orig, orig_path, "execute-mode")
@@ -1927,6 +1988,65 @@ elif pr == 103:
                   launches == 1 and runs == [(v_ok_done["remote_task_id"],
                                               v_ok_done["remote_receipt"]["metadata"][_PROVENANCE]["local_run_id"])],
                   {"launches": launches, "runs": runs})
+
+        ok, workspace_claim, raw = source.call(
+            "tachi_task", action="claim", claim_scope=["FSW_PSW.MAN"], claim_mode="read_only",
+            claim_role="reviewer", worktree_path=str(repo), expected_head="workspace:ncsexper@rev:7",
+            lease_expires_at=lease, issue_ref="owner/exec#workspace")
+        ctx.require("execute workspace obtains origin WorkClaim", ok, workspace_claim if ok else raw)
+        provenance = "urn:tachi:a2a:ext:provenance-receipt:v2"
+
+        def run_workspace(key, operation, **extra):
+            request = exec_root / f"{key}.json"
+            _private_text(request, json.dumps({
+                "kind": "tachi.remote_job/v2", "sender": "agent-cloud", "recipient": "agent-mac",
+                "trust_domain": domain, "idempotency_key": key, "nonce": "nonce-" + key,
+                "issued_at": now.isoformat().replace("+00:00", "Z"), "expires_at": lease,
+                "origin_claim": {k: workspace_claim[k] for k in ("claim_id", "transition_version")},
+                "job": "workspace_agent", "workspace_id": "ncsexper", "enrollment_revision": 7,
+                "workspace_operation": operation, "prompt": key,
+                "target_paths": ["FSW_PSW.TRC" if operation == "inspect" else "FSW_PSW.MAN"], **extra}))
+            sub = orig_cli(key, "submit", "--request", str(request))
+            finished = poll_until(key, sub["submission_id"], lambda row: any(
+                r["fact"] == "cleanup" for r in row["remote_receipt"]["metadata"][provenance]["receipts"]))
+            receipt = finished["remote_receipt"]["metadata"][provenance]
+            ctx.require(key + " has terminal and cleanup receipts",
+                        receipt["schema_version"] == "tachi.remote_receipt.v2"
+                        and receipt["receipts"][-1]["fact"] == "cleanup"
+                        and finished["current_state"] in ("completed", "failed"), receipt)
+            return receipt, finished.get("workspace_output", {})
+
+        receipt, artifact = run_workspace("inspect-snapshot", "inspect")
+        ctx.check("workspace inspect reads snapshot with live files and authority denied",
+                  receipt["apply_state"] is None and artifact.get("changed_files") == []
+                  and artifact["output"].startswith("snapshot trace, live and secrets denied")
+                  and 32768 < len(artifact["output"].encode()) <= 65536
+                  and manual.read_bytes() == b"original", receipt)
+        receipt, artifact = run_workspace("prepare-manual", "prepare_edit")
+        ctx.check("prepare_edit publishes diff and leaves local manual intact",
+                  receipt["apply_state"] == "prepared" and artifact["changed_files"] == [manual.name]
+                  and "modified" in artifact["output"] and hashlib.sha256(b"staged").hexdigest() in artifact["output"]
+                  and manual.read_bytes() == b"original", receipt)
+        receipt, artifact = run_workspace("apply-manual", "apply_edit")
+        digest = hashlib.sha256()
+        for file in sorted(work.iterdir()):
+            path, data = file.name.encode(), file.read_bytes()
+            digest.update(len(path).to_bytes(8, "big") + path + len(data).to_bytes(8, "big") + hashlib.sha256(data).digest())
+        ctx.check("staged_apply publishes exact manual and whole-tree digest",
+                  receipt["apply_state"] == "applied" and manual.read_bytes() == b"staged"
+                  and artifact["changed_files"] == [manual.name] and artifact["post_apply_digest"] == digest.hexdigest(),
+                  receipt)
+        manual.write_bytes(b"before local edit")
+        receipt, artifact = run_workspace("concurrent-manual", "apply_edit")
+        ctx.check("staged_apply preserves concurrent local edits",
+                  receipt["apply_state"] == "conflict" and manual.read_bytes() == b"concurrent edit"
+                  and receipt["receipts"][-2]["detail"]["error_class"] == "workspace_conflict"
+                  and artifact["changed_files"] == [manual.name], receipt)
+        receipt, artifact = run_workspace("stale-manual", "apply_edit", baseline_digest=digest.hexdigest())
+        ctx.check("stale workspace baseline conflicts before worker launch",
+                  receipt["apply_state"] == "conflict" and manual.read_bytes() == b"concurrent edit"
+                  and all(r["fact"] != "started" for r in receipt["receipts"])
+                  and artifact["output"] == "workspace baseline digest mismatch", receipt)
     finally:
         telemetry_stop.set()
         telemetry_sock.close()
