@@ -134,13 +134,18 @@ length (u64 big-endian), path bytes, content length (u64 big-endian) and raw
 32-byte SHA-256 of the contents. Hash the concatenated records with SHA-256
 and encode as lowercase hex.
 
-After worker reaping and credential cleanup the supervisor syncs backups and
-`apply-journal/journal.json` before entering `applying`. Each replacement
-is an atomic sibling rename. Multi-file changes may be briefly visible during
-publication. On failure or restart the gateway restores backups and removes
-new files before releasing the claim. If a backup is missing or a target now
-has a third version, preserve the whole run directory and resolve the conflict
-before restarting. The gateway holds the claim and refuses unsafe recovery.
+After worker reaping and credential cleanup the supervisor syncs backups,
+per-entry publication markers, and `apply-journal/journal.json` before entering
+`applying`. Each replacement is an atomic sibling rename that preserves the
+existing Unix file permissions (`mode & 0777`) on both forward apply and
+rollback. Multi-file changes may be briefly visible during publication. On
+failure or restart the gateway restores published entries from backups and
+removes newly created files before releasing the claim; if a concurrent local
+edit lands on a target before that entry is published, published predecessors
+roll back cleanly and the run finishes as `conflict` without holding the claim.
+If a backup is missing or an already-published target now has a third version,
+preserve the whole run directory and resolve the conflict before restarting.
+The gateway holds the claim and refuses unsafe recovery.
 
 Negotiate both v2 extension URIs (`urn:tachi:a2a:ext:delegation:v2` and
 `urn:tachi:a2a:ext:provenance-receipt:v2`) alongside v1. The

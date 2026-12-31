@@ -98,7 +98,10 @@ impl Dir {
         let mut bytes = Vec::new();
         (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > limit {
-            return Err(io::Error::other("workspace size limit"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "workspace size limit",
+            ));
         }
         Ok(Some((file, bytes)))
     }
@@ -107,17 +110,42 @@ impl Dir {
         Ok(self.checked(name, limit, false)?.map(|(_, bytes)| bytes))
     }
 
+    pub fn read_with_mode(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> io::Result<Option<(Vec<u8>, Option<u32>)>> {
+        Ok(self.read(name, limit)?.map(|bytes| (bytes, None)))
+    }
+
+    pub fn mode(&self, _name: &str) -> io::Result<Option<u32>> {
+        Ok(None)
+    }
+
     pub fn change(
         &self,
         name: &str,
         temp: &str,
         expected: Option<&[u8]>,
         next: Option<&[u8]>,
+        _mode: Option<u32>,
     ) -> io::Result<()> {
         let verify = || {
-            let old = self.checked(name, expected.map_or(0, <[u8]>::len), next.is_none())?;
+            let old = match self.checked(name, expected.map_or(0, <[u8]>::len), next.is_none()) {
+                Ok(old) => old,
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "workspace target changed",
+                    ))
+                }
+                Err(err) => return Err(err),
+            };
             if old.as_ref().map(|(_, bytes)| bytes.as_slice()) != expected {
-                return Err(io::Error::other("workspace target changed"));
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "workspace target changed",
+                ));
             }
             Ok(old.map(|(file, _)| file))
         };

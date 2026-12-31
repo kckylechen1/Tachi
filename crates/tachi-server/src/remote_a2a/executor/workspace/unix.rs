@@ -107,17 +107,46 @@ impl Dir {
         Ok(self.checked(name, limit)?.map(|(_, data)| data))
     }
 
+    pub fn read_with_mode(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> io::Result<Option<(Vec<u8>, Option<u32>)>> {
+        Ok(self
+            .checked(name, limit)?
+            .map(|(meta, data)| (data, Some(meta.mode() & 0o777))))
+    }
+
+    pub fn mode(&self, name: &str) -> io::Result<Option<u32>> {
+        Ok(self
+            .checked(name, super::MAX_BYTES)?
+            .map(|(meta, _)| meta.mode() & 0o777))
+    }
+
     pub fn change(
         &self,
         name: &str,
         temp: &str,
         expected: Option<&[u8]>,
         next: Option<&[u8]>,
+        mode: Option<u32>,
     ) -> io::Result<()> {
         let verify = || {
-            let current = self.checked(name, expected.map_or(0, <[u8]>::len))?;
+            let current = match self.checked(name, expected.map_or(0, <[u8]>::len)) {
+                Ok(current) => current,
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "workspace target changed",
+                    ))
+                }
+                Err(err) => return Err(err),
+            };
             if current.as_ref().map(|(_, bytes)| bytes.as_slice()) != expected {
-                return Err(io::Error::other("workspace target changed"));
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "workspace target changed",
+                ));
             }
             Ok(current.map(|(meta, _)| meta))
         };
@@ -132,7 +161,10 @@ impl Dir {
             return if removed == Some(true) {
                 Ok(())
             } else {
-                Err(io::Error::other("workspace delete failed"))
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "workspace target changed",
+                ))
             };
         };
         let parent = self.0.as_fd().as_raw_fd();
@@ -154,8 +186,14 @@ impl Dir {
         let mut file = unsafe { File::from_raw_fd(fd) };
         let result = (|| {
             file.write_all(data)?;
-            file.sync_all()?;
             let current = verify()?;
+            if let Some(bits) = mode.or_else(|| current.as_ref().map(|meta| meta.mode() & 0o777)) {
+                // SAFETY: file owns a valid open descriptor; mask strips setuid/setgid/sticky bits.
+                if unsafe { libc::fchmod(file.as_raw_fd(), (bits & 0o777) as libc::mode_t) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            file.sync_all()?;
             // SAFETY: both names are relative to the same retained directory.
             let rc = unsafe {
                 if current.is_some() {

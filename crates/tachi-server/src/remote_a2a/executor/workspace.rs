@@ -26,6 +26,7 @@ const MAX_ENTRIES: usize = 4096;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const JOURNAL: &str = "apply-journal";
 type Tree = BTreeMap<String, Vec<u8>>;
+type ModeTree = BTreeMap<String, Option<u32>>;
 
 pub(super) struct Run {
     pub(super) policy: WorkspacePolicy,
@@ -135,18 +136,25 @@ impl Run {
         );
         let root = remote_run_root(config, &self.local_run_id);
         let workspace = prepare_run_dirs(&root, self.writable()).map_err(|e| e.0)?;
-        let before = tokio::task::block_in_place(|| -> io::Result<Tree> {
-            #[cfg(unix)]
-            std::fs::create_dir(&workspace.worktree)?;
-            let snapshot = Dir::open(&workspace.worktree, false)?;
-            let before = scan(&live(&self.policy)?, true)?;
-            for (path, data) in &before {
-                let (dir, name) = parent(&snapshot, path, true)?;
-                dir.change(name, &temporary(), None, Some(data))?;
-            }
-            Ok(before)
-        })
-        .map_err(|_| "workspace_snapshot_invalid")?;
+        let (before, before_modes) =
+            tokio::task::block_in_place(|| -> io::Result<(Tree, ModeTree)> {
+                #[cfg(unix)]
+                std::fs::create_dir(&workspace.worktree)?;
+                let snapshot = Dir::open(&workspace.worktree, false)?;
+                let (before, modes) = scan_with_modes(&live(&self.policy)?, true)?;
+                for (path, data) in &before {
+                    let (dir, name) = parent(&snapshot, path, true)?;
+                    dir.change(
+                        name,
+                        &temporary(),
+                        None,
+                        Some(data),
+                        modes.get(path).copied().flatten(),
+                    )?;
+                }
+                Ok((before, modes))
+            })
+            .map_err(|_| "workspace_snapshot_invalid")?;
         if *cancel.borrow() {
             return Err("canceled");
         }
@@ -181,8 +189,8 @@ impl Run {
         write_pgid_marker(config, &self.local_run_id, &root, json!({"state":"reaped"}))
             .map_err(|_| "workspace_marker_failed")?;
         tokio::task::block_in_place(|| {
-            let after = Dir::open(&workspace.worktree, false)
-                .and_then(|dir| scan(&dir, false))
+            let (after, after_modes) = Dir::open(&workspace.worktree, false)
+                .and_then(|dir| scan_with_modes(&dir, false))
                 .map_err(|_| "workspace_unsafe_artifact")?;
             let prepared = match self.validate(&before, &after, output.output) {
                 Err("workspace_policy_denied") => {
@@ -233,6 +241,7 @@ impl Run {
                 &root,
                 &self.policy,
                 &before,
+                &before_modes,
                 &after,
                 &prepared.changed_files,
             )
@@ -243,32 +252,14 @@ impl Run {
                 return Err("canceled");
             }
             check()?;
-            let applied = (|| -> io::Result<String> {
-                for entry in &journal.entries {
-                    let path = &entry.path;
-                    let (dir, name) = parent(&dir, path, !before.contains_key(path))?;
-                    dir.change(
-                        name,
-                        &entry.temp,
-                        before.get(path).map(Vec::as_slice),
-                        after.get(path).map(Vec::as_slice),
-                    )?;
-                }
-                let post = scan(&live(&self.policy)?, true)?;
-                if post != after {
-                    return Err(io::Error::other("workspace changed during apply"));
-                }
-                Ok(digest(&post))
-            })();
-            match applied {
+            match apply_journal(&self.policy, &root, &journal, &before, &after, &after_modes) {
                 Ok(post) => Ok(result(
                     Outcome::Completed,
                     Output::new(prepared.output, Some(post), prepared.changed_files),
                 )),
-                Err(_) => {
-                    rollback(&self.policy, &root).map_err(|_| "workspace_rollback_failed")?;
-                    Ok(result(Outcome::Failed, prepared))
-                }
+                Err(ApplyFailure::Conflict) => Ok(result(Outcome::Conflict, prepared)),
+                Err(ApplyFailure::Failed) => Ok(result(Outcome::Failed, prepared)),
+                Err(ApplyFailure::RollbackFailed) => Err("workspace_rollback_failed"),
             }
         })
     }
@@ -367,11 +358,16 @@ fn parent<'a>(root: &Dir, path: &'a str, create: bool) -> io::Result<(Dir, &'a s
 }
 
 fn scan(root: &Dir, live: bool) -> io::Result<Tree> {
+    scan_with_modes(root, live).map(|(tree, _)| tree)
+}
+
+fn scan_with_modes(root: &Dir, live: bool) -> io::Result<(Tree, ModeTree)> {
     fn walk(
         dir: &Dir,
         prefix: &str,
         live: bool,
         tree: &mut Tree,
+        modes: &mut ModeTree,
         entries: &mut usize,
         remaining: &mut usize,
     ) -> io::Result<()> {
@@ -396,23 +392,34 @@ fn scan(root: &Dir, live: bool) -> io::Result<Tree> {
                     &format!("{path}/"),
                     live,
                     tree,
+                    modes,
                     entries,
                     remaining,
                 )?;
             } else {
-                let bytes = dir
-                    .read(&name, *remaining)?
+                let (bytes, mode) = dir
+                    .read_with_mode(&name, *remaining)?
                     .ok_or_else(|| io::Error::other("missing workspace file"))?;
                 *remaining -= bytes.len();
+                modes.insert(path.clone(), mode);
                 tree.insert(path, bytes);
             }
         }
         Ok(())
     }
     let mut tree = Tree::new();
+    let mut modes = ModeTree::new();
     let (mut entries, mut bytes) = (MAX_ENTRIES, MAX_BYTES);
-    walk(root, "", live, &mut tree, &mut entries, &mut bytes)?;
-    Ok(tree)
+    walk(
+        root,
+        "",
+        live,
+        &mut tree,
+        &mut modes,
+        &mut entries,
+        &mut bytes,
+    )?;
+    Ok((tree, modes))
 }
 
 fn digest(tree: &Tree) -> String {
@@ -441,6 +448,15 @@ struct Entry {
     temp: String,
     before: Option<String>,
     after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyFailure {
+    Conflict,
+    Failed,
+    RollbackFailed,
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -458,12 +474,14 @@ fn persist(
     root: &Path,
     policy: &WorkspacePolicy,
     before: &Tree,
+    before_modes: &ModeTree,
     after: &Tree,
     changed: &[String],
 ) -> io::Result<Journal> {
     let run = Dir::open(root, false)?;
     let log = run.child(JOURNAL, true)?;
     let backups = log.child("backups", true)?;
+    let started = log.child("started", true)?;
     let mut journal = Journal {
         root: policy.canonical_root.clone(),
         run_id: run_name(root)?,
@@ -471,18 +489,20 @@ fn persist(
     };
     for (i, path) in changed.iter().enumerate() {
         if let Some(bytes) = before.get(path) {
-            backups.change(&i.to_string(), &temporary(), None, Some(bytes))?;
+            backups.change(&i.to_string(), &temporary(), None, Some(bytes), None)?;
         }
         journal.entries.push(Entry {
             path: path.clone(),
             temp: temporary(),
             before: before.get(path).map(|bytes| sha(bytes)),
             after: after.get(path).map(|bytes| sha(bytes)),
+            mode: before_modes.get(path).copied().flatten().map(|m| m & 0o777),
         });
     }
     backups.sync()?;
+    started.sync()?;
     let bytes = serde_json::to_vec(&journal)?;
-    log.change("journal.json", &temporary(), None, Some(&bytes))?;
+    log.change("journal.json", &temporary(), None, Some(&bytes), None)?;
     log.sync()?;
     run.sync()?;
     #[cfg(unix)]
@@ -495,10 +515,85 @@ fn persist(
     Ok(journal)
 }
 
+fn apply_journal(
+    policy: &WorkspacePolicy,
+    root: &Path,
+    journal: &Journal,
+    before: &Tree,
+    after: &Tree,
+    after_modes: &ModeTree,
+) -> Result<String, ApplyFailure> {
+    let Ok(live_dir) = live(policy) else {
+        return Err(ApplyFailure::Conflict);
+    };
+    let Ok(started) = Dir::open(root, false)
+        .and_then(|run| run.child(JOURNAL, false))
+        .and_then(|log| log.child("started", false))
+    else {
+        return Err(ApplyFailure::Failed);
+    };
+    for (i, entry) in journal.entries.iter().enumerate() {
+        let key = i.to_string();
+        if started
+            .change(&key, &temporary(), None, Some(b""), None)
+            .and_then(|()| started.sync())
+            .is_err()
+        {
+            return Err(match rollback(policy, root) {
+                Ok(()) => ApplyFailure::Failed,
+                Err(_) => ApplyFailure::RollbackFailed,
+            });
+        }
+        let path = &entry.path;
+        let create_parents = !before.contains_key(path);
+        let target_mode = entry
+            .mode
+            .or_else(|| after_modes.get(path).copied().flatten().map(|m| m & 0o777));
+        let outcome = match parent(&live_dir, path, create_parents) {
+            Ok((dir, name)) => dir.change(
+                name,
+                &entry.temp,
+                before.get(path).map(Vec::as_slice),
+                after.get(path).map(Vec::as_slice),
+                target_mode,
+            ),
+            Err(err) if !create_parents && err.kind() == io::ErrorKind::NotFound => Err(
+                io::Error::new(io::ErrorKind::AlreadyExists, "workspace target changed"),
+            ),
+            Err(err) => Err(err),
+        };
+        if let Err(error) = outcome {
+            let conflict = error.kind() == io::ErrorKind::AlreadyExists;
+            if conflict {
+                // verify() failed before mutating the target; mark this entry untouched.
+                let _ = started.change(&key, &temporary(), Some(b""), None, None);
+                let _ = started.sync();
+            }
+            return Err(match rollback(policy, root) {
+                Ok(()) if conflict => ApplyFailure::Conflict,
+                Ok(()) => ApplyFailure::Failed,
+                Err(_) => ApplyFailure::RollbackFailed,
+            });
+        }
+    }
+    match live(policy).and_then(|dir| scan(&dir, true)) {
+        Ok(post) if post == *after => Ok(digest(&post)),
+        Ok(_) => Err(match rollback(policy, root) {
+            Ok(()) => ApplyFailure::Conflict,
+            Err(_) => ApplyFailure::RollbackFailed,
+        }),
+        Err(_) => Err(match rollback(policy, root) {
+            Ok(()) => ApplyFailure::Failed,
+            Err(_) => ApplyFailure::RollbackFailed,
+        }),
+    }
+}
+
 pub(super) fn rollback(policy: &WorkspacePolicy, root: &Path) -> io::Result<()> {
     let invalid = || io::Error::other("invalid workspace undo journal");
     let log = Dir::open(root, false)?.child(JOURNAL, false)?;
     let backups = log.child("backups", false)?;
+    let started = log.child("started", false).ok();
     let journal: Journal =
         serde_json::from_slice(&log.read("journal.json", 128 * 1024)?.ok_or_else(invalid)?)?;
     let write = policy.write_policy.as_ref().ok_or_else(invalid)?;
@@ -512,6 +607,7 @@ pub(super) fn rollback(policy: &WorkspacePolicy, root: &Path) -> io::Result<()> 
     let mut budget = MAX_BYTES;
     // Verify the entire backup set before touching the first target.
     let mut saved = Vec::new();
+    let mut attempted = Vec::new();
     for (i, entry) in journal.entries.iter().enumerate() {
         if !write.allowed_files.contains(&entry.path)
             || !profile::relative_paths(std::slice::from_ref(&entry.path), 1)
@@ -519,6 +615,7 @@ pub(super) fn rollback(policy: &WorkspacePolicy, root: &Path) -> io::Result<()> 
                 .temp
                 .strip_prefix(".tachi-stage-")
                 .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
+            || entry.mode.is_some_and(|m| m & !0o777 != 0)
             || (i > 0 && journal.entries[i - 1].path >= entry.path)
         {
             return Err(invalid());
@@ -533,35 +630,55 @@ pub(super) fn rollback(policy: &WorkspacePolicy, root: &Path) -> io::Result<()> 
         } else {
             None
         });
+        attempted.push(match &started {
+            Some(started) => started.read(&i.to_string(), 1)?.is_some(),
+            None => true,
+        });
     }
     // A conflict on one file must not strand other published changes.
     let mut failure = None;
-    for (entry, old) in journal.entries.iter().zip(saved).rev() {
-        if let Err(error) = restore(&dir, entry, old.as_deref()) {
+    for ((entry, old), was_started) in journal.entries.iter().zip(saved).zip(attempted).rev() {
+        if let Err(error) = restore(&dir, entry, old.as_deref(), was_started) {
             failure.get_or_insert(error);
         }
     }
     failure.map_or(Ok(()), Err)
 }
 
-fn restore(dir: &Dir, entry: &Entry, old: Option<&[u8]>) -> io::Result<()> {
+fn restore(dir: &Dir, entry: &Entry, old: Option<&[u8]>, was_started: bool) -> io::Result<()> {
     let (parent, name) = match parent(dir, &entry.path, false) {
-        Err(e) if old.is_none() && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if (!was_started || old.is_none()) && e.kind() == io::ErrorKind::NotFound => {
+            return Ok(())
+        }
         other => other?,
     };
     // A crash can leave either an unpublished sibling or a captured deletion.
     if let Some(bytes) = parent.read(&entry.temp, MAX_BYTES)? {
-        parent.change(&entry.temp, &temporary(), Some(&bytes), None)?;
+        parent.change(&entry.temp, &temporary(), Some(&bytes), None, None)?;
+    }
+    if !was_started {
+        return Ok(());
     }
     let current = parent.read(name, MAX_BYTES)?;
     if current.as_deref() == old {
+        if let (Some(bytes), Some(expected_mode)) = (old, entry.mode) {
+            if parent.mode(name)? != Some(expected_mode) {
+                parent.change(
+                    name,
+                    &entry.temp,
+                    Some(bytes),
+                    Some(bytes),
+                    Some(expected_mode),
+                )?;
+            }
+        }
         return Ok(());
     }
-    // A third version belongs to a concurrent editor. Never overwrite it.
+    // A third version on a started entry belongs to a concurrent editor. Never overwrite it.
     if current.as_deref().map(sha) != entry.after {
         return Err(io::Error::other("workspace changed during rollback"));
     }
-    parent.change(name, &entry.temp, current.as_deref(), old)
+    parent.change(name, &entry.temp, current.as_deref(), old, entry.mode)
 }
 
 #[cfg(all(test, unix))]
@@ -753,7 +870,7 @@ mod tests {
                 )
                 .unwrap();
                 fs::write(work.join("manual"), b"original\0bytes").unwrap();
-                let before = scan(&live(policy).unwrap(), true).unwrap();
+                let (before, before_modes) = scan_with_modes(&live(policy).unwrap(), true).unwrap();
                 fs::write(work.join("manual"), b"updated").unwrap();
                 fs::write(work.join("new"), b"created").unwrap();
                 let after = scan(&live(policy).unwrap(), true).unwrap();
@@ -763,12 +880,24 @@ mod tests {
                     &run_root,
                     policy,
                     &before,
+                    &before_modes,
                     &after,
                     &["manual".into(), "new".into()],
                 )
                 .unwrap();
-                // A concurrent edit must survive and hold the slot. Other
-                // journaled files still roll back, including on the next retry.
+                let started_dir = Dir::open(&run_root, false)
+                    .unwrap()
+                    .child(JOURNAL, false)
+                    .unwrap()
+                    .child("started", false)
+                    .unwrap();
+                for idx in ["0", "1"] {
+                    started_dir
+                        .change(idx, &temporary(), None, Some(b""), None)
+                        .unwrap();
+                }
+                // A concurrent edit on an already-published entry must survive and hold the slot.
+                // Other journaled files still roll back, including on the next retry.
                 fs::write(work.join("new"), b"local").unwrap();
                 assert!(recover_orphaned_gateway_runs(&server, &config, &actor).is_err());
                 assert_eq!(read(id), initial);
@@ -823,5 +952,152 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn staged_apply_preserves_unix_modes_and_unpublished_concurrent_edits_conflict() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let runs = root.join("runs");
+        create_private_dir(&work).unwrap();
+        create_private_dir(&runs).unwrap();
+
+        let mut ws_policy: WorkspacePolicy = serde_json::from_value(json!({
+            "workspace_id":"desk","enrollment_revision":7,"canonical_project":"desk",
+            "root":&work,"allowed_operations":["apply_edit"],
+            "adapter_profile":"codex_terra_write","resource_slot":"slot","max_concurrent_runs":1,
+            "lease_ttl_secs":300,
+            "write_policy":{
+                "allowed_files":["a_script.sh","b_config.MAN","z_later.MAN"],
+                "allow_create":true,
+                "allow_delete":true
+            }
+        }))
+        .unwrap();
+        ws_policy.canonical_root = ws_policy.checked_root().unwrap();
+
+        let script = work.join("a_script.sh");
+        let config_file = work.join("b_config.MAN");
+        let later = work.join("z_later.MAN");
+        fs::write(&script, b"#!/bin/sh\necho v1\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&config_file, b"MODE=v1\n").unwrap();
+        fs::set_permissions(&config_file, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&later, b"LATER=v1\n").unwrap();
+        fs::set_permissions(&later, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        // 1. Happy-path staged_apply preserves 0755 and 0644 modes on live files.
+        let run1 = runs.join("rrun-00000000-0000-4000-8000-000000000001");
+        create_private_dir(&run1).unwrap();
+        let (before1, before_modes1) = scan_with_modes(&live(&ws_policy).unwrap(), true).unwrap();
+        let mut after1 = before1.clone();
+        after1.insert("a_script.sh".into(), b"#!/bin/sh\necho v2\n".to_vec());
+        after1.insert("b_config.MAN".into(), b"MODE=v2\n".to_vec());
+        let after_modes1 = before_modes1.clone();
+        let changed1 = vec!["a_script.sh".to_string(), "b_config.MAN".to_string()];
+        let journal1 = persist(
+            &run1,
+            &ws_policy,
+            &before1,
+            &before_modes1,
+            &after1,
+            &changed1,
+        )
+        .unwrap();
+        apply_journal(
+            &ws_policy,
+            &run1,
+            &journal1,
+            &before1,
+            &after1,
+            &after_modes1,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&script).unwrap(), b"#!/bin/sh\necho v2\n");
+        assert_eq!(mode_of(&script), 0o755);
+        assert_eq!(fs::read(&config_file).unwrap(), b"MODE=v2\n");
+        assert_eq!(mode_of(&config_file), 0o644);
+
+        // 2. Concurrent local edit on unpublished entry z_later.MAN after baseline scan:
+        //    a_script.sh (deleted) and b_config.MAN (modified) roll back with exact 0755/0644 modes,
+        //    z_later.MAN keeps the concurrent edit, and apply_journal returns Conflict (not RollbackFailed).
+        let run2 = runs.join("rrun-00000000-0000-4000-8000-000000000002");
+        create_private_dir(&run2).unwrap();
+        let (before2, before_modes2) = scan_with_modes(&live(&ws_policy).unwrap(), true).unwrap();
+        let mut after2 = before2.clone();
+        after2.remove("a_script.sh");
+        after2.insert("b_config.MAN".into(), b"MODE=v3\n".to_vec());
+        after2.insert("z_later.MAN".into(), b"LATER=agent\n".to_vec());
+        let after_modes2 = before_modes2.clone();
+        let changed2 = vec![
+            "a_script.sh".to_string(),
+            "b_config.MAN".to_string(),
+            "z_later.MAN".to_string(),
+        ];
+        let journal2 = persist(
+            &run2,
+            &ws_policy,
+            &before2,
+            &before_modes2,
+            &after2,
+            &changed2,
+        )
+        .unwrap();
+        fs::write(&later, b"LATER=operator-concurrent\n").unwrap();
+        let err = apply_journal(
+            &ws_policy,
+            &run2,
+            &journal2,
+            &before2,
+            &after2,
+            &after_modes2,
+        )
+        .unwrap_err();
+        assert_eq!(err, ApplyFailure::Conflict);
+        assert_eq!(fs::read(&later).unwrap(), b"LATER=operator-concurrent\n");
+        assert_eq!(mode_of(&later), 0o644);
+        assert_eq!(fs::read(&script).unwrap(), b"#!/bin/sh\necho v2\n");
+        assert_eq!(mode_of(&script), 0o755);
+        assert_eq!(fs::read(&config_file).unwrap(), b"MODE=v2\n");
+        assert_eq!(mode_of(&config_file), 0o644);
+
+        // 3. Crash recovery where entry 0 was published and entry 1 was never started before crash,
+        //    and operator edited entry 1 offline: rollback succeeds without blocking restart.
+        let run3 = runs.join("rrun-00000000-0000-4000-8000-000000000003");
+        create_private_dir(&run3).unwrap();
+        let (before3, before_modes3) = scan_with_modes(&live(&ws_policy).unwrap(), true).unwrap();
+        let mut after3 = before3.clone();
+        after3.insert("a_script.sh".into(), b"#!/bin/sh\necho crashed\n".to_vec());
+        after3.insert("z_later.MAN".into(), b"LATER=crashed-agent\n".to_vec());
+        persist(
+            &run3,
+            &ws_policy,
+            &before3,
+            &before_modes3,
+            &after3,
+            &["a_script.sh".into(), "z_later.MAN".into()],
+        )
+        .unwrap();
+        Dir::open(&run3, false)
+            .unwrap()
+            .child(JOURNAL, false)
+            .unwrap()
+            .child("started", false)
+            .unwrap()
+            .change("0", &temporary(), None, Some(b""), None)
+            .unwrap();
+        fs::write(&script, b"#!/bin/sh\necho crashed\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&later, b"LATER=offline-operator-edit\n").unwrap();
+        rollback(&ws_policy, &run3).unwrap();
+        assert_eq!(fs::read(&script).unwrap(), b"#!/bin/sh\necho v2\n");
+        assert_eq!(mode_of(&script), 0o755);
+        assert_eq!(fs::read(&later).unwrap(), b"LATER=offline-operator-edit\n");
+        assert_eq!(mode_of(&later), 0o644);
     }
 }
