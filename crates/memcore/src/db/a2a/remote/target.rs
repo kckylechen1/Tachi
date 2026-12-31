@@ -103,7 +103,9 @@ impl RemoteTaskTarget {
         }
     }
 
-    pub(super) fn authorized(&self, access: &RemoteTaskAccess) -> bool {
+    /// Grant predicate shared by RPC preflight and the admission transaction.
+    /// The database separately verifies the mTLS principal and destination.
+    pub fn authorized(&self, access: &RemoteTaskAccess) -> bool {
         match self {
             Self::WorkspaceAgent {
                 workspace_id,
@@ -120,7 +122,10 @@ impl RemoteTaskTarget {
         }
     }
 
-    pub(super) fn validate_body(&self, body: &serde_json::Value) -> Result<(), MemoryError> {
+    pub(in crate::db::a2a) fn validate_body(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<(), MemoryError> {
         let target = serde_json::to_value(self)?;
         // A missing optional field must not hide a different target in the body.
         for key in [
@@ -186,7 +191,7 @@ impl RemoteTaskTarget {
         })
     }
 
-    pub(super) fn claim_fields(&self) -> (String, String, &'static str, &'static str) {
+    pub(in crate::db::a2a) fn claim_fields(&self) -> (String, String, &'static str, &'static str) {
         match self {
             Self::ReviewRevision {
                 repository,

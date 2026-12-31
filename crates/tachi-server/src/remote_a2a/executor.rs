@@ -4,7 +4,7 @@
 
 use super::admission::Connection;
 use super::config::{open_verified_command_file, DestinationPolicy, GatewayConfig};
-use super::profile::{JobKind, RemoteJob, StaticContext};
+use super::profile::{GitJob, JobKind, StaticContext};
 #[cfg(windows)]
 use super::windows::{validate_recovery_run_root, JobChild as Child, Launch, Worker};
 use crate::dispatch_ops::{run_remote_native_review, RemoteNativeReviewOutcome};
@@ -414,6 +414,10 @@ fn validate_recovery_run_root(
             .destinations
             .iter()
             .any(|dest| overlaps(&dest.canonical_repo_root))
+        || config
+            .workspaces
+            .iter()
+            .any(|workspace| overlaps(&workspace.canonical_root))
     {
         return Err(invalid());
     }
@@ -692,7 +696,7 @@ pub(super) fn mark_admitted_for_execution(
     .map_err(memcore::MemoryError::Internal)
 }
 
-pub(super) fn spawn_admitted_run(connection: &Connection, task: &RemoteTask, job: &RemoteJob) {
+pub(super) fn spawn_admitted_run(connection: &Connection, task: &RemoteTask, job: &GitJob) {
     let Some(run) = task.run.as_ref() else {
         return;
     };

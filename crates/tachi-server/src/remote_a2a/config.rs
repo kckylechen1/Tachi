@@ -1,4 +1,5 @@
-use super::profile::{repository_id, JobKind};
+use super::profile::{relative_paths, repository_id, workspace_id, JobKind, MAX_SAFE_INTEGER};
+use memcore::db::a2a::{RemoteWorkspaceGrant as PeerWorkspaceGrant, RemoteWorkspaceOperation};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -35,6 +36,126 @@ pub(super) struct Peer {
     /// Independent outbound permission; inbound grants never authorize egress.
     #[serde(default)]
     pub outbound: Vec<OriginGrant>,
+    #[serde(default)]
+    pub workspaces: Vec<PeerWorkspaceGrant>,
+    #[serde(default)]
+    pub outbound_workspaces: Vec<OriginWorkspaceGrant>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OriginWorkspaceGrant {
+    pub workspace_id: String,
+    pub enrollment_revision: u64,
+    pub canonical_project: String,
+    pub operations: Vec<RemoteWorkspaceOperation>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkspaceKind {
+    #[default]
+    Directory,
+    Git,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WorkspaceWritePolicy {
+    pub allowed_files: Vec<String>,
+    // Stored for staged apply. Admission alone cannot create or delete files.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub allow_create: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub allow_delete: bool,
+    #[serde(default = "default_max_file_bytes")]
+    max_file_bytes: u64,
+}
+
+fn default_max_file_bytes() -> u64 {
+    1024 * 1024
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WorkspacePolicy {
+    pub workspace_id: String,
+    pub enrollment_revision: u64,
+    pub canonical_project: String,
+    root: PathBuf,
+    #[serde(skip)]
+    pub canonical_root: PathBuf,
+    #[serde(default)]
+    workspace_kind: WorkspaceKind,
+    pub allowed_operations: Vec<RemoteWorkspaceOperation>,
+    pub adapter_profile: String,
+    timeout_secs: Option<u32>,
+    pub write_policy: Option<WorkspaceWritePolicy>,
+    pub resource_slot: String,
+    pub max_concurrent_runs: u32,
+    pub lease_ttl_secs: u32,
+}
+
+fn valid_operations(ops: &[RemoteWorkspaceOperation]) -> bool {
+    (1..=3).contains(&ops.len()) && ops.iter().enumerate().all(|(i, op)| !ops[..i].contains(op))
+}
+
+impl WorkspacePolicy {
+    pub fn checked_root(&self) -> Result<PathBuf, Box<dyn Error>> {
+        if !self.root.is_absolute() {
+            return Err("workspace root must be absolute".into());
+        }
+        #[cfg(windows)]
+        let root = super::windows::checked_dir_path(&self.root)?;
+        #[cfg(not(windows))]
+        let root = {
+            // A trailing slash would make lstat follow a final symlink.
+            let path: PathBuf = self.root.components().collect();
+            if !std::fs::symlink_metadata(&path)?.is_dir() {
+                return Err("workspace root must be a real directory".into());
+            }
+            path.canonicalize()?
+        };
+        if matches!(self.workspace_kind, WorkspaceKind::Git)
+            && resolve_pinned_git_dir(&self.root)?.0 != root
+        {
+            return Err("workspace Git root changed".into());
+        }
+        Ok(root)
+    }
+
+    fn validate(&mut self, mode: DestinationExecutionMode) -> Result<(), Box<dyn Error>> {
+        if !workspace_id(&self.workspace_id)
+            || !(1..=MAX_SAFE_INTEGER).contains(&self.enrollment_revision)
+            || !identifier(&self.canonical_project)
+            || !identifier(&self.resource_slot)
+            || !identifier(&self.adapter_profile)
+            || (mode != DestinationExecutionMode::RefusalOnly
+                && tachi_dispatch::native_session_profile(&self.adapter_profile).is_none())
+            || !valid_operations(&self.allowed_operations)
+            || !(1..=16).contains(&self.max_concurrent_runs)
+            || !(30..=900).contains(&self.lease_ttl_secs)
+            || !(1..=900).contains(&self.timeout_secs.unwrap_or(300))
+        {
+            return Err("invalid workspace enrollment, profile or limits".into());
+        }
+        let edits = self
+            .allowed_operations
+            .iter()
+            .any(|op| *op != RemoteWorkspaceOperation::Inspect);
+        if edits != self.write_policy.is_some()
+            || self.write_policy.as_ref().is_some_and(|policy| {
+                !relative_paths(&policy.allowed_files, 128)
+                    || !(1..=16 * 1024 * 1024).contains(&policy.max_file_bytes)
+            })
+        {
+            return Err("invalid workspace write policy".into());
+        }
+        self.canonical_root = self.checked_root()?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -100,6 +221,8 @@ pub(super) struct GatewayConfig {
     pub execution_mode: DestinationExecutionMode,
     #[serde(default)]
     pub destinations: Vec<DestinationPolicy>,
+    #[serde(default)]
+    pub workspaces: Vec<WorkspacePolicy>,
     #[serde(skip)]
     pub canonical_config_path: PathBuf,
     #[serde(skip)]
@@ -245,6 +368,27 @@ impl GatewayConfig {
             if let Some(endpoint) = &peer.endpoint {
                 validate_endpoint(endpoint)?;
             }
+            let mut inbound_ids = HashSet::new();
+            let mut outbound_ids = HashSet::new();
+            if peer.workspaces.len() > 64
+                || peer.outbound_workspaces.len() > 64
+                || (!peer.workspaces.is_empty() && config.public_endpoint.is_none())
+                || (!peer.outbound_workspaces.is_empty() && peer.endpoint.is_none())
+                || peer.workspaces.iter().any(|grant| {
+                    !workspace_id(&grant.workspace_id)
+                        || !inbound_ids.insert(&grant.workspace_id)
+                        || !valid_operations(&grant.operations)
+                })
+                || peer.outbound_workspaces.iter().any(|grant| {
+                    !workspace_id(&grant.workspace_id)
+                        || !outbound_ids.insert(&grant.workspace_id)
+                        || !valid_operations(&grant.operations)
+                        || !(1..=MAX_SAFE_INTEGER).contains(&grant.enrollment_revision)
+                        || !identifier(&grant.canonical_project)
+                })
+            {
+                return Err("invalid workspace grants or missing endpoint".into());
+            }
             let mut repositories = HashSet::new();
             if peer.repositories.len() > 64
                 || (!peer.repositories.is_empty() && config.public_endpoint.is_none())
@@ -317,6 +461,31 @@ impl GatewayConfig {
             return Err(
                 "execute mode requires an isolated worker_runs_dir outside gateway home".into(),
             );
+        }
+        if config.workspaces.len() > 64
+            || (!config.workspaces.is_empty()
+                && config.canonical_private_key.as_os_str().is_empty())
+        {
+            return Err(
+                "workspace enrollment requires a bounded set and a resolved private key".into(),
+            );
+        }
+        let mut enrolled = HashSet::new();
+        for workspace in &mut config.workspaces {
+            workspace.validate(config.execution_mode)?;
+            let overlaps = |other: &Path| paths_overlap(&workspace.canonical_root, other);
+            if !enrolled.insert(&workspace.workspace_id)
+                || overlaps(&config.canonical_home)
+                || overlaps(&config.canonical_config_path)
+                || overlaps(&config.canonical_private_key)
+                || config.canonical_origin_db.as_deref().is_some_and(overlaps)
+                || config
+                    .canonical_worker_runs_dir
+                    .as_deref()
+                    .is_some_and(overlaps)
+            {
+                return Err("duplicate workspace or overlap with protected gateway paths".into());
+            }
         }
         Ok(config)
     }
@@ -768,6 +937,80 @@ fn validate_destinations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_enrollment_requires_exact_non_git_file_grants_for_edits() {
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        let mut input = json!({
+            "workspace_id":"desk","enrollment_revision":1,"canonical_project":"project",
+            "root":temp.path(),"allowed_operations":["apply_edit"],"adapter_profile":"codex_terra_write",
+            "resource_slot":"slot","max_concurrent_runs":2,"lease_ttl_secs":30,
+            "write_policy":{"allowed_files":["dir/file.MAN"]}
+        });
+        let validate = |input: &serde_json::Value| {
+            let mut policy: WorkspacePolicy = serde_json::from_value(input.clone()).unwrap();
+            policy.validate(DestinationExecutionMode::AdmitOnly)
+        };
+        validate(&input).unwrap();
+        for path in [
+            ".git",
+            ".git/config",
+            "sub/.GIT/hooks",
+            "a/../b",
+            "C:/out",
+            "glob/*",
+        ] {
+            input["write_policy"]["allowed_files"] = json!([path]);
+            assert!(validate(&input).is_err(), "{path}");
+        }
+        input.as_object_mut().unwrap().remove("write_policy");
+        assert!(validate(&input).is_err());
+        input["allowed_operations"] = json!(["inspect"]);
+        validate(&input).unwrap();
+        input["write_policy"] = json!({"allowed_files":["file.MAN"]});
+        assert!(validate(&input).is_err());
+        input["allowed_operations"] = json!(["apply_edit", "apply_edit"]);
+        assert!(validate(&input).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_root_cannot_alias_gateway_authority_or_run_storage() {
+        use serde_json::json;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for name in ["home", "work", "runs", "keys", "operator"] {
+            let path = dir.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let file = dir.join("operator/config");
+        let key = dir.join("keys/private");
+        std::fs::write(&key, "fixture").unwrap();
+        symlink(dir.join("work"), dir.join("link")).unwrap();
+        let mut config = json!({
+            "schema_version":"tachi.remote_gateway.v1", "agent_identity_id":"destination",
+            "host_id":"host", "issuer_id":"issuer", "trust_domain":"owner",
+            "home":dir.join("home"), "worker_runs_dir":dir.join("runs"), "bind":"127.0.0.1:1",
+            "certificate":"cert", "private_key":key, "peer_ca":"ca", "execution_mode":"admit_only",
+            "peers":[{"agent_identity_id":"origin","host_id":"peer","public_key_sha256":"a".repeat(64)}],
+            "workspaces":[{"workspace_id":"desk","enrollment_revision":7,"canonical_project":"project",
+                "root":dir.join("work"),"allowed_operations":["inspect"],"adapter_profile":"codex_terra_write",
+                "resource_slot":"slot","max_concurrent_runs":2,"lease_ttl_secs":30}]
+        });
+        let load = |value: &serde_json::Value| {
+            std::fs::write(&file, value.to_string()).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            GatewayConfig::load(&file)
+        };
+        load(&config).unwrap();
+        for name in ["home", "runs", "keys", "operator", "link/"] {
+            config["workspaces"][0]["root"] = json!(dir.join(name));
+            assert!(load(&config).is_err(), "{name}");
+        }
+    }
 
     #[test]
     fn admit_only_destination_validation_enforces_readonly_profile_real_repo_and_bounds() {

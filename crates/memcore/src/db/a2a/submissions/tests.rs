@@ -57,9 +57,10 @@ fn fixture(store: &MemoryStore) -> (A2aTransitionActor, RemoteSubmissionBinding,
         destination_host_id: "host-destination".into(),
         destination_key_sha256: "b".repeat(64),
         endpoint: "https://localhost:9443".into(),
-        repository: "owner/repo".into(),
-        job: "review_revision".into(),
-        head_sha: "a".repeat(40),
+        target: RemoteTaskTarget::ReviewRevision {
+            repository: "owner/repo".into(),
+            head_sha: "a".repeat(40),
+        },
         origin_claim_id: "origin-claim".into(),
         origin_claim_version: 0,
     };
@@ -452,9 +453,9 @@ fn reconcile_remote_submission_advances_monotonically_without_resending_or_flipp
                 "destination": binding.destination,
                 "destination_host_id": binding.destination_host_id,
                 "trust_domain": "owner:domain",
-                "repository": binding.repository,
-                "head_sha": binding.head_sha,
-                "job": binding.job,
+                "repository": binding.target.git().unwrap().0,
+                "head_sha": binding.target.git().unwrap().1,
+                "job": binding.target.job(),
                 "origin_claim": {"claim_id": binding.origin_claim_id, "transition_version": binding.origin_claim_version},
                 "local_claim": {"claim_id": "rclaim-1", "transition_version": 0},
                 "local_run_id": run_id,
@@ -681,5 +682,86 @@ fn offline_cancel_survives_reopen_and_fences_unsent_and_in_flight_attempts() {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[test]
+fn workspace_cancel_fences_unsent_and_recovers_a_crashed_attempt_even_after_prior_intent() {
+    let store = MemoryStore::open_in_memory().unwrap();
+    let conn = store.connection();
+    let (actor, mut binding, body) = fixture(&store);
+    binding.target = RemoteTaskTarget::WorkspaceAgent {
+        workspace_id: "desk".into(),
+        enrollment_revision: 7,
+        workspace_operation: crate::db::a2a::RemoteWorkspaceOperation::Inspect,
+        baseline_digest: None,
+    };
+    let mut body: Value = serde_json::from_str(&body).unwrap();
+    let fields = body.as_object_mut().unwrap();
+    for field in ["repository", "head_sha", "question"] {
+        fields.remove(field);
+    }
+    fields.extend(
+        serde_json::to_value(&binding.target)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    body["kind"] = json!("tachi.remote_job/v2");
+    body["prompt"] = json!("Inspect trace");
+    assert!(prepare_remote_submission(conn, &actor, &binding, &body.to_string()).is_err());
+    conn.execute("UPDATE session_claims SET expected_head='workspace:desk@rev:7' WHERE claim_id='origin-claim'", []).unwrap();
+    let mut changed = body.clone();
+    changed["enrollment_revision"] = json!(8);
+    assert!(prepare_remote_submission(conn, &actor, &binding, &changed.to_string()).is_err());
+    let prepare = |key: &str| {
+        prepare_remote_submission(
+            conn,
+            &actor,
+            &binding,
+            &body.to_string().replace("frozen", key),
+        )
+        .unwrap()
+        .submission_id
+    };
+    let reserve =
+        |id: &str| reserve_remote_submission(conn, &actor, &binding, "owner:domain", id).unwrap();
+    let id = prepare("pending");
+    let blocked = mark_remote_submission_cancel_requested(conn, &actor, &id).unwrap();
+    assert_eq!(blocked.current_state, "blocked");
+    assert_eq!(blocked.last_error.as_deref(), Some("canceled_before_send"));
+    assert!(blocked.cancel_requested_at.is_some() && !blocked.retry_allowed);
+    assert!(reserve(&id).is_none());
+
+    for key in ["cancel-first", "expire-first", "exhaust"] {
+        let id = prepare(key);
+        if key == "exhaust" {
+            for _ in 0..2 {
+                finish_remote_submission(conn, &actor, &reserve(&id).unwrap(), &uncertain())
+                    .unwrap();
+            }
+        }
+        let attempt = reserve(&id).unwrap();
+        if key == "cancel-first" {
+            mark_remote_submission_cancel_requested(conn, &actor, &id).unwrap();
+        }
+        conn.execute("UPDATE a2a_remote_submissions SET attempt_until='2000-01-01T00:00:00Z' WHERE submission_id=?1", [&id]).unwrap();
+        let current = if key == "expire-first" {
+            mark_remote_submission_cancel_requested(conn, &actor, &id).unwrap()
+        } else {
+            read_remote_submission(conn, &actor, &id).unwrap()
+        };
+        assert_eq!(current.current_state, "unknown");
+        assert_eq!(current.last_error.as_deref(), Some("attempt_lease_expired"));
+        assert_eq!(current.cancel_requested_at.is_some(), key != "exhaust");
+        assert!(current.attempt_until.is_none() && !current.retry_allowed);
+        assert!(reserve(&id).is_none());
+        assert!(finish_remote_submission(conn, &actor, &attempt, &uncertain()).is_err());
+        let receipt = json!({"id":"found", "metadata":{(V2):{"revision":2, "input_digest":current.body_digest}}});
+        let bound =
+            reconcile_remote_submission(conn, &actor, &id, "submitted", "found", &receipt).unwrap();
+        assert_eq!(bound.remote_task_id.as_deref(), Some("found"));
+        assert_eq!(bound.cancel_requested_at, current.cancel_requested_at);
     }
 }

@@ -1,10 +1,11 @@
-//! Authenticated inbound tasks, destination-local admission, and truthful
-//! lifecycle receipts. Worker launch remains disabled in this slice (`RefusalOnly`
-//! / `AdmitOnly`).
+//! Authenticated inbound tasks, destination-local admission and lifecycle receipts.
+//! Only Git jobs can enter supervised execution.
 
 use super::admission::Connection;
-use super::config::DestinationExecutionMode;
-use super::profile::{self, JobKind, DELEGATION, PROVENANCE};
+use super::config::{DestinationExecutionMode, GatewayConfig};
+use super::profile::{
+    self, JobKind, RemoteJobPayload, DELEGATION, DELEGATION_V2, PROVENANCE, PROVENANCE_V2,
+};
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -14,7 +15,7 @@ use memcore::db::a2a::{
     admit_remote_task, is_retained_task_quota_exceeded, list_remote_tasks, read_remote_task,
     record_remote_task_cancel_requested, NewRemoteTask, RemoteAdapterKind, RemoteAdmissionDecision,
     RemoteJobGrant, RemoteLocalAdmissionSpec, RemoteRejectionReason, RemoteTask, RemoteTaskAccess,
-    RemoteTaskHeader, RemoteTaskInsertOutcome, RemoteTaskTarget,
+    RemoteTaskHeader, RemoteTaskInsertOutcome, RemoteTaskTarget, RemoteWorkspaceOperation,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -24,7 +25,7 @@ use std::time::Duration;
 
 const LOG_TARGET: &str = "tachi::remote_a2a";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct RpcError {
     code: i32,
     message: &'static str,
@@ -66,9 +67,7 @@ fn response(status: StatusCode, value: Value) -> Response {
     headers.insert("a2a-version", HeaderValue::from_static("1.0"));
     headers.insert(
         "a2a-extensions",
-        HeaderValue::from_static(
-            "urn:tachi:a2a:ext:delegation:v1,urn:tachi:a2a:ext:provenance-receipt:v1",
-        ),
+        HeaderValue::from_static(profile::EXTENSIONS_V1),
     );
     response
 }
@@ -131,37 +130,57 @@ pub(super) async fn handle(
             },
         );
     }
+    let v2 = match negotiate(headers) {
+        Ok(v2) => v2,
+        Err(error) => return failure(Value::Null, error),
+    };
+    let mut response = handle_negotiated(connection, request, v2).await;
+    if v2 {
+        response.headers_mut().insert(
+            "a2a-extensions",
+            HeaderValue::from_static(profile::EXTENSIONS_V2),
+        );
+    }
+    response
+}
+
+fn negotiate(headers: &axum::http::HeaderMap) -> Result<bool, RpcError> {
     let mut extensions = std::collections::BTreeSet::new();
     for value in headers.get_all("a2a-extensions") {
-        let Ok(value) = value.to_str() else {
-            return failure(Value::Null, INVALID);
-        };
+        let value = value.to_str().map_err(|_| INVALID)?;
         extensions.extend(value.split(',').map(str::trim));
-    }
-    if !extensions.contains(DELEGATION) || !extensions.contains(PROVENANCE) {
-        return failure(
-            Value::Null,
-            RpcError {
-                code: -32008,
-                message: "Required extensions not negotiated",
-            },
-        );
     }
     if extensions
         .iter()
-        .any(|extension| ![DELEGATION, PROVENANCE].contains(extension))
+        .any(|ext| ![DELEGATION, PROVENANCE, DELEGATION_V2, PROVENANCE_V2].contains(ext))
     {
-        return failure(
-            Value::Null,
-            RpcError {
-                code: -32004,
-                message: "Unsupported extension",
-            },
-        );
+        return Err(RpcError {
+            code: -32004,
+            message: "Unsupported extension",
+        });
     }
+    let v2 = extensions.contains(DELEGATION_V2);
+    if !extensions.contains(DELEGATION)
+        || !extensions.contains(PROVENANCE)
+        || v2 != extensions.contains(PROVENANCE_V2)
+    {
+        return Err(RpcError {
+            code: -32008,
+            message: "Required extensions not negotiated",
+        });
+    }
+    Ok(v2)
+}
+
+async fn handle_negotiated(connection: Arc<Connection>, request: Request, v2: bool) -> Response {
+    let headers = request.headers();
     let include_review = headers
         .get(profile::REVIEW_OUTPUT_HEADER)
         .is_some_and(|v| v == "1");
+    let include_workspace = v2
+        && headers
+            .get(profile::WORKSPACE_OUTPUT_HEADER)
+            .is_some_and(|v| v == "1");
     let media_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -223,7 +242,14 @@ pub(super) async fn handle(
     let stored = blocking(move || {
         // A blocking admission can outlive the HTTP request that started it.
         let _admission = admission;
-        dispatch(&connection, &method, params, include_review)
+        dispatch(
+            &connection,
+            &method,
+            params,
+            v2,
+            include_review,
+            include_workspace,
+        )
     })
     .await;
     match stored {
@@ -274,13 +300,12 @@ fn binding(connection: &Connection) -> Result<memcore::VerifiedAdmissionBinding,
     })
 }
 
-fn access(connection: &Connection) -> RemoteTaskAccess {
+fn access(config: &GatewayConfig, peer: &super::config::Peer, v2: bool) -> RemoteTaskAccess {
     RemoteTaskAccess {
-        destination_agent_identity_id: connection.config.agent_identity_id.clone(),
-        workspace_grants: vec![],
-        destination_host_id: connection.config.host_id.clone(),
-        grants: connection
-            .peer
+        destination_agent_identity_id: config.agent_identity_id.clone(),
+        workspace_grants: if v2 { peer.workspaces.clone() } else { vec![] },
+        destination_host_id: config.host_id.clone(),
+        grants: peer
             .repositories
             .iter()
             .flat_map(|grant| {
@@ -377,24 +402,68 @@ fn verify_trusted_pr_head(
     found
 }
 
-fn admission_decision(
-    connection: &Connection,
-    job: &profile::RemoteJob,
+fn workspace_decision(
+    config: &GatewayConfig,
+    job: &profile::WorkspaceJob,
 ) -> RemoteAdmissionDecision {
-    match connection.config.execution_mode {
+    use RemoteAdmissionDecision::{Admit, Reject};
+    if config.execution_mode != DestinationExecutionMode::AdmitOnly {
+        return Reject(RemoteRejectionReason::ExecutionUnavailable);
+    }
+    let op = job.workspace_operation;
+    let Some(workspace) = config.workspaces.iter().find(|w| {
+        w.workspace_id == job.workspace_id
+            && w.enrollment_revision == job.enrollment_revision
+            && w.allowed_operations.contains(&op)
+    }) else {
+        return Reject(RemoteRejectionReason::PolicyDenied);
+    };
+    if !workspace
+        .checked_root()
+        .is_ok_and(|root| root == workspace.canonical_root)
+        || (op != RemoteWorkspaceOperation::Inspect
+            && job.target_paths.as_ref().is_some_and(|paths| {
+                !workspace.write_policy.as_ref().is_some_and(|policy| {
+                    paths.iter().all(|path| policy.allowed_files.contains(path))
+                })
+            }))
+    {
+        return Reject(RemoteRejectionReason::PolicyDenied);
+    }
+    Admit(RemoteLocalAdmissionSpec {
+        canonical_project: workspace.canonical_project.clone(),
+        adapter_kind: RemoteAdapterKind::NativeWorkspace,
+        policy_profile: workspace.adapter_profile.clone(),
+        resource_slot: workspace.resource_slot.clone(),
+        max_concurrent_runs: workspace.max_concurrent_runs,
+        lease_ttl_secs: workspace.lease_ttl_secs,
+        issue_ref: format!("remote_workspace:{}:{op:?}", workspace.workspace_id),
+        worktree_path: workspace.canonical_root.to_string_lossy().into_owned(),
+        writable: op == RemoteWorkspaceOperation::ApplyEdit,
+    })
+}
+
+fn admission_decision(
+    config: &GatewayConfig,
+    payload: &RemoteJobPayload,
+) -> RemoteAdmissionDecision {
+    let job = match payload {
+        RemoteJobPayload::Workspace(job) => return workspace_decision(config, job),
+        RemoteJobPayload::Git(job) => job,
+    };
+    match config.execution_mode {
         DestinationExecutionMode::RefusalOnly => {
             RemoteAdmissionDecision::Reject(RemoteRejectionReason::ExecutionUnavailable)
         }
         DestinationExecutionMode::AdmitOnly | DestinationExecutionMode::Execute => {
-            let Some(dest) = connection
-                .config
+            let Some(dest) = config
                 .destinations
                 .iter()
                 .find(|d| d.repository == job.repository && d.allowed_jobs.contains(&job.job))
             else {
                 return RemoteAdmissionDecision::Reject(RemoteRejectionReason::PolicyDenied);
             };
-            if connection.config.execution_mode == DestinationExecutionMode::Execute
+            if config.execution_mode == DestinationExecutionMode::Execute
                 && job.job == JobKind::VerifyPr
                 && dest.verify_command.is_none()
             {
@@ -438,7 +507,7 @@ fn admission_decision(
                 worktree_path: dest.repo_root.to_string_lossy().into_owned(),
                 writable: false,
             };
-            if connection.config.execution_mode == DestinationExecutionMode::Execute {
+            if config.execution_mode == DestinationExecutionMode::Execute {
                 RemoteAdmissionDecision::AdmitSupervised(spec)
             } else {
                 RemoteAdmissionDecision::Admit(spec)
@@ -451,10 +520,12 @@ fn dispatch(
     connection: &Connection,
     method: &str,
     params: Value,
+    v2: bool,
     include_review: bool,
+    include_workspace: bool,
 ) -> Result<Value, RpcError> {
     let binding = binding(connection)?;
-    let access = access(connection);
+    let access = access(&connection.config, &connection.peer, v2);
     match method {
         "SendMessage" => {
             let message: profile::SendMessage = typed(params)?;
@@ -466,18 +537,17 @@ fn dispatch(
             {
                 return Err(INVALID);
             }
-            let job = &message.message.parts[0].data;
-            job.validate().map_err(|_| INVALID)?;
+            let job =
+                profile::parse_job_value(&message.message.parts[0].data).map_err(|_| INVALID)?;
+            let target = job.payload.target();
             if job.sender != connection.peer.agent_identity_id
                 || job.recipient != connection.config.agent_identity_id
                 || job.trust_domain != connection.config.trust_domain
-                || !access.grants.iter().any(|grant| {
-                    grant.repository == job.repository && grant.job == job.job.as_str()
-                })
+                || !target.authorized(&access)
             {
                 return Err(INVALID);
             }
-            let decision = admission_decision(connection, job);
+            let decision = admission_decision(&connection.config, &job.payload);
             let request = NewRemoteTask {
                 envelope_id: format!("remote-task-{}", uuid::Uuid::new_v4()),
                 canonical_body: job.canonical_body().map_err(|_| INVALID)?,
@@ -487,17 +557,7 @@ fn dispatch(
                 expires_at: job.expires_at.clone(),
                 recipient_agent_identity_id: job.recipient.clone(),
                 header: RemoteTaskHeader {
-                    target: match job.job {
-                        JobKind::ReviewRevision => RemoteTaskTarget::ReviewRevision {
-                            repository: job.repository.clone(),
-                            head_sha: job.head_sha.clone(),
-                        },
-                        JobKind::VerifyPr => RemoteTaskTarget::VerifyPr {
-                            repository: job.repository.clone(),
-                            head_sha: job.head_sha.clone(),
-                            pull_request: job.pull_request.map(i64::from),
-                        },
-                    },
+                    target,
                     origin_claim_id: job.origin_claim.claim_id.clone(),
                     origin_claim_version: job.origin_claim.transition_version as i64,
                     destination_host_id: connection.config.host_id.clone(),
@@ -545,7 +605,9 @@ fn dispatch(
                     if connection.config.execution_mode == DestinationExecutionMode::Execute
                         && task.envelope.current_state == "remote_admitted"
                     {
-                        super::executor::spawn_admitted_run(connection, &task, job);
+                        if let RemoteJobPayload::Git(git) = &job.payload {
+                            super::executor::spawn_admitted_run(connection, &task, git);
+                        }
                     }
                     task
                 }
@@ -555,20 +617,33 @@ fn dispatch(
         }
         "GetTask" => {
             let request: profile::GetTask = typed(params)?;
-            if request.history_length != 0 || !profile::opaque_token(&request.id, 128) {
+            let (lookup, by_key) = match (request.id, request.idempotency_key) {
+                (Some(id), None) => (id, false),
+                (None, Some(key)) if v2 => (key, true),
+                _ => return Err(INVALID),
+            };
+            if request.history_length != 0 || !profile::opaque_token(&lookup, 128) {
                 return Err(INVALID);
             }
             let (task, review) = storage(connection.server.with_global_store(|store| {
                 let read = || {
-                    if include_review {
+                    if by_key {
+                        memcore::db::a2a::find_authorized_remote_task_by_idempotency_key(
+                            store.connection(),
+                            &binding,
+                            &access,
+                            &lookup,
+                        )
+                        .map(|task| task.map(|task| (task, None)))
+                    } else if include_review {
                         memcore::db::a2a::read_remote_task_with_review(
                             store.connection(),
                             &binding,
                             &access,
-                            &request.id,
+                            &lookup,
                         )
                     } else {
-                        read_remote_task(store.connection(), &binding, &access, &request.id)
+                        read_remote_task(store.connection(), &binding, &access, &lookup)
                             .map(|task| task.map(|task| (task, None)))
                     }
                 };
@@ -589,7 +664,7 @@ fn dispatch(
                     match memcore::db::a2a::reconcile_remote_run_if_expired(
                         store.connection(),
                         &connection.gateway_actor,
-                        &request.id,
+                        &task.envelope.envelope_id,
                     ) {
                         Ok(true) => return Ok(read()),
                         Ok(false) => {}
@@ -605,6 +680,39 @@ fn dispatch(
                     "artifactId": task.envelope.envelope_id,
                     "parts": [{"text": text}],
                 }]);
+            }
+            if include_workspace
+                && matches!(task.header.target, RemoteTaskTarget::WorkspaceAgent { .. })
+                && task.receipts.iter().any(|entry| {
+                    matches!(
+                        entry.detail.as_ref(),
+                        Some(memcore::db::a2a::RemoteReceiptDetail::Terminal {
+                            summary_digest: Some(_),
+                            ..
+                        })
+                    )
+                })
+            {
+                let output = storage(connection.server.with_global_store(|store| {
+                    Ok(memcore::db::a2a::read_authorized_remote_workspace_output(
+                        store.connection(),
+                        &binding,
+                        &access,
+                        &task.envelope.envelope_id,
+                    ))
+                }))?;
+                if let Some(output) = output {
+                    if !profile::valid_workspace_output(&output, &value) {
+                        return Err(INTERNAL);
+                    }
+                    value["artifacts"] = json!([{
+                        "artifactId": task.envelope.envelope_id,
+                        "parts": [{"text": output.output}, {"data": {
+                            "result_digest": output.result_digest, "post_apply_digest": output.post_apply_digest,
+                            "changed_files": output.changed_files
+                        }}],
+                    }]);
+                }
             }
             Ok(value)
         }
@@ -696,7 +804,6 @@ fn dispatch(
 }
 
 fn task_value(task: &RemoteTask) -> Result<Value, RpcError> {
-    let (repository, head_sha) = task.header.target.git().ok_or(INTERNAL)?;
     let envelope = &task.envelope;
     let status_state = match envelope.current_state.as_str() {
         "remote_rejected" => "TASK_STATE_REJECTED",
@@ -762,19 +869,41 @@ fn task_value(task: &RemoteTask) -> Result<Value, RpcError> {
             }))
         })
         .collect::<Result<Vec<_>, RpcError>>()?;
+    let mut provenance = json!({
+        "task_id":envelope.envelope_id, "input_digest":envelope.body_digest,
+        "origin":envelope.issuer_agent_identity_id,"origin_admission_ref":envelope.issuer_admission_id,
+        "destination":envelope.recipient_agent_identity_id,"destination_host_id":task.header.destination_host_id,
+        "trust_domain":envelope.issuer_trust_domain,"job":task.header.target.job(),
+        "origin_claim":{"claim_id":task.header.origin_claim_id,"transition_version":task.header.origin_claim_version},
+        "local_claim":local_claim,"local_run_id":local_run_id,"revision":envelope.state_version,"receipts":receipts
+    });
+    let uri = match &task.header.target {
+        RemoteTaskTarget::WorkspaceAgent {
+            workspace_id,
+            enrollment_revision,
+            workspace_operation,
+            baseline_digest,
+        } => {
+            provenance["schema_version"] = json!("tachi.remote_receipt.v2");
+            provenance["workspace_id"] = json!(workspace_id);
+            provenance["enrollment_revision"] = json!(enrollment_revision);
+            provenance["workspace_operation"] = json!(workspace_operation);
+            provenance["baseline_digest"] = json!(baseline_digest);
+            provenance["apply_state"] = json!(task.run.as_ref().and_then(|run| run.apply_state));
+            PROVENANCE_V2
+        }
+        target => {
+            let (repository, head_sha) = target.git().ok_or(INTERNAL)?;
+            provenance["schema_version"] = json!("tachi.remote_receipt.v1");
+            provenance["repository"] = json!(repository);
+            provenance["head_sha"] = json!(head_sha);
+            PROVENANCE
+        }
+    };
     Ok(json!({
         "id":envelope.envelope_id, "contextId":format!("context:{}",envelope.envelope_id),
         "status":{"state":status_state,"timestamp":status_receipt.receipt.occurred_at},
-        "metadata":{(PROVENANCE):{
-            "schema_version":"tachi.remote_receipt.v1", "task_id":envelope.envelope_id,
-            "input_digest":envelope.body_digest,"origin":envelope.issuer_agent_identity_id,
-            "origin_admission_ref":envelope.issuer_admission_id,
-            "destination":envelope.recipient_agent_identity_id,"destination_host_id":task.header.destination_host_id,
-            "trust_domain":envelope.issuer_trust_domain,"repository":repository,
-            "head_sha":head_sha,"job":task.header.target.job(),
-            "origin_claim":{"claim_id":task.header.origin_claim_id,"transition_version":task.header.origin_claim_version},
-            "local_claim":local_claim,"local_run_id":local_run_id,"revision":envelope.state_version,"receipts":receipts
-        }}
+        "metadata":{(uri):provenance}
     }))
 }
 
@@ -822,7 +951,9 @@ pub(super) async fn agent_card(State(connection): State<Arc<Connection>>) -> Res
             "version":"1.0", "supportedInterfaces":[{"url":url.as_str(),"protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
             "capabilities":{"streaming":false,"pushNotifications":false,"extensions":[
                 {"uri":DELEGATION,"required":true,"description":"Closed, repository-granted remote jobs"},
-                {"uri":PROVENANCE,"required":true,"description":provenance_desc}
+                {"uri":PROVENANCE,"required":true,"description":provenance_desc},
+                {"uri":DELEGATION_V2,"required":false,"description":"Enrolled workspace admission and task lookup by key"},
+                {"uri":PROVENANCE_V2,"required":false,"description":"Workspace admission and lifecycle receipts"}
             ]},
             "defaultInputModes":["application/json"],"defaultOutputModes":["application/json"],
             "securitySchemes":{"owner_mtls":{"mtlsSecurityScheme":{}}},
@@ -832,4 +963,70 @@ pub(super) async fn agent_card(State(connection): State<Arc<Connection>>) -> Res
                 "tags":["review","verification"]}]
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_negotiation_is_paired_and_controls_grants_and_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config: GatewayConfig = serde_json::from_value(json!({
+            "schema_version":"tachi.remote_gateway.v1", "agent_identity_id":"destination", "host_id":"host",
+            "issuer_id":"issuer", "trust_domain":"owner", "home":"home", "bind":"127.0.0.1:1",
+            "certificate":"cert", "private_key":"key", "peer_ca":"ca", "execution_mode":"admit_only",
+            "peers":[{"agent_identity_id":"origin","host_id":"peer","public_key_sha256":"a".repeat(64),
+                "repositories":[{"repository":"owner/repo","jobs":["review_revision"]}],
+                "workspaces":[{"workspace_id":"desk","operations":["inspect","apply_edit"]}]}],
+            "workspaces":[{"workspace_id":"desk","enrollment_revision":7,"canonical_project":"project",
+                "root":root.path(),"allowed_operations":["inspect","apply_edit"],"adapter_profile":"codex_terra_write",
+                "write_policy":{"allowed_files":["a.MAN"]},"resource_slot":"slot","max_concurrent_runs":2,"lease_ttl_secs":30}]
+        })).unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "a2a-extensions",
+            HeaderValue::from_static(profile::EXTENSIONS_V1),
+        );
+        let git = access(&config, &config.peers[0], negotiate(&headers).unwrap());
+        assert!(git.workspace_grants.is_empty());
+        assert_eq!(git.grants.len(), 1);
+        headers.append("a2a-extensions", HeaderValue::from_static(DELEGATION_V2));
+        assert_eq!(negotiate(&headers).unwrap_err().code, -32008);
+        headers.append("a2a-extensions", HeaderValue::from_static(PROVENANCE_V2));
+        let both = access(&config, &config.peers[0], negotiate(&headers).unwrap());
+        assert_eq!(both.workspace_grants.len(), 1);
+        assert_eq!(both.grants, git.grants);
+        headers.append("a2a-extensions", HeaderValue::from_static("unknown"));
+        assert_eq!(negotiate(&headers).unwrap_err().code, -32004);
+
+        config.workspaces[0].canonical_root = config.workspaces[0].checked_root().unwrap();
+        let mut job: profile::WorkspaceJob = typed(json!({
+            "job":"workspace_agent","workspace_id":"desk","enrollment_revision":7,
+            "workspace_operation":"apply_edit","prompt":"Set value","target_paths":["a.MAN"]
+        }))
+        .unwrap();
+        assert!(
+            matches!(workspace_decision(&config, &job), RemoteAdmissionDecision::Admit(spec) if spec.writable)
+        );
+        let denied = RemoteAdmissionDecision::Reject(RemoteRejectionReason::PolicyDenied);
+        job.enrollment_revision = 6;
+        assert_eq!(workspace_decision(&config, &job), denied);
+        job.enrollment_revision = 7;
+        job.target_paths = Some(vec!["b.MAN".into()]);
+        assert_eq!(workspace_decision(&config, &job), denied);
+        job.target_paths = None;
+        drop(root);
+        assert_eq!(workspace_decision(&config, &job), denied);
+        for mode in [
+            DestinationExecutionMode::Execute,
+            DestinationExecutionMode::RefusalOnly,
+        ] {
+            config.execution_mode = mode;
+            assert_eq!(
+                workspace_decision(&config, &job),
+                RemoteAdmissionDecision::Reject(RemoteRejectionReason::ExecutionUnavailable)
+            );
+        }
+    }
 }

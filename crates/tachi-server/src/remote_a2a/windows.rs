@@ -254,6 +254,10 @@ pub(super) fn validate_recovery_run_root(
             .destinations
             .iter()
             .any(|dest| overlaps(&dest.canonical_repo_root) || overlaps(&dest.canonical_git_dir))
+        || config
+            .workspaces
+            .iter()
+            .any(|workspace| overlaps(&workspace.canonical_root))
     {
         return Err(invalid());
     }
