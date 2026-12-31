@@ -594,11 +594,12 @@ fn issue_view_payload_with_body(body: &str) -> String {
 /// lock, held for the test's lifetime (same convention as the
 /// cycle-status dispatch tests).
 struct IsolatedEnv {
-    _lock: std::sync::MutexGuard<'static, ()>,
     _home: tempfile::TempDir,
     _runs: tempfile::TempDir,
     _home_env: crate::test_support::EnvRestore,
     _runs_env: crate::test_support::EnvRestore,
+    // Fields drop in declaration order. Restore both variables before another test enters.
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 fn isolated_env() -> IsolatedEnv {
@@ -610,11 +611,11 @@ fn isolated_env() -> IsolatedEnv {
     let home_env = crate::test_support::EnvRestore::set_path("TACHI_HOME", home.path());
     let runs_env = crate::test_support::EnvRestore::set_path("TACHI_RUN_ROOT", runs.path());
     IsolatedEnv {
-        _lock: lock,
         _home: home,
         _runs: runs,
         _home_env: home_env,
         _runs_env: runs_env,
+        _lock: lock,
     }
 }
 
