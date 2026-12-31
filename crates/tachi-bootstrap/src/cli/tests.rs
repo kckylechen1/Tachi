@@ -1884,3 +1884,77 @@ fn remember_parses_tags_and_references_flags() {
             ]
     ));
 }
+
+#[test]
+fn backup_cli_parses_create_list_and_restore_and_rejects_force() {
+    let create_all = Cli::try_parse_from(["tachi", "backup", "create"])
+        .expect("backup create should parse with defaults");
+    assert!(matches!(
+        create_all.command,
+        Some(Commands::Backup {
+            action: BackupAction::Create {
+                db: None,
+                output: None,
+                json: false,
+            }
+        })
+    ));
+
+    let create_single = Cli::try_parse_from([
+        "tachi",
+        "backup",
+        "create",
+        "--db",
+        "global",
+        "--output",
+        "/tmp/tachi-bak",
+        "--json",
+    ])
+    .expect("backup create with --db and --output should parse");
+    assert!(matches!(
+        create_single.command,
+        Some(Commands::Backup {
+            action: BackupAction::Create {
+                ref db,
+                ref output,
+                json: true,
+            }
+        }) if db.as_deref() == Some("global")
+            && output.as_deref() == Some(std::path::Path::new("/tmp/tachi-bak"))
+    ));
+
+    let list = Cli::try_parse_from(["tachi", "backup", "list", "--json"])
+        .expect("backup list --json should parse");
+    assert!(matches!(
+        list.command,
+        Some(Commands::Backup {
+            action: BackupAction::List { json: true }
+        })
+    ));
+
+    let restore = Cli::try_parse_from([
+        "tachi",
+        "backup",
+        "restore",
+        "20260401T120000Z",
+        "--db",
+        "global",
+    ])
+    .expect("backup restore should parse");
+    assert!(matches!(
+        restore.command,
+        Some(Commands::Backup {
+            action: BackupAction::Restore {
+                ref snapshot,
+                ref db,
+                json: false,
+            }
+        }) if snapshot == std::path::Path::new("20260401T120000Z")
+            && db.as_deref() == Some("global")
+    ));
+
+    assert!(
+        Cli::try_parse_from(["tachi", "backup", "restore", "snap", "--force"]).is_err(),
+        "`tachi backup restore --force` must not be exposed"
+    );
+}

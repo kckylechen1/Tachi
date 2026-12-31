@@ -203,6 +203,10 @@ pub(super) async fn run_cli_command(
             // Pre-handled above before run_cli_command dispatch.
             Ok(())
         }
+        Commands::Backup { .. } => {
+            // Pre-handled above before run_cli_command dispatch.
+            Ok(())
+        }
         Commands::Repair { .. } => {
             // Pre-handled above before run_cli_command dispatch.
             Ok(())

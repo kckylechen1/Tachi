@@ -3671,38 +3671,7 @@ fn maybe_backup_before_migration(
 
     let backed_up_header = {
         let mut dst = Connection::open(&backup_path)?;
-        let backup = rusqlite::backup::Backup::new(conn, &mut dst)?;
-        // W1-3: copy every page in ONE step; no pacing. The old
-        // `run_to_completion(128, 100ms)` slept 100 ms per 128 pages (a 390 MB
-        // store at 4 KiB pages ≈ 745 sleeps ≈ 75 s of pure idle). Pacing is
-        // the online-backup idiom for letting other users of the source run
-        // between steps. In-process it buys nothing: `MemoryStore`'s open
-        // funnel serializes in-process openers behind its startup lock for
-        // this whole call, and this connection has not begun a transaction.
-        //
-        // The tradeoff is for OTHER processes, and it depends on the journal
-        // mode:
-        // * WAL (every store this funnel has initialized): the single step
-        //   holds one read snapshot. Writers are not blocked, but a
-        //   checkpoint cannot advance past that snapshot until the copy
-        //   finishes, so the WAL may grow for the copy's duration.
-        // * Rollback journal (a legacy file on its first open here): the step
-        //   holds SHARED for the whole copy. A concurrent writer that needs
-        //   EXCLUSIVE waits, and if the copy outlasts its busy_timeout that
-        //   writer gets SQLITE_BUSY. Pacing only spread that exposure over a
-        //   much longer wall time; it did not remove it.
-        // Both an incremental and a single-step backup produce a consistent
-        // copy. The incremental form restarts from page 1 whenever another
-        // connection writes the source between steps, so pacing a busy store
-        // mostly made the backup slower to finish.
-        //
-        // `i32::MAX` pages is "all remaining pages" (`run_to_completion`
-        // rejects the C API's negative form). The sleep below is therefore
-        // never reached on the normal path: it only fires on `Busy`/`Locked`
-        // (another process holding an exclusive lock), where a short backoff
-        // beats a hot spin.
-        backup.run_to_completion(i32::MAX, Duration::from_millis(5), None)?;
-        drop(backup);
+        online_backup_connection(conn, &mut dst)?;
         // The copy's own stamp is the state that was actually backed up.
         super::version_policy::VersionHeader::read(&dst)?
     };
@@ -3714,6 +3683,115 @@ fn maybe_backup_before_migration(
         probe: backed_up_header.probe,
         outcome: BackupOutcome::Written(backup_path),
     })
+}
+
+/// Copy every page of `src` into `dst` using SQLite's online backup API in a
+/// single step (`i32::MAX` pages, 5 ms retry backoff only on `Busy`/`Locked`).
+///
+/// Safe on live WAL stores without stopping writers: the single step holds one
+/// read snapshot without the multi-minute idle pacing of incremental chunks.
+pub fn online_backup_connection(
+    src: &Connection,
+    dst: &mut Connection,
+) -> Result<(), rusqlite::Error> {
+    let backup = rusqlite::backup::Backup::new(src, dst)?;
+    backup.run_to_completion(i32::MAX, Duration::from_millis(5), None)
+}
+
+/// Create an owner-only (`0600` on Unix) online SQLite snapshot of `src_path`
+/// at `dst_path`, opening `src_path` strictly read-only.
+///
+/// If the snapshot fails partway through, `dst_path` is removed best-effort.
+pub fn online_backup_file(src_path: &Path, dst_path: &Path) -> std::io::Result<()> {
+    let _ = super::enable_simple_auto_extension();
+    super::register_sqlite_vec();
+
+    let src = Connection::open_with_flags(src_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(std::io::Error::other)?;
+
+    // Pre-create destination with 0600 permissions on Unix so the file is never
+    // exposed with broader permissions before SQLite writes to it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(dst_path)?;
+        std::fs::set_permissions(dst_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let result = (|| -> Result<(), rusqlite::Error> {
+        let mut dst = Connection::open(dst_path)?;
+        online_backup_connection(&src, &mut dst)?;
+        // Convert the snapshot copy (never the live source) to DELETE journal
+        // mode so the backup is a self-contained single file and subsequent
+        // read-only probes never materialize stray -wal/-shm sidecars.
+        let _ = dst.pragma_update(None, "journal_mode", "DELETE");
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(dst_path);
+        return Err(std::io::Error::other(err));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    Ok(())
+}
+
+/// Run `PRAGMA quick_check(1)` on a SQLite file opened read-only.
+///
+/// Returns `Ok(())` only when the pragma returns `"ok"`. Returns `Err(reason)`
+/// if the file cannot be opened as SQLite or fails `quick_check(1)`.
+pub fn quick_check_file(path: &Path) -> Result<(), String> {
+    let _ = super::enable_simple_auto_extension();
+    super::register_sqlite_vec();
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("open {} for quick_check: {e}", path.display()))?;
+    let outcome: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+        .map_err(|e| format!("PRAGMA quick_check(1) on {}: {e}", path.display()))?;
+    if outcome.eq_ignore_ascii_case("ok") {
+        Ok(())
+    } else {
+        Err(format!(
+            "PRAGMA quick_check(1) on {} failed: {outcome}",
+            path.display()
+        ))
+    }
+}
+
+/// Return the indices of expired backup entries from a newest-first slice.
+///
+/// An entry at index `idx` is expired when:
+/// - `max_count` is `Some(limit)` and `idx >= limit`, OR
+/// - `max_age_secs` is `Some(max_age)` and its timestamp is strictly older than
+///   `max_age` seconds relative to `now`.
+pub fn select_expired_backups<T>(
+    items_newest_first: &[(T, Option<jiff::Timestamp>)],
+    max_count: Option<usize>,
+    max_age_secs: Option<u64>,
+    now: jiff::Timestamp,
+) -> Vec<usize> {
+    let mut expired = Vec::new();
+    for (idx, (_, ts)) in items_newest_first.iter().enumerate() {
+        let over_count = max_count.is_some_and(|limit| idx >= limit);
+        let over_age = max_age_secs.is_some_and(|max_age| {
+            ts.is_some_and(|t| now.duration_since(t).as_secs() > max_age as i64)
+        });
+        if over_count || over_age {
+            expired.push(idx);
+        }
+    }
+    expired
 }
 
 fn remember_migration_fingerprint(conn: &Connection, db_path: &Path) -> Result<(), MemoryError> {
@@ -3747,8 +3825,16 @@ fn retain_recent_migration_backups(db_path: &Path) {
     // Lexicographic descending = newest first (ISO 8601 timestamp in filename).
     backups.sort_by_key(|b| std::cmp::Reverse(b.file_name()));
 
-    for old in backups.into_iter().skip(migration_backup_retain_count()) {
-        let _ = std::fs::remove_file(old.path());
+    let items: Vec<(PathBuf, Option<jiff::Timestamp>)> =
+        backups.iter().map(|b| (b.path(), None)).collect();
+    let expired = select_expired_backups(
+        &items,
+        Some(migration_backup_retain_count()),
+        None,
+        jiff::Timestamp::now(),
+    );
+    for idx in expired {
+        let _ = std::fs::remove_file(&items[idx].0);
     }
 }
 

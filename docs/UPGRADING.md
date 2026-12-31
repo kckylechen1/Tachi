@@ -27,7 +27,7 @@ This guide explains what changes between versions and what you need to do. Use [
 
 For an upgrade from a Product store at schema 1–38 to today's v2.2.0, use the archived v2.1.0 binary as an intermediate step. The v2.2.0 migrator requires schema 39 or later.
 
-1. Record the running service's actual binary, absolute Tachi home, global/project DB paths and resolved symlink targets. Stop every reader, writer and supervisor. Back up the old executable, the complete effective home and every physical store directory, including external DBs and SQLite sidecars.
+1. Record the running service's actual binary, absolute Tachi home, global/project DB paths and resolved symlink targets. Take an online backup of all registered stores with `tachi backup create` (and save a copy of the old executable if needed), then stop every reader, writer and supervisor before migrating.
 2. Download and verify the Apple Silicon CLI from the [v2.1.0 release](https://github.com/kckylechen1/Tachi/releases/tag/v2.1.0). Use its full path; Homebrew supplies the current version. With the verified service home and DB scope selected, use this archived CLI to plan and convert any legacy standalone filenames offline, then plan and apply the schema migration.
 3. While still stopped, use the same v2.1.0 executable and scope to confirm each bridged Product store is at 41. Only then switch to v2.2.0 and follow Part 3. [INSTALL Step 1b](INSTALL.md#step-1b-upgrade-an-existing-installation-to-220) gives the commands and the findings to check at each stage.
 
@@ -48,9 +48,9 @@ v2.1.0 advanced the store schema from 39 to 41 and introduced the resident HTTP 
 
 For a historical upgrade specifically to **v2.1.0**:
 
-1. Stop all readers, writers and supervisors. Back up the verified home, actual store directories and v2.0.0 service executable as described in [INSTALL Step 1b](INSTALL.md#step-1b-upgrade-an-existing-installation-to-220).
+1. Take an online backup of all registered stores with `tachi backup create` (and save the v2.0.0 service executable), then stop all readers, writers and supervisors as described in [INSTALL Step 1b](INSTALL.md#step-1b-upgrade-an-existing-installation-to-220).
 2. Use the verified v2.1.0 archive and the full-path `bridge_cli` and `scoped` invocation in Step 1b. Run `scoped "$bridge_cli" migrate --json`; inspect its paths against the inventory, then run `scoped "$bridge_cli" migrate --apply --json`. With the daemon stopped, a new scoped plan must show every existing store `up_to_date` at 41.
-3. A v2.0.0 binary refuses a store stamped 41. To roll back, restore the old executable, complete stores and original bindings before restarting v2.0.0.
+3. A v2.0.0 binary refuses a store stamped 41. To roll back, stop all writers, run `tachi backup restore <snapshot>` to restore the verified pre-upgrade stores, and restore the old executable before restarting v2.0.0.
 
 Because v41 is a Portable migration, Portable-profile stores (for example, downstream consumers of `portable-kernel`) also advance to 41 when opened by a kernel that includes it. Pin downstream kernels deliberately and keep a backup of any store you replay against a newer kernel.
 
@@ -110,10 +110,10 @@ Compact task briefs are more focused, and briefs show execution, adjudication, a
 
 Product stores gain coordination mailboxes, adjudication provenance, remote submissions, execution runs and review results. The shared v44 migration adds erasure for typed records.
 
-1. Stop all readers, writers and their service managers. Record the actual service executable, absolute Tachi home, configured global and project paths, and their physical targets. Back up that executable and home, including the manifest, and complete physical store directories and sidecars outside it. [INSTALL Step 1b](INSTALL.md#step-1b-upgrade-an-existing-installation-to-220) has the exact commands.
+1. Take an online backup of all registered stores with `tachi backup create` (and save the old service executable), then stop all readers, writers and their service managers. Record the actual service executable, absolute Tachi home, configured global and project paths, and their physical targets. [INSTALL Step 1b](INSTALL.md#step-1b-upgrade-an-existing-installation-to-220) has the exact commands.
 2. Install the v2.2.0 binary with the service stopped. Using the verified service home and DB arguments from the inventory, run the v2.2.0 plan for each Product scope, verify every reported path, then apply with that same scope. A v2.1.0 store already named `tachi-memory.db` needs only the schema migration.
 3. Confirm every existing Product store is `up_to_date` at 48 on a new plan. Run `tachi doctor`. Restart the same service manager and verify the running daemon's version, Git revision and database readiness. For Portable stores, use the downstream application's pinned kernel and its backup/upgrade procedure; its expected stamp is 44.
-4. To roll back after migration, stop the new binary and all other writers. Preserve any post-upgrade writes you need. Restore the matching old home, executable and complete store directories to the physical paths in your inventory. Verify symlink and service bindings before restarting v2.1.0.
+4. To roll back after migration, stop the new binary and all other writers, then run `tachi backup restore <snapshot>` (which verifies the snapshot with `PRAGMA quick_check(1)`, saves `<db>.pre_restore.<timestamp>`, and clears stale `-wal`/`-shm` sidecars). Restore the matching old executable before restarting v2.1.0.
 
 ### Third-party MCP connections move to the host
 

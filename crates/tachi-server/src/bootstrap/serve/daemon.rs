@@ -486,8 +486,41 @@ pub(super) async fn run_daemon_background(
         );
         handles.push(daily);
         eprintln!("[daemon] daily pipeline scheduled for 04:00 Asia/Shanghai");
+
+        let backup_config = crate::backup::BackupScheduleConfig::from_env();
+        if backup_config.is_enabled() {
+            let backup_home = app_home.to_path_buf();
+            let backup_shutdown = ct.clone();
+            let scheduled_backup = spawn_background_loop(
+                "scheduled_backup",
+                ct.clone(),
+                LOOP_RESTART_PAUSE,
+                move || {
+                    let backup_home = backup_home.clone();
+                    let backup_shutdown = backup_shutdown.clone();
+                    Box::pin(async move {
+                        let _ = backup_shutdown
+                            .run_until_cancelled(run_scheduled_backup_loop(
+                                backup_home,
+                                backup_config,
+                            ))
+                            .await;
+                    })
+                },
+            );
+            handles.push(scheduled_backup);
+            eprintln!(
+                "[daemon] scheduled backups enabled (interval={}s, max_count={:?}, max_age_secs={:?})",
+                backup_config.interval.as_secs(),
+                backup_config.max_count,
+                backup_config.max_age_secs
+            );
+        } else {
+            eprintln!("[daemon] scheduled backups disabled via config");
+        }
     } else {
         eprintln!("[daemon] daily pipeline disabled for scoped daemon");
+        eprintln!("[daemon] scheduled backups disabled for scoped daemon");
     }
 
     ct.cancelled().await;
@@ -498,6 +531,36 @@ pub(super) async fn run_daemon_background(
     );
     for handle in handles {
         let _ = handle.await;
+    }
+}
+
+async fn run_scheduled_backup_loop(
+    app_home: PathBuf,
+    config: crate::backup::BackupScheduleConfig,
+) {
+    let mut interval = tokio::time::interval(config.interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await; // consume immediate first tick
+    loop {
+        interval.tick().await;
+        let home = app_home.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::backup::run_scheduled_backup_tick(&home, &config)
+        })
+        .await
+        {
+            Ok(Ok(Some((dir, store_count, pruned_count)))) => {
+                eprintln!(
+                    "[scheduled-backup] completed: {} ({} store(s), {} pruned)",
+                    dir.display(),
+                    store_count,
+                    pruned_count
+                );
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => eprintln!("[scheduled-backup] failed: {e}"),
+            Err(e) => eprintln!("[scheduled-backup] task join failed: {e}"),
+        }
     }
 }
 

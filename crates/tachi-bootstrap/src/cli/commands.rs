@@ -1,5 +1,6 @@
 use super::{
-    A2aAction, AgentAcpAction, BrokerAction, BuildAction, CardAction, CardsAction, CleanAction,
+    A2aAction, AgentAcpAction, BackupAction, BrokerAction, BuildAction, CardAction, CardsAction,
+    CleanAction,
     DaemonAction, DeleteAction, DistillAction, EnvAction, EvalAction, FoundryAction, GcAction,
     HarnessAction, HostAction, HubAction, InjectionSurfaceAction, ManifestAction, McpAction,
     PokeAction, RepairAction, RescueAction, VaultAction, WatcherAction, WikiAction, WorktreeAction,
@@ -609,6 +610,11 @@ pub enum Commands {
     Foundry {
         #[command(subcommand)]
         action: FoundryAction,
+    },
+    /// Online SQLite backup, snapshot listing, and verified restore.
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
     },
     /// PR-5: data-fix operations across manifest DBs (FTS rebuild, retention
     /// backfill, quarantine resolution, foundry job purge, integrity check,

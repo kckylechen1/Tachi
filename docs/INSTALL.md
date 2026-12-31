@@ -192,10 +192,29 @@ v2.2.0 can migrate a Product store stamped 39 or later. For **schemas 1–38** (
 
 Before stopping anything, record the service's executable, service manager, port, working directory, effective absolute Tachi home, global DB and project bindings. Read the launch configuration for `TACHI_HOME`, `MEMORY_DB_PATH`, `--global-db`, `--project-db` or `--no-project-db`. Compare the selected paths with the running daemon, its manifest in the effective home and the actual opened DB files. Include registered project stores, repo-local stores and any other custom DBs. For each symlink record both its visible path and its resolved physical target. Keep this inventory for the backup, both migration passes and rollback.
 
-### 1. Stop the actual service manager and every reader/writer
+### 1. Create an online backup of all stores before upgrading
 
-Identify how **this installation** starts Tachi. A launchd `KeepAlive` agent
-respawns a bare-killed process. Use the one matching stop command:
+You can snapshot every registered Tachi store while the resident daemon is still running — `tachi backup create` uses SQLite's online backup API (`rusqlite::backup::Backup`) against read-only connections and writes owner-only (`0700`/`0600`) snapshots under `TACHI_HOME/backups/<timestamp>/` (or an explicit `--output` directory):
+
+```bash
+tachi backup create
+# Or write to a dedicated pre-upgrade directory:
+# tachi backup create --output "$HOME/tachi-pre-v2.2.0-$(date +%Y%m%d-%H%M%S)"
+tachi backup list
+```
+
+Record the snapshot ID or directory printed by `tachi backup create`. If you may also need to roll back the **service executable** or non-database config files (`manifest.json`, vault), copy the old binary separately:
+
+```bash
+umask 077
+service_binary=/absolute/path/to/verified/service/tachi
+"$service_binary" --version
+cp -pL "$service_binary" "$HOME/tachi-old-$(date +%Y%m%d-%H%M%S)"
+```
+
+### 2. Stop the actual service manager and every reader/writer before offline migration
+
+Before running an offline `tachi migrate` or `tachi backup restore`, identify how **this installation** starts Tachi. A launchd `KeepAlive` agent respawns a bare-killed process. Use the one matching stop command:
 
 ```bash
 brew services stop tachi   # only if Homebrew services manages this daemon
@@ -207,32 +226,7 @@ Or, if the shell installer's LaunchAgent manages it:
 launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.kckylechen.tachi.daemon.plist"
 ```
 
-For an unmanaged daemon only, use `tachi daemon kill`. Stop editor/CLI MCP
-hosts with legacy process-launch entries, scheduled jobs, and every other reader or writer of
-these stores. Check `tachi daemon status` and the actual service manager: no
-daemon may still be running or configured to respawn. If a stop command fails
-or another writer remains, resolve that before copying or migrating. Do not
-copy a live WAL database.
-
-### 2. Back up stores and the **old** binary, before any upgrade
-
-Use the verified absolute paths from the inventory. Copy the effective Tachi home (including the manifest and vault), the **actual service executable** and every physical store directory, including all SQLite sidecars. A copy of a symlink inside the home preserves the link; copy the external target directory separately. Keep backups outside every source directory.
-
-```bash
-umask 077
-service_binary=/absolute/path/to/verified/service/tachi
-service_home=/absolute/path/to/verified/tachi-home
-backup_dir="$HOME/tachi-pre-v2.2.0-$(date +%Y%m%d-%H%M%S)"
-mkdir -m 700 "$backup_dir"
-"$service_binary" --version
-cp -pL "$service_binary" "$backup_dir/tachi-old"
-cp -Rp "$(realpath "$service_home")" "$backup_dir/tachi-home"
-# Repeat for each actual store directory outside that home, using a unique label.
-physical_store_dir=/absolute/path/to/resolved/store-directory
-cp -Rp "$physical_store_dir" "$backup_dir/store-01"
-```
-
-Record each backup destination next to its physical source and original binding. Verify the copied executable's version and check that each backed-up database and its sidecars are present where expected.
+For an unmanaged daemon only, use `tachi daemon kill`. Stop editor/CLI MCP hosts with legacy process-launch entries, scheduled jobs, and every other reader or writer of these stores. Check `tachi daemon status` and the actual service manager: no daemon may still be running or configured to respawn. If a stop command fails or another writer remains, resolve that before migrating or restoring.
 
 ### 3. Bridge Product schemas 1–38 with the archived v2.1.0 CLI
 
@@ -352,7 +346,14 @@ scoped "$new_cli" daemon status
 curl -fsS "http://127.0.0.1:${service_port}/health"   # compare git_sha and db_ready
 ```
 
-If a store was `skipped_locked`, stop its remaining writer, then rerun the same scoped plan and apply. For rollback, stop all writers and supervisors again. Preserve any post-upgrade data you need, then restore each complete store directory to its **original physical location**, including targets outside the Tachi home. Restore the saved home, bindings and original service executable. Verify all links resolve to their inventoried targets and the old executable reports its original version before restarting the original service.
+If a store was `skipped_locked`, stop its remaining writer, then rerun the same scoped plan and apply. For rollback, stop all writers and supervisors first, then restore from your snapshot with `tachi backup restore`:
+
+```bash
+tachi backup list
+tachi backup restore <snapshot-id-or-dir>
+```
+
+`tachi backup restore` refuses to run while any daemon lock is active, verifies every backup file with `PRAGMA quick_check(1)`, preserves the current database as `<db>.pre_restore.<timestamp>`, clears stale `-wal` and `-shm` sidecars, and atomically moves the verified copy into place. Restore the original service executable if rolling back across schema versions, verify its version, and restart the original service.
 
 ---
 

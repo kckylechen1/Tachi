@@ -1098,6 +1098,46 @@ pub enum HubAction {
     },
 }
 
+/// Online SQLite backup, snapshot listing, and verified offline restore.
+#[derive(Subcommand, Debug, Clone)]
+pub enum BackupAction {
+    /// Create an online SQLite snapshot of manifest stores without stopping the daemon.
+    Create {
+        /// Restrict to a single DB by manifest label / scope hint
+        /// (e.g. "global", "project:hapi", or an absolute path).
+        #[arg(long, value_name = "LABEL")]
+        db: Option<String>,
+        /// Write the snapshot into an explicit directory instead of TACHI_HOME/backups/<timestamp>/.
+        #[arg(long, value_name = "DIR")]
+        output: Option<PathBuf>,
+        /// Emit machine-readable JSON instead of human summary output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List managed snapshots under TACHI_HOME/backups sorted newest first.
+    List {
+        /// Emit machine-readable JSON instead of a human-readable table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a backup with PRAGMA quick_check(1) and restore it offline.
+    ///
+    /// Refuses to run while any Tachi daemon lock holds a live PID. Saves the
+    /// existing live database as `<db>.pre_restore.<timestamp>` before replacing it.
+    Restore {
+        /// Snapshot directory, snapshot ID under TACHI_HOME/backups/, or backup .db file path.
+        #[arg(value_name = "SNAPSHOT")]
+        snapshot: PathBuf,
+        /// Restrict a multi-store snapshot to one DB label, or identify the target DB
+        /// when restoring a standalone .db file without metadata.json.
+        #[arg(long, value_name = "LABEL")]
+        db: Option<String>,
+        /// Emit machine-readable JSON instead of human summary output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand, Debug, Clone)]
 pub enum McpAction {
     /// Read or control an existing result task through the local MCP daemon.

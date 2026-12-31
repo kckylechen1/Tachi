@@ -264,6 +264,10 @@ pub(super) async fn run_pre_serve_command(
                 .await?;
             Ok(true)
         }
+        Commands::Backup { action } => {
+            crate::backup::run_backup_command(action.clone(), app_home)?;
+            Ok(true)
+        }
         Commands::Repair {
             action,
             db,

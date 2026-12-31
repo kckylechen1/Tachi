@@ -36,7 +36,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 
 use crate::manifest::{DbEntry, Manifest};
 use tachi_bootstrap::cli::{
@@ -421,20 +421,8 @@ fn resolve_rules(rule_filter: &[String]) -> Vec<String> {
 pub fn backup_db(path: &Path) -> std::io::Result<PathBuf> {
     let ts = memcore::time_compat::backup_stamp(jiff::Timestamp::now());
     let backup = sibling_with_suffix(path, &format!("bak.{ts}"));
-    let _ = memcore::db::enable_simple_auto_extension();
-    memcore::db::register_sqlite_vec();
-    let src = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(sqlite_io_error)?;
-    let mut dst = Connection::open(&backup).map_err(sqlite_io_error)?;
-    let backup_job = rusqlite::backup::Backup::new(&src, &mut dst).map_err(sqlite_io_error)?;
-    backup_job
-        .run_to_completion(128, std::time::Duration::from_millis(100), None)
-        .map_err(sqlite_io_error)?;
+    memcore::db::online_backup_file(path, &backup)?;
     Ok(backup)
-}
-
-fn sqlite_io_error(e: rusqlite::Error) -> std::io::Error {
-    std::io::Error::other(e)
 }
 
 fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {

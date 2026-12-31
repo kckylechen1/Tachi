@@ -100,7 +100,8 @@ pub use agent_acp_actions::AgentAcpAction;
 pub use broker_actions::BrokerAction;
 pub use commands::{Commands, HistoryArgs, RecallCoverageArgs};
 pub use maintenance_actions::{
-    BuildAction, CardAction, CardsAction, CleanAction, DaemonAction, DedupeAction, DeleteAction,
+    BackupAction, BuildAction, CardAction, CardsAction, CleanAction, DaemonAction, DedupeAction,
+    DeleteAction,
     DistillAction, EvalAction, FoundryAction, GcAction, HarnessAction, HarnessActivityArgs,
     HostAction, HubAction, InjectionSurfaceAction, LifecycleConsistencyAction, ManifestAction,
     McpAction, McpTaskAction, McpTaskArgs, PokeAction, QuarantineAction, RepairAction,

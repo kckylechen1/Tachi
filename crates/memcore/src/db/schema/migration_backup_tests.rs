@@ -755,3 +755,47 @@ fn retain_keeps_only_n_most_recent() {
         "newest backup should be retained, kept: {kept_names:?}"
     );
 }
+
+#[test]
+fn select_expired_backups_applies_count_and_age_limits() {
+    let now = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+    let t0 = now.checked_sub(jiff::SignedDuration::from_secs(60)).unwrap();
+    let t1 = now.checked_sub(jiff::SignedDuration::from_secs(3_600)).unwrap();
+    let t2 = now.checked_sub(jiff::SignedDuration::from_secs(10 * 86_400)).unwrap();
+    let t3 = now.checked_sub(jiff::SignedDuration::from_secs(40 * 86_400)).unwrap();
+
+    let items = vec![
+        ("s0", Some(t0)),
+        ("s1", Some(t1)),
+        ("s2", Some(t2)),
+        ("s3", Some(t3)),
+    ];
+
+    assert_eq!(select_expired_backups(&items, Some(2), None, now), vec![2, 3]);
+    assert_eq!(
+        select_expired_backups(&items, None, Some(30 * 86_400), now),
+        vec![3]
+    );
+    assert_eq!(
+        select_expired_backups(&items, Some(3), Some(5 * 86_400), now),
+        vec![2, 3]
+    );
+}
+
+#[test]
+fn online_backup_file_and_quick_check_work_on_live_wal_db() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_path = tmp.path().join("live.db");
+    let dst_path = tmp.path().join("snap.db");
+
+    let conn = Connection::open(&src_path).expect("open src");
+    conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('ok');")
+        .expect("seed wal db");
+
+    online_backup_file(&src_path, &dst_path).expect("online backup");
+    quick_check_file(&dst_path).expect("quick_check on valid snapshot");
+
+    let bad_path = tmp.path().join("corrupt.db");
+    std::fs::write(&bad_path, b"corrupt bytes").expect("write corrupt");
+    assert!(quick_check_file(&bad_path).is_err());
+}

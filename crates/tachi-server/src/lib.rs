@@ -24,6 +24,7 @@ mod action_effect;
 mod agent_eval;
 mod agent_markdown;
 mod agent_registry;
+mod backup;
 mod bootstrap;
 #[cfg(feature = "bootstrap-test-api")]
 #[doc(hidden)]
