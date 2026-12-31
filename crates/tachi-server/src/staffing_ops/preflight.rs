@@ -715,6 +715,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn research_preflight_exposes_one_read_only_turn_without_starting_work() {
+        let bin = tempfile::tempdir().unwrap();
+        let run = run_preflight_with_path(
+            bin.path(),
+            json!({"action":"preflight", "worker":"codex", "profile":"codex_sol_research"}),
+        );
+        let value: Value = serde_json::from_str(&run.result.unwrap()).unwrap();
+        assert_eq!(run.runs_root_before, run.runs_root_after);
+        assert_eq!(value["profile"]["resolved"], "codex_sol_research");
+        assert_eq!(value["transport"], "acp_native");
+        let contract = &value["profile_contract"];
+        assert_eq!(contract["dialect"], "codex_app_server");
+        assert_eq!(contract["model"], "gpt-6.1-sol");
+        assert_eq!(contract["effort"], "high");
+        assert_eq!(contract["writable"], false);
+        assert_eq!(contract["max_turns"], 1);
+        assert_eq!(contract["turn_timeout_secs"], 900);
+        assert_eq!(contract["lifetime_timeout_secs"], 900);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn preflight_creates_no_run_artifacts_and_leaks_no_secret_environment() {
         let _canary =
             crate::test_support::EnvRestore::set("TACHI_PREFLIGHT_CANARY_SECRET", "s3cr3t-canary");

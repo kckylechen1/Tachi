@@ -291,6 +291,26 @@ pub const DISPATCH_PROFILES: &[DispatchProfileDef] = &[
             turn_timeout_secs: 300,
         },
     ),
+    DispatchProfileDef {
+        role: "explore",
+        inject_tachi_mcp: false,
+        allowed_facades: &[],
+        common_skills: &[WAZA_READ],
+        evidence_required: &["sources", "extracts", "caveats"],
+        strong_against: &["source_gathering"],
+        ..native_profile(
+            "codex_sol_research",
+            "Codex Sol Researcher",
+            "codex",
+            "gpt-6.1-sol",
+            false,
+            NativeSessionPolicy {
+                effort: Some("high"),
+                max_turns: 1,
+                turn_timeout_secs: 900,
+            },
+        )
+    },
     native_profile(
         "codex_astra_review",
         "Codex Astra Reviewer",
@@ -720,6 +740,26 @@ where
             return Err("dsh_executor does not support a worker override".to_string());
         }
         if let Some(native) = native_session_profile(profile.name) {
+            // Legacy launches take their MCP grant from the top-level fields.
+            // Keep both views fixed for native profiles without MCP access.
+            if !profile.inject_tachi_mcp {
+                if params.inject_tachi_mcp == Some(true)
+                    || !params.allowed_mcp_servers.is_empty()
+                    || params.mcp_access.as_ref().is_some_and(|access| {
+                        access.inject_tachi_mcp == Some(true)
+                            || !access.allowed_facades.is_empty()
+                            || !access.allowed_mcp_servers.is_empty()
+                            || access.write_actions == Some(true)
+                            || access.github_read == Some(true)
+                    })
+                {
+                    return Err(format!(
+                        "native profile '{}' does not allow MCP access",
+                        profile.name
+                    ));
+                }
+                params.mcp_access = None;
+            }
             if params
                 .stage
                 .as_deref()

@@ -55,6 +55,94 @@ fn prepare(
     .unwrap()
 }
 
+#[test]
+fn research_backend_keeps_the_read_only_contract_in_the_managed_run() {
+    let _guard = crate::utils::global_test_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _adapters = crate::test_support::NativeAdapterFixture::new();
+    let root = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvRestore::set_path("TACHI_HOME", root.path());
+    let server = crate::staffing_ops::tests::test_server();
+    let request = StaffAssignmentRequest::new(
+        tachi_params::TachiDispatchReason::ExplicitUserRequest,
+        "gather sources",
+    )
+    .with_profile("codex_sol_research");
+    let start = resolve_staff_dispatch_start(
+        &server,
+        request,
+        jiff::Timestamp::now(),
+        tachi_params::ExecutionLevel::L1,
+    );
+    if !tachi_dispatch::native_sandbox_available() {
+        assert!(start.err().unwrap().contains("unavailable"));
+        return;
+    }
+    let mut start = start.unwrap();
+    let transport = start.harness_transport.as_deref().unwrap();
+    start.mechanics.env_id = Some("research-env".into());
+    compile_dispatch_contract_from_mechanics(
+        &mut start.mechanics,
+        &start.agent_norm,
+        transport,
+        &start.resolved_profile,
+        &[],
+        None,
+    )
+    .unwrap();
+    let grant = mint_execution_grant_from_mechanics(
+        &mut start.mechanics,
+        "research",
+        &crate::exec_env_ops::EnvResolution::Managed {
+            cwd: root.path().to_string_lossy().into_owned(),
+            env_id: "research-env".into(),
+        },
+    )
+    .unwrap();
+    let access = grant.mcp_access.as_ref().unwrap();
+    assert_eq!(access.inject_tachi_mcp, Some(false));
+    assert!(access.allowed_facades.is_empty());
+    assert!(access.allowed_mcp_servers.is_empty());
+    let config = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(prepare_workspace_and_mcp(
+            &server,
+            root.path(),
+            &start.dispatch_id,
+            access.inject_tachi_mcp.unwrap_or(false),
+            start.tool_profile.as_deref(),
+            Some(&start.dispatch_id),
+            None,
+        ))
+        .unwrap();
+    assert!(config.is_none());
+    let backend = prepare(
+        root.path(),
+        &start.resolved_assignment,
+        &grant,
+        &[],
+        transport,
+    );
+    let DispatchExecution::NativeAcp(spec) = backend.execution else {
+        panic!("expected a native session")
+    };
+    assert!(spec.mcp_servers.is_empty());
+    assert!(spec.managed);
+    assert_eq!(spec.permission_label, "server-read-only");
+    let mut expected =
+        serde_json::to_value(tachi_dispatch::native_session_profile("codex_sol_research").unwrap())
+            .unwrap();
+    expected["permission_policy"] = json!("server_confined_typed_tools");
+    assert_eq!(spec.metadata["profile_contract"], expected);
+    assert_eq!(
+        spec.session_record_path,
+        Some(root.path().join("acp-session.json"))
+    );
+}
+
 #[tokio::test]
 async fn descriptor_bound_backend_cannot_follow_a_replaced_directory() {
     let root = tempfile::tempdir().unwrap();

@@ -30,6 +30,7 @@ fn typed_staff_server_resolver_preserves_fixed_native_profile_semantics() {
     let server = crate::staffing_ops::tests::test_server();
     for (name, worker) in [
         ("codex_sol_review", Some("codex")),
+        ("codex_sol_research", Some("codex")),
         ("codex_astra_review", None),
         ("codex_terra_write", Some("codex")),
         ("opencode_sol_review", Some("opencode")),

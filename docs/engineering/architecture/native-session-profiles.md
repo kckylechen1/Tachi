@@ -13,6 +13,7 @@ separately admitted `dsh_executor` headless path remains distinct.
 | Profile | Provider | Requested model | Requested effort | Workspace writes | Turns | Seconds per turn |
 | --- | --- | --- | --- | --- | --- | --- |
 | `codex_sol_review` | Codex | `gpt-6.1-sol` | `high` | No | 4 | 300 |
+| `codex_sol_research` | Codex | `gpt-6.1-sol` | `high` | No | 1 | 900 |
 | `codex_astra_review` | Codex | `gpt-6-astra` | `xhigh` | No | 4 | 600 |
 | `codex_terra_write` | Codex | `gpt-6.1-terra` | `high` | Managed worktree | 8 | 600 |
 | `opencode_review` | OpenCode | `openai/gpt-6.1-sol` (default; overridable within `staff.json`) | Unspecified | No | 4 | 300 |
@@ -21,7 +22,15 @@ separately admitted `dsh_executor` headless path remains distinct.
 | `opencode_astra_review` | OpenCode | `openai/gpt-6-astra` (default; overridable within `staff.json`) | Unspecified | No | 4 | 600 |
 | `opencode_terra_write` | OpenCode | `openai/gpt-6.1-terra` (default; overridable within `staff.json`) | Unspecified | Managed worktree | 8 | 600 |
 
-All eight profiles share Tachi's native session supervisor. Codex uses its local
+`codex_sol_research` gathers sources, extracts and caveats under the read-only
+review stage. Tachi injects no MCP servers or facades into this profile.
+Its single turn writes the report and finishes immediately without
+an instruction or mailbox follow-up. The 900-second lifetime includes setup.
+The runner reserves the last 10 seconds for stopping the adapter and cleanup.
+The terminal receipt follows cleanup and can arrive later.
+Remote review destinations cannot select this research role.
+
+All nine profiles share Tachi's native session supervisor. Codex uses its local
 app-server dialect and stays fixed to its profile model; OpenCode uses ACP, as
 listed below. For OpenCode native profiles, `$TACHI_HOME/staff.json` (read on
 each `start`/`preflight` when regular and not group/world-writable; omitting it

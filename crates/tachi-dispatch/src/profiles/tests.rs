@@ -524,6 +524,55 @@ fn staff_no_profile_and_retired_profile_do_not_select_replacement_models() {
 }
 
 #[test]
+fn research_cannot_extend_its_budget_or_switch_to_execution() {
+    let mut request = params("codex_sol_research");
+    request.timeout_secs = 3600;
+    let resolved = resolve_for_identity_test(&mut request);
+    assert_eq!(request.timeout_secs, 900);
+    assert_eq!(request.max_turns, Some(1));
+    assert_eq!(request.stage.as_deref(), Some("review"));
+    assert_eq!(resolved.mcp_access.write_actions, Some(false));
+
+    let reject = |request: &mut TachiDispatchParams| {
+        resolve_and_apply_dispatch_profile(
+            request,
+            |_| Ok(Vec::new()),
+            |_| Ok(Vec::new()),
+            |_| false,
+        )
+        .unwrap_err()
+    };
+    let mut legacy = request.clone();
+    legacy.inject_tachi_mcp = Some(true);
+    assert!(reject(&mut legacy).contains("does not allow MCP access"));
+    legacy.inject_tachi_mcp = None;
+    let access = legacy.mcp_access.as_mut().unwrap();
+    access.allowed_facades.push("tachi_memory".into());
+    assert!(reject(&mut legacy).contains("does not allow MCP access"));
+
+    request.max_turns = Some(2);
+    assert!(reject(&mut request).contains("turn ceiling"));
+
+    let mut staff = StaffAssignmentRequest::new(TachiDispatchReason::ExplicitUserRequest, "gather")
+        .with_profile("codex_sol_research");
+    let resolve = |request: &mut StaffAssignmentRequest| {
+        resolve_and_apply_staff_assignment_profile(
+            request,
+            |_| Ok(Vec::new()),
+            |_| Ok(Vec::new()),
+            |_| false,
+        )
+    };
+    staff.stage = Some("execute".into());
+    assert!(resolve(&mut staff).unwrap_err().contains("fixes its stage"));
+    staff.stage = None;
+    staff.model = Some("gpt-6.1-terra".into());
+    assert!(resolve(&mut staff)
+        .unwrap_err()
+        .contains("OpenCode native profiles"));
+}
+
+#[test]
 fn direct_native_profile_rejects_model_and_transport_override() {
     let mut request = params("codex_sol_review");
     request.model = Some("gpt-6-astra".into());

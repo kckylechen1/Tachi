@@ -505,13 +505,44 @@ printf '%s\n' '{"jsonrpc":"2.0","id":"tachi-acp-3","result":{}}'
 #[cfg(unix)]
 #[tokio::test]
 async fn native_acp_timeout_returns_runner_owned_terminal_liveness() {
+    assert_slow_adapter_timeout(
+        tempfile::tempdir().unwrap().path(),
+        "#!/bin/sh\nsleep 30\n",
+        json!({}),
+        std::time::Duration::from_millis(100),
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn single_research_turn_reserves_time_to_stop_a_stubborn_adapter() {
+    let root = tempfile::tempdir().unwrap();
+    // This adapter ignores EOF and TERM. It must be gone before the late write,
+    // even when it never sends the initial protocol response.
+    assert_slow_adapter_timeout(
+        root.path(),
+        "#!/bin/sh\ntrap '' TERM\n: > started\nsleep 7\n: > late\nsleep 20\n",
+        json!({"requested_profile":"codex_sol_research"}),
+        std::time::Duration::from_secs(11),
+    )
+    .await;
+    assert!(root.path().join("started").exists());
+    assert!(!root.path().join("late").exists());
+}
+
+#[cfg(unix)]
+async fn assert_slow_adapter_timeout(
+    root: &std::path::Path,
+    script: &str,
+    metadata: serde_json::Value,
+    timeout: std::time::Duration,
+) {
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
 
-    let temp = tempfile::tempdir().expect("temp ACP run directory");
-    let adapter = temp.path().join("slow-adapter.sh");
-    std::fs::write(&adapter, "#!/bin/sh\nsleep 30\n").expect("write slow ACP adapter");
+    let adapter = root.join("slow-adapter.sh");
+    std::fs::write(&adapter, script).expect("write slow ACP adapter");
     let mut permissions = std::fs::metadata(&adapter)
         .expect("adapter metadata")
         .permissions();
@@ -527,7 +558,7 @@ async fn native_acp_timeout_returns_runner_owned_terminal_liveness() {
             mcp_servers: Vec::new(),
             command: "/bin/sh".to_string(),
             args: vec![adapter.to_string_lossy().to_string()],
-            cwd: temp.path().to_path_buf(),
+            cwd: root.to_path_buf(),
             cwd_authority: None,
             prompt: "timeout test".to_string(),
             mode: super::NativeAcpRunMode::OneShot,
@@ -535,15 +566,15 @@ async fn native_acp_timeout_returns_runner_owned_terminal_liveness() {
             session: None,
             session_record_path: None,
             session_distill_path: None,
-            metadata: json!({}),
+            metadata,
             env: HashMap::new(),
             env_remove: std::collections::HashSet::new(),
         },
-        temp.path(),
-        &temp.path().join("trajectory.jsonl"),
+        root,
+        &root.join("trajectory.jsonl"),
         "timeout-dispatch",
         "codex",
-        Duration::from_millis(100),
+        timeout,
         false,
     )
     .await;
