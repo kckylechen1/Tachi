@@ -516,6 +516,21 @@ async fn call_daemon_tool_raw_with_phases_and_access(
     let tool_name = params.name.as_ref().to_string();
     let mut transport_config = StreamableHttpClientTransportConfig::with_uri(info.url.clone());
     let mut headers = HashMap::new();
+    if tool_name == "tachi_memory"
+        && matches!(
+            params
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("action"))
+                .and_then(Value::as_str),
+            Some("update" | "forget" | "history" | "restore")
+        )
+    {
+        headers.insert(
+            HeaderName::from_static("x-tachi-memory-version"),
+            HeaderValue::from_static("2"),
+        );
+    }
     if let Some(project) = proxy_project {
         match HeaderValue::from_str(project) {
             Ok(value) => {

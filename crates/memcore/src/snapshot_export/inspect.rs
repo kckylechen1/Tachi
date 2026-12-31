@@ -57,18 +57,17 @@ fn require_columns(conn: &Connection, table: &str, required: &str) -> Result<(),
 
 pub(super) fn inspect(conn: &Connection) -> Result<SchemaCapabilities, SnapshotError> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let profile = profile_for_version(version)?;
-    if let Some(token) = db::store_identity::read_stamp(conn, db::STORE_PROFILE_KEY)?
-        .filter(|token| token != profile.as_str())
-    {
-        return Err(SnapshotError::InvalidSchema(format!(
-            "profile {token} conflicts with v{version}"
-        )));
-    }
     let tables = conn
         .prepare("SELECT name FROM sqlite_schema WHERE type='table'")?
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<Result<HashSet<_>, _>>()?;
+    let stamp = db::store_identity::read_stamp(conn, db::STORE_PROFILE_KEY)?;
+    let profile = profile_for_version(version, stamp.as_deref(), &tables)?;
+    if let Some(token) = stamp.filter(|token| token != profile.as_str()) {
+        return Err(SnapshotError::InvalidSchema(format!(
+            "profile {token} conflicts with v{version}"
+        )));
+    }
     if !tables.contains("memories") {
         return Err(SnapshotError::InvalidSchema(
             "missing memories table".into(),
@@ -118,10 +117,43 @@ pub(super) fn inspect(conn: &Connection) -> Result<SchemaCapabilities, SnapshotE
     })
 }
 
-pub(super) fn profile_for_version(version: i64) -> Result<StoreProfile, SnapshotError> {
+pub(super) fn validate_profile_version(
+    version: i64,
+    profile: StoreProfile,
+) -> Result<StoreProfile, SnapshotError> {
+    match (version, profile) {
+        (41 | 44 | 49, StoreProfile::PortableKernel) => Ok(StoreProfile::PortableKernel),
+        (48 | 49, StoreProfile::TachiFull) => Ok(StoreProfile::TachiFull),
+        (41 | 44 | 48, _) => Err(SnapshotError::InvalidSchema(format!(
+            "profile {} conflicts with v{version}",
+            profile.as_str()
+        ))),
+        _ => Err(SnapshotError::UnsupportedVersion(version)),
+    }
+}
+
+pub(super) fn profile_for_version(
+    version: i64,
+    stamp: Option<&str>,
+    tables: &HashSet<String>,
+) -> Result<StoreProfile, SnapshotError> {
     match version {
         41 | 44 => Ok(StoreProfile::PortableKernel),
         48 => Ok(StoreProfile::TachiFull),
+        49 => match stamp {
+            Some(token) if token == StoreProfile::PortableKernel.as_str() => {
+                Ok(StoreProfile::PortableKernel)
+            }
+            Some(token) if token == StoreProfile::TachiFull.as_str() => Ok(StoreProfile::TachiFull),
+            Some(token) => Err(SnapshotError::InvalidSchema(format!(
+                "profile {token} conflicts with v{version}"
+            ))),
+            None => Ok(if tables.contains("foundry_jobs") {
+                StoreProfile::TachiFull
+            } else {
+                StoreProfile::PortableKernel
+            }),
+        },
         _ => Err(SnapshotError::UnsupportedVersion(version)),
     }
 }

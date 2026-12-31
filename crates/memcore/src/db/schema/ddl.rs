@@ -2055,6 +2055,32 @@ pub(super) const MIGRATED_INDEXES_CHUNKS: &[(SchemaScope, &str)] = &[
     ),
 ];
 
+/// Post-v39 Portable table chunk installed by migration `v49_memory_revisions`.
+/// Kept outside frozen v39 `BASE_SCHEMA_CHUNKS` so historical v39/v43 portable
+/// inventory fixtures remain intact while both `PortableKernel` and `TachiFull`
+/// install it via migration v49.
+const MEMORY_REVISIONS_SCHEMA_CHUNK: (SchemaScope, &str) = (
+    SchemaScope::Portable,
+    r#"
+        CREATE TABLE IF NOT EXISTS memory_revisions (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            memory_id     TEXT NOT NULL,
+            revision      INTEGER NOT NULL,
+            event_type    TEXT NOT NULL CHECK (event_type IN ('update', 'archive', 'restore', 'rollback')),
+            previous_text TEXT NOT NULL DEFAULT '',
+            new_text      TEXT NOT NULL DEFAULT '',
+            archived      INTEGER NOT NULL DEFAULT 0,
+            actor         TEXT NOT NULL DEFAULT '',
+            reason        TEXT NOT NULL DEFAULT '',
+            created_at    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_revisions_memory_rev
+            ON memory_revisions(memory_id, revision DESC);
+"#,
+);
+
+pub(crate) const MEMORY_REVISIONS_DDL: &str = MEMORY_REVISIONS_SCHEMA_CHUNK.1;
+
 #[cfg(test)]
 mod golden_tests {
     use super::*;

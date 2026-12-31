@@ -46,6 +46,7 @@ catalogue! {
     46, "v46_remote_submissions", Product, |conn, context, _report| { if context.profile.includes_product() { crate::db::schema::migrate_v46_remote_submissions(conn)?; } Ok(()) };
     47, "v47_remote_execution_runs", Product, |conn, context, _report| { if context.profile.includes_product() { crate::db::schema::migrate_v47_remote_execution_runs(conn)?; } Ok(()) };
     48, "v48_remote_review_results", Product, |conn, context, _report| { if context.profile.includes_product() { crate::db::schema::migrate_v48_remote_review_results(conn)?; } Ok(()) };
+    49, "v49_memory_revisions", Portable, |conn, _context, _report| { crate::db::memory_revisions::migrate_v49_memory_revisions(conn) };
 }
 
 pub(super) const fn expected_version(entries: &[Migration]) -> u32 {
@@ -235,6 +236,7 @@ mod tests {
             (46, MigrationScope::Product),
             (47, MigrationScope::Product),
             (48, MigrationScope::Product),
+            (49, MigrationScope::Portable),
         ];
         for (migration, (expected_index, expected_scope)) in
             MIGRATIONS.iter().zip(expected_scopes.iter())
@@ -248,8 +250,8 @@ mod tests {
         }
         assert_eq!(portable_version(&MIGRATIONS[..1]), 39);
         assert_eq!(expected_version(&MIGRATIONS[..1]), 39);
-        assert_eq!(portable_version(MIGRATIONS), 44);
-        assert_eq!(expected_version(MIGRATIONS), 48);
+        assert_eq!(portable_version(MIGRATIONS), 49);
+        assert_eq!(expected_version(MIGRATIONS), 49);
         let keys: std::collections::BTreeSet<_> =
             MIGRATIONS.iter().map(|entry| entry.sentinel).collect();
         assert_eq!(keys.len(), MIGRATIONS.len(), "sentinels are unique");

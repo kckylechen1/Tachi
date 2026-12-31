@@ -90,6 +90,7 @@ pub(crate) fn pinned_inventory(version: u32) -> Result<Value, MemoryError> {
     }
     let source = match version {
         48 => include_str!("goldens/required-v48.json"),
+        49 => include_str!("goldens/required-v49.json"),
         _ => {
             return Err(MemoryError::InvalidArg(format!(
                 "required schema inventory is missing version {version}"

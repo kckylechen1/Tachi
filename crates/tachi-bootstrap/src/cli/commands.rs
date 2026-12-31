@@ -550,6 +550,43 @@ pub enum Commands {
         #[arg(long)]
         include_archived: bool,
     },
+    /// List recorded revision history for a memory by ID. The MCP equivalent is `tachi_memory(action="history")`.
+    MemoryHistory {
+        /// Memory entry ID.
+        id: String,
+        /// Named project DB target.
+        #[arg(long, conflicts_with = "global")]
+        project: Option<String>,
+        /// Target the global memory DB instead of a project DB.
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        /// Maximum number of revisions to return (1-100).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Pagination offset.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// Restore an archived memory or roll back a memory to a prior revision. The MCP equivalent is `tachi_memory(action="restore")`.
+    MemoryRestore {
+        /// Memory entry ID.
+        id: String,
+        /// Required current revision of the memory (optimistic concurrency guard).
+        #[arg(long)]
+        expected_revision: i64,
+        /// Optional prior revision to roll back text to instead of only unarchiving.
+        #[arg(long)]
+        target_revision: Option<i64>,
+        /// Optional audit reason recorded in memory_revisions.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Named project DB target.
+        #[arg(long, conflicts_with = "global")]
+        project: Option<String>,
+        /// Target the global memory DB instead of a project DB.
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+    },
     /// Extract structured facts from text. The MCP equivalent is `tachi_memory(action="extract_facts")`.
     Extract {
         /// Text to extract facts from.

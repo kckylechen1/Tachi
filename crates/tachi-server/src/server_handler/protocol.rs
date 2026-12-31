@@ -276,11 +276,15 @@ impl ServerHandler for MemoryServer {
         if edit::enabled(&context) {
             for tool in &mut result.tools {
                 if tool.name == "tachi_memory"
-                    && tachi_hub::facade_action_allowed(
+                    && (tachi_hub::facade_action_allowed(
                         "tachi_memory",
                         Some("update"),
                         server.active_tool_profile(),
-                    )
+                    ) || tachi_hub::facade_action_allowed(
+                        "tachi_memory",
+                        Some("history"),
+                        server.active_tool_profile(),
+                    ))
                 {
                     edit::extend_schema(tool);
                 }
@@ -437,8 +441,11 @@ impl ServerHandler for MemoryServer {
             return Ok(tool_action_denied_result(name, action_label, &profile_label).into());
         }
 
-        let memory_edit =
-            name == "tachi_memory" && matches!(action_arg.as_deref(), Some("update" | "forget"));
+        let memory_edit = name == "tachi_memory"
+            && matches!(
+                action_arg.as_deref(),
+                Some("update" | "forget" | "history" | "restore")
+            );
         if memory_edit && !edit::enabled(&context) {
             return Err(rmcp::ErrorData::invalid_params(
                 "Memory edits require X-Tachi-Memory-Version: 2",

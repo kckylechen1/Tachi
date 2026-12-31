@@ -8,7 +8,9 @@ thread_local! {
     static VERSION: Cell<Option<u32>> = const { Cell::new(None) };
 }
 static V39_PORTABLE: OnceLock<RequiredInventory> = OnceLock::new();
+static V41_PORTABLE: OnceLock<RequiredInventory> = OnceLock::new();
 static V43_PORTABLE: OnceLock<RequiredInventory> = OnceLock::new();
+static V44_PORTABLE: OnceLock<RequiredInventory> = OnceLock::new();
 
 pub(super) fn version() -> Option<u32> {
     VERSION.with(Cell::get)
@@ -17,7 +19,9 @@ pub(super) fn version() -> Option<u32> {
 pub(super) fn pinned_source(version: u32) -> Option<&'static str> {
     match version {
         39 => Some(include_str!("../goldens/required-v39.json")),
+        41 => Some(include_str!("../goldens/required-v41.json")),
         43 => Some(include_str!("../goldens/required-v43.json")),
+        44 => Some(include_str!("../goldens/required-v44.json")),
         _ => None,
     }
 }
@@ -40,7 +44,9 @@ pub(crate) fn with_historical_portable_inventory<T>(version: u32, run: impl FnOn
 pub(super) fn inventory(version: u32) -> Result<&'static RequiredInventory, MemoryError> {
     let cache = match version {
         39 => &V39_PORTABLE,
+        41 => &V41_PORTABLE,
         43 => &V43_PORTABLE,
+        44 => &V44_PORTABLE,
         _ => unreachable!("unsupported historical inventory"),
     };
     if let Some(inventory) = cache.get() {

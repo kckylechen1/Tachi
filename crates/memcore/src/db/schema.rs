@@ -17,6 +17,7 @@ pub(crate) use a2a::{
     migrate_v47_remote_execution_runs, migrate_v48_remote_review_results,
     validate_a2a_mailbox_schema,
 };
+pub(crate) use ddl::MEMORY_REVISIONS_DDL;
 #[cfg(test)]
 pub(crate) mod inventory;
 mod legacy_rows;
@@ -2050,6 +2051,12 @@ fn init_schema_inner(
     // Indexes on migrated columns — MUST come after ensure_column so the
     // columns exist on legacy databases that were created without them.
     execute_schema_chunks(conn, ddl::MIGRATED_INDEXES_CHUNKS, profile)?;
+    if crate::db::table_exists(conn, "memory_revisions")? {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_memory_revisions_memory_rev \
+             ON memory_revisions(memory_id, revision DESC);",
+        )?;
+    }
 
     // Install v39-baseline ledgers and spines only during fresh unversioned
     // bootstrap (`user_version == 0`), never silently recreating dropped

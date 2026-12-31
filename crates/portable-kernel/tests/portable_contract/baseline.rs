@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 #[test]
 fn required_schema_goldens_cover_both_profiles() {
-    for version in ["41", "44", "48"] {
+    for version in ["41", "44", "48", "49"] {
         let path = format!(
             "{}/../memcore/src/db/schema/goldens/required-v{version}.json",
             env!("CARGO_MANIFEST_DIR")

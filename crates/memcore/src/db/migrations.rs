@@ -25,6 +25,9 @@
 //! - v44: scoped erasure guards on typed revisions and lineage (Portable).
 //! - v45: remote job rejection/replay headers and receipts in the Product A2A mailbox.
 //! - v46: durable origin submissions with frozen authority and bounded attempts (Product).
+//! - v47: remote execution runs (Product).
+//! - v48: remote review results (Product).
+//! - v49: `memory_revisions` append-only edit/archive/restore/rollback history table (Portable).
 //!
 //! ## Schema version stamp (#984)
 //!
@@ -1050,7 +1053,7 @@ mod tests {
         let (mut conn, tmp) = open_test_db();
         // Remove v40 column/sentinels so v40 has real DDL work to perform and roll back.
         conn.execute(
-            "DELETE FROM hard_state WHERE namespace = ?1 AND key IN ('v40_work_claim_project_binding', 'v41_host_typed_records', 'v42_coordination_mailbox', 'v43_adjudication_provenance', 'v44_typed_record_erasure', 'v45_remote_job_mailbox', 'v46_remote_submissions', 'v47_remote_execution_runs', 'v48_remote_review_results')",
+            "DELETE FROM hard_state WHERE namespace = ?1 AND key IN ('v40_work_claim_project_binding', 'v41_host_typed_records', 'v42_coordination_mailbox', 'v43_adjudication_provenance', 'v44_typed_record_erasure', 'v45_remote_job_mailbox', 'v46_remote_submissions', 'v47_remote_execution_runs', 'v48_remote_review_results', 'v49_memory_revisions')",
             params![MIGRATION_NS],
         )
         .unwrap();

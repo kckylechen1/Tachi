@@ -44,8 +44,9 @@ fn entry(id: &str, path: &str, domain: &str, target: Option<&str>) -> crate::Por
 fn immutable_v41_to_portable_preserves_source_and_rebuilds_search() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("legacy ?#.db");
-    let mut store =
-        crate::db::migrations::catalogue::test_support::with_prefix(41, || fresh(&path));
+    let mut store = crate::db::with_historical_portable_inventory(41, || {
+        crate::db::migrations::catalogue::test_support::with_prefix(41, || fresh(&path))
+    });
     store
         .import_snapshot_batch(&[entry("old", "/archive", "ani", None)])
         .unwrap();
@@ -80,7 +81,7 @@ fn immutable_v41_to_portable_preserves_source_and_rebuilds_search() {
         dest.conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        44
+        49
     );
     assert_eq!(
         dest.conn
@@ -420,6 +421,7 @@ fn import_refuses_unsorted_duplicate_or_unselected_vector_rows_before_writing() 
         ExportManifest::new(
             rows,
             exported.source_schema,
+            exported.source_profile,
             exported.vector_dimensions.is_some(),
             &exported.selection,
         )
@@ -462,8 +464,14 @@ fn import_reports_a_dangling_supersession_after_committing() {
     let dir = tempfile::tempdir().unwrap();
     let (mut rows, exported) = export_of(dir.path(), &[entry("a", "/one", "ani", None)]);
     rows[0].superseded_by = Some("absent".into());
-    let manifest =
-        ExportManifest::new(&rows, exported.source_schema, false, &exported.selection).unwrap();
+    let manifest = ExportManifest::new(
+        &rows,
+        exported.source_schema,
+        exported.source_profile,
+        false,
+        &exported.selection,
+    )
+    .unwrap();
     let mut dest = fresh(&dir.path().join("dest.db"));
     assert!(matches!(
         import_and_verify_snapshot(&mut dest, &rows, &manifest),

@@ -16,6 +16,15 @@ pub(super) fn print_cli_tool_result(body: &str) -> Result<(), Box<dyn std::error
     }
 }
 
+fn cli_tool_allows_read_fallback_with_args(
+    tool_name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    cli_tool_allows_read_fallback(tool_name)
+        || (tool_name == "tachi_memory"
+            && args.get("action").and_then(serde_json::Value::as_str) == Some("history"))
+}
+
 fn cli_tool_allows_read_fallback(tool_name: &str) -> bool {
     matches!(
         tool_name,
@@ -59,7 +68,12 @@ fn daemon_forward_named_project(
     project_db
         .and_then(crate::path_utils::named_project_for_db_path)
         .or_else(|| {
-            if cli_tool_named_project_write(tool_name) {
+            let tachi_memory_v2 = tool_name == "tachi_memory"
+                && matches!(
+                    args.get("action").and_then(serde_json::Value::as_str),
+                    Some("update" | "forget" | "history" | "restore")
+                );
+            if cli_tool_named_project_write(tool_name) || tachi_memory_v2 {
                 args.get("project")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
@@ -220,7 +234,7 @@ where
     F: FnOnce(MemoryServer, serde_json::Map<String, serde_json::Value>) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
-    let read_fallback = cli_tool_allows_read_fallback(tool_name);
+    let read_fallback = cli_tool_allows_read_fallback_with_args(tool_name, &args);
     // Declare the CLI's binding via X-Tachi-Project. The daemon owns default
     // project injection; only caller-supplied project args travel in the body.
     let cli_named_project =

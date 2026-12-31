@@ -146,6 +146,12 @@ pub(crate) fn delete_memory_within_tx(
             params![trimmed],
         )?;
 
+        // Clean up revision history so permanently erased data does not linger
+        tx.execute(
+            "DELETE FROM memory_revisions WHERE memory_id = ?1",
+            params![trimmed],
+        )?;
+
         // Clean up agent known state (CASCADE). PRODUCT table (#1585 D4): a
         // PortableKernel store never created it, so there is nothing to
         // cascade to. Explicit profile check, not a `table_exists` sniff.

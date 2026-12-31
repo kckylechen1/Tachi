@@ -55,9 +55,13 @@ mod hub_db;
 #[cfg(test)]
 pub(crate) mod legacy_schema_fixture;
 mod memory_crud;
+pub(crate) mod memory_revisions;
 pub(crate) use graph::graph_expand_scoped;
-pub(crate) use memory_crud::{delete_memory_within_tx, search_vec_with_domains};
+pub(crate) use memory_crud::{
+    delete_memory_within_tx, restore_archived_revision_with_meta_within_tx, search_vec_with_domains,
+};
 pub(crate) use memory_crud::{update_enrichment_checked, write_keyword_status};
+pub use memory_revisions::MemoryRevision;
 pub mod migrations;
 #[cfg(feature = "admin")]
 pub mod mirror_eval;
@@ -84,6 +88,8 @@ pub mod route_eval;
 #[cfg(feature = "admin")]
 mod sandbox;
 mod sandbox_access;
+#[cfg(test)]
+pub(crate) use schema::current_store_admission::with_historical_portable_inventory;
 mod schema;
 pub(crate) mod typed_records;
 #[cfg(test)]

@@ -265,8 +265,10 @@ pub fn facade_action_required_bundle(tool_name: &str, action: &str) -> Option<To
             _ => None,
         },
         "tachi_memory" => match action.as_str() {
-            "search" | "get" | "briefing" | "alerts" | "ask" => Some(ToolBundle::Observe),
-            "save" | "update" | "forget" | "extract_facts" | "checkpoint" => {
+            "search" | "get" | "briefing" | "alerts" | "ask" | "history" => {
+                Some(ToolBundle::Observe)
+            }
+            "save" | "update" | "forget" | "restore" | "extract_facts" | "checkpoint" => {
                 Some(ToolBundle::Remember)
             }
             "consolidate" => Some(ToolBundle::Operate),
@@ -319,13 +321,28 @@ mod tests {
 
     #[test]
     fn memory_edit_requires_remember_and_excludes_delegates() {
-        for action in ["update", "forget"] {
+        for action in ["update", "forget", "restore"] {
             let allowed =
                 |profile| facade_action_allowed("tachi_memory", Some(action), Some(profile));
             assert!(allowed(ToolProfile::standard()));
             assert!(!allowed(ToolProfile::delegate()));
             assert!(!allowed(ToolProfile::observe()));
         }
+        assert!(facade_action_allowed(
+            "tachi_memory",
+            Some("history"),
+            Some(ToolProfile::standard())
+        ));
+        assert!(facade_action_allowed(
+            "tachi_memory",
+            Some("history"),
+            Some(ToolProfile::observe())
+        ));
+        assert!(!facade_action_allowed(
+            "tachi_memory",
+            Some("history"),
+            Some(ToolProfile::delegate())
+        ));
     }
 
     #[test]

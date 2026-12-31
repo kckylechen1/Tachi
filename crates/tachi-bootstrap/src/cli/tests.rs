@@ -4,6 +4,107 @@ use clap::{CommandFactory, Parser};
 mod vault_doctor;
 
 #[test]
+fn memory_history_and_restore_cli_parse_without_altering_chat_history() {
+    let parsed = Cli::try_parse_from([
+        "tachi",
+        "memory-history",
+        "mem-42",
+        "--project",
+        "alpha",
+        "--limit",
+        "5",
+        "--offset",
+        "2",
+    ])
+    .expect("memory-history with project flags should parse");
+    assert!(matches!(
+        parsed.command,
+        Some(Commands::MemoryHistory {
+            ref id,
+            project: Some(ref project),
+            global: false,
+            limit: 5,
+            offset: 2,
+        }) if id == "mem-42" && project == "alpha"
+    ));
+
+    let global_hist = Cli::try_parse_from(["tachi", "memory-history", "mem-42", "--global"])
+        .expect("memory-history --global should parse");
+    assert!(matches!(
+        global_hist.command,
+        Some(Commands::MemoryHistory {
+            ref id,
+            project: None,
+            global: true,
+            limit: 20,
+            offset: 0,
+        }) if id == "mem-42"
+    ));
+
+    assert!(
+        Cli::try_parse_from([
+            "tachi",
+            "memory-history",
+            "mem-42",
+            "--project",
+            "alpha",
+            "--global",
+        ])
+        .is_err(),
+        "--project and --global must conflict"
+    );
+
+    let restore = Cli::try_parse_from([
+        "tachi",
+        "memory-restore",
+        "mem-42",
+        "--expected-revision",
+        "3",
+        "--target-revision",
+        "1",
+        "--reason",
+        "rollback bad edit",
+        "--global",
+    ])
+    .expect("memory-restore should parse");
+    assert!(matches!(
+        restore.command,
+        Some(Commands::MemoryRestore {
+            ref id,
+            expected_revision: 3,
+            target_revision: Some(1),
+            reason: Some(ref reason),
+            project: None,
+            global: true,
+        }) if id == "mem-42" && reason == "rollback bad edit"
+    ));
+
+    assert!(
+        Cli::try_parse_from(["tachi", "memory-restore", "mem-42", "--global"]).is_err(),
+        "--expected-revision is required"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "tachi",
+            "memory-restore",
+            "mem-42",
+            "--expected-revision",
+            "2",
+            "--project",
+            "alpha",
+            "--global",
+        ])
+        .is_err(),
+        "--project and --global must conflict on memory-restore"
+    );
+
+    // Existing `tachi history` external chat search remains untouched
+    let chat_hist = Cli::try_parse_from(["tachi", "history", "oauth"])
+        .expect("existing chat history subcommand must still parse");
+    assert!(matches!(chat_hist.command, Some(Commands::History(_))));
+}
+
+#[test]
 fn maintenance_cli_keeps_discovery_separate_from_plan_and_apply() {
     let candidates = Cli::try_parse_from([
         "tachi",

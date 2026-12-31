@@ -44,6 +44,7 @@ impl ExportManifest {
     pub(super) fn new(
         entries: &[PortableImportEntry],
         source_schema: u32,
+        source_profile: StoreProfile,
         has_vectors: bool,
         selection: &ExportSelection,
     ) -> Result<Self, SnapshotError> {
@@ -57,7 +58,10 @@ impl ExportManifest {
         Ok(Self {
             format: "tachi.memory-snapshot.v1".into(),
             source_schema,
-            source_profile: super::inspect::profile_for_version(source_schema.into())?,
+            source_profile: super::inspect::validate_profile_version(
+                source_schema.into(),
+                source_profile,
+            )?,
             target_profile: StoreProfile::PortableKernel,
             memory_count: entries.len(),
             active_count: entries.len() - archived_count,
@@ -168,6 +172,7 @@ pub fn import_and_verify_snapshot(
     let expected = ExportManifest::new(
         entries,
         manifest.source_schema,
+        manifest.source_profile,
         manifest.vector_dimensions.is_some(),
         &manifest.selection,
     )?;

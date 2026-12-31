@@ -394,41 +394,13 @@ impl MemoryStore {
             .map(|(revision, _)| revision)
     }
 
-    /// Replace an ordinary memory's body with caller-supplied in-transaction
-    /// field preparation, or soft-archive it when text is absent.
-    pub fn edit_active_memory_with<F>(
-        &mut self,
+    fn validate_editable_memory_entry(
         id: &str,
-        expected_revision: i64,
-        text: Option<&str>,
-        prepare_update: F,
-    ) -> Result<(i64, Option<MemoryEntry>), MemoryError>
-    where
-        F: FnOnce(&mut MemoryEntry, &str) -> Result<(), MemoryError>,
-    {
+        entry: &MemoryEntry,
+        allow_archived: bool,
+    ) -> Result<(), MemoryError> {
         use crate::namespace;
 
-        if self.admitted_partition.is_some() {
-            return Err(MemoryError::PrivatePartitionRefused);
-        }
-        if self.is_wiki_corpus_store() {
-            return Err(MemoryError::InvalidArg("cannot edit Wiki stores".into()));
-        }
-        let _authorization =
-            db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut entry = db::get_active_resource_entry(&tx, id)?
-            .ok_or_else(|| MemoryError::NotFound("active memory".into()))?;
-        if !crate::temporal_normalize::entry_valid_at(
-            &entry.valid_from,
-            entry.valid_until.as_deref(),
-            &entry.timestamp,
-            &crate::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-        ) {
-            return Err(MemoryError::NotFound("active memory".into()));
-        }
         db::refuse_reserved_write_identity(
             id,
             &crate::path_router::normalize_path(&entry.path),
@@ -438,7 +410,11 @@ impl MemoryStore {
         )?;
         // Ordinary MCP saves default to durable. Automatic lifecycle cleanup
         // skips those, but explicit revision-checked edits may change them.
-        let protected = match super::memory_lifecycle::lifecycle_protection_reason(&entry) {
+        let mut check_entry = entry.clone();
+        if allow_archived {
+            check_entry.archived = false;
+        }
+        let protected = match super::memory_lifecycle::lifecycle_protection_reason(&check_entry) {
             Some("retention_policy") => !entry
                 .retention_policy
                 .as_deref()
@@ -474,39 +450,228 @@ impl MemoryStore {
                     && p.get("model_invocation").is_none()
             });
         if !ordinary_save
-            || namespace::is_internal_only_row(&entry)
-            || namespace::is_continuity_projection_entry(&entry)
-            || namespace::is_kanban_entry(&entry)
-            || namespace::is_handoff_entry(&entry)
-            || namespace::is_eval_entry(&entry)
-            || namespace::surface_of(&entry) != namespace::Surface::Memory
+            || namespace::is_internal_only_row(entry)
+            || namespace::is_continuity_projection_entry(entry)
+            || namespace::is_kanban_entry(entry)
+            || namespace::is_handoff_entry(entry)
+            || namespace::is_eval_entry(entry)
+            || namespace::surface_of(entry) != namespace::Surface::Memory
             || protected
         {
             return Err(MemoryError::InvalidArg("protected memory".into()));
         }
+        Ok(())
+    }
+
+    /// Replace an ordinary memory's body with caller-supplied in-transaction
+    /// field preparation, or soft-archive it when text is absent.
+    pub fn edit_active_memory_with<F>(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+        text: Option<&str>,
+        prepare_update: F,
+    ) -> Result<(i64, Option<MemoryEntry>), MemoryError>
+    where
+        F: FnOnce(&mut MemoryEntry, &str) -> Result<(), MemoryError>,
+    {
+        self.edit_active_memory_with_meta(id, expected_revision, text, "", "", prepare_update)
+    }
+
+    /// Same as [`Self::edit_active_memory_with`], recording caller-supplied
+    /// `actor` and `reason` metadata in `memory_revisions` within the same
+    /// SQLite transaction.
+    pub fn edit_active_memory_with_meta<F>(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+        text: Option<&str>,
+        actor: &str,
+        reason: &str,
+        prepare_update: F,
+    ) -> Result<(i64, Option<MemoryEntry>), MemoryError>
+    where
+        F: FnOnce(&mut MemoryEntry, &str) -> Result<(), MemoryError>,
+    {
+        if self.admitted_partition.is_some() {
+            return Err(MemoryError::PrivatePartitionRefused);
+        }
+        if self.is_wiki_corpus_store() {
+            return Err(MemoryError::InvalidArg("cannot edit Wiki stores".into()));
+        }
+        let _authorization =
+            db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut entry = db::get_active_resource_entry(&tx, id)?
+            .ok_or_else(|| MemoryError::NotFound("active memory".into()))?;
+        if !crate::temporal_normalize::entry_valid_at(
+            &entry.valid_from,
+            entry.valid_until.as_deref(),
+            &entry.timestamp,
+            &crate::time_compat::rfc3339_compat(jiff::Timestamp::now()),
+        ) {
+            return Err(MemoryError::NotFound("active memory".into()));
+        }
+        Self::validate_editable_memory_entry(id, &entry, false)?;
         let conflict = || MemoryError::InvalidArg("memory revision conflict".into());
         if entry.revision != expected_revision {
             return Err(conflict());
         }
         let revision = expected_revision.checked_add(1).ok_or_else(conflict)?;
+        let previous_text = entry.text.clone();
         let updated = if let Some(body) = text {
             db::refuse_retired_sticky_row_within_tx(&tx, id, "edited")?;
-            if crate::noise::scrub_think_tags(body).trim().is_empty() {
+            let clean_body = crate::noise::scrub_think_tags(body);
+            if clean_body.trim().is_empty() {
                 return Err(MemoryError::InvalidArg("empty memory body".into()));
             }
             prepare_update(&mut entry, body)?;
             entry.text = body.to_owned();
             entry.vector = None;
             db::upsert_within_tx(&tx, &entry, self.vec_available, None)?;
+            db::memory_revisions::record_memory_revision_within_tx(
+                &tx,
+                id,
+                revision,
+                "update",
+                &previous_text,
+                &clean_body,
+                false,
+                actor,
+                reason,
+                None,
+            )?;
             db::get_active_resource_entry(&tx, id)?
         } else {
             if !db::archive_memory_revision_within_tx(&tx, id, expected_revision)? {
                 return Err(conflict());
             }
+            db::memory_revisions::record_memory_revision_within_tx(
+                &tx,
+                id,
+                revision,
+                "archive",
+                &previous_text,
+                &previous_text,
+                true,
+                actor,
+                reason,
+                None,
+            )?;
             None
         };
         tx.commit()?;
         Ok((revision, updated))
+    }
+
+    /// Restore an archived ordinary memory (when `target_revision` is `None`),
+    /// or roll back an active or archived ordinary memory to a prior revision's
+    /// text (when `target_revision` is `Some`).
+    ///
+    /// Enforces optimistic concurrency control via `expected_revision` and the
+    /// same reserved-identity and protected-memory guards as
+    /// [`Self::edit_active_memory_with`]. Records one immutable row in
+    /// `memory_revisions` within the same SQLite transaction.
+    pub fn restore_memory_with<F>(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+        target_revision: Option<i64>,
+        actor: &str,
+        reason: &str,
+        prepare_rollback: F,
+    ) -> Result<(i64, Option<MemoryEntry>), MemoryError>
+    where
+        F: FnOnce(&mut MemoryEntry, &mut String) -> Result<(), MemoryError>,
+    {
+        if self.admitted_partition.is_some() {
+            return Err(MemoryError::PrivatePartitionRefused);
+        }
+        if self.is_wiki_corpus_store() {
+            return Err(MemoryError::InvalidArg("cannot edit Wiki stores".into()));
+        }
+        let _authorization =
+            db::authorize_reserved_reference_write(&self.reserved_reference_write)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ids = vec![id.to_string()];
+        let mut entry = db::fetch_by_ids(&tx, &ids, true)?
+            .remove(id)
+            .ok_or_else(|| MemoryError::NotFound("memory".into()))?;
+        Self::validate_editable_memory_entry(id, &entry, true)?;
+        let conflict = || MemoryError::InvalidArg("memory revision conflict".into());
+        if entry.revision != expected_revision {
+            return Err(conflict());
+        }
+        let revision = expected_revision.checked_add(1).ok_or_else(conflict)?;
+        let restored = if let Some(target_rev) = target_revision {
+            if target_rev < 1 {
+                return Err(MemoryError::InvalidArg(
+                    "target_revision must be positive".into(),
+                ));
+            }
+            db::refuse_retired_sticky_row_within_tx(&tx, id, "restored")?;
+            let mut target_text =
+                db::memory_revisions::resolve_revision_text_within_tx(&tx, id, target_rev)?
+                    .ok_or_else(|| {
+                        MemoryError::NotFound(format!("memory revision {target_rev}"))
+                    })?;
+            prepare_rollback(&mut entry, &mut target_text)?;
+            let clean_body = crate::noise::scrub_think_tags(&target_text);
+            if clean_body.trim().is_empty() {
+                return Err(MemoryError::InvalidArg("empty memory body".into()));
+            }
+            let previous_text = entry.text.clone();
+            entry.text = target_text;
+            entry.archived = false;
+            entry.vector = None;
+            db::upsert_within_tx(&tx, &entry, self.vec_available, None)?;
+            db::memory_revisions::record_memory_revision_within_tx(
+                &tx,
+                id,
+                revision,
+                "rollback",
+                &previous_text,
+                &clean_body,
+                false,
+                actor,
+                reason,
+                None,
+            )?;
+            db::get_active_resource_entry(&tx, id)?
+        } else {
+            if !entry.archived {
+                return Err(MemoryError::InvalidArg("memory is not archived".into()));
+            }
+            if !db::restore_archived_revision_with_meta_within_tx(
+                &tx,
+                id,
+                expected_revision,
+                actor,
+                reason,
+            )? {
+                return Err(conflict());
+            }
+            db::get_active_resource_entry(&tx, id)?
+        };
+        tx.commit()?;
+        Ok((revision, restored))
+    }
+
+    /// List revision history rows for `memory_id` in descending revision order.
+    pub fn list_memory_revisions(
+        &self,
+        memory_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<db::MemoryRevision>, usize), MemoryError> {
+        if self.admitted_partition.is_some() {
+            return Err(MemoryError::PrivatePartitionRefused);
+        }
+        db::memory_revisions::list_memory_revisions(&self.conn, memory_id, limit, offset)
     }
 
     /// Fetch a single entry by ID with archive visibility control.

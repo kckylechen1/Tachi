@@ -3758,14 +3758,49 @@ pub fn restore_archived_revision_within_tx(
     id: &str,
     expected_revision: i64,
 ) -> Result<bool, MemoryError> {
+    restore_archived_revision_with_meta_within_tx(tx, id, expected_revision, "", "")
+}
+
+pub(crate) fn restore_archived_revision_with_meta_within_tx(
+    tx: &Connection,
+    id: &str,
+    expected_revision: i64,
+    actor: &str,
+    reason: &str,
+) -> Result<bool, MemoryError> {
     refuse_reserved_rem_operation_mutation(id, "restored")?;
     refuse_retired_sticky_row_within_tx(tx, id, "restored")?;
+    let previous_text: Option<String> = tx
+        .query_row(
+            "SELECT text FROM memories WHERE id = ?1 AND archived = 1 AND revision = ?2",
+            params![id, expected_revision],
+            |row| row.get(0),
+        )
+        .optional()?;
     let now = now_utc_iso();
     tx.execute(
         "UPDATE memories SET archived = 0, updated_at = ?1, revision = revision + 1 WHERE id = ?2 AND archived = 1 AND revision = ?3",
         params![now, id, expected_revision],
     )?;
     let changed = tx.changes() > 0;
+    if changed {
+        let text = previous_text.unwrap_or_default();
+        let new_revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| MemoryError::InvalidArg("memory revision conflict".into()))?;
+        super::memory_revisions::record_memory_revision_within_tx(
+            tx,
+            id,
+            new_revision,
+            "restore",
+            &text,
+            &text,
+            false,
+            actor,
+            reason,
+            Some(&now),
+        )?;
+    }
     Ok(changed)
 }
 

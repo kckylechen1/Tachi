@@ -260,9 +260,10 @@ fn fresh_portable_at_product_bump_stops_at_rollback_floor() {
 #[test]
 fn portable_band_refuses_missing_old_or_claimed_product_sentinel_before_backup() {
     for (version, key) in [
-        (44_u32, "v41_host_typed_records"),
-        (44, "v39_mirror_eval_identity"),
-        (44, "v44_typed_record_erasure"),
+        (49_u32, "v41_host_typed_records"),
+        (49, "v39_mirror_eval_identity"),
+        (49, "v44_typed_record_erasure"),
+        (49, "v49_memory_revisions"),
     ] {
         let (_dir, path) = shipped_fixture(StoreProfile::PortableKernel);
         let conn = Connection::open(&path).unwrap();
@@ -311,12 +312,12 @@ fn portable_pending_recovers_missing_any_index_and_product_bump_restart_is_curre
     );
     assert_eq!(
         take_invocations(),
-        2,
-        "selection runs pending v41 and v44 Portable bodies and vacuously stamps v39 baseline"
+        3,
+        "selection runs pending v41, v44, and v49 Portable bodies and vacuously stamps v39 baseline"
     );
     assert_eq!(
         crate::db::migrations::read_schema_version(&Connection::open(&path).unwrap()).unwrap(),
-        44
+        49
     );
     super::current_store_admission::with_historical_d7(|| {
         let (_dir2, path2) = fixture(StoreProfile::PortableKernel);
@@ -382,7 +383,7 @@ fn preflight_identity_and_header_are_observed_from_one_wal_commit() {
         .borrow_mut()
         .take()
         .expect("actual preflight reads recorded");
-    assert_eq!(header.stored, 44);
+    assert_eq!(header.stored, 49);
     assert_eq!(
         header.probe,
         crate::db::version_policy::ProfileProbe::Portable
@@ -498,7 +499,7 @@ fn check_band_to_full_pending() {
 #[test]
 fn empty_to_markerless_portable_band_requires_marker_fallback_backup() {
     let (_source_dir, source) = shipped_fixture(StoreProfile::PortableKernel);
-    stamp_and_mark(&source, 44);
+    stamp_and_mark(&source, 49);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tachi-memory.db");
     drop(Connection::open(&path).unwrap());
@@ -520,7 +521,7 @@ fn empty_to_markerless_portable_band_requires_marker_fallback_backup() {
         error,
         MemoryError::SchemaChangedDuringOpen {
             preflight: 0,
-            current: 44,
+            current: 49,
             ..
         }
     ));
@@ -529,13 +530,13 @@ fn empty_to_markerless_portable_band_requires_marker_fallback_backup() {
     assert!(!super::migration_marker_path(&path).exists());
     assert_eq!(
         crate::db::migrations::read_schema_version(&Connection::open(&path).unwrap()).unwrap(),
-        44
+        49
     );
 }
 
 #[test]
 fn malformed_portable_index_refuses_in_transaction_and_rolls_back() {
-    for version in [39, 44] {
+    for version in [39, 49] {
         let (_dir, path) = shipped_fixture(StoreProfile::PortableKernel);
         let raw = Connection::open(&path).unwrap();
         raw.execute_batch("DROP INDEX idx_memories_idless_identity_active; CREATE INDEX idx_memories_idless_identity_active ON memories(idless_identity) WHERE idless_identity IS NOT NULL AND archived=0 AND superseded_by IS NULL;").unwrap();
@@ -575,7 +576,7 @@ fn portable_band_without_later_product_sentinels_does_not_create_them() {
     let raw = Connection::open(&path).unwrap();
     raw.execute_batch("DELETE FROM hard_state WHERE namespace='migrations' AND key IN ('v42_coordination_mailbox','v43_adjudication_provenance');").unwrap();
     drop(raw);
-    stamp_and_mark(&path, 44);
+    stamp_and_mark(&path, 49);
     let before = sentinels(&Connection::open(&path).unwrap());
     take_invocations();
     let store = MemoryStore::open_with_context(
@@ -586,7 +587,7 @@ fn portable_band_without_later_product_sentinels_does_not_create_them() {
     assert_eq!(take_invocations(), 0);
     assert_eq!(
         crate::db::migrations::read_schema_version(store.connection()).unwrap(),
-        44
+        49
     );
     assert_eq!(sentinels(store.connection()), before);
     assert!(backups(&path).is_empty());
@@ -603,7 +604,7 @@ fn portable_pending_with_missing_typed_records_migrates_before_output_validation
         &context(StoreProfile::PortableKernel, true),
     )
     .unwrap();
-    assert_eq!(take_invocations(), 2);
+    assert_eq!(take_invocations(), 3);
     let has_typed_records: i64 = store
         .connection()
         .query_row(
@@ -613,10 +614,10 @@ fn portable_pending_with_missing_typed_records_migrates_before_output_validation
         )
         .unwrap();
     assert_eq!(has_typed_records, 1);
-    crate::db::migrations::validate_portable_schema_integrity(store.connection(), 44).unwrap();
+    crate::db::migrations::validate_portable_schema_integrity(store.connection(), 49).unwrap();
     assert_eq!(
         crate::db::migrations::read_schema_version(store.connection()).unwrap(),
-        44
+        49
     );
     assert_eq!(backups(&path).len(), 1);
 }
@@ -680,7 +681,7 @@ fn full_pending_recovers_missing_old_sentinel_and_preserves_coverage_before_role
 #[test]
 fn status_probe_changes_no_database_or_sidecars_and_refuses_pending_wal() {
     let (_dir, path) = shipped_fixture(StoreProfile::PortableKernel);
-    stamp_and_mark(&path, 44);
+    stamp_and_mark(&path, 49);
     let before = std::fs::read(&path).unwrap();
     let marker = std::fs::read(super::migration_marker_path(&path)).unwrap();
     let siblings: Vec<_> = std::fs::read_dir(path.parent().unwrap())
@@ -689,7 +690,7 @@ fn status_probe_changes_no_database_or_sidecars_and_refuses_pending_wal() {
         .collect();
     assert!(matches!(
         crate::store_version_status(&path, StoreProfile::PortableKernel.into()),
-        crate::StoreVersionStatus::Current { stamp: 44 }
+        crate::StoreVersionStatus::Current { stamp: 49 }
     ));
     assert!(matches!(
         crate::store_version_status(&path, StoreProfile::TachiFull.into()),
@@ -731,7 +732,7 @@ fn portable_band_reopen_preserves_stamp_schema_and_matching_backup_marker() {
     let context =
         DbOpenContext::open_existing_deny().with_exact_profile(StoreProfile::PortableKernel);
     drop(MemoryStore::open_with_context(path.to_str().unwrap(), &context).unwrap());
-    stamp_and_mark(&path, 44);
+    stamp_and_mark(&path, 49);
     let before = super::inventory::schema_inventory(&Connection::open(&path).unwrap());
     let cookie: u32 = Connection::open(&path)
         .unwrap()
@@ -745,7 +746,7 @@ fn portable_band_reopen_preserves_stamp_schema_and_matching_backup_marker() {
     };
     assert_eq!(
         crate::db::migrations::read_schema_version(store.connection()).unwrap(),
-        44
+        49
     );
     drop(store);
     // Compare equally fresh offline connections: vec0 exposes its transient
@@ -942,7 +943,7 @@ fn maintenance_read_write_door_requires_complete_portable_band_shape() {
             check_maintenance_shape(version);
         }
     });
-    check_maintenance_shape(44);
+    check_maintenance_shape(49);
 }
 
 fn check_maintenance_shape(version: u32) {
@@ -1006,7 +1007,7 @@ fn v44_upgrades_shipped_typed_record_guards_and_preserves_rows() {
             )),
             ..Default::default()
         };
-        let before = crate::db::migrations::catalogue::test_support::with_prefix(43, || {
+        let build_v43 = || {
             let mut store = MemoryStore::open_with_context(
                 path.to_str().unwrap(),
                 &DbOpenContext::create_fresh()
@@ -1019,7 +1020,12 @@ fn v44_upgrades_shipped_typed_record_guards_and_preserves_rows() {
                 .append_typed_record(&writer, &record, None)
                 .unwrap()
                 .record
-        });
+        };
+        let before = if profile == StoreProfile::PortableKernel {
+            super::current_store_admission::with_historical_portable_inventory(43, build_v43)
+        } else {
+            crate::db::migrations::catalogue::test_support::with_prefix(43, build_v43)
+        };
         let raw = Connection::open(&path).unwrap();
         assert_eq!(
             crate::db::migrations::read_schema_version(&raw).unwrap(),

@@ -111,6 +111,7 @@ impl SnapshotReader {
         let manifest = ExportManifest::new(
             &entries,
             schema.schema_version,
+            schema.profile,
             schema.has_vectors,
             selection,
         )?;

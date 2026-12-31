@@ -135,7 +135,7 @@ fn v44_to_current_preserves_local_rows_replay_keys_foreign_keys_and_portable_44(
     // unprojected migration runner above deliberately stamps the Product head.
     let portable_dir = tempfile::tempdir().unwrap();
     let portable_path = portable_dir.path().join("portable.db");
-    with_prefix(44, || {
+    crate::db::schema::current_store_admission::with_historical_portable_inventory(44, || {
         drop(
             crate::MemoryStore::open_with_context(
                 portable_path.to_str().unwrap(),
@@ -152,14 +152,16 @@ fn v44_to_current_preserves_local_rows_replay_keys_foreign_keys_and_portable_44(
         "SELECT * FROM hard_state WHERE namespace='migrations'",
     );
     drop(portable);
-    drop(
-        crate::MemoryStore::open_with_context(
-            portable_path.to_str().unwrap(),
-            &crate::db::DbOpenContext::open_existing_deny()
-                .with_profile(StoreProfile::PortableKernel),
-        )
-        .unwrap(),
-    );
+    crate::db::schema::current_store_admission::with_historical_portable_inventory(44, || {
+        drop(
+            crate::MemoryStore::open_with_context(
+                portable_path.to_str().unwrap(),
+                &crate::db::DbOpenContext::open_existing_deny()
+                    .with_profile(StoreProfile::PortableKernel),
+            )
+            .unwrap(),
+        );
+    });
     let portable = Connection::open(&portable_path).unwrap();
     assert_eq!(
         crate::db::migrations::read_schema_version(&portable).unwrap(),
@@ -173,7 +175,7 @@ fn v44_to_current_preserves_local_rows_replay_keys_foreign_keys_and_portable_44(
         ),
         portable_sentinels
     );
-    assert_eq!(crate::db::migrations::PORTABLE_EXPECTED_SCHEMA_VERSION, 44);
+    assert_eq!(crate::db::migrations::PORTABLE_EXPECTED_SCHEMA_VERSION, 49);
 }
 
 #[test]

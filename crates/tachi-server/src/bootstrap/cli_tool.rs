@@ -562,6 +562,113 @@ pub(super) async fn run_cli_command(
             .await?;
             print_cli_tool_result(&body)
         }
+        Commands::MemoryHistory {
+            id,
+            project,
+            global,
+            limit,
+            offset,
+        } => {
+            let mut args = serde_json::Map::new();
+            args.insert("action".into(), json!("history"));
+            args.insert("id".into(), json!(id));
+            args.insert("limit".into(), json!(limit));
+            args.insert("offset".into(), json!(offset));
+            if global {
+                args.insert("storage_scope".into(), json!("global"));
+            } else if let Some(v) = &project {
+                args.insert("project".into(), json!(v));
+            }
+            let bound_project = if global {
+                None
+            } else {
+                project.clone().or_else(|| {
+                    project_db_path
+                        .and_then(|p| crate::path_utils::named_project_for_db_path(p.as_path()))
+                })
+            };
+
+            let body = dispatch_cli_tool(
+                "tachi_memory",
+                args,
+                db_path,
+                project_db_path,
+                app_home,
+                move |server, args_map| {
+                    Box::pin(async move {
+                        if let Some(bound) = bound_project {
+                            server.set_session_identity(None, Some(bound), None);
+                        }
+                        let result = crate::facade_memory_ops::edit::call(&server, args_map)
+                            .map_err(|e| e.message.to_string())?;
+                        Ok(result
+                            .content
+                            .iter()
+                            .find_map(|block| block.as_text().map(|t| t.text.clone()))
+                            .unwrap_or_else(|| "{}".to_string()))
+                    })
+                },
+            )
+            .await?;
+            print_cli_tool_result(&body)
+        }
+        Commands::MemoryRestore {
+            id,
+            expected_revision,
+            target_revision,
+            reason,
+            project,
+            global,
+        } => {
+            let mut args = serde_json::Map::new();
+            args.insert("action".into(), json!("restore"));
+            args.insert("id".into(), json!(id));
+            args.insert("expected_revision".into(), json!(expected_revision));
+            if let Some(target_rev) = target_revision {
+                args.insert("target_revision".into(), json!(target_rev));
+            }
+            if let Some(r) = &reason {
+                args.insert("reason".into(), json!(r));
+            }
+            if global {
+                args.insert("storage_scope".into(), json!("global"));
+            } else if let Some(v) = &project {
+                args.insert("project".into(), json!(v));
+            }
+            let bound_project = if global {
+                None
+            } else {
+                project.clone().or_else(|| {
+                    project_db_path
+                        .and_then(|p| crate::path_utils::named_project_for_db_path(p.as_path()))
+                })
+            };
+
+            let body = dispatch_cli_tool_with_migration_authority(
+                "tachi_memory",
+                args,
+                db_path,
+                project_db_path,
+                app_home,
+                schema_migration,
+                move |server, args_map| {
+                    Box::pin(async move {
+                        if let Some(bound) = bound_project {
+                            server.set_session_identity(None, Some(bound), None);
+                        }
+                        let result = crate::facade_memory_ops::edit::call(&server, args_map)
+                            .map_err(|e| e.message.to_string())?;
+                        Ok(result
+                            .content
+                            .iter()
+                            .find_map(|block| block.as_text().map(|t| t.text.clone()))
+                            .unwrap_or_else(|| "{}".to_string()))
+                    })
+                },
+            )
+            .await?;
+            print_cli_tool_result(&body)
+        }
         Commands::Extract { text, source } => {
             let mut args = serde_json::Map::new();
             args.insert("action".into(), json!("extract_facts"));
@@ -586,6 +693,138 @@ pub(super) async fn run_cli_command(
             .await?;
             print_cli_tool_result(&body)
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_revision_cli_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn memory_history_and_restore_cli_execute_against_global_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_home = dir.path().join("home");
+        std::fs::create_dir_all(&app_home).expect("home dir");
+        let db_path = app_home.join("global.db");
+
+        // Seed a global memory, update it, and archive it
+        let mut store = memcore::MemoryStore::open(db_path.to_str().unwrap()).expect("open store");
+        let entry = memcore::MemoryEntry {
+            id: "cli-rev-1".to_string(),
+            path: "/notes/cli".to_string(),
+            summary: "cli summary".to_string(),
+            text: "Original CLI note body for revision history.".to_string(),
+            importance: 0.7,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            valid_from: "2026-01-01T00:00:00Z".to_string(),
+            valid_until: None,
+            category: "note".to_string(),
+            topic: "cli".to_string(),
+            keywords: vec!["cli".to_string()],
+            entities: vec![],
+            persons: vec![],
+            location: String::new(),
+            source: "mcp".to_string(),
+            scope: "global".to_string(),
+            archived: false,
+            access_count: 0,
+            last_access: None,
+            scored_count: 0,
+            last_use_at: None,
+            vector: None,
+            revision: 1,
+            metadata: serde_json::json!({}),
+            retention_policy: Some("durable".to_string()),
+            domain: None,
+            recall_count: 0,
+            query_diversity: 0,
+            tier: "active".to_string(),
+        };
+        store.upsert(&entry).unwrap();
+        store
+            .edit_active_memory_with_meta(
+                "cli-rev-1",
+                1,
+                Some("Updated CLI note body v2."),
+                "mcp",
+                "edit v2",
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        store
+            .edit_active_memory_with_meta("cli-rev-1", 2, None, "mcp", "archive", |_, _| Ok(()))
+            .unwrap();
+        drop(store);
+
+        // Run memory-history --global
+        run_cli_command(
+            Commands::MemoryHistory {
+                id: "cli-rev-1".to_string(),
+                project: None,
+                global: true,
+                limit: 20,
+                offset: 0,
+            },
+            &db_path,
+            None,
+            &app_home,
+            &memcore::MigrationAuthority::Deny,
+        )
+        .await
+        .expect("memory-history --global should succeed");
+
+        // Stale expected_revision must fail
+        let conflict = run_cli_command(
+            Commands::MemoryRestore {
+                id: "cli-rev-1".to_string(),
+                expected_revision: 1,
+                target_revision: None,
+                reason: None,
+                project: None,
+                global: true,
+            },
+            &db_path,
+            None,
+            &app_home,
+            &memcore::MigrationAuthority::Deny,
+        )
+        .await
+        .expect_err("stale revision must fail");
+        assert!(conflict.to_string().contains("revision"), "{conflict}");
+
+        // Restore with target_revision=1 rolls back and unarchives
+        run_cli_command(
+            Commands::MemoryRestore {
+                id: "cli-rev-1".to_string(),
+                expected_revision: 3,
+                target_revision: Some(1),
+                reason: Some("cli rollback".to_string()),
+                project: None,
+                global: true,
+            },
+            &db_path,
+            None,
+            &app_home,
+            &memcore::MigrationAuthority::Deny,
+        )
+        .await
+        .expect("memory-restore --global should succeed");
+
+        let store = memcore::MemoryStore::open(db_path.to_str().unwrap()).expect("reopen store");
+        let restored = store
+            .get("cli-rev-1")
+            .unwrap()
+            .expect("restored note is active");
+        assert_eq!(restored.revision, 4);
+        assert!(!restored.archived);
+        assert_eq!(
+            restored.text,
+            "Original CLI note body for revision history."
+        );
+        let (revs, total) = store.list_memory_revisions("cli-rev-1", 10, 0).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(revs[0].event_type, "rollback");
+        assert_eq!(revs[0].reason, "cli rollback");
     }
 }
 
