@@ -34,6 +34,14 @@ def _windows_private(path: Path) -> None:
                    check=True, stdout=subprocess.DEVNULL)
 
 
+def _private_mkdir(path: Path) -> None:
+    if os.name == "nt":
+        path.mkdir()
+        _windows_private(path)
+    else:
+        path.mkdir(mode=0o700)
+
+
 def _private_text(path: Path, text: str) -> None:
     path.write_text(text)
     if os.name == "nt":
@@ -71,8 +79,8 @@ def _pki(ctx, daemon, root: Path) -> tuple[Path, dict]:
         openssl = shutil.which("openssl", path=search)
     ctx.require("openssl is available for ephemeral TLS certificates", openssl is not None,
                 "uses the isolated daemon PATH")
-    root.mkdir(mode=0o700)
-    (root / "issued").mkdir(mode=0o700)
+    _private_mkdir(root)
+    _private_mkdir(root / "issued")
     _private_text(root / "index", "")
     _private_text(root / "serial", "1000\n")
     config = root / "ca.cnf"
@@ -130,8 +138,12 @@ authorityKeyIdentifier = keyid,issuer
            "-config", config, "-extensions", "root_ca", "-days", "2", "-sha256",
            "-subj", "/CN=Tachi Dogfood CA", "-keyout", root / "ca.key",
            "-out", root / "ca.pem")
-    (root / "ca.key").chmod(0o600)
-    (root / "ca.pem").chmod(0o644)
+    if os.name == "nt":
+        _windows_private(root / "ca.key")
+        _windows_private(root / "ca.pem")
+    else:
+        (root / "ca.key").chmod(0o600)
+        (root / "ca.pem").chmod(0o644)
     leaves = {}
     for name in ("server", "cloud", "second", "unenrolled", "expired"):
         key, cert, csr = (root / f"{name}.{suffix}" for suffix in ("key", "pem", "csr"))
@@ -147,7 +159,10 @@ authorityKeyIdentifier = keyid,issuer
         invoke(f"sign ephemeral {name} certificate", "ca", "-batch", "-notext",
                "-config", config, "-extensions", "server" if name == "server" else "origin" if name == "cloud" else "client",
                "-in", csr, "-out", cert, *dates)
-        cert.chmod(0o644)
+        if os.name == "nt":
+            _windows_private(cert)
+        else:
+            cert.chmod(0o644)
         public = invoke(f"read {name} public key", "x509", "-in", cert, "-pubkey", "-noout")
         spki = invoke(f"encode {name} SPKI", "pkey", "-pubin", "-outform", "DER", data=public)
         leaves[name] = {"certificate": str(cert), "private_key": str(key),
@@ -179,7 +194,13 @@ def _refused(client):
     try:
         status, body = _request(client)
         return status in (401, 403), {"status": status, "body": body}
-    except (ssl.SSLError, ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected) as error:
+    except (
+        ssl.SSLError,
+        ConnectionResetError,
+        ConnectionAbortedError,
+        BrokenPipeError,
+        http.client.RemoteDisconnected,
+    ) as error:
         return True, {"refusal": type(error).__name__, "detail": str(error)}
     except (OSError, http.client.HTTPException) as error:
         return False, {"unexpected_transport_failure": type(error).__name__, "detail": str(error)}
@@ -789,7 +810,7 @@ def _origin_submissions(ctx, origin, origin_config, origin_path, gateway, ca, le
 def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves):
     """Verify real-TLS AdmitOnly admission, slot cap, cancel, cross-peer isolation, and GetTask reconcile."""
     admit_root = root / "admit-only"
-    admit_root.mkdir(mode=0o700)
+    _private_mkdir(admit_root)
     gw = Daemon(ctx.daemon.tachi, admit_root / "gateway", free_port())
     orig = Daemon(ctx.daemon.tachi, admit_root / "origin", free_port())
     if os.name == "nt":
