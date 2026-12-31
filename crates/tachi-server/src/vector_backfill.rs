@@ -5,6 +5,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use memcore::vector_backfill::VectorBackfillDocument;
 use memcore::{MemoryStore, VectorBackfillScope};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -185,19 +186,15 @@ pub(crate) struct VectorBatchWriteOutcome {
     pub(crate) failed_count: usize,
 }
 
-fn embedding_input(text: &str, summary: &str) -> String {
-    let t = text.trim();
-    let summary = summary.trim();
-    let s = if !summary.is_empty() && (t.chars().count() > 500 || t.len() < 10) {
-        summary
-    } else {
-        t
-    };
-    if s.len() > 8000 {
-        s.chars().take(8000).collect()
-    } else {
-        s.to_string()
-    }
+fn backfill_input(doc: &VectorBackfillDocument) -> String {
+    crate::enrichment::embedding_input(
+        &doc.entry.text,
+        &doc.entry.summary,
+        &doc.keywords,
+        &doc.entities,
+        doc.auto_chunked,
+        doc.summary_predates_body,
+    )
 }
 
 /// Load entries missing vectors, optionally skipping ephemeral recall-cache rows.
@@ -205,20 +202,15 @@ pub(crate) fn list_missing_vector_entries(
     store: &MemoryStore,
     skip_recall_cache: bool,
     limit: Option<usize>,
-) -> Result<Vec<(String, String, String, i64)>, String> {
+) -> Result<Vec<VectorBackfillDocument>, String> {
     store
-        .vector_backfill_entries(
+        .vector_backfill_documents(
             VectorBackfillScope {
                 include_cache: !skip_recall_cache,
             },
             limit,
+            &memcore::DomainFilter::AllAuthorized,
         )
-        .map(|entries| {
-            entries
-                .into_iter()
-                .map(|entry| (entry.id, entry.text, entry.summary, entry.revision))
-                .collect()
-        })
         .map_err(|e| format!("list missing vectors: {e}"))
 }
 
@@ -448,20 +440,14 @@ enum PreparedBatchVectors {
 
 async fn prepare_batch_vectors(
     llm: &LlmClient,
-    entries: &[(String, String, String, i64)],
+    entries: &[VectorBackfillDocument],
 ) -> Result<PreparedBatchVectors, String> {
     #[cfg(test)]
     if let Some(result) = next_test_embed_batch_result() {
         return result.map(PreparedBatchVectors::TestOutcome);
     }
 
-    let texts: Vec<String> = entries
-        .iter()
-        .map(|(_, text, summary, _)| {
-            let input = embedding_input(text, summary);
-            crate::memory_search_ops::scrub_secrets(&input).0
-        })
-        .collect();
+    let texts: Vec<String> = entries.iter().map(backfill_input).collect();
 
     let vecs = llm
         .embed_voyage_batch(&texts, "document")
@@ -472,7 +458,7 @@ async fn prepare_batch_vectors(
 
 fn apply_batch_vectors(
     store: &mut MemoryStore,
-    entries: &[(String, String, String, i64)],
+    entries: &[VectorBackfillDocument],
     prepared: PreparedBatchVectors,
 ) -> Result<VectorBatchWriteOutcome, String> {
     match prepared {
@@ -480,14 +466,15 @@ fn apply_batch_vectors(
         PreparedBatchVectors::TestOutcome(outcome) => {
             let dummy_vec = vec![0.0_f32; 1024];
             let mut actual = 0usize;
-            for (id, _, _, revision) in entries.iter().take(outcome.written_count) {
+            for doc in entries.iter().take(outcome.written_count) {
+                let id = &doc.entry.id;
                 let Some(mut entry) = store
                     .get(id)
                     .map_err(|e| format!("test vector read failed: {e}"))?
                 else {
                     continue;
                 };
-                if entry.revision == *revision {
+                if entry.revision == doc.entry.revision {
                     entry.vector = Some(dummy_vec.clone());
                     store
                         .upsert(&entry)
@@ -505,7 +492,8 @@ fn apply_batch_vectors(
             let mut written = 0usize;
             let mut skipped = 0usize;
             let mut failed = 0usize;
-            for (i, (id, _, _, revision)) in entries.iter().enumerate() {
+            for (i, doc) in entries.iter().enumerate() {
+                let id = &doc.entry.id;
                 if i >= vecs.len() {
                     let dropped = entries.len().saturating_sub(i);
                     failed += dropped;
@@ -522,7 +510,7 @@ fn apply_batch_vectors(
                     Some(&vecs[i]),
                     None,
                     None,
-                    *revision,
+                    doc.entry.revision,
                 ) {
                     Ok(true) => written += 1,
                     Ok(false) => {
@@ -548,7 +536,7 @@ fn apply_batch_vectors(
 pub(crate) async fn embed_and_write_batch(
     store: &mut MemoryStore,
     llm: &LlmClient,
-    entries: &[(String, String, String, i64)],
+    entries: &[VectorBackfillDocument],
 ) -> Result<VectorBatchWriteOutcome, String> {
     if entries.is_empty() {
         return Ok(VectorBatchWriteOutcome {
@@ -563,7 +551,7 @@ pub(crate) async fn embed_and_write_batch(
 
 enum SweepPlan {
     NotNeeded { pending: usize },
-    Work(Vec<(String, String, String, i64)>),
+    Work(Vec<VectorBackfillDocument>),
 }
 
 fn empty_sweep_error(message: String) -> VectorSweepError {
@@ -618,8 +606,10 @@ pub(crate) async fn sweep_vectors_with_route(
     let mut done = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
-    for chunk in missing.chunks(batch_size) {
-        let prepared = match prepare_batch_vectors(llm, chunk).await {
+    let mut missing = missing.into_iter();
+    while missing.len() > 0 {
+        let chunk: Vec<_> = missing.by_ref().take(batch_size).collect();
+        let prepared = match prepare_batch_vectors(llm, &chunk).await {
             Ok(prepared) => prepared,
             Err(message) => {
                 return Err(VectorSweepError {
@@ -632,10 +622,9 @@ pub(crate) async fn sweep_vectors_with_route(
                 });
             }
         };
-        let chunk_owned = chunk.to_vec();
         match route
             .run(SweepAccess::Write, move |store| {
-                apply_batch_vectors(store, &chunk_owned, prepared)
+                apply_batch_vectors(store, &chunk, prepared)
             })
             .await
         {
@@ -694,9 +683,10 @@ fn next_test_embed_batch_result() -> Option<Result<VectorBatchWriteOutcome, Stri
 #[cfg(test)]
 mod tests {
     use super::{
-        auto_backfill_needed, embedding_input, list_missing_vector_entries,
-        read_vector_sweep_state_for_status, vector_counts_filtered,
+        auto_backfill_needed, list_missing_vector_entries, read_vector_sweep_state_for_status,
+        vector_counts_filtered,
     };
+    use crate::enrichment::embedding_input;
     use crate::test_support::EnvRestore;
     use memcore::{MemoryEntry, MemoryStore};
     use serde_json::json;
@@ -707,7 +697,14 @@ mod tests {
         assert!(long_text.chars().count() > 500);
 
         assert_eq!(
-            embedding_input(&long_text, "compact incident summary"),
+            embedding_input(
+                &long_text,
+                "compact incident summary",
+                &[],
+                &[],
+                false,
+                false
+            ),
             "compact incident summary"
         );
     }
@@ -715,11 +712,11 @@ mod tests {
     #[test]
     fn embedding_input_keeps_short_text_without_summary() {
         assert_eq!(
-            embedding_input("short exact marker", ""),
+            embedding_input("short exact marker", "", &[], &[], false, false),
             "short exact marker"
         );
         assert_eq!(
-            embedding_input("tiny", "fallback summary"),
+            embedding_input("tiny", "fallback summary", &[], &[], false, false),
             "fallback summary"
         );
     }
@@ -770,6 +767,115 @@ mod tests {
     }
 
     #[test]
+    fn accepted_summary_after_embedding_failure_reaches_retry_and_backfill() {
+        let mut store = MemoryStore::open_in_memory().unwrap();
+        let mut entry = crate::tests::make_entry("partial");
+        entry.source = "manual".into();
+        entry.text = "updated body ".repeat(60);
+        entry.summary = "obsolete".into();
+        entry.metadata = json!({"provenance":{"summary_predates_body":true, "owner":"kept"}});
+        store.upsert(&entry).unwrap();
+        store
+            .record_enrichment_failure(&entry.id, "embedding", "auth_failed: 401")
+            .unwrap();
+
+        assert!(store
+            .update_enrichment_fields(
+                &entry.id,
+                Some("<think>draft</think>"),
+                None,
+                Some(&["tag".into()]),
+                None,
+                entry.revision
+            )
+            .unwrap());
+        let docs = list_missing_vector_entries(&store, true, None).unwrap();
+        assert!(docs[0].summary_predates_body);
+        assert_eq!(super::backfill_input(&docs[0]), entry.text.trim());
+
+        assert!(store
+            .update_enrichment_fields(
+                &entry.id,
+                Some("<think>draft</think> current"),
+                None,
+                None,
+                None,
+                entry.revision
+            )
+            .unwrap());
+        let docs = list_missing_vector_entries(&store, true, None).unwrap();
+        assert_eq!(super::backfill_input(&docs[0]), "current\ntag");
+        let retries = store
+            .claim_auth_failed_enrichment_retries_with_provenance(1)
+            .unwrap();
+        let (candidate, stale) = &retries[0];
+        assert!(!stale);
+        assert_eq!(candidate.summary, "current");
+        assert!(candidate.needs_embedding && !candidate.needs_summary);
+        let saved = store.get(&entry.id).unwrap().unwrap();
+        assert_eq!(saved.revision, entry.revision);
+        assert_eq!(saved.metadata["provenance"], json!({"owner":"kept"}));
+    }
+
+    #[test]
+    fn missing_vector_documents_preserve_chunk_facts_and_current_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            MemoryStore::open(dir.path().join("documents.db").to_str().unwrap()).unwrap();
+        let body = format!("{}abc", "新".repeat(166));
+        for (id, metadata) in [
+            ("ordinary", json!({})),
+            ("boundary", json!({})),
+            ("chunk", json!({"auto_chunked":true})),
+            ("legacy", json!({"auto_chunked":1})),
+            ("string", json!({"auto_chunked":"1"})),
+            ("tiny-chunk", json!({"auto_chunked":true})),
+            (
+                "edited",
+                json!({"provenance":{"summary_predates_body":true}}),
+            ),
+        ] {
+            let mut entry = crate::tests::make_entry(id);
+            entry.source = "manual".into();
+            entry.text = match id {
+                "tiny-chunk" => "子".into(),
+                "boundary" => format!(" {} ", &body[..500]),
+                _ => body.clone(),
+            };
+            entry.summary = "parent".into();
+            entry.keywords = vec!["first".into(), "second".into()];
+            entry.entities = vec!["entity".into()];
+            entry.metadata = metadata;
+            store.upsert(&entry).unwrap();
+        }
+        let docs = list_missing_vector_entries(&store, true, None).unwrap();
+        let inputs: std::collections::HashMap<_, _> = docs
+            .iter()
+            .map(|doc| (doc.entry.id.as_str(), super::backfill_input(doc)))
+            .collect();
+        let context = "parent\nfirst, second\nentity";
+        assert_eq!(inputs["boundary"], &body[..500]);
+        assert_eq!(inputs["ordinary"], context);
+        assert_eq!(inputs["chunk"], format!("{body}\n{context}"));
+        assert_eq!(inputs["legacy"], inputs["chunk"]);
+        assert_eq!(inputs["string"], context);
+        assert_eq!(inputs["tiny-chunk"], "子");
+        assert_eq!(inputs["edited"], body);
+
+        let vectors = vec![vec![0.25; 1024]; docs.len()];
+        let result = super::apply_batch_vectors(
+            &mut store,
+            &docs,
+            super::PreparedBatchVectors::Real(vectors),
+        )
+        .unwrap();
+        assert_eq!(result.written_count, 7);
+        assert!(list_missing_vector_entries(&store, true, None)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn vector_selection_matches_status_recall_cache_predicate() {
         let dir = tempfile::tempdir().expect("tmp");
         let db_path = dir.path().join("selection.db");
@@ -781,7 +887,7 @@ mod tests {
         let (total, with_vec) = vector_counts_filtered(&store, true).expect("counts");
         let selected =
             list_missing_vector_entries(&store, true, None).expect("list missing vectors");
-        let selected_ids: Vec<_> = selected.iter().map(|(id, _, _, _)| id.as_str()).collect();
+        let selected_ids: Vec<_> = selected.iter().map(|doc| doc.entry.id.as_str()).collect();
 
         assert_eq!(
             total, 1,
@@ -813,7 +919,7 @@ mod tests {
         let (total, with_vec) = vector_counts_filtered(&store, true).expect("counts");
         let selected =
             list_missing_vector_entries(&store, true, None).expect("list missing vectors");
-        let mut selected_ids: Vec<_> = selected.iter().map(|(id, _, _, _)| id.as_str()).collect();
+        let mut selected_ids: Vec<_> = selected.iter().map(|doc| doc.entry.id.as_str()).collect();
         selected_ids.sort();
 
         assert_eq!(total, 2, "counts include archived rows lacking vectors");

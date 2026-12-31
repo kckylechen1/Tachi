@@ -168,7 +168,7 @@ fn retry_backoff_until(next_attempt: i64) -> String {
     millis_z(Timestamp::now() + jiff::SignedDuration::from_secs(seconds))
 }
 
-fn parse_json_string_list(raw: String) -> Vec<String> {
+pub(crate) fn parse_json_string_list(raw: String) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
 }
 
@@ -652,6 +652,18 @@ impl MemoryStore {
         &mut self,
         limit: usize,
     ) -> Result<Vec<EnrichmentRetryCandidate>, MemoryError> {
+        Ok(self
+            .claim_auth_failed_enrichment_retries_with_provenance(limit)?
+            .into_iter()
+            .map(|(candidate, _)| candidate)
+            .collect())
+    }
+
+    /// Also return whether each stored summary predates the current body.
+    pub fn claim_auth_failed_enrichment_retries_with_provenance(
+        &mut self,
+        limit: usize,
+    ) -> Result<Vec<(EnrichmentRetryCandidate, bool)>, MemoryError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -680,7 +692,8 @@ impl MemoryStore {
                      COALESCE(CAST(json_extract(metadata, '$.enrichment.retry.attempts') AS INTEGER), 0),
                      COALESCE(CAST(json_extract(metadata, '$.enrichment.retry.max_attempts') AS INTEGER), ?1),
                      COALESCE(json_extract(metadata, '$.auto_chunked') = 1, 0),
-                     {EMBEDDING_ONLY_SQL}
+                     {EMBEDDING_ONLY_SQL},
+                     json_type(metadata, '$.provenance.summary_predates_body') IS 'true'
                    FROM memories
                    WHERE json_extract(metadata, '$.enrichment.status') = 'failed'
                      AND (NOT ({EMBEDDING_ONLY_SQL}) OR id NOT IN (SELECT id FROM memories_vec))
@@ -701,7 +714,7 @@ impl MemoryStore {
             ))?;
             let rows = stmt.query_map(params![max_attempts, &now, limit], |row| {
                 let embedding_only: bool = row.get(13)?;
-                Ok(EnrichmentRetryCandidate {
+                let candidate = EnrichmentRetryCandidate {
                     embedding_only,
                     id: row.get(0)?,
                     text: row.get(1)?,
@@ -716,16 +729,17 @@ impl MemoryStore {
                     failed_stage: row.get::<_, String>(9)?,
                     attempts: row.get(10)?,
                     max_attempts: row.get(11)?,
-                })
+                };
+                Ok((candidate, row.get(14)?))
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
-        for row in &rows {
+        for (row, _) in &rows {
             db::refuse_retired_sticky_row_within_tx(&tx, &row.id, "claimed for enrichment retry")?;
         }
 
-        for row in &rows {
+        for (row, _) in &rows {
             let next_attempt = row.attempts + 1;
             let next_retry_at = retry_backoff_until(next_attempt);
             tx.execute(
