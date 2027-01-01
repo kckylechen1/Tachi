@@ -100,6 +100,7 @@ AUDITED_INSTALL_ACTION_BINARIES = {
 BIND_AUDITED_TOOL_SCRIPT = "bind_audited_tool.sh"
 
 IMMUTABLE_IMAGE = /\A[^@[:space:]]+@sha256:[0-9a-f]{64}\z/
+WORKFLOW_PATH_PATTERN = %r{\A\.github/workflows/.+\.ya?ml\z}
 
 class RepoInventory
   attr_reader :root, :tracked_files
@@ -124,7 +125,7 @@ class RepoInventory
   end
 
   def workflow_files
-    tracked_files.grep(%r{\A\.github/workflows/.+\.ya?ml\z}).sort
+    tracked_files.grep(WORKFLOW_PATH_PATTERN).sort
   end
 
   def action_manifest_files
@@ -174,12 +175,14 @@ class ActionPolicy
   attr_reader :run_count, :uses_count
 
   def initialize(inventory, pins = AUDITED_PINS, cargo_installs = AUDITED_CARGO_INSTALLS,
-                 install_tools = AUDITED_INSTALL_ACTION_TOOLS, install_binaries = AUDITED_INSTALL_ACTION_BINARIES)
+                 install_tools = AUDITED_INSTALL_ACTION_TOOLS, install_binaries = AUDITED_INSTALL_ACTION_BINARIES,
+                 check_workflow_permissions: true)
     @inventory = inventory
     @pins = pins
     @cargo_installs = cargo_installs
     @install_tools = install_tools
     @install_binaries = install_binaries
+    @check_workflow_permissions = check_workflow_permissions
     @install_tool_uses = Hash.new(0)
     @approved = {}
     @ref_sha = {}
@@ -296,11 +299,41 @@ class ActionPolicy
     lines = source.lines
     stream = Psych.parse_stream(source, filename: path)
     walk(stream, path, lines)
+    validate_workflow_permissions(stream, path) if @check_workflow_permissions && path.match?(WORKFLOW_PATH_PATTERN)
     @states[path] = :done
   rescue Psych::SyntaxError => e
     raise PolicyError, "#{path}: invalid YAML: #{e.message}"
   ensure
     @stack.pop if @stack.last == path
+  end
+
+  def validate_workflow_permissions(stream, path)
+    unless stream.children.length == 1 && stream.children.first.root.is_a?(Psych::Nodes::Mapping)
+      raise PolicyError, "#{path}: workflow must be a single YAML mapping with top-level permissions"
+    end
+
+    root = stream.children.first.root
+    entries = root.children.each_slice(2).select { |key, _value| key.is_a?(Psych::Nodes::Scalar) && key.value == "permissions" }
+    raise PolicyError, "#{path}: workflow must declare top-level permissions" if entries.empty?
+    raise PolicyError, "#{path}: workflow has duplicate top-level permissions keys" if entries.length > 1
+
+    value = entries.first[1]
+    if value.is_a?(Psych::Nodes::Scalar) && value.value == "write-all"
+      raise PolicyError, "#{path}: workflow top-level permissions must not be write-all"
+    end
+    unless value.is_a?(Psych::Nodes::Mapping)
+      raise PolicyError, "#{path}: workflow top-level permissions must be a mapping"
+    end
+
+    seen_scopes = Set.new
+    value.children.each_slice(2) do |scope_key, scope_value|
+      unless scope_key.is_a?(Psych::Nodes::Scalar) && scope_value.is_a?(Psych::Nodes::Scalar)
+        raise PolicyError, "#{path}: workflow top-level permissions entries must be scalar key/value pairs"
+      end
+      unless seen_scopes.add?(scope_key.value)
+        raise PolicyError, "#{path}: workflow top-level permissions has duplicate scope: #{scope_key.value}"
+      end
+    end
   end
 
   def walk(node, path, lines)
@@ -464,6 +497,11 @@ class ActionPolicy
     raise PolicyError, "#{path}: unaudited cargo install command: #{value.inspect}" if cargo_install_occurrence?(value)
 
     validate_bound_tool_use(value, path)
+
+    if value.match?(/\$\{\{.*?\}\}/m)
+      raise PolicyError, "#{path}: GitHub Actions expression interpolation (${{ ... }}) is forbidden in run: blocks; " \
+                         "pass values via env: instead: #{value.inspect}"
+    end
   end
 
   # Reserved words that may precede the program word of a simple command.
@@ -862,9 +900,11 @@ class ActionPolicy
 end
 
 def validate_virtual(sources, pins: [], cargo_installs: {}, install_tools: {},
-                     install_binaries: AUDITED_INSTALL_ACTION_BINARIES, roots: nil)
+                     install_binaries: AUDITED_INSTALL_ACTION_BINARIES, roots: nil,
+                     check_workflow_permissions: false)
   inventory = RepoInventory.virtual(sources)
-  policy = ActionPolicy.new(inventory, pins, cargo_installs, install_tools, install_binaries)
+  policy = ActionPolicy.new(inventory, pins, cargo_installs, install_tools, install_binaries,
+                            check_workflow_permissions: check_workflow_permissions)
   policy.validate_roots(roots || inventory.policy_root_files)
   policy
 end
@@ -883,6 +923,7 @@ end
 
 UNAUDITED_CARGO = /unaudited cargo install command/
 DYNAMIC_INSTALLER = %r{no known dynamic/encoded installer or transformer-to-shell construction}
+RUN_INTERPOLATION = /GitHub Actions expression interpolation \(\$\{\{ \.\.\. \}\}\) is forbidden in run: blocks; pass values via env: instead/
 NOT_AUDITED_ACTION = /remote action is not in the audited mapping/
 YAML_ALIAS = /YAML aliases are forbidden/
 
@@ -1283,6 +1324,66 @@ def self_test!
   valid.finish!
   raise PolicyError, "valid fixture inventory mismatch" unless valid.uses_count == 1 && valid.run_count == 2
   puts "fixture ACCEPTED complete-roots nested-local exact-cargo-install yaml-1.1-on"
+
+  run_interpolation_fixtures = {
+    "run-expr-inputs" => "run: echo \"${{ inputs.version }}\"\n",
+    "run-expr-needs-output" => "run: |\n  scripts/promote.sh \"${{ needs.resolve-version.outputs.version }}\"\n",
+    "run-expr-github-sha" => "run: gh release create v1.0.0 --target \"${{ github.sha }}\"\n",
+    "run-expr-env" => "run: echo \"${{ env.TAP_REPO }}\"\n",
+    "run-expr-multiline" => "run: |\n  echo \"${{\n    inputs.version\n  }}\"\n"
+  }
+  run_interpolation_fixtures.each do |name, source|
+    expect_rejected(name, RUN_INTERPOLATION) do
+      validate_virtual({root => source})
+    end
+  end
+  expect_rejected("run-expr-nested-local", RUN_INTERPOLATION) do
+    sources = {
+      root => "uses: ./custom/action\n",
+      action => "runs:\n  using: composite\n  steps:\n    - run: echo \"${{ inputs.version }}\"\n"
+    }
+    validate_virtual(sources)
+  end
+  env_bound_workflow = <<~YAML
+    jobs:
+      release:
+        steps:
+          - env:
+              INPUT_VERSION: ${{ inputs.version }}
+              VERSION: ${{ needs.resolve-version.outputs.version }}
+              TAP_REPO: ${{ env.TAP_REPO }}
+            run: |
+              echo "$INPUT_VERSION"
+              echo "$VERSION"
+              echo "$TAP_REPO"
+              echo "$GITHUB_SHA"
+  YAML
+  validate_virtual({root => env_bound_workflow}).finish!
+  puts "fixture ACCEPTED run-env-bound-variables"
+
+  expect_rejected("workflow-permissions-missing", /workflow must declare top-level permissions/) do
+    validate_virtual({root => "on: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-24.04\n"},
+                     check_workflow_permissions: true)
+  end
+  expect_rejected("workflow-permissions-write-all", /workflow top-level permissions must not be write-all/) do
+    validate_virtual({root => "on: workflow_dispatch\npermissions: write-all\njobs:\n  test:\n    runs-on: ubuntu-24.04\n"},
+                     check_workflow_permissions: true)
+  end
+  expect_rejected("workflow-permissions-non-mapping", /workflow top-level permissions must be a mapping/) do
+    validate_virtual({root => "on: workflow_dispatch\npermissions: read-all\njobs:\n  test:\n    runs-on: ubuntu-24.04\n"},
+                     check_workflow_permissions: true)
+  end
+  expect_rejected("workflow-permissions-duplicate", /workflow has duplicate top-level permissions keys/) do
+    validate_virtual({root => "on: workflow_dispatch\npermissions:\n  contents: read\npermissions:\n  contents: write\n"},
+                     check_workflow_permissions: true)
+  end
+  valid_permissions_sources = {
+    root => "on: workflow_dispatch\npermissions:\n  contents: read\njobs:\n  test:\n    steps:\n      - uses: ./custom/action\n",
+    ".github/workflows/empty-perms.yaml" => "on: workflow_dispatch\npermissions: {}\njobs:\n  test:\n    steps:\n      - run: echo ok\n",
+    action => "runs:\n  using: composite\n  steps:\n    - run: echo ok\n"
+  }
+  validate_virtual(valid_permissions_sources, check_workflow_permissions: true).finish!
+  puts "fixture ACCEPTED workflow-top-level-permissions action-manifest-exempt"
 end
 
 run_self_test = ARGV.delete("--self-test")

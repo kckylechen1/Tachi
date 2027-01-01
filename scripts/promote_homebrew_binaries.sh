@@ -24,6 +24,10 @@ if [[ -z "$VERSION" ]]; then
   exit 2
 fi
 VERSION="${VERSION#v}"
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "invalid version: $VERSION (expected semver X.Y.Z or X.Y.Z-prerelease)" >&2
+  exit 2
+fi
 
 SOURCE_REPO="${SOURCE_REPO:-kckylechen1/tachi}"
 TAP_REPO="${TAP_REPO:-kckylechen1/homebrew-tachi}"
