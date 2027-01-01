@@ -11,7 +11,7 @@
     "profiles": {
       "admin": {
         "max_total_input_schema_bytes": 86506,
-        "max_total_tool_definition_bytes": 102109,
+        "max_total_tool_definition_bytes": 102180,
         "max_visible_tools": 39,
         "rationale": "Internal registry with host receipts and operator reporting."
       },
@@ -148,7 +148,7 @@
     "profiles": {
       "admin": {
         "total_input_schema_bytes": 86506,
-        "total_tool_definition_bytes": 102109,
+        "total_tool_definition_bytes": 102180,
         "visible_tool_count": 39,
         "visible_tools": [
           "archive_memory",

@@ -4,9 +4,9 @@ use serde::Deserialize;
 // ─── Peer publication broker (#1016) ────────────────────────────────────────
 
 /// Parameters for `peer_query` — the local peer-publication broker (#1016).
-/// Advisory read-only surface: one exhaustively-whitelisted `noun` routed to
-/// a structurally read-only projection of THIS host's own daemon state, over
-/// a self-asserted-local trust boundary (`same_host_loopback_v1`).
+/// The same-host board and targets use the local read-only projection.
+/// Untargeted presence can include separate, advisory gateway observations
+/// for an enrolled project with a current local reader claim.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct PeerQueryParams {
     /// Target session_client. For `noun="presence"` this is optional — when

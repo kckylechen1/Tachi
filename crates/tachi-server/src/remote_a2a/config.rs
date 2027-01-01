@@ -23,6 +23,14 @@ pub(super) struct OriginGrant {
     pub jobs: Vec<JobKind>,
 }
 
+/// Checkout-derived names can differ even for identical Git revisions.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PresenceImport {
+    pub local_project: String,
+    pub remote_project: String,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Peer {
@@ -35,6 +43,11 @@ pub(super) struct Peer {
     /// Independent outbound permission; inbound grants never authorize egress.
     #[serde(default)]
     pub outbound: Vec<OriginGrant>,
+    /// Exact canonical project names, independent of job permissions.
+    #[serde(default)]
+    pub presence_import: Vec<PresenceImport>,
+    #[serde(default)]
+    pub presence_export: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -173,6 +186,7 @@ impl GatewayConfig {
         }
         let mut keys = HashSet::new();
         let mut identities = HashSet::new();
+        let mut presence_sources = HashSet::new();
         for peer in &config.peers {
             if !identifier(&peer.agent_identity_id)
                 || !crate::session_identity::valid_agent_identity_assertion(&peer.agent_identity_id)
@@ -190,6 +204,24 @@ impl GatewayConfig {
             }
             if let Some(endpoint) = &peer.endpoint {
                 validate_endpoint(endpoint)?;
+            }
+            let valid_project =
+                |p: &str| identifier(p) && crate::path_utils::is_canonical_project_identity(p);
+            if peer.presence_import.len() > 64
+                || peer.presence_export.len() > 64
+                || peer.presence_export.iter().any(|p| !valid_project(p))
+                || peer.presence_export.iter().collect::<HashSet<_>>().len()
+                    != peer.presence_export.len()
+                || peer.presence_import.iter().any(|p| {
+                    !valid_project(&p.local_project)
+                        || !valid_project(&p.remote_project)
+                        || !presence_sources.insert(&p.local_project)
+                })
+            {
+                return Err("invalid or ambiguous presence projects".into());
+            }
+            if !peer.presence_import.is_empty() && peer.endpoint.is_none() {
+                return Err("presence import requires an enrolled endpoint".into());
             }
             let mut repositories = HashSet::new();
             if peer.repositories.len() > 64

@@ -3,10 +3,11 @@
 Status: umbrella design contract under #1129 and #871.
 Slice 1 (local layered instruction bundle preflight and atomic projection via
 `tachi harness plan` / `tachi harness sync` over `tachi.instruction_bundle.v1`)
-is implemented. Slices 2–3 (`tachi.presence_sync/v1`,
-`tachi.coordination_mail/v1`, and bundle transport inside
-`tachi-state-v1.bundle`) are specified here for subsequent bounded leaves and
-are **not** claimed as live network surfaces.
+is implemented. Slice 2 supports opt-in, signed project observations on Unix
+through the [remote gateway](../operations/remote-admission.md#signed-project-presence).
+Operator deployment and the worker isolation checks remain open in #2428.
+Slice 3 (`tachi.coordination_mail/v1`) and bundle transport inside
+`tachi-state-v1.bundle` remain planned.
 
 ## 1. Four-pillar architecture for Multi-Machine Crew
 
@@ -17,7 +18,7 @@ tool mesh:
 | Pillar | Contract | Scope & status |
 | --- | --- | --- |
 | 1. Shared instruction & constitution layering | `tachi.instruction_bundle.v1` | **Slice 1 (implemented)**: deterministic local rendering of shared constitution + carrier-scoped adapters + non-synced `machine.local.md` overlay into host global instruction targets. |
-| 2. Signed federated presence | `tachi.presence_sync/v1` | **Slice 2 (planned, #1171)**: bounded, signed `WorkClaim` board projections (`agent_identity_id`, `host_id`, `canonical_project`, `claim_id`, branch/HEAD, mode, state, heartbeat) exchanged over `mtls-peer/v1` so `board` / `peer_query` surfaces cross-host active work without replicating private memory stores. |
+| 2. Signed federated presence | `tachi.presence_sync/v1` | **Slice 2 (opt-in, #1171)**. A gateway signs a bounded observation of current project claims over `mtls-peer/v1`. The project board and untargeted `peer_query` display it separately from local work. |
 | 3. Cross-host coordination mailbox | `tachi.coordination_mail/v1` | **Slice 3 (planned, #1940 / #2232)**: store-and-forward Outbox → mTLS `/rpc` → destination `a2a_envelopes` for bounded (<= 4 KiB), secret-scrubbed advisory messages addressed to `(recipient_agent_identity_id, host_id | trust_domain)` and consumed at turn boundaries via `tachi_a2a(action="receive")`. |
 | 4. Bounded remote jobs & host receipts | `tachi.remote_job/v1` | **Existing contract ([remote-execution-v1.md](remote-execution-v1.md), #1940 / #1934)**: closed job envelopes (`review_revision`, `verify_pr`) with host-emitted provenance receipts. |
 
