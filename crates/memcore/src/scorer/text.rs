@@ -360,7 +360,7 @@ impl IdentifierEvidence {
             if is_explicit_identifier(token) {
                 let swap = !token.contains("::")
                     && uuid::Uuid::parse_str(token).is_err()
-                    && token.contains('_');
+                    && (token.contains('_') || token.contains('-'));
                 add(&mut identifiers, token, swap);
             }
         }
@@ -673,6 +673,17 @@ fn is_explicit_identifier(token: &str) -> bool {
             .next()
             .is_some_and(|byte| byte.is_ascii_alphabetic())
         && token.split('_').all(component)
+    {
+        return true;
+    }
+    if token.contains('-')
+        && token
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic())
+        && token.bytes().any(|byte| byte.is_ascii_digit())
+        && token.split('-').count() >= 3
+        && token.split('-').all(component)
     {
         return true;
     }
@@ -1212,32 +1223,91 @@ pub(crate) fn generic_precision_multiplier_impl_with_config(
 struct MixedSubjectUnit {
     literal: SymbolicQuery,
     aliases: Vec<SymbolicQuery>,
+    compound_literal: Option<IdentifierConstraint>,
 }
 
 impl MixedSubjectUnit {
-    fn from_tokens(tokens: &[String]) -> Self {
+    fn from_span(raw_span: &str, tokens: &[String]) -> Self {
+        let trimmed = raw_span.trim_matches(['-', '_']);
+        let has_short_subsegment = (trimmed.contains('-') || trimmed.contains('_'))
+            && trimmed
+                .split(['-', '_'])
+                .any(|part| part.len() == 1 && part.bytes().all(|b| b.is_ascii_alphanumeric()));
+        let compound_literal = has_short_subsegment.then(|| IdentifierConstraint {
+            text: trimmed.to_ascii_lowercase(),
+            swap_hyphen_underscore: true,
+        });
         let joined = tokens.join(" ");
-        let aliases = if let [single] = tokens {
-            crate::search::token_expansion_variants(single)
-                .iter()
-                .map(|parts| SymbolicQuery::new(&parts.join(" ")))
-                .collect()
+        let aliases = if compound_literal.is_none() {
+            if let [single] = tokens {
+                crate::search::token_expansion_variants(single)
+                    .iter()
+                    .map(|parts| SymbolicQuery::new(&parts.join(" ")))
+                    .collect()
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
         Self {
             literal: SymbolicQuery::new(&joined),
             aliases,
+            compound_literal,
         }
     }
 
     fn matches(&self, entry: &MemoryEntry) -> bool {
+        if let Some(constraint) = &self.compound_literal {
+            return [
+                entry.id.as_str(),
+                entry.path.as_str(),
+                entry.topic.as_str(),
+                entry.summary.as_str(),
+                entry.text.as_str(),
+            ]
+            .into_iter()
+            .chain(entry.keywords.iter().map(String::as_str))
+            .chain(entry.entities.iter().map(String::as_str))
+            .any(|field| contains_identifier(field, constraint));
+        }
         self.literal.score_entry(entry) == 1.0
             || self
                 .aliases
                 .iter()
                 .any(|alias| alias.score_entry(entry) == 1.0)
     }
+}
+
+/// Whether `query` contains a standalone 1-char ASCII alphanumeric constraint
+/// (such as `#7`, `A`, or `3`) as opposed to a 1-char version suffix attached
+/// to a multi-character compound identifier (such as `voyage-4` or `rerank-3`).
+pub(crate) fn has_standalone_single_char_ascii_alnum(query: &str) -> bool {
+    for raw_span in query.split(|ch: char| !is_identifier_char(ch)) {
+        let trimmed = raw_span.trim_matches(['-', '_']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.contains(['-', '_']) {
+            if trimmed.len() == 1 && trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return true;
+            }
+            continue;
+        }
+        let mut has_single = false;
+        let mut has_multi = false;
+        for part in trimmed.split(['-', '_']) {
+            if part.len() == 1 && part.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                has_single = true;
+            } else if part.len() >= 2 && part.bytes().any(|b| b.is_ascii_alphabetic()) {
+                has_multi = true;
+            }
+        }
+        if has_single && !has_multi {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_mixed_ascii_connector(token: &str) -> bool {
@@ -1281,22 +1351,18 @@ impl MixedNonCjkSubject {
             return None;
         }
         let subject_query = strip_query_release_versions(query);
-        let mut alnum_run = 0usize;
-        for ch in subject_query.chars().chain(std::iter::once(' ')) {
-            if ch.is_ascii_alphanumeric() {
-                alnum_run += 1;
-            } else {
-                if alnum_run == 1 {
-                    return None;
-                }
-                alnum_run = 0;
-            }
+        if has_standalone_single_char_ascii_alnum(&subject_query) {
+            return None;
         }
 
-        let mut span_tokens_list: Vec<Vec<String>> = Vec::new();
+        let mut span_entries: Vec<(String, Vec<String>)> = Vec::new();
         for raw_span in subject_query.split(|ch: char| !is_identifier_char(ch)) {
+            let trimmed = raw_span.trim_matches(['-', '_']);
+            if trimmed.is_empty() {
+                continue;
+            }
             let mut toks = Vec::new();
-            for tok in tokenize(raw_span) {
+            for tok in tokenize(trimmed) {
                 if !tok.chars().any(is_cjk) && !toks.contains(&tok) {
                     toks.push(tok);
                 }
@@ -1304,20 +1370,27 @@ impl MixedNonCjkSubject {
             if toks.is_empty() {
                 continue;
             }
-            if toks.len() == 1 && is_mixed_ascii_connector(&toks[0]) {
+            if toks.len() == 1
+                && !trimmed.contains(['-', '_'])
+                && is_mixed_ascii_connector(&toks[0])
+            {
                 continue;
             }
-            if !span_tokens_list.contains(&toks) {
-                span_tokens_list.push(toks);
-                if span_tokens_list.len() > 4 {
+            let key = trimmed.to_ascii_lowercase();
+            let already_seen = span_entries.iter().any(|(existing_key, existing_toks)| {
+                existing_key == &key || (!trimmed.contains(['-', '_']) && existing_toks == &toks)
+            });
+            if !already_seen {
+                span_entries.push((key, toks));
+                if span_entries.len() > 4 {
                     return None;
                 }
             }
         }
-        if span_tokens_list.len() < 2 {
+        if span_entries.len() < 2 {
             return None;
         }
-        let total_tokens: usize = span_tokens_list.iter().map(Vec::len).sum();
+        let total_tokens: usize = span_entries.iter().map(|(_, toks)| toks.len()).sum();
         if total_tokens > 6 {
             return None;
         }
@@ -1327,15 +1400,41 @@ impl MixedNonCjkSubject {
             .filter(|pair| pair[0] != pair[1] && is_cjk(pair[0]) && is_cjk(pair[1]))
             .map(|pair| pair.iter().collect())
             .collect();
-        let units = span_tokens_list
+        let units = span_entries
             .iter()
-            .map(|toks| MixedSubjectUnit::from_tokens(toks))
+            .map(|(span, toks)| MixedSubjectUnit::from_span(span, toks))
             .collect();
         Some(Self { units, cjk_pairs })
     }
 
+    pub fn unit_count(&self) -> usize {
+        self.units.len()
+    }
+
     pub fn matched_units(&self, entry: &MemoryEntry) -> usize {
         self.units.iter().filter(|unit| unit.matches(entry)).count()
+    }
+
+    /// Count distinct 2-Han query bigrams present in `entry`.
+    pub fn cjk_pair_matches(&self, entry: &MemoryEntry) -> usize {
+        if self.cjk_pairs.is_empty() {
+            return 0;
+        }
+        let fields: Vec<&str> = [
+            entry.id.as_str(),
+            entry.path.as_str(),
+            entry.topic.as_str(),
+            entry.summary.as_str(),
+            entry.text.as_str(),
+        ]
+        .into_iter()
+        .chain(entry.keywords.iter().map(String::as_str))
+        .chain(entry.entities.iter().map(String::as_str))
+        .collect();
+        self.cjk_pairs
+            .iter()
+            .filter(|pair| fields.iter().any(|field| field.contains(pair.as_str())))
+            .count()
     }
 
     /// Pure non-CJK entries remain eligible for cross-lingual full-subject

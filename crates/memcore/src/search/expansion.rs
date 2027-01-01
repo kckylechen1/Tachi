@@ -116,7 +116,7 @@ fn mixed_technical_phrase(query: &str) -> Option<&str> {
 
 /// Leftmost longest match within a Han run. Keep multiword groups here
 /// so e.g. 混合检索 cannot fall through to the shorter 检索.
-fn engineering_concept(query: &str) -> Option<&'static str> {
+fn engineering_concepts(query: &str) -> Vec<&'static str> {
     type Terms = HashMap<char, Vec<(&'static str, &'static str)>>;
     static TERMS: std::sync::LazyLock<Terms> = std::sync::LazyLock::new(|| {
         let mut terms = Terms::new();
@@ -131,7 +131,7 @@ fn engineering_concept(query: &str) -> Option<&'static str> {
         }
         terms
     });
-    let mut concept = None;
+    let mut concepts: Vec<&'static str> = Vec::new();
     let mut rest = query;
     while let Some(first) = rest.chars().next() {
         if let Some(&(name, aliases)) = TERMS
@@ -141,18 +141,20 @@ fn engineering_concept(query: &str) -> Option<&'static str> {
             .filter(|(name, _)| rest.starts_with(name))
             .max_by_key(|(name, _)| name.len())
         {
-            if concept
-                .replace(aliases)
-                .is_some_and(|prior| prior != aliases)
-            {
-                return None;
+            if !concepts.contains(&aliases) {
+                concepts.push(aliases);
             }
             rest = &rest[name.len()..];
         } else {
             rest = &rest[first.len_utf8()..];
         }
     }
-    concept
+    concepts
+}
+
+fn engineering_concept(query: &str) -> Option<&'static str> {
+    let concepts = engineering_concepts(query);
+    (concepts.len() == 1).then(|| concepts[0])
 }
 
 fn technical_translation(
@@ -196,6 +198,146 @@ fn technical_translation(
 pub(super) struct TranslatedPair {
     pub(super) id: String,
     pub(super) query: SymbolicQuery,
+}
+
+/// Conjunctive multi-concept bilingual evidence for a bounded set of rows
+/// that matched every ASCII anchor and every translated Chinese engineering
+/// concept in a mixed query.
+pub(super) struct TranslatedMultiConcept {
+    pub(super) ids: std::collections::HashSet<String>,
+    anchors: Vec<SymbolicQuery>,
+    concept_groups: Vec<Vec<SymbolicQuery>>,
+}
+
+impl TranslatedMultiConcept {
+    pub(super) fn score_entry(&self, entry: &crate::types::MemoryEntry) -> f64 {
+        let total = self.anchors.len() + self.concept_groups.len();
+        if total == 0 {
+            return 0.0;
+        }
+        let matched_anchors = self
+            .anchors
+            .iter()
+            .filter(|anchor| anchor.score_entry(entry) == 1.0)
+            .count();
+        let matched_concepts = self
+            .concept_groups
+            .iter()
+            .filter(|group| group.iter().any(|alias| alias.score_entry(entry) == 1.0))
+            .count();
+        (matched_anchors + matched_concepts) as f64 / total as f64
+    }
+}
+
+fn is_bilingual_anchor_connector(token: &str) -> bool {
+    matches!(
+        token,
+        "in" | "on"
+            | "at"
+            | "to"
+            | "of"
+            | "by"
+            | "or"
+            | "as"
+            | "is"
+            | "be"
+            | "an"
+            | "vs"
+            | "the"
+            | "for"
+            | "and"
+            | "via"
+            | "with"
+            | "from"
+            | "into"
+    )
+}
+
+fn multi_concept_bilingual_plan(
+    query: &str,
+    config: &RecallConfig,
+) -> Option<(Vec<String>, Vec<Vec<&'static str>>)> {
+    if !query.chars().any(is_cjk) || !super::ranking::query_requires_pair_evidence(query, config) {
+        return None;
+    }
+    let subject_query = crate::scorer::strip_query_release_versions(query);
+    if crate::scorer::has_standalone_single_char_ascii_alnum(&subject_query) {
+        return None;
+    }
+    let mut anchors: Vec<String> = Vec::new();
+    for tok in tokenize(&subject_query) {
+        if !tok.chars().any(is_cjk)
+            && !is_bilingual_anchor_connector(&tok)
+            && !anchors.contains(&tok)
+        {
+            anchors.push(tok);
+            if anchors.len() > 3 {
+                return None;
+            }
+        }
+    }
+    if anchors.is_empty()
+        || !anchors
+            .iter()
+            .any(|anchor| anchor.bytes().any(|b| b.is_ascii_alphabetic()))
+    {
+        return None;
+    }
+    let raw_concepts = engineering_concepts(query);
+    if raw_concepts.len() < 2 || raw_concepts.len() > 4 {
+        return None;
+    }
+    let mut concepts: Vec<Vec<&'static str>> = Vec::with_capacity(raw_concepts.len());
+    for group in raw_concepts {
+        let aliases: Vec<&'static str> = group
+            .split('/')
+            .map(str::trim)
+            .filter(|alias| {
+                !alias.is_empty()
+                    && alias
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b' ')
+            })
+            .collect();
+        if aliases.is_empty() {
+            continue;
+        }
+        let overlaps_anchor = aliases.iter().any(|&alias| {
+            anchors.iter().any(|anchor| {
+                alias == anchor
+                    || token_expansion_variants(anchor)
+                        .iter()
+                        .any(|parts| parts.contains(&alias))
+                    || token_expansion_variants(alias)
+                        .iter()
+                        .any(|parts| parts.contains(&anchor.as_str()))
+            })
+        });
+        if !overlaps_anchor {
+            concepts.push(aliases);
+        }
+    }
+    (concepts.len() >= 2).then_some((anchors, concepts))
+}
+
+fn multi_concept_bilingual_fts_expression(anchors: &[String], concepts: &[Vec<&str>]) -> String {
+    let mut clauses: Vec<String> = Vec::with_capacity(anchors.len() + concepts.len());
+    for anchor in anchors {
+        clauses.push(format!(r#""{anchor}""#));
+    }
+    for group in concepts {
+        if group.len() == 1 {
+            clauses.push(format!(r#""{}""#, group[0]));
+        } else {
+            let or_expr = group
+                .iter()
+                .map(|alias| format!(r#""{alias}""#))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            clauses.push(format!("({or_expr})"));
+        }
+    }
+    clauses.join(" AND ")
 }
 
 // A second row (even in a different alias group) makes the translation
@@ -373,17 +515,47 @@ fn fts_mixed_ascii_subject_query(query: &str) -> Option<String> {
     }
     let subject_query = crate::scorer::strip_query_release_versions(query);
     let mut ascii_terms = Vec::new();
-    let mut ascii = String::new();
     let mut has_short_term = false;
-    for ch in subject_query.chars().chain(std::iter::once(' ')) {
-        if ch.is_ascii_alphanumeric() {
-            ascii.push(ch.to_ascii_lowercase());
-        } else {
-            has_short_term |= ascii.len() == 1;
-            if ascii.len() >= 2 {
-                push_unique(&mut ascii_terms, &format!("{ascii}*"));
+    for raw_span in
+        subject_query.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
+    {
+        let trimmed = raw_span.trim_matches(['_', '-']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.contains(['_', '-']) {
+            if trimmed.len() == 1 {
+                has_short_term = true;
+            } else {
+                push_unique(
+                    &mut ascii_terms,
+                    &format!("{}*", trimmed.to_ascii_lowercase()),
+                );
             }
-            ascii.clear();
+            continue;
+        }
+        let parts: Vec<&str> = trimmed
+            .split(['_', '-'])
+            .filter(|part| !part.is_empty())
+            .collect();
+        let has_single = parts.iter().any(|part| part.len() == 1);
+        let has_multi_alpha = parts
+            .iter()
+            .any(|part| part.len() >= 2 && part.bytes().any(|b| b.is_ascii_alphabetic()));
+        if !has_single {
+            for part in parts {
+                push_unique(&mut ascii_terms, &format!("{}*", part.to_ascii_lowercase()));
+            }
+        } else if has_multi_alpha {
+            // Preserve compound hyphen/underscore versioned identifiers such as
+            // `voyage-4` or `rerank-3` as exact FTS phrases without treating the
+            // trailing version digit as a standalone short constraint.
+            push_unique(
+                &mut ascii_terms,
+                &format!(r#""{}""#, trimmed.to_ascii_lowercase()),
+            );
+        } else {
+            has_short_term = true;
         }
     }
     if ascii_terms.is_empty() || ascii_terms.len() > 4 {
@@ -391,7 +563,7 @@ fn fts_mixed_ascii_subject_query(query: &str) -> Option<String> {
     }
     if ascii_terms.len() == 1 {
         let mut expr = ascii_terms[0].clone();
-        if !has_short_term {
+        if !has_short_term && !expr.starts_with('"') {
             let token = expr.trim_end_matches('*');
             if let Some(parts) = expansion_groups(token).find(|parts| parts.len() > 1) {
                 expr = format!("{expr} OR \"{}\"", parts.join(" "));
@@ -534,6 +706,7 @@ pub(super) struct ExpandedFts {
     pub(super) scores: HashMap<String, f64>,
     pub(super) groups: Option<Vec<FtsExpansionGroupReceipt>>,
     pub(super) translated: Option<TranslatedPair>,
+    pub(super) translated_multi: Option<TranslatedMultiConcept>,
 }
 
 impl ExpandedFts {
@@ -643,6 +816,36 @@ pub(super) fn search_fts_with_expansion_normalized_and_domain(
         // Keep the ordinary OR pool even when a unique translation survives.
         for (id, score) in run_group(0, or_query_str, false, true, limit)? {
             result.merge(id, score * recall_config.or_fallback_fts_score_factor);
+        }
+        // Bounded multi-concept bilingual conjunctive rescue: when a mixed CJK
+        // query carries 1..=3 ASCII anchors and 2..=4 curated engineering
+        // concepts, probe all anchors AND all concept alias groups together and
+        // admit only a discriminative hit set (1..=4 rows).
+        if result.translated.is_none()
+            && !has_vector_hits
+            && limit >= 2
+            && remaining > 0
+            && factor.is_finite()
+            && factor > 0.0
+        {
+            if let Some((anchors, concepts)) = multi_concept_bilingual_plan(query, recall_config) {
+                let expr = multi_concept_bilingual_fts_expression(&anchors, &concepts);
+                let hits = run_group(2, &expr, false, true, 5)?;
+                if !hits.is_empty() && hits.len() <= 4 {
+                    let ids: std::collections::HashSet<String> = hits.keys().cloned().collect();
+                    for (id, score) in hits {
+                        result.merge(id, score * factor);
+                    }
+                    result.translated_multi = Some(TranslatedMultiConcept {
+                        ids,
+                        anchors: anchors.iter().map(|a| SymbolicQuery::new(a)).collect(),
+                        concept_groups: concepts
+                            .iter()
+                            .map(|group| group.iter().map(|al| SymbolicQuery::new(al)).collect())
+                            .collect(),
+                    });
+                }
+            }
         }
     }
     let saturated_or_fallback = result.scores.len() >= limit;

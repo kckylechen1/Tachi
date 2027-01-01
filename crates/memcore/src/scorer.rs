@@ -20,7 +20,8 @@ pub use text::{
     symbolic_score, symbolic_score_entry, tokenize, MixedNonCjkSubject, PrecisionMatcher,
 };
 pub(crate) use text::{
-    for_each_token, generic_precision_multiplier_impl_with_config, strip_query_release_versions,
+    for_each_token, generic_precision_multiplier_impl_with_config,
+    has_standalone_single_char_ascii_alnum, strip_query_release_versions,
     symbolic_score_stored_entry, CjkLexicalEvidence, IdentifierEvidence, SymbolicQuery,
 };
 
