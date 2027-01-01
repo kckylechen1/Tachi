@@ -23,11 +23,13 @@ jobs:
 
       - name: Resolve version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           python3 scripts/check_release_versions.py
 
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            version="${{ inputs.version }}"
+            version="$INPUT_VERSION"
           else
             version="${GITHUB_REF_NAME#v}"
           fi
@@ -79,10 +81,12 @@ jobs:
         uses: ./.github/actions/setup-rust
 
       - name: Sync formula before bottle build
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           python3 scripts/update_homebrew_formula.py \
             tap/Formula/tachi.rb \
-            --version "${{ needs.resolve-version.outputs.version }}"
+            --version "$VERSION"
 
       - name: Register local tap
         run: brew tap kckylechen1/tachi "$PWD/tap"
@@ -137,7 +141,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
 
@@ -204,12 +208,14 @@ jobs:
           path: tap
 
       - name: Update formula with bottle block
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           python3 scripts/update_homebrew_formula.py \
             tap/Formula/tachi.rb \
-            --version "${{ needs.resolve-version.outputs.version }}" \
+            --version "$VERSION" \
             --bottle-manifest bottle-manifest.json \
-            --bottle-root-url "https://github.com/${{ env.TAP_REPO }}/releases/download/tachi-${{ needs.resolve-version.outputs.version }}"
+            --bottle-root-url "https://github.com/${TAP_REPO}/releases/download/tachi-${VERSION}"
 
       - name: Commit and push formula update
         working-directory: tap
