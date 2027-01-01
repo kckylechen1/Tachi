@@ -1765,16 +1765,10 @@ fn dry_run_deletes_nothing_and_books_nothing() {
         "the report must say how many bytes are dead: {report:?}"
     );
     assert!(report.reclaimable_bytes > 0);
-    // #1062: the knife was certified on 2026-07-17 (receipt checked in,
-    // owner-ratified 1A, 2026-07-17), but `tachi#1379` re-sheathed it on 2026-07-23
-    // when an inode-reuse race showed BUG 2's (dev, ino) fence is beatable by the
-    // very scenario that receipt never staged. This test's core property is
-    // unchanged regardless: a report-only request (`force: false`) deletes nothing
-    // and books nothing. Was `assert!(!report.destructive_certified)` pre-#1062,
-    // `assert!(report.destructive_certified)` while the receipt was valid, and now
-    // `assert!(!report.destructive_certified)` again after #1379 revoked it.
-    assert!(!report.destructive_certified);
-    assert!(!report.blocking_defects.is_empty());
+    // Handle-pinned destructive mode is certified (#1379 / #2488 ext4 matrix receipt).
+    // A report-only request (`force: false`) still deletes nothing and books nothing.
+    assert!(report.destructive_certified);
+    assert!(report.blocking_defects.is_empty());
     // The bytes are still on disk...
     assert!(dead.join("debug/artifact.rlib").exists());
     // ...and nothing was written to the ledger.
@@ -2974,72 +2968,50 @@ fn a_late_refusal_relabels_the_candidate_refused_not_reclaimed() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-// ── #1062/#1379: --force is refused at the entry point, but the delete-path fences
-// are still pinned by direct calls to `run_orphan_reap_uncertified` ────────
+// ── #1379 / #2488: --force is certified at the entry point, and per-candidate
+// delete-path fences still refuse a swapped identity ────────────────────────
 
-/// The seal is closed again (`tachi#1379`, 2026-07-23) — and the proof that
-/// "closed" does not mean the fences behind it are gone. Renamed from
-/// `force_reclaims_at_the_entry_point_and_a_broken_fence_still_refuses_it`, which
-/// pinned the #1062 shape: the entry point (`reap_sealed`) let `--force` through
-/// because `DESTRUCTIVE_CERTIFIED` was `true`, the first half genuinely deleted,
-/// and the second half proved certification did not disable the per-candidate
-/// `(dev, ino)` fence. See git blame / #1062 for that reading.
+/// Certification (`#1379` / `#2488` Linux ext4 receipt) permits `--force` at the
+/// production entry point (`reap_sealed`), while per-candidate runtime fences
+/// remain armed:
 ///
-/// Two halves, same design, inverted premise now that certification is revoked:
-///
-/// * **first half — the entry point itself refuses again.** `--force` through
-///   `reap_sealed` (the REAL entry point `run_orphan_reap_cli` also calls) on a
-///   healthy fixture now returns a top-level `Err(DestructiveRefusal)` without
-///   touching the ledger or deleting anything — proving `certify_destructive`
-///   went back to being the gate it was in the pre-#1062 shape.
-/// * **second half keeps CONCERN 6 alive behind the seal.** The `(dev, ino)`
-///   identity is swapped out from under the verdict between judgement and delete
-///   (BUG 2's own fence — same swap technique as
-///   `a_directory_replaced_at_the_same_path_between_verdict_and_delete_is_refused`).
-///   Because the entry point now refuses `--force`, this half bypasses the gate
-///   via `reap_uncertified` (the sheathed body tests already use) so the fence
-///   itself stays pinned: it still refuses the delete even though `force` is
-///   present. This check still applies after the handle-pinned implementation
-///   receives its ext4 certification (#1379).
+/// * **Half 1:** `--force` through `reap_sealed` on a healthy unheld fixture
+///   reclaims the dead directory and records it in the resource ledger.
+/// * **Half 2:** When the `(dev, ino)` identity is swapped out between verdict
+///   and delete, `reap_sealed` still refuses deletion and preserves the
+///   replacement directory.
 #[test]
-fn force_is_refused_at_the_entry_point_and_a_broken_fence_still_refuses_behind_it() {
-    // Half 1: a healthy fixture, the real entry point, `--force` — refused
-    // outright now that `tachi#1379` re-sheathed the knife.
-    let root = unique_temp_dir("tachi-reaper-resheathed-delete");
+fn force_reclaims_at_the_entry_point_and_a_broken_fence_still_refuses_it() {
+    // Half 1: a healthy fixture, the real entry point, `--force` — certified now
+    // under #1379 / #2488.
+    let root = unique_temp_dir("tachi-reaper-certified-delete");
     let dead = make_target_dir(&root, "dead-target");
     let mut store = open_store(&root);
 
-    let refusal = reap_sealed(
+    let report = reap_sealed(
         store.connection_mut(),
         &opts(&root, true),
         aged_now(30),
         &*unheld_probe(),
     )
-    .expect_err("--force must be refused now: tachi#1379 revoked the 2026-07-17 certification");
+    .expect("--force is certified now under #1379 / #2488");
 
-    assert!(refusal.refused);
+    assert!(report.destructive_certified);
+    assert!(report.blocking_defects.is_empty());
+    assert_eq!(report.reclaimed.len(), 1, "{report:?}");
     assert!(
-        refusal.reason.contains("tachi#1379"),
-        "reason: {}",
-        refusal.reason
+        !dead.exists(),
+        "certified --force should reclaim the unheld dead target: {report:?}"
     );
-    // Nothing was scanned, measured, booked or deleted.
-    assert!(
-        dead.join("debug/artifact.rlib").exists(),
-        "a refused --force must not delete anything: {refusal:?}"
-    );
-    assert!(
-        memcore::list_resources(store.connection(), None, None)
-            .unwrap()
-            .is_empty(),
-        "a refused --force must not book anything"
-    );
+    let rows = memcore::list_resources(store.connection(), None, None).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].state, ResourceState::Reclaimed, "{rows:?}");
 
     let _ = std::fs::remove_dir_all(&root);
 
-    // Half 2 (CONCERN 6, still true behind the seal): the same `--force` intent,
-    // routed through the sheathed body so the per-candidate fences remain covered.
-    let root2 = unique_temp_dir("tachi-reaper-resheathed-still-fenced");
+    // Half 2 (CONCERN 6): the same certified entry point still refuses deletion
+    // when the target is swapped between judgement and delete.
+    let root2 = unique_temp_dir("tachi-reaper-certified-still-fenced");
     let target = make_target_dir(&root2, "swapped-target");
     let mut store2 = open_store(&root2);
 
@@ -3055,12 +3027,13 @@ fn force_is_refused_at_the_entry_point_and_a_broken_fence_still_refuses_behind_i
         HolderCheck::None
     };
 
-    let report2 = reap_uncertified(
+    let report2 = reap_sealed(
         store2.connection_mut(),
         &opts(&root2, true),
         aged_now(30),
         &swapping_probe,
-    );
+    )
+    .expect("certification means the entry point no longer refuses outright");
 
     assert!(
         target.join("debug/replacement.rlib").exists(),
@@ -3074,69 +3047,42 @@ fn force_is_refused_at_the_entry_point_and_a_broken_fence_still_refuses_behind_i
             .warnings
             .iter()
             .any(|warning| warning.contains("(dev, ino) identity")),
-        "the refusal must still name the (dev, ino) mismatch behind the seal: {report2:?}"
+        "the refusal must still name the (dev, ino) mismatch: {report2:?}"
     );
 
     let _ = std::fs::remove_dir_all(&root2);
 }
 
-/// `certify_destructive` is the single gate — and since `tachi#1379` revoked the
-/// 2026-07-17 certification, it refuses ONLY the destructive request again: a
-/// report-only request is still permitted to proceed past this gate, and a
-/// `--force` request is turned into [`DestructiveRefusal`]. Other fences (the
-/// protected set, the holder probe, the pinned `(dev, ino)` identity) still
-/// stand; see `force_is_refused_at_the_entry_point_and_a_broken_fence_still_
-/// refuses_behind_it` for the proof that they are still armed behind the seal.
-///
-/// Renamed from `certify_destructive_permits_both_once_certified`, which pinned
-/// the post-#1062 shape (`certify_destructive(true)` unconditionally `Ok`,
-/// `certify_destructive(false)` unconditionally `Ok`) — and whose own tripwire
-/// (`assert!(DESTRUCTIVE_CERTIFIED, …)`) fired exactly as designed the day
-/// `tachi#1379` flipped the constant back, which is what sent this test here to
-/// be reconciled. See git blame / #1379 for that reading.
+/// `certify_destructive` is the single gate. Under the `#1379` / `#2488` ext4
+/// certification (`DESTRUCTIVE_CERTIFIED = true`), both report-only and `--force`
+/// requests pass the gate; runtime fences still guard every candidate.
 #[test]
-fn only_the_destructive_request_is_refused() {
+fn certify_destructive_permits_both_once_certified() {
     assert!(
         certify_destructive(false).is_ok(),
-        "report-only was never gated by certification"
+        "report-only is never gated by certification"
     );
     assert!(
-        certify_destructive(true).is_err(),
-        "force must be refused while DESTRUCTIVE_CERTIFIED is false — the gate's own logic \
-         only ever refuses `force && !DESTRUCTIVE_CERTIFIED`"
+        certify_destructive(true).is_ok(),
+        "force must pass the gate while DESTRUCTIVE_CERTIFIED is true"
     );
 
-    // A tripwire on the compile-time constant, deliberately — the same shape the
-    // post-#1062 test used, pointed the other way. `clippy` calls a constant
-    // assertion pointless because a constant cannot surprise you at runtime; that is
-    // exactly why this one is here. It states the premise the two assertions above
-    // depend on (they only mean "the gate refuses force" while the seal is closed), so
-    // the day somebody RE-certifies the path and flips `DESTRUCTIVE_CERTIFIED` back
-    // to `true`, this test goes red and names the seal — symmetric to the tripwire
-    // it replaces, which fired the day certification was revoked.
+    // Compile-time tripwire paired with the two assertions above so any future
+    // revocation (`DESTRUCTIVE_CERTIFIED = false`) fails loudly and points here.
     #[allow(clippy::assertions_on_constants)]
     {
         assert!(
-            !DESTRUCTIVE_CERTIFIED,
-            "the day this flips back to true, `certify_destructive(true)` permits again \
+            DESTRUCTIVE_CERTIFIED,
+            "the day this flips back to false, `certify_destructive(true)` refuses again \
              and the assertion above must flip with it"
         );
     }
 }
 
-/// The report says whether the knife is certified, so a reader cannot mistake
-/// `reclaimable_bytes` for bytes that were freed just because certification
-/// flipped. Renamed from `the_report_declares_itself_certified`, which
-/// pinned the post-#1062 `true` reading — see git blame / #1062 for that
-/// shape.
-///
-/// A DRY RUN (`force: false`) still books nothing and frees nothing even
-/// though the destructive path is re-sheathed — `destructive_certified` and
-/// `dry_run` are orthogonal fields, and this test's core property (a
-/// report-only run reports, it does not act) is unchanged by the flip; only
-/// the certification bit it now reads back is.
+/// The report mirrors `DESTRUCTIVE_CERTIFIED`, while a dry run (`force: false`)
+/// still books nothing and frees nothing.
 #[test]
-fn the_report_declares_itself_uncertified() {
+fn the_report_declares_itself_certified() {
     let root = unique_temp_dir("tachi-reaper-declares");
     make_target_dir(&root, "dead-target");
     let mut store = open_store(&root);
@@ -3149,8 +3095,8 @@ fn the_report_declares_itself_uncertified() {
     )
     .expect("a report-only run is never refused");
 
-    assert!(!report.destructive_certified);
-    assert_eq!(report.blocking_defects.len(), BLOCKING_DEFECTS.len());
+    assert!(report.destructive_certified);
+    assert!(report.blocking_defects.is_empty());
     assert_eq!(report.reclaimed_bytes, 0, "a report frees nothing");
     assert!(report.reclaimable_bytes > 0, "but it counts what is dead");
 

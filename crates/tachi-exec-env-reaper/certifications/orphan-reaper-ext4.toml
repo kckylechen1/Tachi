@@ -1,0 +1,52 @@
+# Destructive-path certification receipt — #1379 / #2488, executed ext4 kill-test matrix.
+#
+# Preserves the historical 2026-07-17 macOS receipt in
+# `crates/tachi-server/certifications/orphan-reaper.toml` unchanged and records the
+# fresh Linux ext4 handle-pinned certification executed for #1379 (#2488).
+#
+# Boundaries of THIS experiment:
+#   * ONE test fn:  tachi_exec_env_reaper::tests::kill_tests::orphan_reaper_kill_test_matrix
+#     (11 internal scenarios on actual ext4 `/dev/vdb`, including unpinned inode reuse
+#      observed on replacement 1 and production directory handle pinning across 4,096
+#      replacements with identity refusal and zero reclaimed bytes).
+#   * ONE source:   git blob 53b3efd2b4551c4b360ecd86e6efa5b762869822
+#     (crates/tachi-exec-env-reaper/src/tests.rs at #2488 commit bb8eeaacc522d2e264b3ecff6c528d308fdd2e2b,
+#      published identical-tree head 55a34934b17fbf384187817168339f673772ab97, merged at 4e73c85c6).
+#   * ONE binary:   test executable SHA-256 e84c0b707610105e96cb245510b680d8aa921659df66308ab3d9c0a8116788c0,
+#     Linux 6.18.64 x86_64, Rust/Cargo 1.99.1, lsof 4.99.4, uid 1000, ext4 /dev/vdb (/workspace).
+#   * Post-#2488 delta audit (4e73c85c6..453764e70): only #2511 default scan root narrowing
+#     (`default_orphan_roots` narrowed to Tachi/Sigil managed build directories) and text report
+#     hints changed; directory handle pinning, `(dev, ino)` verification, `HolderProbe`, and the
+#     delete path are unchanged.
+#   * Owner ratification: 2027-01-02 (#1379 Option B).
+
+kill_test = "crates/tachi-exec-env-reaper/src/tests.rs"
+kill_test_fn = "tachi_exec_env_reaper::tests::kill_tests::orphan_reaper_kill_test_matrix"
+kill_test_source_blob = "53b3efd2b4551c4b360ecd86e6efa5b762869822"
+binary = "tachi-exec-env-reaper (test executable)"
+binary_sha256 = "e84c0b707610105e96cb245510b680d8aa921659df66308ab3d9c0a8116788c0"
+host_os = "linux"
+host_kernel = "6.18.64 x86_64"
+filesystem = "ext4 (/dev/vdb, device 254:16, st_dev=65040)"
+result = "pass"
+duration_secs = "2.56"
+executed_by = "PR #2488 (/root/dec2_reliability), independently reviewed by /root, owner-ratified 2027-01-02"
+executed_at = "2026-12-01T16:54:55Z"
+executed_on_commit = "bb8eeaacc522d2e264b3ecff6c528d308fdd2e2b"
+published_head = "55a34934b17fbf384187817168339f673772ab97"
+merged_commit = "4e73c85c6958b4d90cce2ef6eb5acac8c59f667a"
+ratified_at = "2027-01-02"
+ratified_issue = "tachi#1379"
+matrix = [
+  "real_process_probe_available_without_protection_gaps",
+  "unpinned_ext4_inode_reuse_observed_on_replacement_1",
+  "production_scan_directory_pin_blocks_inode_reuse_across_4096_replacements",
+  "env_var_only_live_build_survives",
+  "target_swapped_at_same_path_not_followed",
+  "unresolvable_protected_source_aborts_the_run",
+  "ps_unavailable_aborts_the_run",
+  "root_symlink_retarget_refused",
+  "swap_after_deleter_probe_refused_by_second_identity_check",
+  "real_lsof_held_file_survives_and_unheld_control_reclaimed",
+  "missing_lsof_spawn_failure_preserves_candidate",
+]
