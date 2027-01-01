@@ -1220,46 +1220,40 @@ pub(crate) fn generic_precision_multiplier_impl_with_config(
     }
 }
 
-struct MixedSubjectUnit {
-    literal: SymbolicQuery,
-    aliases: Vec<SymbolicQuery>,
-    compound_literal: Option<IdentifierConstraint>,
+/// Literal boundary-checked constraint for a compound hyphen/underscore span
+/// that contains a short (1-char) ASCII alphanumeric subsegment alongside a
+/// multi-character alphabetic segment (such as `voyage-4` or `rerank-3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompoundSpanConstraint {
+    canonical_hyphen: String,
+    canonical_underscore: String,
 }
 
-impl MixedSubjectUnit {
-    fn from_span(raw_span: &str, tokens: &[String]) -> Self {
-        let trimmed = raw_span.trim_matches(['-', '_']);
-        let has_short_subsegment = (trimmed.contains('-') || trimmed.contains('_'))
-            && trimmed
-                .split(['-', '_'])
-                .any(|part| part.len() == 1 && part.bytes().all(|b| b.is_ascii_alphanumeric()));
-        let compound_literal = has_short_subsegment.then(|| IdentifierConstraint {
-            text: trimmed.to_ascii_lowercase(),
-            swap_hyphen_underscore: true,
-        });
-        let joined = tokens.join(" ");
-        let aliases = if compound_literal.is_none() {
-            if let [single] = tokens {
-                crate::search::token_expansion_variants(single)
-                    .iter()
-                    .map(|parts| SymbolicQuery::new(&parts.join(" ")))
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-        Self {
-            literal: SymbolicQuery::new(&joined),
-            aliases,
-            compound_literal,
-        }
+impl CompoundSpanConstraint {
+    pub(crate) fn canonical(&self) -> &str {
+        &self.canonical_hyphen
     }
 
-    fn matches(&self, entry: &MemoryEntry) -> bool {
-        if let Some(constraint) = &self.compound_literal {
-            return [
+    pub(crate) fn fts_clause(&self) -> String {
+        format!(
+            r#"("{}" OR "{}")"#,
+            self.canonical_hyphen, self.canonical_underscore
+        )
+    }
+
+    pub(crate) fn matches_fields<'a>(&self, fields: impl IntoIterator<Item = &'a str>) -> bool {
+        let constraint = IdentifierConstraint {
+            text: self.canonical_hyphen.clone(),
+            swap_hyphen_underscore: true,
+        };
+        fields
+            .into_iter()
+            .any(|field| contains_identifier(field, &constraint))
+    }
+
+    pub(crate) fn matches_entry(&self, entry: &MemoryEntry) -> bool {
+        self.matches_fields(
+            [
                 entry.id.as_str(),
                 entry.path.as_str(),
                 entry.topic.as_str(),
@@ -1268,8 +1262,106 @@ impl MixedSubjectUnit {
             ]
             .into_iter()
             .chain(entry.keywords.iter().map(String::as_str))
-            .chain(entry.entities.iter().map(String::as_str))
-            .any(|field| contains_identifier(field, constraint));
+            .chain(entry.entities.iter().map(String::as_str)),
+        )
+    }
+}
+
+/// Shared classification for non-CJK identifier spans across mixed-subject
+/// scoring, FTS rescue, and multi-concept bilingual translation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NonCjkSpan {
+    Empty,
+    StandaloneShort,
+    PlainWord(String),
+    CompoundShortSegment(CompoundSpanConstraint),
+    MultiPartWords(Vec<String>),
+}
+
+pub(crate) fn classify_non_cjk_span(raw_span: &str) -> NonCjkSpan {
+    let trimmed = raw_span.trim_matches(['-', '_']);
+    if trimmed.is_empty() {
+        return NonCjkSpan::Empty;
+    }
+    if !trimmed.contains(['-', '_']) {
+        if trimmed.len() == 1 && trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return NonCjkSpan::StandaloneShort;
+        }
+        return NonCjkSpan::PlainWord(trimmed.to_ascii_lowercase());
+    }
+    let mut has_empty = false;
+    let mut has_single = false;
+    let mut has_multi_alpha = false;
+    let mut parts: Vec<String> = Vec::new();
+    for part in trimmed.split(['-', '_']) {
+        if part.is_empty() {
+            has_empty = true;
+            continue;
+        }
+        if part.len() == 1 && part.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            has_single = true;
+        } else if part.len() >= 2 && part.bytes().any(|b| b.is_ascii_alphabetic()) {
+            has_multi_alpha = true;
+        }
+        parts.push(part.to_ascii_lowercase());
+    }
+    if has_single && (has_empty || !has_multi_alpha) {
+        return NonCjkSpan::StandaloneShort;
+    }
+    if has_single {
+        return NonCjkSpan::CompoundShortSegment(CompoundSpanConstraint {
+            canonical_hyphen: parts.join("-"),
+            canonical_underscore: parts.join("_"),
+        });
+    }
+    let multi_parts: Vec<String> = parts.into_iter().filter(|part| part.len() >= 2).collect();
+    if multi_parts.is_empty() {
+        NonCjkSpan::Empty
+    } else {
+        NonCjkSpan::MultiPartWords(multi_parts)
+    }
+}
+
+pub(crate) fn for_each_non_cjk_span(text: &str) -> impl Iterator<Item = NonCjkSpan> + '_ {
+    text.split(|ch: char| !is_identifier_char(ch))
+        .map(classify_non_cjk_span)
+}
+
+struct MixedSubjectUnit {
+    literal: SymbolicQuery,
+    aliases: Vec<SymbolicQuery>,
+    compound_literal: Option<CompoundSpanConstraint>,
+}
+
+impl MixedSubjectUnit {
+    fn from_tokens(tokens: &[String]) -> Self {
+        let joined = tokens.join(" ");
+        let aliases = if let [single] = tokens {
+            crate::search::token_expansion_variants(single)
+                .iter()
+                .map(|parts| SymbolicQuery::new(&parts.join(" ")))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            literal: SymbolicQuery::new(&joined),
+            aliases,
+            compound_literal: None,
+        }
+    }
+
+    fn from_compound(constraint: CompoundSpanConstraint) -> Self {
+        Self {
+            literal: SymbolicQuery::new(""),
+            aliases: Vec::new(),
+            compound_literal: Some(constraint),
+        }
+    }
+
+    fn matches(&self, entry: &MemoryEntry) -> bool {
+        if let Some(constraint) = &self.compound_literal {
+            return constraint.matches_entry(entry);
         }
         self.literal.score_entry(entry) == 1.0
             || self
@@ -1277,37 +1369,6 @@ impl MixedSubjectUnit {
                 .iter()
                 .any(|alias| alias.score_entry(entry) == 1.0)
     }
-}
-
-/// Whether `query` contains a standalone 1-char ASCII alphanumeric constraint
-/// (such as `#7`, `A`, or `3`) as opposed to a 1-char version suffix attached
-/// to a multi-character compound identifier (such as `voyage-4` or `rerank-3`).
-pub(crate) fn has_standalone_single_char_ascii_alnum(query: &str) -> bool {
-    for raw_span in query.split(|ch: char| !is_identifier_char(ch)) {
-        let trimmed = raw_span.trim_matches(['-', '_']);
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !trimmed.contains(['-', '_']) {
-            if trimmed.len() == 1 && trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return true;
-            }
-            continue;
-        }
-        let mut has_single = false;
-        let mut has_multi = false;
-        for part in trimmed.split(['-', '_']) {
-            if part.len() == 1 && part.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                has_single = true;
-            } else if part.len() >= 2 && part.bytes().any(|b| b.is_ascii_alphabetic()) {
-                has_multi = true;
-            }
-        }
-        if has_single && !has_multi {
-            return true;
-        }
-    }
-    false
 }
 
 fn is_mixed_ascii_connector(token: &str) -> bool {
@@ -1351,46 +1412,83 @@ impl MixedNonCjkSubject {
             return None;
         }
         let subject_query = strip_query_release_versions(query);
-        if has_standalone_single_char_ascii_alnum(&subject_query) {
-            return None;
+
+        enum PendingUnit {
+            Words { key: String, tokens: Vec<String> },
+            Compound(CompoundSpanConstraint),
         }
 
-        let mut span_entries: Vec<(String, Vec<String>)> = Vec::new();
-        for raw_span in subject_query.split(|ch: char| !is_identifier_char(ch)) {
-            let trimmed = raw_span.trim_matches(['-', '_']);
-            if trimmed.is_empty() {
-                continue;
-            }
-            let mut toks = Vec::new();
-            for tok in tokenize(trimmed) {
-                if !tok.chars().any(is_cjk) && !toks.contains(&tok) {
-                    toks.push(tok);
+        let mut pending: Vec<PendingUnit> = Vec::new();
+        for span in for_each_non_cjk_span(&subject_query) {
+            match span {
+                NonCjkSpan::Empty => continue,
+                NonCjkSpan::StandaloneShort => return None,
+                NonCjkSpan::PlainWord(word) => {
+                    let mut toks = Vec::new();
+                    for tok in tokenize(&word) {
+                        if !tok.chars().any(is_cjk) && !toks.contains(&tok) {
+                            toks.push(tok);
+                        }
+                    }
+                    if toks.is_empty() || (toks.len() == 1 && is_mixed_ascii_connector(&toks[0])) {
+                        continue;
+                    }
+                    let already_seen = pending.iter().any(|existing| match existing {
+                        PendingUnit::Words { key, tokens } => key == &word || tokens == &toks,
+                        PendingUnit::Compound(_) => false,
+                    });
+                    if !already_seen {
+                        pending.push(PendingUnit::Words {
+                            key: word,
+                            tokens: toks,
+                        });
+                    }
+                }
+                NonCjkSpan::MultiPartWords(parts) => {
+                    let key = parts.join("-");
+                    let mut toks = Vec::new();
+                    for tok in tokenize(&key) {
+                        if !tok.chars().any(is_cjk) && !toks.contains(&tok) {
+                            toks.push(tok);
+                        }
+                    }
+                    if toks.is_empty() {
+                        continue;
+                    }
+                    let already_seen = pending.iter().any(|existing| match existing {
+                        PendingUnit::Words {
+                            key: existing_key, ..
+                        } => existing_key == &key,
+                        PendingUnit::Compound(_) => false,
+                    });
+                    if !already_seen {
+                        pending.push(PendingUnit::Words { key, tokens: toks });
+                    }
+                }
+                NonCjkSpan::CompoundShortSegment(constraint) => {
+                    let already_seen = pending.iter().any(|existing| match existing {
+                        PendingUnit::Compound(c) => c.canonical() == constraint.canonical(),
+                        PendingUnit::Words { .. } => false,
+                    });
+                    if !already_seen {
+                        pending.push(PendingUnit::Compound(constraint));
+                    }
                 }
             }
-            if toks.is_empty() {
-                continue;
-            }
-            if toks.len() == 1
-                && !trimmed.contains(['-', '_'])
-                && is_mixed_ascii_connector(&toks[0])
-            {
-                continue;
-            }
-            let key = trimmed.to_ascii_lowercase();
-            let already_seen = span_entries.iter().any(|(existing_key, existing_toks)| {
-                existing_key == &key || (!trimmed.contains(['-', '_']) && existing_toks == &toks)
-            });
-            if !already_seen {
-                span_entries.push((key, toks));
-                if span_entries.len() > 4 {
-                    return None;
-                }
+            if pending.len() > 4 {
+                return None;
             }
         }
-        if span_entries.len() < 2 {
+        if pending.len() < 2 {
             return None;
         }
-        let total_tokens: usize = span_entries.iter().map(|(_, toks)| toks.len()).sum();
+        let total_tokens: usize = pending
+            .iter()
+            .map(|unit| match unit {
+                PendingUnit::Words { tokens, .. } => tokens.len(),
+                PendingUnit::Compound(c) => tokenize(c.canonical()).len(),
+            })
+            .sum();
         if total_tokens > 6 {
             return None;
         }
@@ -1400,9 +1498,12 @@ impl MixedNonCjkSubject {
             .filter(|pair| pair[0] != pair[1] && is_cjk(pair[0]) && is_cjk(pair[1]))
             .map(|pair| pair.iter().collect())
             .collect();
-        let units = span_entries
-            .iter()
-            .map(|(span, toks)| MixedSubjectUnit::from_span(span, toks))
+        let units = pending
+            .into_iter()
+            .map(|unit| match unit {
+                PendingUnit::Words { tokens, .. } => MixedSubjectUnit::from_tokens(&tokens),
+                PendingUnit::Compound(constraint) => MixedSubjectUnit::from_compound(constraint),
+            })
             .collect();
         Some(Self { units, cjk_pairs })
     }

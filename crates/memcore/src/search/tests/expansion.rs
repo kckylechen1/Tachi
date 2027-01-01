@@ -1377,3 +1377,85 @@ fn multi_concept_bilingual_conjunction_rescues_english_target_without_breaking_a
         "absent anchor must still abstain under multi-concept bilingual rescue: {absent:?}"
     );
 }
+
+#[test]
+fn multi_concept_bilingual_compound_version_rejects_wrong_version_and_honors_underscore() {
+    let opts = SearchOptions {
+        top_k: 5,
+        candidates_per_channel: 10,
+        record_access: false,
+        mmr_threshold: None,
+        ..Default::default()
+    };
+
+    // 1. Wrong version only (plus a space-separated false-phrase trap): must abstain.
+    let mut conn = setup();
+    insert(
+        &mut conn,
+        "legacy",
+        "Cobalt installer starts the daemon for cobalt-3 only.",
+        &[],
+    );
+    insert(
+        &mut conn,
+        "space-trap",
+        "Cobalt 4 notes: installer starts daemon for cobalt-3 only.",
+        &[],
+    );
+    let wrong_only = hybrid_search(&conn, "cobalt-4 安装守护进程", &opts).unwrap();
+    assert!(
+        wrong_only.is_empty(),
+        "wrong version and space-separated trap must abstain: {wrong_only:?}"
+    );
+
+    // 2. Wrong version + right version coexisting: only exact version returns.
+    insert(
+        &mut conn,
+        "current",
+        "Cobalt installer starts the daemon for cobalt-4.",
+        &[],
+    );
+    let coexisting = hybrid_search(&conn, "cobalt-4 安装守护进程", &opts).unwrap();
+    assert_eq!(
+        coexisting
+            .iter()
+            .map(|h| h.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["current"],
+        "only the exact cobalt-4 entry may pass bilingual multi-concept rescue: {coexisting:?}"
+    );
+
+    // 3. Underscore/hyphen equivalence in both directions.
+    let mut conn_u = setup();
+    insert(
+        &mut conn_u,
+        "legacy_u",
+        "Cobalt installer starts the daemon for cobalt_3 only.",
+        &[],
+    );
+    insert(
+        &mut conn_u,
+        "current_u",
+        "Cobalt installer starts the daemon for cobalt_4.",
+        &[],
+    );
+    let hyphen_to_underscore = hybrid_search(&conn_u, "cobalt-4 安装守护进程", &opts).unwrap();
+    assert_eq!(
+        hyphen_to_underscore
+            .iter()
+            .map(|h| h.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["current_u"],
+        "cobalt-4 query must match cobalt_4 and reject cobalt_3: {hyphen_to_underscore:?}"
+    );
+
+    let underscore_to_hyphen = hybrid_search(&conn, "cobalt_4 安装守护进程", &opts).unwrap();
+    assert_eq!(
+        underscore_to_hyphen
+            .iter()
+            .map(|h| h.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["current"],
+        "cobalt_4 query must match cobalt-4 and reject cobalt-3: {underscore_to_hyphen:?}"
+    );
+}
