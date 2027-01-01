@@ -141,5 +141,8 @@ the running-binary gate, not a second hand-roll of `cp`.
 ### Residual (honest)
 
 - Public binaries are **macOS arm64** first; Intel macOS needs a matching asset.
-- `build-bottles.yml` still assumes a source-building formula for bottle rebuilds;
-  binary formula is the default public path. Bottle workflow is secondary.
+- `build-bottles.yml` is a manual secondary path that builds source-mode bottles
+  for `arm64_sonoma` (`macos-14`) and `arm64_sequoia` (`macos-15`). Running
+  `build-bottles.yml` replaces the default binary formula on `homebrew-tachi`
+  with a source-plus-bottle formula until the next binary promotion
+  (`release-cli-binaries.yml` or `update-homebrew-tap.yml`).

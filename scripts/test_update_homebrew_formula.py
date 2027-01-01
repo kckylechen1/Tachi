@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
 import shutil
 import subprocess
@@ -223,6 +224,168 @@ class ApplyBinaryUrlsRepromoteTests(unittest.TestCase):
         self.assertEqual(twice.count("on_arm do"), 1)
         self.assertEqual(twice.count("odie "), 1)
         self.assertEqual(twice, once)
+
+
+class UpdateHomebrewFormulaSourceAndBottleTests(unittest.TestCase):
+    """Verify --mode source and --bottle-manifest paths used by build-bottles.yml."""
+
+    SOURCE_SHA = "c" * 64
+    SONOMA_SHA = "d" * 64
+    SEQUOIA_SHA = "e" * 64
+    SOURCE_URL = f"https://github.com/kckylechen1/tachi/archive/refs/tags/v{VERSION}.tar.gz"
+    BOTTLE_ROOT_URL = (
+        f"https://github.com/{ASSET_REPO}/releases/download/{ASSET_TAG}"
+    )
+
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="tachi-formula-source-"))
+        self.formula = self.tmp / "tachi.rb"
+        shutil.copy(FIXTURE, self.formula)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        cmd = [
+            sys.executable,
+            str(SCRIPT),
+            str(self.formula),
+            "--version",
+            VERSION,
+            *args,
+        ]
+        return subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+    def _convert_fixture_to_binary(self) -> None:
+        self._run("--mode", "binary", f"--sha256={TRIPLE}={FAKE_SHA}")
+
+    def _write_manifest(self, payload: list[dict[str, object]]) -> pathlib.Path:
+        manifest_path = self.tmp / "bottle-manifest.json"
+        manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+        return manifest_path
+
+    def test_source_mode_restores_rust_build_and_source_url_from_binary_formula(
+        self,
+    ) -> None:
+        self._convert_fixture_to_binary()
+        binary_text = self.formula.read_text(encoding="utf-8")
+        self.assertIn("on_macos do", binary_text)
+        self.assertNotIn('depends_on "rust" => :build', binary_text)
+        self.assertIn('bin.install "tachi"', binary_text)
+
+        self._run("--mode", "source", f"--sha256=source={self.SOURCE_SHA}")
+        after = self.formula.read_text(encoding="utf-8")
+
+        self.assertIn(f'  url "{self.SOURCE_URL}"', after)
+        self.assertIn(f'  sha256 "{self.SOURCE_SHA}"', after)
+        self.assertIn('  depends_on "rust" => :build', after)
+        self.assertIn('system "cargo", "install"', after)
+        self.assertNotIn("on_macos do", after)
+        self.assertNotIn("on_arm do", after)
+        self.assertNotIn("on_intel do", after)
+        self.assertNotIn('bin.install "tachi"', after)
+        self.assertNotIn(f'  version "{VERSION}"', after)
+        self.assertIn("service do", after)
+        self.assertIn("tachi hub --help", after)
+
+    def test_source_mode_with_bottle_manifest_writes_bottle_block(self) -> None:
+        self._convert_fixture_to_binary()
+        manifest = self._write_manifest(
+            [
+                {
+                    "kckylechen1/tachi/tachi": {
+                        "formula": {"pkg_version": VERSION},
+                        "bottle": {
+                            "rebuild": 0,
+                            "root_url": self.BOTTLE_ROOT_URL,
+                            "tags": {
+                                "arm64_sonoma": {
+                                    "cellar": ":any_skip_relocation",
+                                    "sha256": self.SONOMA_SHA,
+                                }
+                            },
+                        },
+                    }
+                },
+                {
+                    "kckylechen1/tachi/tachi": {
+                        "formula": {"pkg_version": VERSION},
+                        "bottle": {
+                            "rebuild": 0,
+                            "root_url": self.BOTTLE_ROOT_URL,
+                            "tags": {
+                                "arm64_sequoia": {
+                                    "cellar": ":any_skip_relocation",
+                                    "sha256": self.SEQUOIA_SHA,
+                                }
+                            },
+                        },
+                    }
+                },
+            ]
+        )
+
+        self._run(
+            "--mode",
+            "source",
+            f"--sha256=source={self.SOURCE_SHA}",
+            "--bottle-manifest",
+            str(manifest),
+            "--bottle-root-url",
+            self.BOTTLE_ROOT_URL,
+        )
+        after = self.formula.read_text(encoding="utf-8")
+
+        expected_bottle_block = "\n".join(
+            [
+                "  bottle do",
+                f'    root_url "{self.BOTTLE_ROOT_URL}"',
+                f'    sha256 cellar: :any_skip_relocation, arm64_sequoia: "{self.SEQUOIA_SHA}"',
+                f'    sha256 cellar: :any_skip_relocation, arm64_sonoma: "{self.SONOMA_SHA}"',
+                "  end",
+            ]
+        )
+        self.assertIn(expected_bottle_block, after)
+        self.assertIn(f'  url "{self.SOURCE_URL}"', after)
+        self.assertIn(f'  sha256 "{self.SOURCE_SHA}"', after)
+        self.assertIn('  depends_on "rust" => :build', after)
+        self.assertNotIn("on_macos do", after)
+
+    def test_binary_to_source_plus_bottle_conversion_is_idempotent(self) -> None:
+        self._convert_fixture_to_binary()
+        manifest = self._write_manifest(
+            [
+                {
+                    "tachi": {
+                        "cellar": ":any_skip_relocation",
+                        "tags": {
+                            "arm64_sonoma": {"sha256": self.SONOMA_SHA},
+                            "arm64_sequoia": {"sha256": self.SEQUOIA_SHA},
+                        },
+                    }
+                }
+            ]
+        )
+        source_args = (
+            "--mode",
+            "source",
+            f"--sha256=source={self.SOURCE_SHA}",
+            "--bottle-manifest",
+            str(manifest),
+            "--bottle-root-url",
+            self.BOTTLE_ROOT_URL,
+        )
+
+        self._run(*source_args)
+        once = self.formula.read_text(encoding="utf-8")
+        self._run(*source_args)
+        twice = self.formula.read_text(encoding="utf-8")
+
+        self.assertEqual(twice, once)
+        self.assertEqual(twice.count("  bottle do"), 1)
+        self.assertEqual(twice.count('  depends_on "rust" => :build'), 1)
+        self.assertEqual(twice.count(f'  url "{self.SOURCE_URL}"'), 1)
+        self.assertEqual(twice.count(f'  sha256 "{self.SOURCE_SHA}"'), 1)
 
 
 if __name__ == "__main__":
