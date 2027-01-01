@@ -40,11 +40,13 @@ jobs:
 
       - name: Resolve version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           python3 scripts/check_release_versions.py
 
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            version="${{ inputs.version }}"
+            version="$INPUT_VERSION"
           else
             version="${GITHUB_REF_NAME#v}"
           fi
@@ -86,11 +88,13 @@ jobs:
         id: pkg
         env:
           CARGO_TERM_COLOR: always
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          TRIPLE: ${{ matrix.triple }}
         run: |
           chmod +x scripts/package_release_binary.sh
-          scripts/package_release_binary.sh "${{ needs.resolve-version.outputs.version }}" \
-            --triple "${{ matrix.triple }}" \
-            --sums-file "tachi-v${{ needs.resolve-version.outputs.version }}-SHASUMS256-${{ matrix.triple }}.txt"
+          scripts/package_release_binary.sh "$VERSION" \
+            --triple "$TRIPLE" \
+            --sums-file "tachi-v${VERSION}-SHASUMS256-${TRIPLE}.txt"
 
       - name: Verify codesign (#937)
         env:
@@ -139,9 +143,9 @@ jobs:
           merge-multiple: true
 
       - name: Merge SHASUMS and list assets
+        working-directory: dist
         env:
           VERSION: ${{ needs.resolve-version.outputs.version }}
-        working-directory: dist
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -188,7 +192,7 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --title "Tachi v${VERSION}" \
               --notes "CI-built CLI binaries for v${VERSION} (#728). Promote to public Homebrew via promote job / scripts/promote_homebrew_binaries.sh." \
-              --target "${{ github.sha }}"
+              --target "$GITHUB_SHA"
           fi
           # Upload every platform tarball + sums (clobber for re-runs).
           gh release upload "$TAG" \
@@ -222,6 +226,7 @@ jobs:
           TAP_GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           # Formula default platform is arm64; promote that asset first.
           TRIPLE: aarch64-apple-darwin
+          VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           chmod +x scripts/promote_homebrew_binaries.sh
-          scripts/promote_homebrew_binaries.sh "${{ needs.resolve-version.outputs.version }}"
+          scripts/promote_homebrew_binaries.sh "$VERSION"

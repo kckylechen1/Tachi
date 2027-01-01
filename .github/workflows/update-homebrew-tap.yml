@@ -11,13 +11,19 @@ on:
       version:
         description: "Version to promote (without leading v); must already have private release assets"
         required: true
+      allow_older_version:
+        description: "Allow promoting a valid semver version that differs from crates/tachi-server/Cargo.toml"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
 
 jobs:
   promote-public-binary:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    permissions:
-      contents: read
     env:
       SOURCE_REPO: kckylechen1/tachi
       TAP_REPO: kckylechen1/homebrew-tachi
@@ -41,17 +47,31 @@ jobs:
 
       - name: Resolve version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          ALLOW_OLDER_VERSION: ${{ inputs.allow_older_version }}
         run: |
           python3 scripts/check_release_versions.py
-          version="${{ inputs.version }}"
-          version="${version#v}"
-          cargo_version=$(python3 -c 'from pathlib import Path; import re; text = Path("crates/tachi-server/Cargo.toml").read_text(); match = re.search(r"^version\s*=\s*\"([^\"]+)\"", text, re.MULTILINE); print(match.group(1) if match else "")')
+          version="${INPUT_VERSION#v}"
           if [ -z "$version" ]; then
-            echo "version input required"
+            echo "version input required" >&2
+            exit 1
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version format ($version): expected strict semver (X.Y.Z or X.Y.Z-prerelease)." >&2
+            exit 1
+          fi
+          cargo_version=$(python3 -c 'from pathlib import Path; import re; text = Path("crates/tachi-server/Cargo.toml").read_text(); match = re.search(r"^version\s*=\s*\"([^\"]+)\"", text, re.MULTILINE); print(match.group(1) if match else "")')
+          if [ -z "$cargo_version" ]; then
+            echo "Could not find tachi-server version in Cargo.toml." >&2
             exit 1
           fi
           if [ "$version" != "$cargo_version" ]; then
-            echo "WARNING: input version ($version) != Cargo.toml ($cargo_version) — promoting input as requested (re-promote older tag)."
+            if [ "${ALLOW_OLDER_VERSION}" != "true" ]; then
+              echo "Input version ($version) does not match crates/tachi-server/Cargo.toml ($cargo_version). Set allow_older_version=true to re-promote an older release." >&2
+              exit 1
+            fi
+            echo "WARNING: input version ($version) != Cargo.toml ($cargo_version) — promoting input as requested (allow_older_version=true)."
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
@@ -62,6 +82,7 @@ jobs:
           SOURCE_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAP_GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           TRIPLE: aarch64-apple-darwin
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           chmod +x scripts/promote_homebrew_binaries.sh
-          scripts/promote_homebrew_binaries.sh "${{ steps.version.outputs.version }}"
+          scripts/promote_homebrew_binaries.sh "$VERSION"
