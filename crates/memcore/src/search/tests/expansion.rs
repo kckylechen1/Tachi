@@ -1204,3 +1204,258 @@ fn translated_pair_needs_one_distinct_row_across_complete_alias_groups() {
     insert(&mut conn, "one", "Quartz proxy", &[]);
     assert!(search(&conn, 3, 10).translated.is_none());
 }
+
+#[test]
+fn kebab_digit_slug_requires_literal_identifier_evidence_without_blocking_plain_hyphens() {
+    let mut conn = setup();
+    insert(
+        &mut conn,
+        "other-card-1",
+        "Dispatch ledger lane card: beta-worker seat",
+        &["dispatch", "lane"],
+    );
+    insert(
+        &mut conn,
+        "other-card-2",
+        "Dispatch ledger lane card: gamma-worker seat",
+        &["dispatch", "lane"],
+    );
+    insert(
+        &mut conn,
+        "plain-hyphen",
+        "Read only configuration note for multi project daemon",
+        &["daemon"],
+    );
+    let opts = SearchOptions {
+        top_k: 5,
+        record_access: false,
+        ..Default::default()
+    };
+
+    // Absent multi-segment kebab slug with digits must abstain even when
+    // surrounding boilerplate matches multiple rows.
+    let absent = hybrid_search(
+        &conn,
+        "Dispatch ledger lane card for cobalt-alpha-99-worker seat",
+        &opts,
+    )
+    .unwrap();
+    assert!(
+        absent.is_empty(),
+        "absent digit-bearing kebab slug must abstain, got {absent:?}"
+    );
+
+    // Ordinary all-alpha hyphenated words stay unconstrained by IdentifierEvidence.
+    let plain =
+        hybrid_search(&conn, "read-only multi-project daemon configuration", &opts).unwrap();
+    assert_eq!(
+        plain.first().map(|h| h.entry.id.as_str()),
+        Some("plain-hyphen")
+    );
+
+    // Underscore/hyphen equivalent satisfies the structured slug constraint.
+    insert(
+        &mut conn,
+        "matching-card",
+        "Dispatch ledger lane card: cobalt_alpha_99_worker seat",
+        &["cobalt-alpha-99-worker"],
+    );
+    let present = hybrid_search(
+        &conn,
+        "Dispatch ledger lane card for cobalt-alpha-99-worker seat",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(
+        present
+            .iter()
+            .map(|h| h.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["matching-card"]
+    );
+}
+
+#[test]
+fn compound_versioned_hyphen_spans_preserve_mixed_subject_boost_and_fts_rescue() {
+    let mut conn = setup();
+    for idx in 0..25 {
+        let mut distractor = memory_entry(
+            &format!("cobalt-old-{idx:02}"),
+            &format!(
+                "关于 Cobalt 旧模型配置与免费额度切换和环境变量外部化排查记录，沿用 cobalt-3 方案 {idx}"
+            ),
+            &["cobalt", "cobalt-3"],
+        );
+        distractor.category = "decision".into();
+        distractor.tier = "consolidated".into();
+        distractor.importance = 0.9;
+        insert_entry(&mut conn, distractor);
+    }
+    let mut target = memory_entry(
+        "cobalt-v4-cutover",
+        "Cobalt AI cutover from legacy cobalt-3 to cobalt-4 and rerank-3 with externalized env config",
+        &["cobalt-4", "rerank-3"],
+    );
+    target.category = "fact".into();
+    target.tier = "raw".into();
+    target.importance = 0.7;
+    insert_entry(&mut conn, target);
+
+    let opts = SearchOptions {
+        top_k: 5,
+        candidates_per_channel: 10,
+        record_access: false,
+        mmr_threshold: None,
+        ..Default::default()
+    };
+    let hits = hybrid_search(
+        &conn,
+        "当 Cobalt AI 切换到 cobalt-4 和 rerank-3 后，环境变量外部化了哪些配置？",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(
+        hits.first().map(|h| h.entry.id.as_str()),
+        Some("cobalt-v4-cutover"),
+        "compound versioned spans must rescue and lift the exact versioned target: {hits:?}"
+    );
+}
+
+#[test]
+fn multi_concept_bilingual_conjunction_rescues_english_target_without_breaking_abstention() {
+    let mut conn = setup();
+    for idx in 0..25 {
+        let mut distractor = memory_entry(
+            &format!("quartz-cjk-noise-{idx:02}"),
+            &format!("Quartz 在 macOS 里的构建脚本与测试流程记录，说明如何配置本地检查项 {idx}"),
+            &["quartz", "macos"],
+        );
+        distractor.category = "fact".into();
+        distractor.tier = "raw".into();
+        distractor.importance = 0.7;
+        insert_entry(&mut conn, distractor);
+    }
+    let mut target = memory_entry(
+        "quartz-launchagent-en",
+        "Quartz installer configures a macOS LaunchAgent daemon service for automatic startup",
+        &["quartz", "macos", "installer", "launchagent", "daemon"],
+    );
+    target.category = "fact".into();
+    target.tier = "raw".into();
+    target.importance = 0.7;
+    insert_entry(&mut conn, target);
+
+    let opts = SearchOptions {
+        top_k: 5,
+        candidates_per_channel: 10,
+        record_access: false,
+        mmr_threshold: None,
+        ..Default::default()
+    };
+    let hits = hybrid_search(
+        &conn,
+        "Quartz 安装脚本里的 macOS 开机自启守护进程是如何配置的",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(
+        hits.first().map(|h| h.entry.id.as_str()),
+        Some("quartz-launchagent-en"),
+        "multi-concept bilingual conjunctive rescue must lift the English target: {hits:?}"
+    );
+
+    // An absent ASCII anchor must still return empty even when every Chinese
+    // engineering concept is present in the corpus.
+    let absent = hybrid_search(
+        &conn,
+        "AbsentEngine 安装脚本里的开机自启守护进程是如何配置的",
+        &opts,
+    )
+    .unwrap();
+    assert!(
+        absent.is_empty(),
+        "absent anchor must still abstain under multi-concept bilingual rescue: {absent:?}"
+    );
+}
+
+#[test]
+fn multi_concept_bilingual_compound_version_rejects_wrong_version_and_honors_underscore() {
+    let opts = SearchOptions {
+        top_k: 5,
+        candidates_per_channel: 10,
+        record_access: false,
+        mmr_threshold: None,
+        ..Default::default()
+    };
+
+    // 1. Wrong version only (plus a space-separated false-phrase trap): must abstain.
+    let mut conn = setup();
+    insert(
+        &mut conn,
+        "legacy",
+        "Cobalt installer starts the daemon for cobalt-3 only.",
+        &[],
+    );
+    insert(
+        &mut conn,
+        "space-trap",
+        "Cobalt 4 notes: installer starts daemon for cobalt-3 only.",
+        &[],
+    );
+    let wrong_only = hybrid_search(&conn, "cobalt-4 安装守护进程", &opts).unwrap();
+    assert!(
+        wrong_only.is_empty(),
+        "wrong version and space-separated trap must abstain: {wrong_only:?}"
+    );
+
+    // 2. Wrong version + right version coexisting: only exact version returns.
+    insert(
+        &mut conn,
+        "current",
+        "Cobalt installer starts the daemon for cobalt-4.",
+        &[],
+    );
+    let coexisting = hybrid_search(&conn, "cobalt-4 安装守护进程", &opts).unwrap();
+    assert_eq!(
+        coexisting
+            .iter()
+            .map(|h| h.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["current"],
+        "only the exact cobalt-4 entry may pass bilingual multi-concept rescue: {coexisting:?}"
+    );
+
+    // 3. Underscore/hyphen equivalence in both directions.
+    let mut conn_u = setup();
+    insert(
+        &mut conn_u,
+        "legacy_u",
+        "Cobalt installer starts the daemon for cobalt_3 only.",
+        &[],
+    );
+    insert(
+        &mut conn_u,
+        "current_u",
+        "Cobalt installer starts the daemon for cobalt_4.",
+        &[],
+    );
+    let hyphen_to_underscore = hybrid_search(&conn_u, "cobalt-4 安装守护进程", &opts).unwrap();
+    assert_eq!(
+        hyphen_to_underscore
+            .iter()
+            .map(|h| h.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["current_u"],
+        "cobalt-4 query must match cobalt_4 and reject cobalt_3: {hyphen_to_underscore:?}"
+    );
+
+    let underscore_to_hyphen = hybrid_search(&conn, "cobalt_4 安装守护进程", &opts).unwrap();
+    assert_eq!(
+        underscore_to_hyphen
+            .iter()
+            .map(|h| h.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["current"],
+        "cobalt_4 query must match cobalt-4 and reject cobalt-3: {underscore_to_hyphen:?}"
+    );
+}

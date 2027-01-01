@@ -748,7 +748,7 @@ pub(super) fn recall_cache_key(
         project_only,
         pipeline_enabled,
         // Independent of rendered rows. Bump when candidate admission or identifier rules change.
-        retrieval_version: 5,
+        retrieval_version: 6,
     };
     let serialized = serde_json::to_string(&request)
         .map_err(|error| format!("serialize recall cache request: {error}"))?;
