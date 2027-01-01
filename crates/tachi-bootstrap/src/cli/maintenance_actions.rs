@@ -331,7 +331,7 @@ pub enum CleanAction {
         /// Minimum age in days before an artifact is considered orphaned.
         #[arg(long, default_value_t = DEFAULT_ORPHAN_REAP_MAX_AGE_DAYS)]
         max_age_days: u64,
-        /// Request deletion. Refused pending ext4 certification of the handle-pinned reaper (#1379).
+        /// Delete eligible unheld orphan build directories (certified handle-pinned reaper; default without --force is preview only).
         #[arg(long, conflicts_with = "dry_run")]
         force: bool,
         /// Preview only (default).

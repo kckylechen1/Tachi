@@ -543,13 +543,13 @@ fn run_clean_command_sync(action: CleanAction) -> Result<(), String> {
 
 /// CLI wrapper for the orphan build-artifact reaper (#894 S2b).
 ///
-/// Destructive requests are refused before opening the ledger. Directory handle
-/// pinning is implemented. Issue #1379 tracks the outstanding ext4 certification.
-/// The CLI emits the same refusal as [`tachi_exec_env_reaper::certify_destructive`].
+/// Destructive `--force` requests are gated by [`tachi_exec_env_reaper::certify_destructive`]
+/// before opening the ledger; under `#1379` / `#2488`'s Linux ext4 certification receipt,
+/// `DESTRUCTIVE_CERTIFIED` is `true` and `--force` proceeds through the runtime fences.
 ///
-/// Without `--force` it does what it has always done: a full accounting of the dead
-/// build artifacts on this machine — where they are, how big, how old, who (if anyone)
-/// holds them, and everything the scan could not see.
+/// Without `--force` it prints a full preview of dead build artifacts on this machine —
+/// where they are, how big, how old, who (if anyone) holds them, and everything the scan
+/// could not see.
 ///
 /// An unopenable ledger is a hard error rather than a warning, because the byte report
 /// is grouped out of that ledger and a report that silently loses half its history is
@@ -560,13 +560,11 @@ fn run_clean_command_sync(action: CleanAction) -> Result<(), String> {
 /// could not open) or whose protected set could not be fully resolved (`ps` unavailable,
 /// `HOME` unset) exits non-zero, because it cannot honestly say it saw its whole scope —
 /// `--force` waives this no more than it waives any other fence (see
-/// `cli_force_is_refused_at_the_gate` below for the current gate behavior).
+/// `cli_force_still_refuses_a_scan_that_cannot_see_its_whole_scope` below).
 fn run_orphan_reap_cli(opts: ReapOptions, output: OutputFormat) -> Result<(), String> {
     // The first gate, above everything: no ledger, no filesystem, no process table.
-    // #1379: `DESTRUCTIVE_CERTIFIED` is `false` again, so `--force` is refused here
-    // and returns a `DestructiveRefusal` before anything else runs. It stays the first
-    // thing asked so a future RE-CERTIFICATION only has to flip the constant, not
-    // re-wire every caller.
+    // `DESTRUCTIVE_CERTIFIED` is `true` under `#1379` / `#2488`, so `--force` passes
+    // here; the gate stays first so any future revocation only flips one constant.
     if let Err(refusal) = tachi_exec_env_reaper::certify_destructive(opts.force) {
         tachi_exec_env_reaper::emit_destructive_refusal(&refusal, output)?;
         return Err(refusal.to_string());
@@ -584,11 +582,7 @@ fn run_orphan_reap_cli(opts: ReapOptions, output: OutputFormat) -> Result<(), St
     let mut store = memcore::MemoryStore::open_with_label(db_str, "global")
         .map_err(|err| format!("exec_env resource ledger unavailable: {err}"))?;
 
-    // #1379: `force` no longer reaches here (the gate above refuses it). The `Err`
-    // arm is still live — it is `certify_destructive`'s call inside `run_orphan_reap`
-    // itself, the second of the two gates that "cannot be routed around" (see that
-    // function's doc comment) — but on THIS build it never fires, for the same reason
-    // the gate above does.
+    // Second gate inside `run_orphan_reap` itself so no caller can route around the CLI.
     let report = tachi_exec_env_reaper::run_orphan_reap(
         store.connection_mut(),
         &opts,
@@ -609,42 +603,29 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// `tachi clean orphans --force` is refused at the first gate, before this
-    /// function opens the ledger, stats a directory, or reads the process table.
-    ///
-    /// Renamed from `cli_force_still_refuses_a_scan_that_cannot_see_its_whole_scope`,
-    /// which pinned the post-#1062 certified shape: `certify_destructive(true)` returned
-    /// `Ok(())`, the CLI fell through the gate into a real ledger open and scan, and the
-    /// test proved an incomplete scan still exited non-zero. `tachi#1379` revoked that
-    /// certification, so `--force` is refused outright again and the "scan incomplete"
-    /// property under `--force` can no longer be exercised through this entry point.
-    /// See git blame / #1379 for the old reading.
-    ///
-    /// Calling the real CLI helper is safe here because its first operation is the
-    /// destructive gate. The sentinel root, environment, process table and ledger are
-    /// therefore never observed.
+    /// With `DESTRUCTIVE_CERTIFIED = true` (#1379 / #2488), `--force` passes the
+    /// certification gate, opens the isolated test ledger, and must still exit non-zero
+    /// when the scan cannot see its whole authorized scope (missing sentinel root).
     #[test]
-    fn cli_force_is_refused_at_the_gate() {
-        let err = run_orphan_reap_cli(
-            ReapOptions {
-                roots: vec![PathBuf::from(
-                    "/tachi-reaper-this-root-must-never-be-scanned",
-                )],
-                max_age_days: 7,
-                force: true,
-            },
-            OutputFormat::Text,
-        )
-        .expect_err("--force must be refused now: tachi#1379 revoked the 2026-07-17 certification");
+    fn cli_force_still_refuses_a_scan_that_cannot_see_its_whole_scope() {
+        crate::test_support::with_tachi_home(|_home| {
+            let err = run_orphan_reap_cli(
+                ReapOptions {
+                    roots: vec![PathBuf::from(
+                        "/tachi-reaper-this-root-must-never-be-scanned",
+                    )],
+                    max_age_days: 7,
+                    force: true,
+                },
+                OutputFormat::Text,
+            )
+            .expect_err("an incomplete --force scan must still exit non-zero");
 
-        assert!(
-            err.contains("tachi#1379"),
-            "the refusal must name the blocking finding: {err}"
-        );
-        assert!(
-            err.contains("not certified") || err.contains("is refused"),
-            "the refusal must say the destructive path is refused: {err}"
-        );
+            assert!(
+                err.contains("incomplete"),
+                "expected incomplete-scan error, got: {err}"
+            );
+        });
     }
 
     // NOTE: there is deliberately no CLI-level test of a *healthy* --force run (one
@@ -655,9 +636,8 @@ mod tests {
     // entry point when `exec_env_reaper`'s own tests can drive the identical
     // certified entry point (`run_orphan_reap`, via `reap_sealed`) against a fully
     // temp-dir'd store AND a temp-dir'd scan root. See
-    // `force_is_refused_at_the_entry_point_and_a_broken_fence_still_refuses_behind_it`
-    // in that module for the current shape: the entry point refuses `--force`, and
-    // the delete-path fences are still pinned by direct calls to the sheathed body.
+    // `force_reclaims_at_the_entry_point_and_a_broken_fence_still_refuses_it` in that
+    // module for the certified entry-point and runtime-fence proofs.
 
     #[test]
     fn clean_target_defaults_to_dry_run_and_json_output() {
