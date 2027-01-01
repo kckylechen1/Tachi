@@ -343,27 +343,8 @@ impl RetrievalService {
         })
     }
 
-    pub fn document(&self, entry: &MemoryEntry) -> String {
+    fn document(&self, entry: &MemoryEntry) -> String {
         prepare_document(&entry.text, &entry.summary, self.input)
-    }
-
-    /// Run under the save lock even when provider calls are disabled.
-    pub fn invalidate_stale_embedding_if_document_changed(
-        &self,
-        store: &mut MemoryStore,
-        id: &str,
-        previous_document: Option<&str>,
-    ) -> Result<bool, MemoryError> {
-        let Some(old) = previous_document else {
-            return Ok(false);
-        };
-        let Some(current) = store.get_with_options(id, true)? else {
-            return Ok(false);
-        };
-        if self.document(&current) == old {
-            return Ok(false);
-        }
-        store.clear_embedding_if_revision(&current.id, current.revision)
     }
 
     pub async fn embed_saved(
