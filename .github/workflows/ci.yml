@@ -426,7 +426,35 @@ jobs:
       - name: Test release and migration script contracts
         id: release_script_contracts
         if: ${{ !cancelled() && steps.rust_setup.outcome == 'success' }}
-        run: python3 -m unittest scripts.test_update_homebrew_formula scripts.test_dev_install scripts.test_legacy_build scripts.test_setup_agent_mcp scripts.test_tachi_harness_audit scripts.test_native_acceptance scripts.test_dogfood_e2e scripts.test_tachi_edge_jobs scripts.test_tachi_edge scripts.test_tachi_edge_nodes scripts.test_tachi_edge_project scripts.test_tachi_edge_stream scripts.test_install_sh scripts.test_package_release_binary scripts.test_tachi_ci_handoff
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          # Exclude modules already run in build-seat-setup or nextest_contracts,
+          # plus test_eng_checkpoint (pure tests run via scripts.test_dev_install;
+          # global-scope integration tests skip without a compiled tachi binary).
+          excluded = {
+              "test_check_release_versions",
+              "test_tachi_ci_queue",
+              "test_candidate_identity",
+              "test_nextest_census",
+              "test_nextest_known_reds",
+              "test_nextest_slow_diff",
+              "test_clippy_allow_metadata",
+              "test_macos_ci_runner",
+              "test_eng_checkpoint",
+          }
+          modules = [
+              f"scripts.{path.stem}"
+              for path in sorted(Path("scripts").glob("test_*.py"))
+              if path.stem not in excluded
+          ]
+          if not modules:
+              raise SystemExit("No scripts/test_*.py modules discovered for release_script_contracts")
+          raise SystemExit(subprocess.call([sys.executable, "-m", "unittest", *modules]))
+          PY
 
       - name: Test Rust setup source contracts
         id: setup_contracts
