@@ -3,6 +3,7 @@
 mod admission;
 mod config;
 mod executor;
+mod pairing;
 mod presence;
 #[cfg(unix)]
 pub(crate) use presence::local::observation;
@@ -11,6 +12,10 @@ mod profile;
 mod rpc;
 mod submissions;
 mod transport;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::JobChild;
 
 use config::GatewayConfig;
 use std::error::Error;
@@ -21,6 +26,12 @@ pub(crate) fn run(
     allow_schema_migration: bool,
 ) -> Result<(), Box<dyn Error>> {
     let path = match action {
+        RemoteA2aAction::PairExport {
+            config,
+            ttl_secs,
+            output,
+        } => return pairing::export(config, *ttl_secs, output.as_deref()),
+        RemoteA2aAction::PairEnroll { config, invite } => return pairing::enroll(config, invite),
         RemoteA2aAction::Presence {
             config,
             peer,
@@ -84,6 +95,10 @@ pub(crate) fn run(
             _ => config.home.join("global.db"),
         };
         let supervisor_lock = if matches!(action, RemoteA2aAction::Serve { .. }) {
+            #[cfg(windows)]
+            if config.execution_mode == config::DestinationExecutionMode::Execute {
+                windows::protect_gateway_process()?;
+            }
             Some(
                 transport::acquire_gateway_supervisor_lock(&config.canonical_home).map_err(
                     |err| format!("cannot acquire remote gateway supervisor lock: {err}"),
@@ -92,6 +107,10 @@ pub(crate) fn run(
         } else {
             None
         };
+        // SQLite opens by name. Keep the checked file and every ancestor
+        // pinned without delete sharing until all connections have closed.
+        #[cfg(windows)]
+        let _gateway_db = windows::open_state_file(&config.canonical_home.join("global.db"), true)?;
         let server = crate::MemoryServer::new_without_background_workers(
             database,
             None,
@@ -113,7 +132,10 @@ pub(crate) fn run(
                 Ok(())
             }
             // A probe returned above, before any store was opened.
-            RemoteA2aAction::Probe { .. } | RemoteA2aAction::Presence { .. } => {
+            RemoteA2aAction::PairExport { .. }
+            | RemoteA2aAction::PairEnroll { .. }
+            | RemoteA2aAction::Probe { .. }
+            | RemoteA2aAction::Presence { .. } => {
                 unreachable!("read-only command returned before the store")
             }
             RemoteA2aAction::Submit { .. }

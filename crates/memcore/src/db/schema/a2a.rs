@@ -7,6 +7,8 @@ mod submissions;
 pub(crate) use submissions::migrate_v46_remote_submissions;
 mod remote_reviews;
 pub(crate) use remote_reviews::migrate_v48_remote_review_results;
+mod remote_workspaces;
+pub(crate) use remote_workspaces::migrate_v49_remote_workspace_runs;
 mod remote_runs;
 pub(crate) use remote_runs::migrate_v47_remote_execution_runs;
 
@@ -60,6 +62,9 @@ pub(crate) fn validate_a2a_mailbox_v31_schema(conn: &Connection) -> Result<(), M
 
 pub(crate) fn validate_a2a_mailbox_schema(conn: &Connection) -> Result<(), MemoryError> {
     let stored = super::super::version_policy::VersionHeader::read(conn)?.stored;
+    if stored >= 49 {
+        return remote_workspaces::validate(conn);
+    }
     if stored >= 48 {
         return remote_reviews::validate(conn);
     }
@@ -313,7 +318,7 @@ mod tests {
             )
             .expect("snapshot the current mailbox tables and indexes");
         let mutant = canonical.replacen(
-            remote::BODY_CHECK,
+            remote_workspaces::BODY_CHECK,
             "CHECK (body IS NULL OR length(CAST(body AS BLOB)) <= 4096)",
             1,
         );
@@ -330,7 +335,7 @@ mod tests {
         )
         .expect_err("current schema must reject, not repair, widened body DDL");
         assert!(
-            error.to_string().contains("incomplete current schema v47"),
+            error.to_string().contains("incomplete current schema v49"),
             "{error}"
         );
         assert!(

@@ -1,10 +1,14 @@
 //! Destination-local execution supervision and truthful lifecycle receipts
-//! for Remote Execution v1 (A3 `review_revision` native review, A4 lifecycle &
-//! cleanup facts, A5 `verify_pr` external acceptance adapter).
+//! for v1 Git jobs and v2 workspace snapshots.
+
+mod workspace;
+pub(super) use workspace::spawn_admitted_workspace_run;
 
 use super::admission::Connection;
 use super::config::{open_verified_command_file, DestinationPolicy, GatewayConfig};
-use super::profile::{JobKind, RemoteJob, StaticContext};
+use super::profile::{GitJob, JobKind, StaticContext};
+#[cfg(windows)]
+use super::windows::{validate_recovery_run_root, JobChild as Child, Launch, Worker};
 use crate::dispatch_ops::{run_remote_native_review, RemoteNativeReviewOutcome};
 use crate::MemoryServer;
 use memcore::db::a2a::{
@@ -22,19 +26,25 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(not(windows))]
 use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
+#[cfg(not(windows))]
+use tokio::process::Child;
+use tokio::process::Command;
 use tokio::sync::{watch, OwnedRwLockReadGuard, RwLock};
 use tokio::task::JoinHandle;
 
 const LOG_TARGET: &str = "tachi::remote_a2a";
-const MAX_ADAPTER_OUTPUT_BYTES: usize = 64 * 1024;
+pub(super) const MAX_ADAPTER_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_VERIFY_ENTRYPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const MACOS_IPC_BROKERS: &str = r#"(deny appleevent-send)(deny mach-lookup)(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.FSEvents") (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd.agent"))"#;
+#[cfg(unix)]
 const KILL_GRACE_MS: u64 = 300;
+#[cfg(unix)]
 const PGID_REAP_POLL_MS: u64 = 25;
+#[cfg(not(windows))]
 const PGID_REAP_TIMEOUT_MS: u64 = 2_000;
-const WORKTREE_ADD_TIMEOUT_SECS: u64 = 15;
+const WORKTREE_ADD_TIMEOUT_SECS: u32 = 15;
 const STDOUT_DRAIN_TIMEOUT_SECS: u64 = 2;
 const LEASE_SAFETY_MARGIN_SECS: i64 = 2;
 const DEFAULT_EXECUTION_TIMEOUT_SECS: u32 = 300;
@@ -143,10 +153,21 @@ fn write_pgid_marker(
     run_root: &Path,
     mut payload: Value,
 ) -> Result<(), String> {
-    create_private_dir(&pgid_dir(config))?;
-    payload["run_root"] = json!(run_root.to_string_lossy());
+    #[cfg(windows)]
+    let root = run_root.to_str().ok_or("invalid execution root encoding")?;
+    #[cfg(not(windows))]
+    let root = run_root.to_string_lossy();
+    payload["run_root"] = json!(root);
     let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-    crate::utils::write_owner_only_file_atomic(&pgid_file(config, local_run_id), &bytes)
+    #[cfg(windows)]
+    {
+        super::windows::write_marker(&config.canonical_home, local_run_id, &bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        create_private_dir(&pgid_dir(config))?;
+        crate::utils::write_owner_only_file_atomic(&pgid_file(config, local_run_id), &bytes)
+    }
 }
 
 fn remove_pgid_marker(config: &GatewayConfig, local_run_id: &str) {
@@ -192,7 +213,7 @@ fn current_boot_id() -> Result<String, String> {
     Ok(boot.to_owned())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn current_boot_id() -> Result<String, String> {
     Err("kernel boot identity is unavailable".into())
 }
@@ -226,6 +247,7 @@ fn process_start_token(_pid: libc::pid_t) -> Option<String> {
     None
 }
 
+#[cfg(not(windows))]
 fn mark_spawning(
     config: &GatewayConfig,
     run_id: &str,
@@ -240,6 +262,7 @@ fn mark_spawning(
     )
 }
 
+#[cfg(not(windows))]
 fn mark_running(
     config: &GatewayConfig,
     run_id: &str,
@@ -307,12 +330,20 @@ fn kill_and_confirm_pgid_gone_blocking(pgid: libc::pid_t, leader_token: Option<&
 struct RunPgidMarker {
     state: String,
     run_root: Option<PathBuf>,
+    #[cfg(windows)]
+    job_name: Option<String>,
+    #[cfg(windows)]
+    pid: Option<u32>,
+    #[cfg(windows)]
+    creation_filetime: Option<u64>,
+    #[cfg(not(windows))]
     pgid: Option<i32>,
     boot_id: Option<String>,
     #[cfg(unix)]
     leader_start_token: Option<String>,
 }
 
+#[cfg(not(windows))]
 fn recover_process_group(marker: &RunPgidMarker, boot_id: &str) -> Result<(), String> {
     if marker
         .boot_id
@@ -344,6 +375,7 @@ fn recover_process_group(marker: &RunPgidMarker, boot_id: &str) -> Result<(), St
     ))
 }
 
+#[cfg(not(windows))]
 fn validate_recovery_run_root(
     config: &GatewayConfig,
     local_run_id: &str,
@@ -384,10 +416,73 @@ fn validate_recovery_run_root(
             .destinations
             .iter()
             .any(|dest| overlaps(&dest.canonical_repo_root))
+        || config
+            .workspaces
+            .iter()
+            .any(|workspace| overlaps(&workspace.canonical_root))
     {
         return Err(invalid());
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn recover_windows_job(run_id: &str, marker: &RunPgidMarker) -> Result<(), String> {
+    if let Some(epoch) = marker.boot_id.as_deref() {
+        let parsed = uuid::Uuid::parse_str(epoch).map_err(|_| "invalid Windows boot epoch")?;
+        if parsed.is_nil() || parsed.to_string() != epoch {
+            return Err("invalid Windows boot epoch".into());
+        }
+        if epoch != super::windows::boot_id().map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+    }
+    if marker.state == "running" && (marker.pid.is_none() || marker.creation_filetime.is_none()) {
+        return Err(format!("missing process identity for {run_id}"));
+    }
+    super::windows::recover_job(
+        run_id,
+        marker
+            .job_name
+            .as_deref()
+            .ok_or("missing remote job name")?,
+        marker.pid,
+        marker.creation_filetime,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn recovery_markers(
+    server: &MemoryServer,
+    config: &GatewayConfig,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    if config.worker_runs_dir.is_some() && config.canonical_worker_runs_dir.is_none() {
+        return Err("unverified Windows worker_runs_dir".into());
+    }
+    let ids = super::windows::marker_ids(&pgid_dir(config))?;
+    // Include canceled runs and previous gateway identities. A missing marker
+    // for any started run must never be mistaken for an admit-only request.
+    server.with_global_store_read(|store| {
+        let mut stmt = store.connection().prepare(
+            "SELECT r.local_run_id FROM a2a_remote_runs r
+             WHERE r.lifecycle_state='started'
+                OR ((r.lifecycle_state IN ('admitted','cancel_requested') OR r.cleanup_state='pending')
+                    AND (r.external_ref IS NOT NULL OR EXISTS(
+                        SELECT 1 FROM a2a_delivery_receipts d
+                        WHERE d.envelope_id=r.envelope_id AND d.state='remote_started'
+                    )))"
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        for row in rows {
+            let id = row.map_err(|e| e.to_string())?;
+            if !ids.contains(&id) {
+                return Err(format!("missing recovery marker for started run {id}"));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(ids)
 }
 
 /// On gateway startup, verify any previously spawned worker process group is
@@ -399,29 +494,51 @@ pub(super) fn recover_orphaned_gateway_runs(
     config: &GatewayConfig,
     gateway_actor: &A2aTransitionActor,
 ) -> Result<(), String> {
-    let candidates: Vec<(String, String, String, String, String)> =
+    #[cfg(windows)]
+    let ids = recovery_markers(server, config)?;
+    #[cfg(windows)]
+    if ids.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let markers = Some(serde_json::to_string(&ids).map_err(|e| e.to_string())?);
+    #[cfg(not(windows))]
+    let markers: Option<String> = None;
+    struct Orphan {
+        envelope_id: String,
+        local_run_id: String,
+        repository: Option<String>,
+        lifecycle_state: String,
+        cleanup_state: String,
+        workspace_id: Option<String>,
+        enrollment_revision: Option<i64>,
+        applying: bool,
+        started: bool,
+    }
+    let candidates =
         server.with_global_store_read(|store| {
             let mut stmt = store
                 .connection()
                 .prepare(
-                    "SELECT r.envelope_id, r.local_run_id, r.repository, r.lifecycle_state, r.cleanup_state
+                    "SELECT r.envelope_id, r.local_run_id, r.repository, r.lifecycle_state, r.cleanup_state,
+                            r.workspace_id, r.enrollment_revision, r.apply_state IS 'applying',
+                            EXISTS(SELECT 1 FROM a2a_delivery_receipts d WHERE d.envelope_id=r.envelope_id AND d.state='remote_started')
                      FROM a2a_remote_runs r
                      JOIN a2a_envelopes e ON e.envelope_id = r.envelope_id
-                     WHERE e.recipient_agent_identity_id = ?1
-                       AND (r.lifecycle_state IN ('admitted', 'started', 'cancel_requested')
-                            OR r.cleanup_state = 'pending')
+                     WHERE e.recipient_agent_identity_id = ?1 AND e.kind IN ('tachi.remote_job/v1','tachi.remote_job/v2')
+                       AND ((?2 IS NULL AND (r.lifecycle_state IN ('admitted', 'started', 'cancel_requested')
+                            OR r.cleanup_state = 'pending'))
+                            OR r.local_run_id IN (SELECT value FROM json_each(?2)))
                      ORDER BY r.admitted_at, r.envelope_id",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([&gateway_actor.agent_identity_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
+                .query_map(rusqlite::params![gateway_actor.agent_identity_id, markers], |row| {
+                    Ok(Orphan {
+                        envelope_id: row.get(0)?, local_run_id: row.get(1)?, repository: row.get(2)?,
+                        lifecycle_state: row.get(3)?, cleanup_state: row.get(4)?, workspace_id:row.get(5)?,
+                        enrollment_revision:row.get(6)?, applying:row.get(7)?, started:row.get(8)?,
+                    })
                 })
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
@@ -429,56 +546,94 @@ pub(super) fn recover_orphaned_gateway_runs(
             Ok(rows)
         })?;
 
-    for (envelope_id, local_run_id, repository, lifecycle_state, cleanup_state) in candidates {
+    #[cfg(windows)]
+    if candidates.len() != ids.len() {
+        return Err("orphaned execution marker without matching gateway run".into());
+    }
+    for Orphan {
+        envelope_id,
+        local_run_id,
+        repository,
+        lifecycle_state,
+        cleanup_state,
+        workspace_id,
+        enrollment_revision,
+        applying,
+        started,
+    } in candidates
+    {
         let marker_path = pgid_file(config, &local_run_id);
-        let run_root = match std::fs::read_to_string(&marker_path) {
-            Ok(raw) => {
-                let marker: RunPgidMarker = serde_json::from_str(&raw).map_err(|_| {
-                    format!("unreadable orphaned run pgid marker for {local_run_id}")
-                })?;
-                let run_root = marker
-                    .run_root
-                    .as_ref()
-                    .ok_or_else(|| format!("missing recovery run_root for {local_run_id}"))?;
-                validate_recovery_run_root(config, &local_run_id, run_root)?;
-                match marker.state.as_str() {
-                    "admitted_for_execution" | "reaped" | "terminal_persist_failed" => {}
-                    "spawning" | "running" => {
-                        current_boot_id()
-                            .and_then(|boot_id| recover_process_group(&marker, &boot_id))
-                            .map_err(|err| {
-                                format!("orphaned run {local_run_id}: {err}; refusing to free slot or delete worktree")
-                            })?;
-                        write_pgid_marker(
-                            config,
-                            &local_run_id,
-                            run_root,
-                            json!({"state": "reaped"}),
-                        )?;
-                    }
-                    _ => return Err(format!("unknown recovery marker state for {local_run_id}")),
-                }
-                run_root.clone()
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if lifecycle_state != "started" {
-                    continue;
-                }
-                return Err(format!(
-                    "missing recovery marker for started run {local_run_id}; refusing to guess run_root"
-                ));
+        #[cfg(windows)]
+        let raw = super::windows::read_marker(&marker_path)?;
+        #[cfg(not(windows))]
+        let raw = match std::fs::read(&marker_path) {
+            Ok(raw) => raw,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && !started
+                    && !applying
+                    && lifecycle_state != "started" =>
+            {
+                continue
             }
             Err(err) => {
                 return Err(format!(
-                    "cannot read orphaned run pgid marker for {local_run_id}: {err}"
-                ));
+                    "cannot read recovery marker for {lifecycle_state} run {local_run_id}: {err}"
+                ))
             }
         };
+        let run_root = {
+            let marker: RunPgidMarker = serde_json::from_slice(&raw)
+                .map_err(|_| format!("unreadable orphaned run pgid marker for {local_run_id}"))?;
+            let run_root = marker
+                .run_root
+                .as_ref()
+                .ok_or_else(|| format!("missing recovery run_root for {local_run_id}"))?;
+            validate_recovery_run_root(config, &local_run_id, run_root)?;
+            match marker.state.as_str() {
+                "admitted_for_execution" if started || lifecycle_state == "started" => {
+                    return Err(format!(
+                        "started run {local_run_id} has no process identity"
+                    ));
+                }
+                "admitted_for_execution" | "reaped" | "terminal_persist_failed" => {}
+                "spawning" | "running" => {
+                    #[cfg(windows)]
+                    let result = recover_windows_job(&local_run_id, &marker);
+                    #[cfg(not(windows))]
+                    let result = current_boot_id()
+                        .and_then(|boot_id| recover_process_group(&marker, &boot_id));
+                    result.map_err(|err| {
+                        format!("orphaned run {local_run_id}: {err}; refusing to free slot or delete worktree")
+                    })?;
+                    write_pgid_marker(config, &local_run_id, run_root, json!({"state": "reaped"}))?;
+                }
+                _ => return Err(format!("unknown recovery marker state for {local_run_id}")),
+            }
+            run_root.clone()
+        };
+        #[cfg(windows)]
+        // Pin every ancestor through cleanup. The worker may have modified
+        // its own tree while it was being terminated, so inspect it again.
+        let _parent = validate_recovery_run_root(config, &local_run_id, &run_root)?;
 
         if matches!(
             lifecycle_state.as_str(),
             "admitted" | "started" | "cancel_requested"
         ) {
+            if applying {
+                let policy = config
+                    .workspaces
+                    .iter()
+                    .find(|policy| {
+                        Some(policy.workspace_id.as_str()) == workspace_id.as_deref()
+                            && Some(policy.enrollment_revision as i64) == enrollment_revision
+                    })
+                    .ok_or("missing original workspace enrollment during apply recovery")?;
+                workspace::rollback(policy, &run_root).map_err(|e| {
+                    format!("cannot restore interrupted workspace run {local_run_id}: {e}")
+                })?;
+            }
             server.with_global_store(|store| {
                 record_remote_task_terminal(
                     store.connection(),
@@ -497,7 +652,7 @@ pub(super) fn recover_orphaned_gateway_runs(
             let dest = config
                 .destinations
                 .iter()
-                .find(|d| d.repository == repository);
+                .find(|d| Some(&d.repository) == repository.as_ref());
             let cleanup_err = cleanup_run_workspace(dest, &run_root).err();
             server.with_global_store(|store| {
                 record_remote_task_cleanup(
@@ -529,7 +684,8 @@ struct AdmittedJobSnapshot {
 }
 
 pub(super) fn has_execution_marker(config: &GatewayConfig, local_run_id: &str) -> bool {
-    pgid_file(config, local_run_id).exists()
+    // An unreadable marker cannot authorize reclaiming an admission.
+    pgid_file(config, local_run_id).try_exists().unwrap_or(true)
 }
 
 pub(super) fn reconcile_unmarked_admitted_runs(
@@ -579,7 +735,7 @@ pub(super) fn mark_admitted_for_execution(
     .map_err(memcore::MemoryError::Internal)
 }
 
-pub(super) fn spawn_admitted_run(connection: &Connection, task: &RemoteTask, job: &RemoteJob) {
+pub(super) fn spawn_admitted_run(connection: &Connection, task: &RemoteTask, job: &GitJob) {
     let Some(run) = task.run.as_ref() else {
         return;
     };
@@ -601,12 +757,7 @@ pub(super) fn spawn_admitted_run(connection: &Connection, task: &RemoteTask, job
         job: job.job,
         pull_request: job.pull_request,
         question: job.question.clone(),
-        context: job.context.as_ref().map(|c| StaticContext {
-            source_ref: c.source_ref.clone(),
-            source_revision: c.source_revision.clone(),
-            text: c.text.clone(),
-            sha256: c.sha256.clone(),
-        }),
+        context: job.context.clone(),
         policy_profile: run.policy_profile.clone(),
     };
     let cancel_rx = connection.run_registry.register(&snapshot.envelope_id);
@@ -641,26 +792,130 @@ fn create_private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct ExecutionDeadline {
+    monotonic: tokio::time::Instant,
+    wall_deadline: jiff::Timestamp,
+}
+
+impl ExecutionDeadline {
+    fn effective_deadline(lease: jiff::Timestamp, configured_secs: u32) -> Self {
+        let start = tokio::time::Instant::now();
+        let now = jiff::Timestamp::now();
+        let wall_deadline = (lease - jiff::SignedDuration::from_secs(LEASE_SAFETY_MARGIN_SECS))
+            .min(now + jiff::SignedDuration::from_secs(i64::from(configured_secs)));
+        Self {
+            monotonic: start
+                + Duration::try_from(now.duration_until(wall_deadline)).unwrap_or_default(),
+            wall_deadline,
+        }
+    }
+
+    fn cap(self, seconds: u32) -> Self {
+        Self {
+            monotonic: self
+                .monotonic
+                .min(tokio::time::Instant::now() + Duration::from_secs(u64::from(seconds))),
+            wall_deadline: self
+                .wall_deadline
+                .min(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(i64::from(seconds))),
+        }
+    }
+
+    fn expired(self) -> bool {
+        jiff::Timestamp::now() >= self.wall_deadline
+            || tokio::time::Instant::now() >= self.monotonic
+    }
+
+    // Monotonic clocks can pause across suspend. Never wait longer than one
+    // awake second before checking the absolute lease and runtime again.
+    async fn wait(self) {
+        loop {
+            let now = tokio::time::Instant::now();
+            let wall_left =
+                Duration::try_from(jiff::Timestamp::now().duration_until(self.wall_deadline))
+                    .unwrap_or_default();
+            if wall_left.is_zero() || now >= self.monotonic {
+                return;
+            }
+            tokio::time::sleep_until(
+                self.monotonic
+                    .min(now + wall_left.min(Duration::from_secs(1))),
+            )
+            .await;
+        }
+    }
+}
+
+struct Workspace {
+    worktree: PathBuf,
+    runtime_dir: PathBuf,
+    #[cfg(windows)]
+    worker: Worker,
+}
+
+fn prepare_run_dirs(
+    run_root: &Path,
+    writable_worktree: bool,
+) -> Result<Workspace, (&'static str, bool)> {
+    const PREPARE_FAILED: (&str, bool) = ("workspace_prepare_failed", true);
+    #[cfg(not(windows))]
+    let _ = writable_worktree;
+    #[cfg(windows)]
+    let worker = Worker::prepare(run_root, writable_worktree).map_err(|_| PREPARE_FAILED)?;
+    #[cfg(not(windows))]
+    if let Some(parent) = run_root.parent() {
+        create_private_dir(parent).map_err(|_| PREPARE_FAILED)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(run_root)
+            .map_err(|_| PREPARE_FAILED)?;
+    }
+    let runtime_dir = run_root.join("runtime");
+    #[cfg(not(windows))]
+    create_private_dir(&runtime_dir).map_err(|_| PREPARE_FAILED)?;
+    for sub in [
+        "home",
+        "tmp",
+        "config",
+        "cache",
+        "data",
+        #[cfg(windows)]
+        "appdata",
+        #[cfg(windows)]
+        "localappdata",
+    ] {
+        create_private_dir(&runtime_dir.join(sub)).map_err(|_| PREPARE_FAILED)?;
+    }
+    let worktree = run_root.join("worktree");
+    Ok(Workspace {
+        worktree,
+        runtime_dir,
+        #[cfg(windows)]
+        worker,
+    })
+}
+
 async fn prepare_isolated_worktree(
     config: &GatewayConfig,
     run_id: &str,
     dest: &DestinationPolicy,
     run_root: &Path,
     head_sha: &str,
-    deadline: tokio::time::Instant,
+    deadline: ExecutionDeadline,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(PathBuf, PathBuf), (&'static str, bool)> {
+) -> Result<Workspace, (&'static str, bool)> {
     const PREPARE_FAILED: (&str, bool) = ("workspace_prepare_failed", true);
-    if let Some(parent) = run_root.parent() {
-        create_private_dir(parent).map_err(|_| PREPARE_FAILED)?;
-    }
-    create_private_dir(run_root).map_err(|_| PREPARE_FAILED)?;
-    let runtime_dir = run_root.join("runtime");
-    create_private_dir(&runtime_dir).map_err(|_| PREPARE_FAILED)?;
-    for sub in ["home", "tmp", "config", "cache", "data"] {
-        create_private_dir(&runtime_dir.join(sub)).map_err(|_| PREPARE_FAILED)?;
-    }
-    let worktree = run_root.join("worktree");
+    let Workspace {
+        worktree,
+        runtime_dir,
+        #[cfg(windows)]
+        worker,
+    } = prepare_run_dirs(run_root, false)?;
     let (canonical_root, canonical_git_dir) =
         super::config::resolve_pinned_git_dir(&dest.repo_root).map_err(|_| PREPARE_FAILED)?;
     if canonical_root != dest.canonical_repo_root || canonical_git_dir != dest.canonical_git_dir {
@@ -702,39 +957,50 @@ async fn prepare_isolated_worktree(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let boot_id = current_boot_id().map_err(|_| PREPARE_FAILED)?;
-    mark_spawning(config, run_id, run_root, &boot_id).map_err(|_| PREPARE_FAILED)?;
-    let mut child = cmd.spawn().map_err(|_| PREPARE_FAILED)?;
-    let pgid = child.id().map(|pid| pid as ProcessGroupId);
-    if mark_running(config, run_id, run_root, child.id(), &boot_id).is_err() {
-        let reaped = terminate_and_reap(&mut child, pgid).await;
-        return Err(("process_identity_unavailable", reaped));
-    }
-    let git_deadline =
-        deadline.min(tokio::time::Instant::now() + Duration::from_secs(WORKTREE_ADD_TIMEOUT_SECS));
-    let exit_observed = tokio::select! {
-        result = wait_for_run_leader(&mut child, pgid, git_deadline) => result,
-        changed = cancel_rx.changed() => {
-            let reaped = terminate_and_reap(&mut child, pgid).await;
-            if changed.is_ok() && *cancel_rx.borrow() {
-                return Err(("canceled_before_spawn", reaped));
-            }
-            return Err(("workspace_prepare_failed", reaped));
-        }
-    };
-    if !terminate_and_reap(&mut child, pgid).await {
+    let git_deadline = deadline.cap(WORKTREE_ADD_TIMEOUT_SECS);
+    let (mut child, pgid) = spawn_marked(
+        config,
+        run_id,
+        run_root,
+        &mut cmd,
+        git_deadline,
+        cancel_rx,
+        #[cfg(windows)]
+        Launch::Preparation,
+    )
+    .await
+    .map_err(|(reason, reaped)| {
+        (
+            match reason {
+                "spawn_failed" => "workspace_prepare_failed",
+                "execution_timeout" => "workspace_prepare_timeout",
+                other => other,
+            },
+            reaped,
+        )
+    })?;
+    let (exit, reaped) = supervise_child(&mut child, pgid, git_deadline, cancel_rx).await;
+    if !reaped {
         return Err(("process_group_still_alive", false));
     }
     write_pgid_marker(config, run_id, run_root, json!({"state": "reaped"}))
         .map_err(|_| PREPARE_FAILED)?;
-    match exit_observed {
-        Ok(false) => return Err(("workspace_prepare_timeout", true)),
-        Ok(true) if child.wait().await.is_ok_and(|status| status.success()) => {}
+    match exit {
+        Err("execution_timeout") => return Err(("workspace_prepare_timeout", true)),
+        Err("canceled") => return Err(("canceled_before_spawn", true)),
+        Ok(status) if status.success() => {}
         _ => return Err(PREPARE_FAILED),
     }
-    let canon_worktree = std::fs::canonicalize(&worktree).map_err(|_| PREPARE_FAILED)?;
-    let canon_runtime = std::fs::canonicalize(&runtime_dir).map_err(|_| PREPARE_FAILED)?;
-    Ok((canon_worktree, canon_runtime))
+    #[cfg(windows)]
+    use super::windows::checked_dir_path as checked_path;
+    #[cfg(not(windows))]
+    use std::fs::canonicalize as checked_path;
+    Ok(Workspace {
+        worktree: checked_path(&worktree).map_err(|_| PREPARE_FAILED)?,
+        runtime_dir: checked_path(&runtime_dir).map_err(|_| PREPARE_FAILED)?,
+        #[cfg(windows)]
+        worker,
+    })
 }
 
 fn cleanup_run_workspace(
@@ -743,27 +1009,30 @@ fn cleanup_run_workspace(
 ) -> Result<(), &'static str> {
     let worktree = run_root.join("worktree");
     if worktree.exists() {
+        #[cfg(windows)]
+        let worktree =
+            super::windows::checked_dir_path(&worktree).map_err(|_| "workspace_cleanup_failed")?;
         if let Some(dest) = dest {
             if let Some(mut git) = super::rpc::pinned_git_command(dest) {
-                let _ = git
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .args([
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "worktree",
-                        "remove",
-                        "--force",
-                    ])
-                    .arg(&worktree)
-                    .output();
+                let _ = super::rpc::git_output(
+                    git.env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .args([
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "worktree",
+                            "remove",
+                            "--force",
+                        ])
+                        .arg(&worktree),
+                );
             }
             if let Some(mut git) = super::rpc::pinned_git_command(dest) {
-                let _ = git
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .args(["-c", "core.hooksPath=/dev/null", "worktree", "prune"])
-                    .output();
+                let _ = super::rpc::git_output(
+                    git.env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .args(["-c", "core.hooksPath=/dev/null", "worktree", "prune"]),
+                );
             }
         }
     }
@@ -807,7 +1076,7 @@ fn precheck_launch_authority(
                         r.canonical_project, e.recipient_agent_identity_id
                  FROM a2a_envelopes e
                  JOIN a2a_remote_runs r ON r.envelope_id = e.envelope_id
-                 WHERE e.envelope_id = ?1 AND e.kind = 'tachi.remote_job/v1'",
+                 WHERE e.envelope_id = ?1 AND e.kind IN ('tachi.remote_job/v1','tachi.remote_job/v2')",
                 [envelope_id],
                 |row| {
                     Ok(LaunchAuthorityRow {
@@ -944,11 +1213,9 @@ fn gateway_authority_files(config: &GatewayConfig) -> Vec<PathBuf> {
     files
 }
 
-/// Wraps a remote worker invocation (`review_revision` or `verify_pr`) in the
-/// host kernel sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) denying all
-/// writes outside `runtime_dir` AND denying all reads/writes to gateway
-/// authority files (`canonical_home`, `canonical_private_key`,
-/// `canonical_config_path`, `canonical_origin_db`).
+/// Wraps a remote worker invocation in the
+/// host kernel sandbox. Windows installs the per-run DACLs before checkout
+/// and supplies the restricted primary token at spawn.
 fn build_sandboxed_worker_command(
     config: &GatewayConfig,
     program: &OsStr,
@@ -956,8 +1223,9 @@ fn build_sandboxed_worker_command(
     worktree: &Path,
     runtime_dir: &Path,
     verified_bin_dir: Option<&Path>,
+    workspace_write: Option<bool>,
 ) -> Result<Command, &'static str> {
-    if !tachi_dispatch::native_sandbox_available() {
+    if !cfg!(windows) && !tachi_dispatch::native_sandbox_available() {
         return Err("sandbox_unavailable");
     }
     let worker_runs_dir = config
@@ -974,7 +1242,23 @@ fn build_sandboxed_worker_command(
         .worker_credential_paths()
         .map_err(|_| "sandbox_unavailable")?;
     let authority_files = gateway_authority_files(config);
+    let writable_worktree = workspace_write == Some(true);
+    for policy in &config.workspaces {
+        operator_paths.insert(policy.canonical_root.clone(), true);
+    }
+    if workspace_write.is_some() {
+        for dest in &config.destinations {
+            operator_paths.insert(dest.canonical_repo_root.clone(), true);
+            operator_paths.insert(dest.canonical_git_dir.clone(), true);
+        }
+    }
     let mut cmd = match std::env::consts::OS {
+        #[cfg(windows)]
+        "windows" => {
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd
+        }
         "macos" => {
             let mut operator_clauses = String::new();
             for (path, is_dir) in operator_paths {
@@ -994,6 +1278,11 @@ fn build_sandboxed_worker_command(
             // Seatbelt applies the final matching rule.
             let runtime_scope = sbpl_escape(runtime_dir)?;
             let worker_runs_scope = sbpl_escape(worker_runs_dir)?;
+            let worktree_access = if writable_worktree {
+                "file-read* file-write*"
+            } else {
+                "file-read*"
+            };
             let mut read_scopes = format!("(subpath {})", sbpl_escape(worktree)?);
             if let Some(dir) = verified_bin_dir {
                 read_scopes.push_str(&format!(" (subpath {})", sbpl_escape(dir)?));
@@ -1004,11 +1293,10 @@ fn build_sandboxed_worker_command(
                  {MACOS_IPC_BROKERS}
                  (deny network-outbound (remote unix-socket))
                  (allow network-outbound (literal "/private/var/run/mDNSResponder") (literal "/var/run/mDNSResponder") (subpath {runtime_scope}))
-                 {operator_denial}
                  (deny file-read* (subpath {worker_runs_scope}))
-                 (allow file-read* {read_scopes})
+                 (allow {worktree_access} {read_scopes})
                  (allow file-read* file-write* (subpath {runtime_scope}))
-                 (deny file-read* file-write* {authority_clauses})"#,
+                 {operator_denial}(deny file-read* file-write* {authority_clauses})"#,
             );
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(policy).arg(program).args(args);
@@ -1090,7 +1378,11 @@ fn build_sandboxed_worker_command(
             c.arg("--bind")
                 .arg(runtime_dir)
                 .arg(runtime_dir)
-                .arg("--ro-bind")
+                .arg(if writable_worktree {
+                    "--bind"
+                } else {
+                    "--ro-bind"
+                })
                 .arg(worktree)
                 .arg(worktree);
             if let Some(dir) = verified_bin_dir {
@@ -1116,6 +1408,12 @@ fn build_sandboxed_worker_command(
         .env("XDG_DATA_HOME", &xdg_data)
         .env("LANG", "C.UTF-8")
         .env("NO_COLOR", "1");
+    #[cfg(windows)]
+    cmd.env("USERPROFILE", &home)
+        .env("TEMP", &tmp)
+        .env("TMP", &tmp)
+        .env("APPDATA", runtime_dir.join("appdata"))
+        .env("LOCALAPPDATA", runtime_dir.join("localappdata"));
     for key in [
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
@@ -1132,6 +1430,10 @@ fn build_sandboxed_worker_command(
 
 enum TerminalSummary {
     Review(String),
+    Workspace(
+        memcore::db::a2a::RemoteWorkspaceOutcome,
+        memcore::db::a2a::RemoteWorkspaceOutput,
+    ),
     VerifyDigest(String),
 }
 
@@ -1178,21 +1480,16 @@ async fn execute_supervised_run(
                 reaped: true,
             },
             Ok(lease_expires_at) => {
-                // P1 #10: cap execution deadline by remaining local claim lease minus margin.
-                let now = jiff::Timestamp::now();
-                let remaining_secs =
-                    (lease_expires_at.as_second() - now.as_second() - LEASE_SAFETY_MARGIN_SECS)
-                        .max(1) as u64;
-                let configured_secs = u64::from(match job.job {
+                let configured_secs = match job.job {
                     JobKind::ReviewRevision => dest
                         .review_timeout_secs
                         .unwrap_or(dest.lease_ttl_secs.min(DEFAULT_EXECUTION_TIMEOUT_SECS)),
                     JobKind::VerifyPr => dest
                         .verify_timeout_secs
                         .unwrap_or(dest.lease_ttl_secs.min(DEFAULT_EXECUTION_TIMEOUT_SECS)),
-                });
-                let deadline = tokio::time::Instant::now()
-                    + Duration::from_secs(configured_secs.min(remaining_secs));
+                };
+                let deadline =
+                    ExecutionDeadline::effective_deadline(lease_expires_at, configured_secs);
 
                 match prepare_isolated_worktree(
                     &config,
@@ -1219,7 +1516,7 @@ async fn execute_supervised_run(
                         external_ref: None,
                         reaped,
                     },
-                    Ok((worktree, runtime_dir)) => {
+                    Ok(workspace) => {
                         if *cancel_rx.borrow() {
                             TerminalVerdict {
                                 outcome: RemoteTerminalOutcome::Canceled,
@@ -1231,14 +1528,12 @@ async fn execute_supervised_run(
                         } else {
                             match job.job {
                                 JobKind::ReviewRevision => {
-                                    run_native_review(
+                                    run_native_turn(
                                         &server,
                                         &config,
                                         &gateway_actor,
-                                        &job,
-                                        &run_root,
-                                        &worktree,
-                                        &runtime_dir,
+                                        NativeTurn::Review(&job),
+                                        (&run_root, &workspace),
                                         deadline,
                                         &mut cancel_rx,
                                     )
@@ -1252,8 +1547,7 @@ async fn execute_supervised_run(
                                         &dest,
                                         &job,
                                         &run_root,
-                                        &worktree,
-                                        &runtime_dir,
+                                        &workspace,
                                         deadline,
                                         &mut cancel_rx,
                                     )
@@ -1267,10 +1561,32 @@ async fn execute_supervised_run(
         }
     };
 
+    finish_run(
+        server,
+        config,
+        gateway_actor,
+        Some(dest),
+        job.envelope_id,
+        job.local_run_id,
+        verdict,
+    )
+    .await;
+}
+
+async fn finish_run(
+    server: MemoryServer,
+    config: Arc<GatewayConfig>,
+    gateway_actor: A2aTransitionActor,
+    dest: Option<DestinationPolicy>,
+    envelope_id: String,
+    local_run_id: String,
+    verdict: TerminalVerdict,
+) {
+    let run_root = remote_run_root(&config, &local_run_id);
     if !verdict.reaped {
         tracing::error!(
             target: LOG_TARGET,
-            run_id = %job.local_run_id,
+            run_id = %local_run_id,
             error_class = ?verdict.error_class,
             "remote run process group was not confirmed reaped"
         );
@@ -1278,14 +1594,14 @@ async fn execute_supervised_run(
     }
     if let Err(error) = write_pgid_marker(
         &config,
-        &job.local_run_id,
+        &local_run_id,
         &run_root,
         json!({"state": "reaped"}),
     ) {
-        tracing::error!(target: LOG_TARGET, run_id = %job.local_run_id, %error, "cannot persist process reaping marker");
+        tracing::error!(target: LOG_TARGET, run_id = %local_run_id, %error, "cannot persist process reaping marker");
     }
 
-    let envelope_id = job.envelope_id.clone();
+    let id = envelope_id.clone();
     let actor_clone = gateway_actor.clone();
     let server_clone = server.clone();
     let terminal = tokio::task::spawn_blocking(move || {
@@ -1293,6 +1609,8 @@ async fn execute_supervised_run(
         loop {
             let result = server_clone.with_global_store(|store| {
                 Ok(match &verdict.summary {
+                    Some(TerminalSummary::Workspace(outcome, output)) =>
+                        memcore::db::a2a::complete_remote_workspace_task(store.connection(), &actor_clone, &envelope_id, *outcome, output),
                     Some(TerminalSummary::Review(text)) => memcore::db::a2a::record_completed_remote_review(
                         store.connection(), &actor_clone, &envelope_id, text,
                         verdict.external_ref.as_deref(),
@@ -1328,25 +1646,25 @@ async fn execute_supervised_run(
     .and_then(|result| result);
 
     if let Err(error) = terminal {
-        tracing::error!(target: LOG_TARGET, run_id = %job.local_run_id, %error, "remote terminal receipt could not be persisted");
+        tracing::error!(target: LOG_TARGET, run_id = %local_run_id, %error, "remote terminal receipt could not be persisted");
         if let Err(error) = write_pgid_marker(
             &config,
-            &job.local_run_id,
+            &local_run_id,
             &run_root,
             json!({"state": "terminal_persist_failed"}),
         ) {
-            tracing::error!(target: LOG_TARGET, run_id = %job.local_run_id, %error, "cannot update terminal failure marker");
+            tracing::error!(target: LOG_TARGET, run_id = %local_run_id, %error, "cannot update terminal failure marker");
         }
         return;
     }
 
     let cleanup = tokio::task::spawn_blocking(move || {
-        let cleanup_err = cleanup_run_workspace(Some(&dest), &run_root).err();
+        let cleanup_err = cleanup_run_workspace(dest.as_ref(), &run_root).err();
         server.with_global_store(|store| {
             record_remote_task_cleanup(
                 store.connection(),
                 &gateway_actor,
-                &job.envelope_id,
+                &id,
                 cleanup_err.is_none(),
                 cleanup_err,
             )
@@ -1387,6 +1705,102 @@ fn build_review_prompt(job: &AdmittedJobSnapshot) -> String {
     prompt
 }
 
+async fn spawn_marked(
+    config: &GatewayConfig,
+    run_id: &str,
+    run_root: &Path,
+    cmd: &mut Command,
+    deadline: ExecutionDeadline,
+    cancel_rx: &watch::Receiver<bool>,
+    #[cfg(windows)] launch: Launch<'_>,
+) -> Result<(Child, Option<ProcessGroupId>), (&'static str, bool)> {
+    let check = || {
+        if *cancel_rx.borrow() {
+            Err("canceled_before_spawn")
+        } else if deadline.expired() {
+            Err("execution_timeout")
+        } else {
+            Ok(())
+        }
+    };
+    check().map_err(|reason| (reason, true))?;
+    #[cfg(windows)]
+    {
+        let boot_id = super::windows::boot_id().map_err(|_| ("spawn_failed", true))?;
+        let (job, name) =
+            super::windows::Job::create(run_id).map_err(|_| ("spawn_failed", true))?;
+        write_pgid_marker(
+            config,
+            run_id,
+            run_root,
+            json!({"state":"spawning","job_name":name,"boot_id":boot_id}),
+        )
+        .map_err(|_| ("spawn_failed", true))?;
+        let child = job
+            .spawn_suspended(cmd.as_std(), launch)
+            .map_err(|_| ("spawn_failed", true))?;
+        // No user code can run until a durable identity is available for restart.
+        let start = (|| {
+            let creation = child
+                .creation_time()
+                .map_err(|_| "process_identity_unavailable")?;
+            write_pgid_marker(config, run_id, run_root, json!({
+                "state":"running", "job_name":name, "boot_id":boot_id, "pid":child.pid, "creation_filetime":creation
+            })).map_err(|_| "process_identity_unavailable")?;
+            check()?;
+            child.resume().map_err(|_| "spawn_failed")
+        })();
+        if let Err(reason) = start {
+            return Err((reason, child.reap().await.is_ok()));
+        }
+        Ok((child, None))
+    }
+    #[cfg(not(windows))]
+    {
+        let boot_id = current_boot_id().map_err(|_| ("spawn_failed", true))?;
+        mark_spawning(config, run_id, run_root, &boot_id).map_err(|_| ("spawn_failed", true))?;
+        check().map_err(|reason| (reason, true))?;
+        let mut child = cmd.spawn().map_err(|_| ("spawn_failed", true))?;
+        let pgid = child.id().map(|pid| pid as ProcessGroupId);
+        if let Err(reason) = mark_running(config, run_id, run_root, child.id(), &boot_id) {
+            return Err((reason, terminate_and_reap(&mut child, pgid).await));
+        }
+        Ok((child, pgid))
+    }
+}
+
+// The leader exiting never proves the rest of the tree has drained.
+async fn supervise_child(
+    child: &mut Child,
+    pgid: Option<ProcessGroupId>,
+    deadline: ExecutionDeadline,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> (Result<std::process::ExitStatus, &'static str>, bool) {
+    let observed = tokio::select! {
+        biased;
+        () = deadline.wait() => Err("execution_timeout"),
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                Err("canceled")
+            } else {
+                Err("execution_interrupted")
+            }
+        }
+        result = wait_for_run_leader(child, pgid, deadline.monotonic) => match result {
+            Ok(true) if !deadline.expired() => Ok(()),
+            Ok(_) => Err("execution_timeout"),
+            Err(_) => Err("verify_command_failed"),
+        }
+    };
+    let reaped = terminate_and_reap(child, pgid).await;
+    let exit = match observed {
+        Err(reason) => Err(reason),
+        Ok(()) if reaped => child.wait().await.map_err(|_| "verify_command_failed"),
+        Ok(()) => Err("process_group_still_alive"),
+    };
+    (exit, reaped)
+}
+
 async fn wait_for_run_leader(
     child: &mut Child,
     pgid: Option<ProcessGroupId>,
@@ -1412,7 +1826,13 @@ async fn wait_for_run_leader(
     }
 }
 
+#[cfg(windows)]
+async fn terminate_and_reap(child: &mut Child, _: Option<ProcessGroupId>) -> bool {
+    child.reap().await.is_ok()
+}
+
 /// Signals the group while the child still reserves its PID, then proves ESRCH.
+#[cfg(not(windows))]
 async fn terminate_and_reap(child: &mut Child, pgid: Option<ProcessGroupId>) -> bool {
     #[cfg(unix)]
     if let Some(pgid) = pgid {
@@ -1494,37 +1914,60 @@ async fn authorize_worker_start(
     .map_err(|_| "start_boundary_rejected")?
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_native_review(
+impl TerminalVerdict {
+    fn failed(reason: &'static str) -> Self {
+        Self {
+            outcome: RemoteTerminalOutcome::Failed,
+            summary: None,
+            error_class: Some(reason),
+            external_ref: None,
+            reaped: true,
+        }
+    }
+}
+
+enum NativeTurn<'a> {
+    Review(&'a AdmittedJobSnapshot),
+    Workspace(&'a workspace::Run),
+}
+
+async fn run_native_turn(
     server: &MemoryServer,
     config: &Arc<GatewayConfig>,
     gateway_actor: &A2aTransitionActor,
-    job: &AdmittedJobSnapshot,
-    run_root: &Path,
-    worktree: &Path,
-    runtime_dir: &Path,
-    deadline: tokio::time::Instant,
+    turn: NativeTurn<'_>,
+    run_env: (&Path, &Workspace),
+    deadline: ExecutionDeadline,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> TerminalVerdict {
-    let Some(profile) = tachi_dispatch::native_session_profile(&job.policy_profile) else {
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Failed,
-            summary: None,
-            error_class: Some("invalid_review_profile"),
-            external_ref: None,
-            reaped: true,
-        };
+    let (run_root, workspace) = run_env;
+    let (profile_name, local_run_id, envelope_id, workspace_write) = match &turn {
+        NativeTurn::Review(job) => (
+            &job.policy_profile,
+            &job.local_run_id,
+            &job.envelope_id,
+            None,
+        ),
+        NativeTurn::Workspace(job) => (
+            &job.policy.adapter_profile,
+            &job.local_run_id,
+            &job.envelope_id,
+            Some(job.writable()),
+        ),
     };
-    if profile.writable {
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Failed,
-            summary: None,
-            error_class: Some("invalid_review_profile"),
-            external_ref: None,
-            reaped: true,
-        };
-    }
-    let Ok(mut invocation) = tachi_dispatch::native_session_command(&job.policy_profile) else {
+    let Some(profile) =
+        tachi_dispatch::native_session_profile(profile_name).filter(|p| match workspace_write {
+            None => !p.writable,
+            Some(write) => !write || p.writable,
+        })
+    else {
+        return TerminalVerdict::failed(if workspace_write.is_some() {
+            "invalid_workspace_profile"
+        } else {
+            "invalid_review_profile"
+        });
+    };
+    let Ok(mut invocation) = tachi_dispatch::native_session_command(profile_name) else {
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
             summary: None,
@@ -1539,9 +1982,10 @@ async fn run_native_review(
         config,
         OsStr::new(&program),
         &args,
-        worktree,
-        runtime_dir,
+        &workspace.worktree,
+        &workspace.runtime_dir,
         None,
+        workspace_write,
     ) {
         Ok(cmd) => cmd,
         Err(err_class) => {
@@ -1554,50 +1998,54 @@ async fn run_native_review(
             };
         }
     };
-    cmd.env("TACHI_REMOTE_JOB", "review_revision")
-        .env("TACHI_REMOTE_REPOSITORY", &job.repository)
-        .env("TACHI_REMOTE_HEAD_SHA", &job.head_sha)
-        .env("TACHI_REMOTE_LOCAL_RUN_ID", &job.local_run_id);
-
-    let Ok(boot_id) = current_boot_id() else {
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Failed,
-            summary: None,
-            error_class: Some("spawn_failed"),
-            external_ref: None,
-            reaped: true,
-        };
+    cmd.env("TACHI_REMOTE_LOCAL_RUN_ID", local_run_id);
+    let prompt = match &turn {
+        NativeTurn::Review(job) => {
+            cmd.env("TACHI_REMOTE_JOB", "review_revision")
+                .env("TACHI_REMOTE_REPOSITORY", &job.repository)
+                .env("TACHI_REMOTE_HEAD_SHA", &job.head_sha);
+            build_review_prompt(job)
+        }
+        NativeTurn::Workspace(job) => job.configure(&mut cmd),
     };
-    let ext_ref = format!("native:{}:{}", profile.backend, job.local_run_id);
 
-    let spawn_boot_id = boot_id.as_str();
+    let ext_ref = format!("native:{}:{}", profile.backend, local_run_id);
     let spawn_ext_ref = ext_ref.as_str();
+    let spawn_cancel = cancel_rx.clone();
     let outcome = run_remote_native_review(
-        &job.policy_profile,
+        profile_name,
+        workspace_write,
         cmd,
-        worktree,
+        &workspace.worktree,
         run_root,
-        runtime_dir,
-        &job.local_run_id,
-        build_review_prompt(job),
-        deadline,
+        &workspace.runtime_dir,
+        local_run_id,
+        prompt,
+        deadline.wait(),
+        deadline.wall_deadline,
         cancel_rx,
-        || async {
-            authorize_worker_start(server, gateway_actor, &job.envelope_id).await?;
-            mark_spawning(config, &job.local_run_id, run_root, &boot_id).map_err(|_| "spawn_failed")
-        },
-        |pid| async move {
-            mark_running(
+        |mut command| async move {
+            authorize_worker_start(server, gateway_actor, envelope_id)
+                .await
+                .map_err(|e| (e, true))?;
+            spawn_marked(
                 config,
-                &job.local_run_id,
+                local_run_id,
                 run_root,
-                Some(pid),
-                spawn_boot_id,
-            )?;
+                &mut command,
+                deadline,
+                &spawn_cancel,
+                #[cfg(windows)]
+                Launch::Review(&workspace.worker),
+            )
+            .await
+            .map(|(child, _)| child)
+        },
+        || async move {
             record_spawned_worker_start(
                 server,
                 gateway_actor,
-                &job.envelope_id,
+                envelope_id,
                 Some(spawn_ext_ref.to_owned()),
             )
             .await
@@ -1607,6 +2055,18 @@ async fn run_native_review(
 
     match outcome {
         RemoteNativeReviewOutcome::Completed { output, reaped } => {
+            if workspace_write.is_some() {
+                return TerminalVerdict {
+                    outcome: RemoteTerminalOutcome::Completed,
+                    summary: Some(TerminalSummary::Workspace(
+                        memcore::db::a2a::RemoteWorkspaceOutcome::Completed,
+                        memcore::db::a2a::RemoteWorkspaceOutput::new(output, None, vec![]),
+                    )),
+                    error_class: None,
+                    external_ref: Some(ext_ref),
+                    reaped,
+                };
+            }
             let error = if output.len() > memcore::db::a2a::MAX_REMOTE_REVIEW_BYTES {
                 Some("review_output_too_large")
             } else if !super::profile::safe_text(&output) {
@@ -1778,6 +2238,7 @@ fn stage_verify_entrypoint(
     run_root: &Path,
 ) -> std::io::Result<PathBuf> {
     let verified_bin = run_root.join("verified-bin");
+    #[cfg(not(windows))]
     let mut dir = std::fs::DirBuilder::new();
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -1787,8 +2248,18 @@ fn stage_verify_entrypoint(
         dir.mode(0o700);
         options.mode(0o500).custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(not(windows))]
     dir.create(&verified_bin)?;
     let entrypoint = verified_bin.join("verify-entrypoint");
+    #[cfg(windows)]
+    let entrypoint = {
+        let path = super::windows::git_path(&pinned_exe_file)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        entrypoint.with_extension(
+            path.extension()
+                .ok_or_else(|| std::io::Error::other("missing executable extension"))?,
+        )
+    };
     let mut destination = options.open(&entrypoint)?;
     std::io::copy(
         &mut (&mut pinned_exe_file).take(MAX_VERIFY_ENTRYPOINT_BYTES),
@@ -1810,9 +2281,8 @@ async fn run_verify_pr(
     dest: &DestinationPolicy,
     job: &AdmittedJobSnapshot,
     run_root: &Path,
-    worktree: &Path,
-    runtime_dir: &Path,
-    deadline: tokio::time::Instant,
+    workspace: &Workspace,
+    deadline: ExecutionDeadline,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> TerminalVerdict {
     let Some(verify_cmd) = dest.verify_command.as_deref() else {
@@ -1870,9 +2340,10 @@ async fn run_verify_pr(
         config,
         entrypoint.as_os_str(),
         &args,
-        worktree,
-        runtime_dir,
+        &workspace.worktree,
+        &workspace.runtime_dir,
         entrypoint.parent(),
+        None,
     ) {
         Ok(cmd) => cmd,
         Err(err_class) => {
@@ -1920,44 +2391,39 @@ async fn run_verify_pr(
         };
     }
 
-    let Ok(boot_id) = current_boot_id().and_then(|boot_id| {
-        mark_spawning(config, &job.local_run_id, run_root, &boot_id)?;
-        Ok(boot_id)
-    }) else {
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Failed,
-            summary: None,
-            error_class: Some("spawn_failed"),
-            external_ref: None,
-            reaped: true,
-        };
-    };
-    if *cancel_rx.borrow() {
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Canceled,
-            summary: None,
-            error_class: None,
-            external_ref: None,
-            reaped: true,
-        };
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(_) => {
+    let (mut child, pgid) = match spawn_marked(
+        config,
+        &job.local_run_id,
+        run_root,
+        &mut cmd,
+        deadline,
+        cancel_rx,
+        #[cfg(windows)]
+        Launch::Verify(&workspace.worker),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err((error_class, reaped)) => {
+            let canceled = error_class == "canceled_before_spawn";
             return TerminalVerdict {
-                outcome: RemoteTerminalOutcome::Failed,
+                outcome: if canceled {
+                    RemoteTerminalOutcome::Canceled
+                } else {
+                    RemoteTerminalOutcome::Failed
+                },
                 summary: None,
-                error_class: Some("spawn_failed"),
+                error_class: (!canceled).then_some(error_class),
                 external_ref: None,
-                reaped: true,
+                reaped,
             };
         }
     };
-    let pgid = child.id().map(|pid| pid as ProcessGroupId);
-    let started = match mark_running(config, &job.local_run_id, run_root, child.id(), &boot_id) {
-        Ok(()) => record_spawned_worker_start(server, gateway_actor, &job.envelope_id, None).await,
-        Err(error_class) => Err(error_class),
+    let started = tokio::select! {
+        biased;
+        () = deadline.wait() => Err("execution_timeout"),
+        _ = cancel_rx.changed() => Err("execution_interrupted"),
+        result = record_spawned_worker_start(server, gateway_actor, &job.envelope_id, None) => result,
     };
     if let Err(error_class) = started {
         let reaped = terminate_and_reap(&mut child, pgid).await;
@@ -1975,57 +2441,40 @@ async fn run_verify_pr(
         };
     }
 
+    #[cfg(not(windows))]
     let mut stdout_reader = child.stdout.take();
+    #[cfg(not(windows))]
     let mut read_stdout = tokio::spawn(async move {
         let mut buf = Vec::new();
         if let Some(reader) = stdout_reader.take() {
-            let _ = reader
+            reader
                 .take((MAX_ADAPTER_OUTPUT_BYTES + 1) as u64)
                 .read_to_end(&mut buf)
-                .await;
+                .await?;
         }
-        buf
+        Ok::<_, std::io::Error>(buf)
     });
 
-    let exit_observed = tokio::select! {
-        result = wait_for_run_leader(&mut child, pgid, deadline) => result,
-        changed = cancel_rx.changed() => {
-            let reaped = terminate_and_reap(&mut child, pgid).await;
+    let (exit, reaped) = supervise_child(&mut child, pgid, deadline, cancel_rx).await;
+    #[cfg(windows)]
+    let mut read_stdout = child.stdout.expect("verify_pr captures stdout");
+    let exit_status = match exit {
+        Ok(status) => status,
+        Err(reason) => {
             read_stdout.abort();
-            if changed.is_ok() && *cancel_rx.borrow() {
-                return TerminalVerdict {
-                    outcome: RemoteTerminalOutcome::Canceled,
-                    summary: None,
-                    error_class: None,
-                    external_ref: None,
-                    reaped,
-                };
-            }
+            let canceled = reason == "canceled";
             return TerminalVerdict {
-                outcome: RemoteTerminalOutcome::Failed,
+                outcome: if canceled {
+                    RemoteTerminalOutcome::Canceled
+                } else {
+                    RemoteTerminalOutcome::Failed
+                },
                 summary: None,
-                error_class: Some("execution_interrupted"),
+                error_class: (!canceled).then_some(reason),
                 external_ref: None,
                 reaped,
             };
         }
-    };
-
-    let reaped = terminate_and_reap(&mut child, pgid).await;
-    if matches!(exit_observed, Ok(false)) {
-        read_stdout.abort();
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Failed,
-            summary: None,
-            error_class: Some("execution_timeout"),
-            external_ref: None,
-            reaped,
-        };
-    }
-    let exit_status = if matches!(exit_observed, Ok(true)) && reaped {
-        child.wait().await.ok()
-    } else {
-        None
     };
     let stdout = match tokio::time::timeout(
         Duration::from_secs(STDOUT_DRAIN_TIMEOUT_SECS),
@@ -2033,7 +2482,7 @@ async fn run_verify_pr(
     )
     .await
     {
-        Ok(Ok(buf)) => buf,
+        Ok(Ok(Ok(buf))) => buf,
         _ => {
             read_stdout.abort();
             return TerminalVerdict {
@@ -2056,16 +2505,31 @@ async fn run_verify_pr(
             reaped,
         };
     }
-    let Some(status) = exit_status else {
-        return TerminalVerdict {
-            outcome: RemoteTerminalOutcome::Failed,
-            summary: None,
-            error_class: Some("verify_command_failed"),
-            external_ref: None,
-            reaped,
-        };
-    };
-    if !status.success() {
+    if !exit_status.success() {
+        #[cfg(windows)]
+        let stderr_note = tokio::time::timeout(
+            Duration::from_secs(STDOUT_DRAIN_TIMEOUT_SECS),
+            &mut child._stderr,
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(Result::ok)
+        .map(|buf| {
+            let preview = String::from_utf8_lossy(&buf[..buf.len().min(512)]).into_owned();
+            if tachi_runtime_core::secret_scan::contains_secret_like(&preview) {
+                "<redacted>".to_owned()
+            } else {
+                preview
+            }
+        });
+        #[cfg(windows)]
+        tracing::warn!(
+            target: LOG_TARGET,
+            code = ?exit_status.code(),
+            stderr = ?stderr_note,
+            "verify_pr command exited non-zero"
+        );
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
             summary: None,
@@ -2104,6 +2568,28 @@ async fn run_verify_pr(
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn wall_clock_expiry_wins_even_when_monotonic_time_is_paused() {
+        let now = jiff::Timestamp::now();
+        let lease = now + jiff::SignedDuration::from_secs(30);
+        let mut deadline = ExecutionDeadline::effective_deadline(lease, 60);
+        assert_eq!(
+            deadline.wall_deadline,
+            lease - jiff::SignedDuration::from_secs(LEASE_SAFETY_MARGIN_SECS)
+        );
+        assert!(!deadline.expired());
+        assert!(
+            ExecutionDeadline::effective_deadline(lease, 5).wall_deadline < deadline.wall_deadline
+        );
+        // Simulate waking after the wall budget was consumed during suspend.
+        deadline.wall_deadline = now;
+        assert!(deadline.expired());
+        let before = tokio::time::Instant::now();
+        deadline.wait().await;
+        assert_eq!(tokio::time::Instant::now(), before);
+        assert!(before < deadline.monotonic);
+    }
+
     #[tokio::test]
     async fn shutdown_drains_a_run_registered_by_an_in_flight_admission() {
         let registry = RemoteRunRegistry::new();
@@ -2129,18 +2615,16 @@ mod tests {
         assert!(observed.try_recv().unwrap());
     }
 
-    #[test]
-    fn recovery_preserves_unmarked_admission_and_cleans_marked_runs_at_their_original_root() {
-        use memcore::db::a2a::{
-            admit_remote_task, NewRemoteTask, RemoteAdapterKind, RemoteAdmissionDecision,
-            RemoteJobGrant, RemoteLocalAdmissionSpec, RemoteTaskAccess, RemoteTaskHeader,
-            RemoteTaskInsertOutcome,
-        };
+    pub(super) fn test_gateway(
+        root: &Path,
+    ) -> (
+        MemoryServer,
+        A2aTransitionActor,
+        memcore::VerifiedAdmissionBinding,
+        GatewayConfig,
+    ) {
         use memcore::VerifiedAdmissionBinding;
         use rusqlite::params;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
         let home = root.join("gateway");
         create_private_dir(&home).unwrap();
         let server = MemoryServer::new_without_background_workers(
@@ -2158,26 +2642,7 @@ mod tests {
             agent_identity_id: identity.unwrap(),
             connection_id,
         };
-        let access = RemoteTaskAccess {
-            destination_agent_identity_id: "gateway".into(),
-            destination_host_id: "destination".into(),
-            grants: vec![RemoteJobGrant {
-                repository: "github.com/example/tachi".into(),
-                job: "review_revision".into(),
-            }],
-        };
-        let spec = RemoteLocalAdmissionSpec {
-            canonical_project: "d".repeat(64),
-            adapter_kind: RemoteAdapterKind::NativeReview,
-            policy_profile: "codex_sol_review".into(),
-            resource_slot: "review".into(),
-            max_concurrent_runs: 2,
-            lease_ttl_secs: 600,
-            issue_ref: "example/tachi#review_revision".into(),
-            worktree_path: "/fixture/repo".into(),
-            writable: false,
-        };
-        let run_ids = server.with_global_store(|store| {
+        let binding = server.with_global_store(|store| {
             let conn = store.connection();
             let now = memcore::now_utc_iso();
             let binding = VerifiedAdmissionBinding {
@@ -2206,6 +2671,52 @@ mod tests {
                          strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'),'origin-nonce','origin-key',?2,'verified',?4)",
                 params![binding.verification_method, "a".repeat(64), format!("attestation:mtls-peer:{}", "b".repeat(64)), now],
             ).unwrap();
+            Ok(binding)
+        }).unwrap();
+        let mut config: GatewayConfig = serde_json::from_value(json!({
+            "schema_version": "tachi.remote_gateway.v1", "agent_identity_id": "gateway",
+            "host_id": "destination", "issuer_id": "gateway-issuer", "trust_domain": "workspace:test",
+            "home": home, "bind": "127.0.0.1:0", "certificate": home.join("certificate"),
+            "private_key": home.join("key"), "peer_ca": home.join("ca"), "peers": [],
+        })).unwrap();
+        config.canonical_home = home;
+        (server, actor, binding, config)
+    }
+
+    #[test]
+    fn recovery_preserves_unmarked_admission_and_cleans_marked_runs_at_their_original_root() {
+        use memcore::db::a2a::{
+            admit_remote_task, NewRemoteTask, RemoteAdapterKind, RemoteAdmissionDecision,
+            RemoteJobGrant, RemoteLocalAdmissionSpec, RemoteTaskAccess, RemoteTaskHeader,
+            RemoteTaskInsertOutcome, RemoteTaskTarget,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (server, actor, binding, mut config) = test_gateway(&root);
+        let access = RemoteTaskAccess {
+            destination_agent_identity_id: "gateway".into(),
+            workspace_grants: vec![],
+            destination_host_id: "destination".into(),
+            grants: vec![RemoteJobGrant {
+                repository: "github.com/example/tachi".into(),
+                job: "review_revision".into(),
+            }],
+        };
+        let spec = RemoteLocalAdmissionSpec {
+            canonical_project: "d".repeat(64),
+            adapter_kind: RemoteAdapterKind::NativeReview,
+            policy_profile: "codex_sol_review".into(),
+            resource_slot: "review".into(),
+            max_concurrent_runs: 2,
+            lease_ttl_secs: 600,
+            issue_ref: "example/tachi#review_revision".into(),
+            worktree_path: "/fixture/repo".into(),
+            writable: false,
+        };
+        let run_ids = server.with_global_store(|store| {
+            let conn = store.connection();
+            let now = memcore::now_utc_iso();
             let expires_at: String = conn.query_row(
                 "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes')", [], |row| row.get(0),
             ).unwrap();
@@ -2230,7 +2741,7 @@ mod tests {
                         expires_at: expires_at.clone(),
                         recipient_agent_identity_id: "gateway".into(),
                         header: RemoteTaskHeader {
-                            repository, head_sha, job: "review_revision".into(), pull_request: None,
+                            target: RemoteTaskTarget::ReviewRevision { repository, head_sha },
                             origin_claim_id: "origin-claim".into(), origin_claim_version: 1,
                             destination_host_id: "destination".into(),
                         },
@@ -2241,53 +2752,215 @@ mod tests {
                 task.run.unwrap().local_run_id
             }))
         }).unwrap();
-        let mut config: GatewayConfig = serde_json::from_value(json!({
-            "schema_version": "tachi.remote_gateway.v1", "agent_identity_id": "gateway",
-            "host_id": "destination", "issuer_id": "gateway-issuer", "trust_domain": "workspace:test",
-            "home": home, "bind": "127.0.0.1:0", "certificate": home.join("certificate"),
-            "private_key": home.join("key"), "peer_ca": home.join("ca"), "peers": [],
-        })).unwrap();
-        config.canonical_home = home;
-        config.canonical_worker_runs_dir = Some(root.join("original-worker-runs"));
-        let original_run_root = remote_run_root(&config, &run_ids[1]);
-        let auth = original_run_root.join("runtime/home/.codex/auth.json");
-        create_private_dir(auth.parent().unwrap()).unwrap();
-        std::fs::write(&auth, r#"{"fixture":"provider-auth"}"#).unwrap();
-        create_private_dir(&original_run_root.join("worktree")).unwrap();
-        write_pgid_marker(
-            &config,
-            &run_ids[1],
-            &original_run_root,
-            json!({"state": "admitted_for_execution"}),
-        )
+        #[cfg(windows)]
+        {
+            recover_orphaned_gateway_runs(&server, &config, &actor).unwrap();
+            config.worker_runs_dir = Some(root.join("unsupported"));
+            assert!(recover_orphaned_gateway_runs(&server, &config, &actor).is_err());
+            config.worker_runs_dir = None;
+            let markers = pgid_dir(&config);
+            std::fs::create_dir(&markers).unwrap();
+            recover_orphaned_gateway_runs(&server, &config, &actor).unwrap();
+            let marker = pgid_file(&config, &run_ids[1]);
+            std::fs::write(&marker, r#"{"state":"running"}"#).unwrap();
+            assert!(recover_orphaned_gateway_runs(&server, &config, &actor).is_err());
+            std::fs::remove_file(marker).unwrap();
+            std::fs::remove_dir(markers).unwrap();
+            server
+                .with_global_store(|store| {
+                    record_remote_task_started(store.connection(), &actor, "executed", None)
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap();
+            assert!(recover_orphaned_gateway_runs(&server, &config, &actor)
+                .unwrap_err()
+                .contains("started"));
+            server.with_global_store_read(|store| {
+                let count: i64 = store.connection().query_row(
+                    "SELECT count(*) FROM a2a_remote_runs WHERE lifecycle_state='started' AND cleanup_state='pending'", [], |row| row.get(0)
+                ).unwrap();
+                assert_eq!(count, 1);
+                Ok(())
+            }).unwrap();
+            exercise_windows_recovery(&server, &mut config, &actor, &root, &run_ids);
+        }
+        #[cfg(not(windows))]
+        {
+            config.canonical_worker_runs_dir = Some(root.join("original-worker-runs"));
+            let original_run_root = remote_run_root(&config, &run_ids[1]);
+            let auth = original_run_root.join("runtime/home/.codex/auth.json");
+            create_private_dir(auth.parent().unwrap()).unwrap();
+            std::fs::write(&auth, r#"{"fixture":"provider-auth"}"#).unwrap();
+            create_private_dir(&original_run_root.join("worktree")).unwrap();
+            write_pgid_marker(
+                &config,
+                &run_ids[1],
+                &original_run_root,
+                json!({"state": "admitted_for_execution"}),
+            )
+            .unwrap();
+
+            config.canonical_worker_runs_dir = Some(root.join("restarted-worker-runs"));
+            let restarted_run_root = remote_run_root(&config, &run_ids[1]);
+            create_private_dir(&restarted_run_root).unwrap();
+            recover_orphaned_gateway_runs(&server, &config, &actor).unwrap();
+
+            assert!(precheck_launch_authority(&server, &actor, "admit-only").is_ok());
+            assert!(!original_run_root.exists());
+            assert!(restarted_run_root.is_dir());
+            assert!(!pgid_file(&config, &run_ids[1]).exists());
+            server.with_global_store_read(|store| {
+                let conn = store.connection();
+                let state = |id| {
+                    conn.query_row(
+                        "SELECT lifecycle_state, cleanup_state FROM a2a_remote_runs WHERE envelope_id=?1",
+                        [id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    ).unwrap()
+                };
+                assert_eq!(state("admit-only"), ("admitted".into(), "pending".into()));
+                assert_eq!(state("executed"), ("failed".into(), "cleaned".into()));
+                let error_class: String = conn.query_row(
+                    "SELECT json_extract(detail, '$.error_class') FROM a2a_delivery_receipts
+                     WHERE envelope_id='executed' AND state='remote_failed'", [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(error_class, "gateway_restarted_run_orphaned");
+                Ok(())
+            }).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_skips_only_previous_epochs_before_opening_reused_pids() {
+        let epoch = super::super::windows::boot_id().unwrap();
+        let (job, name) = super::super::windows::Job::create("test").unwrap();
+        drop(job);
+        let mut marker: RunPgidMarker = serde_json::from_value(json!({
+            "state":"spawning", "job_name":name, "boot_id":epoch
+        }))
         .unwrap();
+        assert!(recover_windows_job("test", &marker).is_err());
+        marker.boot_id = Some(uuid::Uuid::new_v4().to_string());
+        recover_windows_job("test", &marker).unwrap();
+        marker.state = "running".into();
+        marker.pid = Some(4);
+        marker.creation_filetime = Some(1);
+        recover_windows_job("test", &marker).unwrap();
+        marker.boot_id = Some("corrupt".into());
+        assert!(recover_windows_job("test", &marker).is_err());
+    }
 
-        config.canonical_worker_runs_dir = Some(root.join("restarted-worker-runs"));
-        let restarted_run_root = remote_run_root(&config, &run_ids[1]);
-        create_private_dir(&restarted_run_root).unwrap();
-        recover_orphaned_gateway_runs(&server, &config, &actor).unwrap();
-
-        assert!(precheck_launch_authority(&server, &actor, "admit-only").is_ok());
-        assert!(!original_run_root.exists());
-        assert!(restarted_run_root.is_dir());
-        assert!(!pgid_file(&config, &run_ids[1]).exists());
-        server.with_global_store_read(|store| {
-            let conn = store.connection();
-            let state = |id| {
-                conn.query_row(
+    #[cfg(windows)]
+    fn exercise_windows_recovery(
+        server: &MemoryServer,
+        config: &mut GatewayConfig,
+        actor: &A2aTransitionActor,
+        root: &Path,
+        ids: &[String; 2],
+    ) {
+        use crate::managed_run_control::windows_status::tests::convert_to_junction;
+        let state = |envelope: &str| {
+            server.with_global_store_read(|store| {
+                store.connection().query_row(
                     "SELECT lifecycle_state, cleanup_state FROM a2a_remote_runs WHERE envelope_id=?1",
-                    [id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                ).unwrap()
-            };
-            assert_eq!(state("admit-only"), ("admitted".into(), "pending".into()));
-            assert_eq!(state("executed"), ("failed".into(), "cleaned".into()));
-            let error_class: String = conn.query_row(
-                "SELECT json_extract(detail, '$.error_class') FROM a2a_delivery_receipts
-                 WHERE envelope_id='executed' AND state='remote_failed'", [], |row| row.get(0),
-            ).unwrap();
-            assert_eq!(error_class, "gateway_restarted_run_orphaned");
-            Ok(())
-        }).unwrap();
+                    [envelope], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                ).map_err(|e| e.to_string())
+            }).unwrap()
+        };
+        let id = &ids[1];
+        let runs = root.join("runs");
+        let run = runs.join(id);
+        let protected = config.canonical_home.join(id);
+        std::fs::create_dir(&protected).unwrap();
+        let sentinel = protected.join("keep");
+        std::fs::write(&sentinel, b"protected").unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        convert_to_junction(&run, &protected).unwrap();
+        for unsafe_root in [&run, &protected] {
+            write_pgid_marker(config, id, unsafe_root, json!({"state":"reaped"})).unwrap();
+            assert!(recover_orphaned_gateway_runs(server, config, actor)
+                .unwrap_err()
+                .contains("invalid recovery run_root"));
+            assert_eq!(state("executed"), ("started".into(), "pending".into()));
+            assert!(pgid_file(config, id).exists());
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"protected");
+        }
+        std::fs::remove_dir(&run).unwrap();
+        std::fs::create_dir(&run).unwrap();
+        config.canonical_worker_runs_dir = Some(runs.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut cmd = Command::new(std::env::var_os("ComSpec").unwrap());
+        cmd.args(["/d", "/c", "ping.exe", "-n", "60", "127.0.0.1"])
+            .env("PATH", sanitized_worker_path());
+        let deadline = ExecutionDeadline::effective_deadline(
+            jiff::Timestamp::now() + jiff::SignedDuration::from_secs(120),
+            60,
+        );
+        let (cancel, mut rx) = watch::channel(false);
+        let (child, _) = runtime
+            .block_on(spawn_marked(
+                config,
+                id,
+                &run,
+                &mut cmd,
+                deadline,
+                &rx,
+                Launch::Preparation,
+            ))
+            .unwrap();
+        let marker: RunPgidMarker =
+            serde_json::from_slice(&std::fs::read(pgid_file(config, id)).unwrap()).unwrap();
+        assert_eq!(marker.state, "running");
+        assert_eq!(marker.pid, Some(child.pid));
+        assert_eq!(
+            marker.creation_filetime,
+            Some(child.creation_time().unwrap())
+        );
+        // Retain the original handle to force recovery through OpenJobObjectW.
+        recover_orphaned_gateway_runs(server, config, actor).unwrap();
+        assert!(!runtime.block_on(child.wait()).unwrap().success());
+        assert_eq!(state("executed"), ("failed".into(), "cleaned".into()));
+        assert_eq!(state("admit-only"), ("admitted".into(), "pending".into()));
+        assert!(!run.exists() && !pgid_file(config, id).exists());
+
+        let id = &ids[0];
+        let run = runs.join(id);
+        std::fs::create_dir(&run).unwrap();
+        let (mut child, pgid) = runtime
+            .block_on(spawn_marked(
+                config,
+                id,
+                &run,
+                &mut cmd,
+                deadline,
+                &rx,
+                Launch::Preparation,
+            ))
+            .unwrap();
+        server
+            .with_global_store(|store| {
+                record_remote_task_started(store.connection(), actor, "admit-only", None)
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        let path = pgid_file(config, id);
+        let mut marker: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        cancel.send(true).unwrap();
+        let (result, reaped) =
+            runtime.block_on(supervise_child(&mut child, pgid, deadline, &mut rx));
+        assert_eq!(result.unwrap_err(), "canceled");
+        assert!(reaped);
+        drop(child);
+        // Simulate PID reuse by naming this live test process with a different FILETIME.
+        marker["pid"] = json!(std::process::id());
+        marker["creation_filetime"] = json!(1);
+        write_pgid_marker(config, id, &run, marker).unwrap();
+        recover_orphaned_gateway_runs(server, config, actor).unwrap();
+        assert_eq!(state("admit-only"), ("failed".into(), "cleaned".into()));
+        assert!(!run.exists() && !path.exists());
     }
 
     #[cfg(unix)]

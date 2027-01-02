@@ -89,6 +89,8 @@ const NATIVE_AUTH_FILES: [&std::ffi::CStr; 4] = [
 struct NativeAuthCleanup {
     #[cfg(unix)]
     parents: Vec<std::fs::File>,
+    #[cfg(windows)]
+    parent: Option<crate::managed_run_control::windows_status::DirectoryAuthority>,
 }
 impl NativeAuthCleanup {
     fn cleanup(&mut self) -> Result<(), String> {
@@ -108,6 +110,43 @@ impl NativeAuthCleanup {
         }
         #[cfg(unix)]
         self.parents.clear();
+        #[cfg(windows)]
+        if let Some(parent) = &self.parent {
+            use crate::managed_run_control::windows_status::{
+                delete_by_handle, open_relative, validate_regular,
+            };
+            use windows_sys::Wdk::Storage::FileSystem::{FILE_NON_DIRECTORY_FILE, FILE_OPEN};
+            use windows_sys::Win32::Storage::FileSystem::DELETE;
+            let mut failure = None;
+            for name in NATIVE_AUTH_FILES {
+                let file = open_relative(
+                    parent.directory(),
+                    name.to_str().expect("ASCII credential name").as_ref(),
+                    DELETE,
+                    0,
+                    FILE_OPEN,
+                    FILE_NON_DIRECTORY_FILE,
+                    None,
+                );
+                let result = match file {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => Err(e.to_string()),
+                    Ok(file) => validate_regular(&file).and_then(|info| {
+                        if info.nNumberOfLinks != 1 {
+                            return Err("native credential hard link refused".into());
+                        }
+                        delete_by_handle(&file).map_err(|e| e.to_string())
+                    }),
+                };
+                if let Err(e) = result {
+                    failure = Some(e);
+                }
+            }
+            if let Some(e) = failure {
+                return Err(format!("native provider auth cleanup failed: {e}"));
+            }
+            self.parent = None;
+        }
         Ok(())
     }
 }
@@ -208,6 +247,92 @@ fn native_command(
     Ok((command, cleanup))
 }
 
+#[cfg(windows)]
+fn pin_provider_file(
+    path: &Path,
+) -> Result<
+    (
+        crate::managed_run_control::windows_status::DirectoryAuthority,
+        std::fs::File,
+    ),
+    String,
+> {
+    use crate::managed_run_control::windows_status::{
+        open_relative, validate_regular, DirectoryAuthority,
+    };
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_NON_DIRECTORY_FILE, FILE_OPEN};
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let parent = DirectoryAuthority::open(path.parent().ok_or("invalid provider directory")?, 0)
+        .map_err(|e| e.to_string())?;
+    let file = open_relative(
+        parent.directory(),
+        path.file_name().ok_or("missing provider file")?,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_OPEN,
+        FILE_NON_DIRECTORY_FILE,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    if validate_regular(&file)?.nNumberOfLinks != 1 {
+        return Err("native credential hard link refused".into());
+    }
+    Ok((parent, file))
+}
+
+#[cfg(windows)]
+fn write_windows_snapshot(
+    runtime: &Path,
+    destination: &Path,
+    body: &[u8],
+    cleanup: &mut NativeAuthCleanup,
+) -> Result<(), String> {
+    use crate::managed_run_control::windows_status::{
+        open_relative, validate_directory, DirectoryAuthority,
+    };
+    use std::io::Write;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_IF,
+    };
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let dir = destination.parent().ok_or("missing snapshot parent")?;
+    let root = DirectoryAuthority::open(runtime, 0).map_err(|e| e.to_string())?;
+    let mut pins: Vec<std::fs::File> = Vec::new();
+    for name in dir.strip_prefix(runtime).map_err(|e| e.to_string())?.iter() {
+        let parent = pins.last().unwrap_or_else(|| root.directory());
+        let next = open_relative(
+            parent,
+            name,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN_IF,
+            FILE_DIRECTORY_FILE,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        validate_directory(&next).map_err(|e| e.to_string())?;
+        pins.push(next);
+    }
+    let parent = DirectoryAuthority::open(dir, 0).map_err(|e| e.to_string())?;
+    // Inherit the runtime DACL (gateway and this run's restricting SID).
+    let mut file = open_relative(
+        parent.directory(),
+        "auth.json".as_ref(),
+        GENERIC_WRITE,
+        0,
+        FILE_CREATE,
+        FILE_NON_DIRECTORY_FILE,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    cleanup.parent = Some(parent);
+    file.write_all(body)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| e.to_string())
+}
+
 /// The fixed native credential policy snapshots one provider credential, never a
 /// host config, history, MCP definition or writable provider home. Refreshed
 /// tokens stay private and are removed with the run.
@@ -217,7 +342,15 @@ fn snapshot_provider_auth(
     command: &mut Command,
     cleanup: &mut NativeAuthCleanup,
 ) -> Result<(), String> {
+    let env_dir = |key: &str| {
+        spec.env
+            .get(key)
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os(key).map(std::path::PathBuf::from))
+    };
     let host_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    #[cfg(windows)]
+    let host_home = env_dir("USERPROFILE").or(host_home);
     let contract = &spec.metadata["profile_contract"];
     let backend = contract["backend"].as_str().unwrap_or("");
     let unavailable = || {
@@ -225,11 +358,7 @@ fn snapshot_provider_auth(
     };
     let (source, destination) = match backend {
         "codex" => {
-            let source = spec
-                .env
-                .get("CODEX_HOME")
-                .map(std::path::PathBuf::from)
-                .or_else(|| std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from))
+            let source = env_dir("CODEX_HOME")
                 .or_else(|| host_home.as_ref().map(|home| home.join(".codex")));
             let target = runtime.join("home/.codex");
             command.env("CODEX_HOME", &target);
@@ -239,13 +368,22 @@ fn snapshot_provider_auth(
             )
         }
         "opencode" => {
-            let store = spec
-                .env
-                .get("XDG_DATA_HOME")
-                .map(std::path::PathBuf::from)
-                .or_else(|| std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from))
-                .or_else(|| host_home.as_ref().map(|home| home.join(".local/share")))
-                .map(|dir| dir.join("opencode"));
+            let store = env_dir("XDG_DATA_HOME").map(|dir| dir.join("opencode"));
+            #[cfg(windows)]
+            let store = env_dir("OPENCODE_DATA_DIR").or(store).or_else(|| {
+                ["LOCALAPPDATA", "APPDATA"]
+                    .into_iter()
+                    .filter_map(env_dir)
+                    .map(|dir| dir.join("opencode"))
+                    .find(|dir| {
+                        dir.join("opencode.db").is_file() || dir.join("auth.json").is_file()
+                    })
+            });
+            let store = store.or_else(|| {
+                host_home
+                    .as_ref()
+                    .map(|home| home.join(".local/share/opencode"))
+            });
             // opencode v2 keeps the live (refreshed) credentials in its db and
             // leaves a migrated auth.json behind, so a credential db wins. Older
             // releases keep sessions in the same db file and auth in auth.json.
@@ -260,6 +398,7 @@ fn snapshot_provider_auth(
         }
         _ => return Err("native profile has no declared credential policy".into()),
     };
+    #[cfg(not(windows))]
     std::fs::create_dir_all(destination.parent().expect("provider auth parent"))
         .map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -272,8 +411,19 @@ fn snapshot_provider_auth(
             .map_err(|e| e.to_string())?;
         cleanup.parents.push(parent);
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = cleanup;
+    #[cfg(windows)]
+    let read_file = |source: &Path| -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        let (_parent, file) = pin_provider_file(source).map_err(|_| unavailable())?;
+        let mut bytes = Vec::new();
+        file.take(NATIVE_AUTH_SNAPSHOT_MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "native provider auth snapshot is unreadable")?;
+        Ok(bytes)
+    };
+    #[cfg(not(windows))]
     let read_file = |source: &Path| -> Result<Vec<u8>, String> {
         if !source.is_file() {
             return Err(unavailable());
@@ -313,6 +463,9 @@ fn snapshot_provider_auth(
     {
         return Err("native provider auth snapshot is not a nonempty JSON object; no adapter process was spawned".into());
     }
+    #[cfg(windows)]
+    write_windows_snapshot(runtime, &destination, &body, cleanup)?;
+    #[cfg(not(windows))]
     crate::utils::write_owner_only_file_atomic(&destination, &body)?;
     Ok(())
 }
@@ -444,6 +597,17 @@ fn opencode_db_auth_snapshot(
     let provider = opencode_provider_prefix(model)?;
     let store_error = |_| {
         "native opencode credential store is unreadable or has an unsupported layout; no adapter process was spawned".to_string()
+    };
+    #[cfg(windows)]
+    let _pins = {
+        let mut pins = vec![pin_provider_file(db)?];
+        for name in ["opencode.db-shm", "opencode.db-wal", "opencode.db-journal"] {
+            let path = db.with_file_name(name);
+            if path.try_exists().map_err(|e| e.to_string())? {
+                pins.push(pin_provider_file(&path)?);
+            }
+        }
+        pins
     };
     let connection = Connection::open_with_flags(
         db,
@@ -1208,8 +1372,8 @@ enum NativeDriver {
 impl NativeDriver {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        stdin: tokio::process::ChildStdin,
-        stdout: tokio::process::ChildStdout,
+        stdin: impl tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
+        stdout: impl tokio::io::AsyncRead + Send + Sync + Unpin + 'static,
         spec: &NativeAcpRunSpec,
         dispatch_id: &str,
         agent: &str,
@@ -1219,8 +1383,8 @@ impl NativeDriver {
     ) -> Self {
         if spec.metadata["profile_contract"]["dialect"] == "codex_app_server" {
             Self::CodexAppServer(CodexAppServerConnection::new(
-                stdin,
-                stdout,
+                Box::new(stdin),
+                Box::new(stdout),
                 spec,
                 dispatch_id,
                 agent,
@@ -1230,8 +1394,8 @@ impl NativeDriver {
             ))
         } else {
             Self::Acp(NativeAcpConnection::new(
-                stdin,
-                stdout,
+                Box::new(stdin),
+                Box::new(stdout),
                 spec,
                 dispatch_id,
                 agent,
@@ -1326,39 +1490,55 @@ pub(crate) enum RemoteNativeReviewOutcome {
     },
 }
 
-/// Runs a single bounded read-only native review turn for `remote_a2a` using
+#[cfg(windows)]
+use crate::remote_a2a::JobChild as RemoteChild;
+#[cfg(not(windows))]
+use tokio::process::Child as RemoteChild;
+
+/// Runs a single bounded native turn for `remote_a2a` using
 /// the canonical `NativeDriver` (`CodexAppServerConnection` / `NativeAcpConnection`),
 /// provider credential snapshotting (`snapshot_provider_auth` + `NativeAuthCleanup`),
 /// and full process-group reap verification.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_remote_native_review<F, Fut, G, SpawnedFut>(
     profile_name: &str,
+    workspace_write: Option<bool>,
     mut cmd: Command,
     worktree: &Path,
     run_root: &Path,
     runtime_dir: &Path,
     dispatch_id: &str,
     prompt: String,
-    deadline: tokio::time::Instant,
+    deadline: impl std::future::Future<Output = ()>,
+    wall_deadline: jiff::Timestamp,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-    before_spawn: F,
+    spawn: F,
     on_spawned: G,
 ) -> RemoteNativeReviewOutcome
 where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<(), &'static str>>,
-    G: FnOnce(u32) -> SpawnedFut,
+    F: FnOnce(Command) -> Fut,
+    Fut: std::future::Future<Output = Result<RemoteChild, (&'static str, bool)>>,
+    G: FnOnce() -> SpawnedFut,
     SpawnedFut: std::future::Future<Output = Result<(), &'static str>>,
 {
     let Some(profile) = tachi_dispatch::native_session_profile(profile_name) else {
         return RemoteNativeReviewOutcome::Failed {
-            error_class: "invalid_review_profile",
+            error_class: if workspace_write.is_some() {
+                "invalid_workspace_profile"
+            } else {
+                "invalid_review_profile"
+            },
             reaped: true,
         };
     };
-    if profile.writable {
+    let writable = workspace_write.unwrap_or(false);
+    if (workspace_write.is_none() && profile.writable) || (writable && !profile.writable) {
         return RemoteNativeReviewOutcome::Failed {
-            error_class: "invalid_review_profile",
+            error_class: if workspace_write.is_some() {
+                "invalid_workspace_profile"
+            } else {
+                "invalid_review_profile"
+            },
             reaped: true,
         };
     }
@@ -1375,7 +1555,12 @@ where
         cwd_authority: None,
         prompt,
         mode: super::NativeAcpRunMode::Session,
-        permission_label: "server-read-only".to_string(),
+        permission_label: if writable {
+            "server-workspace-write"
+        } else {
+            "server-read-only"
+        }
+        .to_owned(),
         session: None,
         session_record_path: None,
         session_distill_path: None,
@@ -1385,7 +1570,7 @@ where
                 "backend": profile.backend,
                 "dialect": profile.dialect,
                 "model": profile.model,
-                "writable": false,
+                "writable": writable,
                 "max_turns": 1,
                 "lifetime_timeout_secs": profile.lifetime_timeout_secs,
             }
@@ -1417,143 +1602,93 @@ where
         cmd.pre_exec(tachi_dispatch::mark_native_inherited_fds_cloexec);
     }
 
-    if let Err(error_class) = before_spawn().await {
-        let _ = auth_cleanup.cleanup();
-        return if *cancel_rx.borrow() {
-            RemoteNativeReviewOutcome::Canceled { reaped: true }
-        } else {
-            RemoteNativeReviewOutcome::Failed {
-                error_class,
-                reaped: true,
-            }
-        };
-    }
-    if *cancel_rx.borrow() {
-        let _ = auth_cleanup.cleanup();
-        return RemoteNativeReviewOutcome::Canceled { reaped: true };
-    }
-
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn(cmd).await {
         Ok(child) => child,
-        Err(_) => {
+        Err((error_class, reaped)) => {
             let _ = auth_cleanup.cleanup();
-            return RemoteNativeReviewOutcome::Failed {
-                error_class: "spawn_failed",
-                reaped: true,
+            return if *cancel_rx.borrow() {
+                RemoteNativeReviewOutcome::Canceled { reaped }
+            } else {
+                RemoteNativeReviewOutcome::Failed {
+                    error_class,
+                    reaped,
+                }
             };
         }
     };
-    let child_pid = child.id();
     #[cfg(unix)]
     let mut process_group =
-        crate::dispatch_ops::subprocess::ManagedProcessGroupGuard::arm(child_pid);
+        crate::dispatch_ops::subprocess::ManagedProcessGroupGuard::arm(child.id());
 
-    let Some(pid) = child_pid else {
-        #[cfg(unix)]
-        let (_, liveness) = crate::dispatch_ops::subprocess::terminate_reap_and_prove(
-            &mut child,
-            &mut process_group,
-            escape_contained,
-        )
-        .await;
-        #[cfg(not(unix))]
-        let liveness =
-            crate::dispatch_ops::subprocess::terminate_reap_uncontained_child(&mut child).await;
-        let _ = auth_cleanup.cleanup();
-        return RemoteNativeReviewOutcome::Failed {
-            error_class: "spawn_failed",
-            reaped: matches!(
-                liveness,
-                crate::exec_env_postflight::RunnerLivenessEvidence::ConfirmedReaped { .. }
-            ),
-        };
+    tokio::pin!(deadline);
+    let started = tokio::select! {
+        biased;
+        () = &mut deadline => Err("execution_timeout"),
+        _ = cancel_rx.changed() => Err("execution_interrupted"),
+        result = on_spawned() => result,
     };
-
-    if let Err(err_class) = on_spawned(pid).await {
-        #[cfg(unix)]
-        let (_, liveness) = crate::dispatch_ops::subprocess::terminate_reap_and_prove(
-            &mut child,
-            &mut process_group,
-            escape_contained,
-        )
-        .await;
-        #[cfg(not(unix))]
-        let liveness =
-            crate::dispatch_ops::subprocess::terminate_reap_uncontained_child(&mut child).await;
-        let _ = auth_cleanup.cleanup();
-        let reaped = matches!(
-            liveness,
-            crate::exec_env_postflight::RunnerLivenessEvidence::ConfirmedReaped { .. }
-        );
-        return if *cancel_rx.borrow() {
-            RemoteNativeReviewOutcome::Canceled { reaped }
-        } else {
-            RemoteNativeReviewOutcome::Failed {
-                error_class: err_class,
-                reaped,
-            }
-        };
-    }
-
-    let (Some(stdin), Some(stdout), Some(stderr)) =
-        (child.stdin.take(), child.stdout.take(), child.stderr.take())
-    else {
-        #[cfg(unix)]
-        let (_, liveness) = crate::dispatch_ops::subprocess::terminate_reap_and_prove(
-            &mut child,
-            &mut process_group,
-            escape_contained,
-        )
-        .await;
-        #[cfg(not(unix))]
-        let liveness =
-            crate::dispatch_ops::subprocess::terminate_reap_uncontained_child(&mut child).await;
-        let _ = auth_cleanup.cleanup();
-        return RemoteNativeReviewOutcome::Failed {
-            error_class: "adapter_io_error",
-            reaped: matches!(
-                liveness,
-                crate::exec_env_postflight::RunnerLivenessEvidence::ConfirmedReaped { .. }
-            ),
-        };
-    };
-    let (stderr_task, _stderr_tail) = spawn_stderr_drain(stderr);
-    let trajectory_path = run_root.join("trajectory.jsonl");
-    let mut driver = NativeDriver::new(
-        stdin,
-        stdout,
-        &spec,
-        dispatch_id,
-        profile.backend,
-        run_root,
-        &trajectory_path,
-        true,
-    );
+    #[cfg(not(windows))]
+    let io = child
+        .stdin
+        .take()
+        .zip(child.stdout.take())
+        .zip(child.stderr.take())
+        .map(|(pipes, stderr)| (pipes, spawn_stderr_drain(stderr).0));
+    #[cfg(not(windows))]
+    let (pipes, stderr_task) = io.unzip();
+    #[cfg(windows)]
+    let pipes = child.native.take();
 
     enum TurnOutcome {
         Ok(String),
         Canceled,
         Timeout,
-        Failed,
+        Failed(&'static str),
     }
 
-    let turn_result = tokio::select! {
-        res = driver.run_turn(&spec, None) => match res {
-            Ok(outcome) if !outcome.output.trim().is_empty() => TurnOutcome::Ok(outcome.output),
-            _ => TurnOutcome::Failed,
-        },
-        _ = tokio::time::sleep_until(deadline) => TurnOutcome::Timeout,
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                TurnOutcome::Canceled
-            } else {
-                TurnOutcome::Failed
-            }
+    let turn_result = if let Err(error) = started {
+        if *cancel_rx.borrow() {
+            TurnOutcome::Canceled
+        } else {
+            TurnOutcome::Failed(error)
         }
-    };
+    } else if let Some((stdin, stdout)) = pipes {
+        let trajectory_path = run_root.join("trajectory.jsonl");
+        let mut driver = NativeDriver::new(
+            stdin,
+            stdout,
+            &spec,
+            dispatch_id,
+            profile.backend,
+            run_root,
+            &trajectory_path,
+            true,
+        );
 
-    let _ = driver.close_stdin().await;
-    drop(driver);
+        let turn_result = tokio::select! {
+            biased;
+            () = &mut deadline => TurnOutcome::Timeout,
+            res = driver.run_turn(&spec, None) => match res {
+                _ if jiff::Timestamp::now() >= wall_deadline => TurnOutcome::Timeout,
+                Ok(outcome) if !outcome.output.trim().is_empty() => TurnOutcome::Ok(outcome.output),
+                _ => TurnOutcome::Failed("adapter_turn_failed"),
+            },
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && *cancel_rx.borrow() {
+                    TurnOutcome::Canceled
+                } else {
+                    TurnOutcome::Failed("adapter_turn_failed")
+                }
+            }
+        };
+
+        #[cfg(not(windows))]
+        let _ = driver.close_stdin().await;
+        drop(driver);
+        turn_result
+    } else {
+        TurnOutcome::Failed("adapter_io_error")
+    };
     #[cfg(unix)]
     let (_, liveness) = crate::dispatch_ops::subprocess::terminate_reap_and_prove(
         &mut child,
@@ -1561,11 +1696,17 @@ where
         escape_contained,
     )
     .await;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let liveness =
         crate::dispatch_ops::subprocess::terminate_reap_uncontained_child(&mut child).await;
-    stderr_task.abort();
+    #[cfg(windows)]
+    let reaped = child.reap().await.is_ok();
+    #[cfg(not(windows))]
+    if let Some(task) = stderr_task {
+        task.abort();
+    }
     let auth_err = auth_cleanup.cleanup().err();
+    #[cfg(not(windows))]
     let reaped = matches!(
         liveness,
         crate::exec_env_postflight::RunnerLivenessEvidence::ConfirmedReaped { .. }
@@ -1584,8 +1725,8 @@ where
             error_class: "execution_timeout",
             reaped,
         },
-        TurnOutcome::Failed => RemoteNativeReviewOutcome::Failed {
-            error_class: "adapter_turn_failed",
+        TurnOutcome::Failed(error_class) => RemoteNativeReviewOutcome::Failed {
+            error_class,
             reaped,
         },
     }
@@ -1693,6 +1834,31 @@ mod auth_snapshot_tests {
         let (_dir, db) = store(&[("openai", Some(1), &huge)]);
         let error = snapshot(&db, "openai/gpt-6.1-sol").unwrap_err();
         assert!(error.contains("exceeds 1 MiB"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_refuses_reparse_points_and_removes_refreshed_auth() {
+        use std::fs;
+        use std::os::windows::fs::symlink_file;
+        let temp = tempfile::tempdir().unwrap();
+        let auth = temp.path().join("data/opencode/auth.json");
+        let store = auth.parent().unwrap();
+        let host = temp.path().join("keep");
+        fs::write(&host, b"host").unwrap();
+        let mut cleanup = NativeAuthCleanup::default();
+        write_windows_snapshot(temp.path(), &auth, b"snapshot", &mut cleanup).unwrap();
+        assert!(fs::rename(store, temp.path().join("moved")).is_err());
+        fs::remove_file(&auth).unwrap();
+        symlink_file(&host, &auth).unwrap();
+        fs::write(store.join("opencode.db"), b"imported").unwrap();
+        assert!(cleanup.cleanup().is_err());
+        assert_eq!(fs::read(&host).unwrap(), b"host");
+        assert!(!store.join("opencode.db").exists());
+        fs::remove_file(&auth).unwrap();
+        fs::write(&auth, b"refresh").unwrap();
+        cleanup.cleanup().unwrap();
+        assert!(!auth.exists());
     }
 
     #[cfg(unix)]

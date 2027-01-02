@@ -80,13 +80,67 @@ struct FileIdentity {
     file: [u8; 16],
 }
 
-struct DirectoryAuthority {
-    // The final element is the run directory. Earlier elements pin all parents.
+#[derive(Debug)]
+pub(crate) struct DirectoryAuthority {
+    // The final element is the anchor. Earlier elements pin all parents.
     directories: Vec<File>,
 }
 
 impl DirectoryAuthority {
-    fn directory(&self) -> &File {
+    /// Pin the entire NTFS walk. Only the leaf needs any additional access.
+    pub(crate) fn open(absolute: &Path, access: u32) -> Result<Self, AnchoredRunStatusOpenError> {
+        let mut components = absolute.components();
+        let drive = match components.next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+                _ => return Err(AnchoredRunStatusOpenError::InvalidPath),
+            },
+            _ => return Err(AnchoredRunStatusOpenError::InvalidPath),
+        };
+        if components.next() != Some(Component::RootDir) {
+            return Err(AnchoredRunStatusOpenError::InvalidPath);
+        }
+        let root_path = PathBuf::from(format!(r"\\?\{}:\", char::from(drive)));
+        let root = open_root_directory(&root_path).map_err(map_open_error)?;
+        validate_directory(&root)?;
+        validate_local_ntfs(&root).map_err(AnchoredRunStatusOpenError::Io)?;
+        let mut directories = vec![root];
+        let mut components = components.peekable();
+        while let Some(component) = components.next() {
+            let name = match component {
+                Component::Normal(name) => name,
+                Component::CurDir => continue,
+                Component::ParentDir if directories.len() > 1 => {
+                    // Resolve '..' only through already validated handles. A
+                    // preceding junction was refused before reaching this step.
+                    drop(directories.pop());
+                    continue;
+                }
+                _ => return Err(AnchoredRunStatusOpenError::InvalidPath),
+            };
+            let child = open_relative(
+                directories.last().expect("root is retained"),
+                name,
+                FILE_READ_ATTRIBUTES
+                    | FILE_TRAVERSE
+                    | if components.peek().is_none() {
+                        access
+                    } else {
+                        0
+                    },
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE,
+                None,
+            )
+            .map_err(map_open_error)?;
+            validate_directory(&child)?;
+            directories.push(child);
+        }
+        Ok(Self { directories })
+    }
+
+    pub(crate) fn directory(&self) -> &File {
         self.directories
             .last()
             .expect("an anchor always has a root")
@@ -126,54 +180,14 @@ impl AnchoredRunStatus {
                 .map_err(map_open_error)?
                 .join(run_dir)
         };
-        let mut components = absolute.components();
-        let drive = match components.next() {
-            Some(Component::Prefix(prefix)) => match prefix.kind() {
-                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
-                _ => return Err(AnchoredRunStatusOpenError::InvalidPath),
-            },
-            _ => return Err(AnchoredRunStatusOpenError::InvalidPath),
-        };
-        if components.next() != Some(Component::RootDir) {
+        let directory = DirectoryAuthority::open(&absolute, 0)?;
+        if directory.directories.len() == 1 {
             return Err(AnchoredRunStatusOpenError::InvalidPath);
         }
-        let root_path = PathBuf::from(format!(r"\\?\{}:\", char::from(drive)));
-        let root = open_root_directory(&root_path).map_err(map_open_error)?;
-        validate_directory(&root)?;
-        validate_local_ntfs(&root).map_err(AnchoredRunStatusOpenError::Io)?;
-        let mut directories = vec![root];
-        for component in components {
-            let name = match component {
-                Component::Normal(name) => name,
-                Component::CurDir => continue,
-                Component::ParentDir if directories.len() > 1 => {
-                    // Resolve '..' only through already validated handles. A
-                    // preceding junction was refused before reaching this step.
-                    drop(directories.pop());
-                    continue;
-                }
-                _ => return Err(AnchoredRunStatusOpenError::InvalidPath),
-            };
-            let child = open_relative(
-                directories.last().expect("root is retained"),
-                name,
-                FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                FILE_OPEN,
-                FILE_DIRECTORY_FILE,
-                None,
-            )
-            .map_err(map_open_error)?;
-            validate_directory(&child)?;
-            directories.push(child);
-        }
-        if directories.len() == 1 {
-            return Err(AnchoredRunStatusOpenError::InvalidPath);
-        }
-        let identity = file_identity(directories.last().expect("run directory is retained"))
+        let identity = file_identity(directory.directory())
             .map_err(|error| AnchoredRunStatusOpenError::Io(error.to_string()))?;
         Ok(Self {
-            directory: Arc::new(DirectoryAuthority { directories }),
+            directory: Arc::new(directory),
             run_dir: absolute,
             lock: lock_for_identity(identity),
         })
@@ -193,7 +207,7 @@ impl AnchoredRunStatus {
             Self::open(run_dir).map_err(|error| format!("anchor status directory: {error}"))?;
         // Ordinary status writers and their fault keys use the canonical DOS
         // spelling. Obtain it from the accepted handle without reopening paths.
-        anchor.run_dir = directory_display_path(anchor.directory.directory())?;
+        anchor.run_dir = handle_path(anchor.directory.directory())?;
         Ok(anchor)
     }
 
@@ -418,7 +432,7 @@ impl AnchoredRunStatus {
         })();
         if result.is_err() && !renamed {
             // Cleanup targets the created file handle, never a substituted name.
-            mark_delete(&file);
+            let _ = delete_by_handle(&file);
         }
         result
     }
@@ -491,26 +505,25 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     Ok(name)
 }
 
-fn directory_display_path(directory: &File) -> Result<PathBuf, String> {
+pub(crate) fn handle_path(file: &File) -> Result<PathBuf, String> {
     // SAFETY: the retained handle is valid; a zero-size buffer requests its size.
-    let required = unsafe {
-        GetFinalPathNameByHandleW(directory.as_raw_handle(), null_mut(), 0, VOLUME_NAME_DOS)
-    };
+    let required =
+        unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), null_mut(), 0, VOLUME_NAME_DOS) };
     if required == 0 || required > 32_768 {
-        return Err("opened run directory has no bounded canonical DOS name".into());
+        return Err("opened object has no bounded canonical DOS name".into());
     }
     let mut name = vec![0u16; required as usize];
     // SAFETY: the writable buffer has the capacity supplied to the API.
     let length = unsafe {
         GetFinalPathNameByHandleW(
-            directory.as_raw_handle(),
+            file.as_raw_handle(),
             name.as_mut_ptr(),
             required,
             VOLUME_NAME_DOS,
         )
     };
     if length == 0 || length >= required {
-        return Err("opened run directory canonical DOS name changed during inspection".into());
+        return Err("opened object canonical DOS name changed during inspection".into());
     }
     Ok(PathBuf::from(OsString::from_wide(&name[..length as usize])))
 }
@@ -536,7 +549,7 @@ fn open_root_directory(path: &Path) -> io::Result<File> {
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-fn open_relative(
+pub(crate) fn open_relative(
     directory: &File,
     name: &OsStr,
     access: u32,
@@ -647,7 +660,7 @@ fn file_identity(file: &File) -> io::Result<FileIdentity> {
     })
 }
 
-fn validate_directory(file: &File) -> Result<(), AnchoredRunStatusOpenError> {
+pub(crate) fn validate_directory(file: &File) -> Result<(), AnchoredRunStatusOpenError> {
     let information = file_information(file).map_err(map_open_error)?;
     // SAFETY: GetFileType only inspects the retained handle.
     if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
@@ -704,7 +717,7 @@ fn validate_local_ntfs(root: &File) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_regular(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION, String> {
+pub(crate) fn validate_regular(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION, String> {
     let information = file_information(file).map_err(|error| error.to_string())?;
     // SAFETY: GetFileType only inspects the retained handle.
     if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
@@ -726,10 +739,10 @@ impl Drop for LocalAllocation {
     }
 }
 
-struct UserSid(Vec<usize>);
+pub(crate) struct UserSid(Vec<usize>);
 
 impl UserSid {
-    fn pointer(&self) -> PSID {
+    pub(crate) fn pointer(&self) -> PSID {
         self.0.as_ptr().cast_mut().cast()
     }
 
@@ -741,16 +754,26 @@ impl UserSid {
             if error.raw_os_error() != Some(ERROR_NO_TOKEN as i32) {
                 return Err(format!("open effective Windows identity: {error}"));
             }
-            // SAFETY: the process pseudo-handle is valid and token is writable.
-            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-                return Err(format!(
-                    "open Windows identity: {}",
-                    io::Error::last_os_error()
-                ));
-            }
+            return Self::process();
         }
         // SAFETY: the successful token open returned an owned handle.
-        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        Self::from_token(unsafe { OwnedHandle::from_raw_handle(token) })
+    }
+
+    pub(crate) fn process() -> Result<Self, String> {
+        let mut token = null_mut();
+        // SAFETY: the process pseudo-handle is valid and token is writable.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(format!(
+                "open Windows identity: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: the successful token open returned an owned handle.
+        Self::from_token(unsafe { OwnedHandle::from_raw_handle(token) })
+    }
+
+    fn from_token(token: OwnedHandle) -> Result<Self, String> {
         let mut length = 0;
         // SAFETY: this is the documented buffer-size query.
         unsafe {
@@ -795,7 +818,7 @@ impl UserSid {
         Ok(sid)
     }
 
-    fn text(&self) -> Result<String, String> {
+    pub(crate) fn text(&self) -> Result<String, String> {
         let mut text = null_mut();
         // SAFETY: this SID is validated and text is a writable output pointer.
         if unsafe { ConvertSidToStringSidW(self.pointer(), &mut text) } == 0 {
@@ -818,17 +841,29 @@ impl UserSid {
     }
 }
 
-struct PrivateSecurity {
+pub(crate) struct PrivateSecurity {
     descriptor: LocalAllocation,
 }
 
 impl PrivateSecurity {
     fn current() -> Result<Self, String> {
-        let owner = UserSid::current()?.text()?;
+        Self::for_user(&UserSid::current()?)
+    }
+
+    pub(crate) fn for_user(user: &UserSid) -> Result<Self, String> {
+        let owner = user.text()?;
         Self::from_sddl(&format!("O:{owner}D:P(A;;FA;;;{owner})"))
     }
 
-    fn from_sddl(text: &str) -> Result<Self, String> {
+    pub(crate) fn attributes(&self) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            nLength: size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.descriptor.0,
+            bInheritHandle: 0,
+        }
+    }
+
+    pub(crate) fn from_sddl(text: &str) -> Result<Self, String> {
         let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let mut descriptor = null_mut();
         // SAFETY: the input is terminated and descriptor is an output pointer.
@@ -849,11 +884,16 @@ impl PrivateSecurity {
     }
 }
 
-fn validate_private(file: &File) -> Result<(), String> {
-    if validate_regular(file)?.nNumberOfLinks != 1 {
-        return Err("private run artifact has multiple hard links".into());
-    }
-    let user = UserSid::current()?;
+/// The owner and DACL point into the retained descriptor. Each consumer
+/// applies its own grant policy only after structural validation.
+pub(crate) struct FileSecurity {
+    _descriptor: LocalAllocation,
+    pub owner: PSID,
+    pub dacl: *mut ACL,
+    pub control: u16,
+}
+
+pub(crate) fn file_security(file: &File) -> Result<FileSecurity, String> {
     let mut owner = null_mut();
     let mut dacl: *mut ACL = null_mut();
     let mut descriptor = null_mut();
@@ -872,17 +912,38 @@ fn validate_private(file: &File) -> Result<(), String> {
     };
     let _descriptor = LocalAllocation(descriptor);
     if status != 0 || descriptor.is_null() || owner.is_null() || dacl.is_null() {
-        return Err(format!("inspect private run artifact ACL: Win32 {status}"));
+        return Err(format!("inspect file owner and DACL: Win32 {status}"));
     }
     let mut control = 0;
     let mut revision = 0;
     // SAFETY: every pointer lies in the security descriptor returned by Windows.
     let valid = unsafe {
         IsValidSid(owner) != 0
-            && EqualSid(owner, user.pointer()) != 0
             && IsValidAcl(dacl) != 0
             && GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
-            && control & SE_DACL_PROTECTED != 0
+    };
+    if !valid {
+        return Err("invalid file owner or DACL".into());
+    }
+    Ok(FileSecurity {
+        _descriptor,
+        owner,
+        dacl,
+        control,
+    })
+}
+
+fn validate_private(file: &File) -> Result<(), String> {
+    if validate_regular(file)?.nNumberOfLinks != 1 {
+        return Err("private run artifact has multiple hard links".into());
+    }
+    let user = UserSid::current()?;
+    let security = file_security(file)?;
+    let dacl = security.dacl;
+    // SAFETY: owner and DACL were validated and remain live in security.
+    let valid = unsafe {
+        EqualSid(security.owner, user.pointer()) != 0
+            && security.control & SE_DACL_PROTECTED != 0
             && (*dacl).AceCount == 1
     };
     if !valid {
@@ -925,6 +986,23 @@ fn rename_relative(file: &File, directory: &File, name: &str) -> Result<(), Stri
     if !matches!(name, "status.json" | "mcp-tasks.json") {
         return Err("replace anchored run artifact: invalid fixed basename".into());
     }
+    rename_child(file, directory, name, true)
+}
+
+/// Publish a file relative to an already pinned directory.
+pub(crate) fn rename_child(
+    file: &File,
+    directory: &File,
+    name: &str,
+    replace: bool,
+) -> Result<(), String> {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.contains(['/', '\\', ':', '\0'])
+        || name.encode_utf16().count() > 255
+    {
+        return Err("invalid rename basename".into());
+    }
     let name: Vec<u16> = name.encode_utf16().collect();
     // The NT contract requires sizeof(struct) plus the counted filename bytes,
     // including space beyond FileName's field offset. The unused tail stays zero.
@@ -936,7 +1014,7 @@ fn rename_relative(file: &File, directory: &File, name: &str) -> Result<(), Stri
     // and both handles remain live for this synchronous NT rename. The source
     // has DELETE access; the fixed basename is relative to the retained directory.
     let result = unsafe {
-        (*information).Anonymous.ReplaceIfExists = true;
+        (*information).Anonymous.ReplaceIfExists = replace;
         (*information).RootDirectory = directory.as_raw_handle();
         (*information).FileNameLength = (name.len() * size_of::<u16>()) as u32;
         std::ptr::copy_nonoverlapping(
@@ -960,19 +1038,23 @@ fn rename_relative(file: &File, directory: &File, name: &str) -> Result<(), Stri
     Ok(())
 }
 
-fn mark_delete(file: &File) {
+pub(crate) fn delete_by_handle(file: &File) -> io::Result<()> {
     let information = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: the source file has DELETE access and this fixed-size buffer lives
     // through the call. Failure leaves only the private temp, not a target write.
-    unsafe {
+    if unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
             FileDispositionInfo,
             (&information as *const FILE_DISPOSITION_INFO).cast(),
             size_of::<FILE_DISPOSITION_INFO>() as u32,
-        );
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

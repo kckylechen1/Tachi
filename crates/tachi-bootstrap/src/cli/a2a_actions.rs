@@ -18,6 +18,22 @@ pub enum A2aAction {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum RemoteA2aAction {
+    /// Export a short-lived public mTLS invitation for authenticated transfer.
+    PairExport {
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+        #[arg(long, default_value_t = 300)]
+        ttl_secs: u32,
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+    /// Enroll an operator-verified invitation without adding task grants.
+    PairEnroll {
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        invite: PathBuf,
+    },
     /// Pull one advisory signed WorkClaim snapshot from an enrolled gateway.
     Presence {
         #[arg(long, value_name = "PATH")]

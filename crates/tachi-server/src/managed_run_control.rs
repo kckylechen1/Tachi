@@ -7,7 +7,7 @@ pub(crate) mod test_hooks;
 #[cfg(unix)]
 mod unix_status;
 #[cfg(windows)]
-mod windows_status;
+pub(crate) mod windows_status;
 use crate::MemoryServer;
 use serde_json::{json, Value};
 use std::collections::HashMap;

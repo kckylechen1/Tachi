@@ -3,6 +3,7 @@ use super::*;
 fn fixture() -> (RemoteSubmission, Value) {
     let now = jiff::Timestamp::now().to_string();
     let submission = RemoteSubmission {
+        cancel_requested_at: None,
         submission_id: "remote-submit-test".into(),
         origin: "origin".into(),
         origin_admission_id: "local-admission".into(),
@@ -13,9 +14,10 @@ fn fixture() -> (RemoteSubmission, Value) {
             destination_host_id: "host-destination".into(),
             destination_key_sha256: "b".repeat(64),
             endpoint: "https://localhost:9443".into(),
-            repository: "owner/repo".into(),
-            job: "review_revision".into(),
-            head_sha: "a".repeat(40),
+            target: RemoteTaskTarget::ReviewRevision {
+                repository: "owner/repo".into(),
+                head_sha: "a".repeat(40),
+            },
             origin_claim_id: "claim".into(),
             origin_claim_version: 4,
         },
@@ -360,4 +362,55 @@ fn discovery_stops_on_a_unique_first_page_match_even_with_retained_tombstones() 
             .unwrap(),
         Some(task)
     );
+}
+
+#[test]
+fn workspace_receipts_bind_the_frozen_target_and_output_to_the_terminal_digest() {
+    let (mut current, mut task) = fixture();
+    current.binding.target = RemoteTaskTarget::WorkspaceAgent {
+        workspace_id: "desk".into(),
+        enrollment_revision: 7,
+        workspace_operation: RemoteWorkspaceOperation::ApplyEdit,
+        baseline_digest: Some("a".repeat(64)),
+    };
+    assert!(!valid_refusal(&task, &current));
+    let mut prov = task["metadata"][PROVENANCE].take();
+    let fields = prov.as_object_mut().unwrap();
+    fields.remove("repository");
+    fields.remove("head_sha");
+    fields.extend(
+        serde_json::to_value(&current.binding.target)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    prov["schema_version"] = json!("tachi.remote_receipt.v2");
+    prov["apply_state"] = Value::Null;
+    task["metadata"] = json!({(PROVENANCE_V2):prov});
+    assert!(valid_refusal(&task, &current));
+    for (field, value) in [
+        ("workspace_id", json!("other")),
+        ("enrollment_revision", json!(8)),
+        ("workspace_operation", json!("inspect")),
+        ("baseline_digest", Value::Null),
+        ("input_digest", json!("0".repeat(64))),
+    ] {
+        let mut forged = task.clone();
+        forged["metadata"][PROVENANCE_V2][field] = value;
+        assert!(!valid_refusal(&forged, &current), "{field}");
+        assert!(a2a::verify_append_only_provenance("remote-task-test", &task, &forged).is_err());
+    }
+    let output =
+        RemoteWorkspaceOutput::new("ready".into(), Some("b".repeat(64)), vec!["a.MAN".into()]);
+    let mut artifact = json!([{"artifactId":task["id"],"parts":[{"text":output.output},{"data":{
+        "result_digest":output.result_digest,"post_apply_digest":output.post_apply_digest,"changed_files":output.changed_files
+    }}]}]);
+    assert!(verified_workspace_output(&artifact, &task).is_none());
+    task["metadata"][PROVENANCE_V2]["apply_state"] = json!("applied");
+    task["metadata"][PROVENANCE_V2]["receipts"] =
+        json!([{"fact":"completed","detail":{"summary_digest":output.result_digest}}]);
+    assert_eq!(verified_workspace_output(&artifact, &task), Some(output));
+    artifact[0]["parts"][0]["text"] = json!("tampered");
+    assert!(verified_workspace_output(&artifact, &task).is_none());
 }

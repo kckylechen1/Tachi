@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{ChildStdin, ChildStdout};
 
 use super::super::dispatch_v2::append_trajectory_event;
 use super::connection::sanitize_receipt_field;
@@ -16,8 +15,8 @@ use crate::managed_run_control::native_session::{
 };
 
 pub(super) struct CodexAppServerConnection {
-    stdin: Option<ChildStdin>,
-    stdout_lines: Lines<BufReader<ChildStdout>>,
+    stdin: Option<super::AdapterInput>,
+    stdout_lines: Lines<BufReader<super::AdapterOutput>>,
     raw_messages: Vec<Value>,
     staged_events: Vec<NativeAcpStagedEvent>,
     mapped_events: usize,
@@ -51,8 +50,8 @@ struct TurnRecord {
 impl CodexAppServerConnection {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        stdin: ChildStdin,
-        stdout: ChildStdout,
+        stdin: super::AdapterInput,
+        stdout: super::AdapterOutput,
         spec: &NativeAcpRunSpec,
         dispatch_id: &str,
         agent: &str,

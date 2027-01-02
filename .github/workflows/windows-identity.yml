@@ -135,6 +135,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p tachi-runtime-core --locked --lib platform_refusal_
 
+      - name: Verify Windows remote gateway protections and admission
+        if: matrix.crate == 'tachi-server'
+        run: |
+          cargo test -p tachi-server --locked --lib remote_a2a:: -- --test-threads=1
+
       - name: Verify Windows legacy ownership boundary
         if: matrix.crate == 'tachi-server'
         run: |
@@ -182,6 +187,12 @@ jobs:
           cargo build -p tachi-server --locked --bin tachi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/dogfood_e2e.py --tachi ./target/debug/tachi.exe --only headerless_connector_learns_what_is_missing,save_get_and_miss,skill_host_lists_gets_and_loads_the_tachi_skill
+
+      - name: Exercise both Windows gateway modes over loopback mTLS
+        if: matrix.crate == 'tachi-server'
+        env:
+          PYTHONUTF8: "1"
+        run: python scripts/dogfood_e2e.py --tachi ./target/debug/tachi.exe --only windows_remote_gateway
 
       - name: Retain the Windows smoke binary for owner-host verification
         if: matrix.crate == 'tachi-server'

@@ -1,16 +1,46 @@
 //! Operator-owned egress. Workers cannot supply local authority or a transport.
 use super::config::{read_operator_file, GatewayConfig, Peer};
-use super::profile::{self, RemoteJob, DELEGATION, PROVENANCE};
+use super::profile::{self, RemoteJob, DELEGATION, DELEGATION_V2, PROVENANCE, PROVENANCE_V2};
 use super::transport;
 use memcore::db::a2a::{
     self, A2aTransitionActor, RemoteSubmission, RemoteSubmissionAttempt, RemoteSubmissionBinding,
-    RemoteSubmissionResult, REMOTE_CLOCK_SKEW_TOLERANCE_SECS,
+    RemoteSubmissionResult, RemoteTaskTarget, RemoteWorkspaceOperation, RemoteWorkspaceOutput,
+    REMOTE_CLOCK_SKEW_TOLERANCE_SECS,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::path::Path;
 use tachi_bootstrap::cli::RemoteA2aAction;
+
+fn outbound_project<'a>(peer: &'a Peer, target: &RemoteTaskTarget) -> Option<&'a str> {
+    match target {
+        RemoteTaskTarget::WorkspaceAgent {
+            workspace_id,
+            enrollment_revision,
+            workspace_operation,
+            ..
+        } => peer
+            .outbound_workspaces
+            .iter()
+            .find(|grant| {
+                grant.workspace_id == *workspace_id
+                    && grant.enrollment_revision == *enrollment_revision as u64
+                    && grant.operations.contains(workspace_operation)
+            })
+            .map(|grant| grant.canonical_project.as_str()),
+        git => {
+            let (repository, _) = git.git()?;
+            peer.outbound
+                .iter()
+                .find(|grant| {
+                    grant.repository == repository
+                        && grant.jobs.iter().any(|job| job.as_str() == git.job())
+                })
+                .map(|grant| grant.canonical_project.as_str())
+        }
+    }
+}
 
 fn binding(
     config: &GatewayConfig,
@@ -20,14 +50,19 @@ fn binding(
         return Err("remote job does not match the operator's origin identity/domain".into());
     }
     let peer = peer(config, &job.recipient)?;
-    let grant = peer
-        .outbound
-        .iter()
-        .find(|grant| grant.repository == job.repository && grant.jobs.contains(&job.job))
-        .ok_or("remote job has no current outbound repository/job grant")?;
+    let mut target = job.payload.target();
+    // Keep the persisted v1 binding unchanged. The body digest binds the PR number.
+    if let RemoteTaskTarget::VerifyPr { pull_request, .. } = &mut target {
+        *pull_request = None;
+    }
+    let project = outbound_project(peer, &target).ok_or(if target.git().is_some() {
+        "remote job has no current outbound repository/job grant"
+    } else {
+        "remote job has no current outbound workspace grant"
+    })?;
     Ok(RemoteSubmissionBinding {
         issuer_id: config.issuer_id.clone(),
-        canonical_project: grant.canonical_project.clone(),
+        canonical_project: project.to_owned(),
         destination: peer.agent_identity_id.clone(),
         destination_host_id: peer.host_id.clone(),
         destination_key_sha256: peer.public_key_sha256.clone(),
@@ -35,9 +70,7 @@ fn binding(
             .endpoint
             .clone()
             .ok_or("remote destination endpoint unavailable")?,
-        repository: job.repository.clone(),
-        job: job.job.as_str().into(),
-        head_sha: job.head_sha.clone(),
+        target,
         origin_claim_id: job.origin_claim.claim_id.clone(),
         origin_claim_version: job.origin_claim.transition_version as i64,
     })
@@ -106,7 +139,7 @@ pub(super) async fn run(
     action: &RemoteA2aAction,
 ) -> Result<(), Box<dyn Error>> {
     let actor = actor(server, config)?;
-    let mut review_output = None;
+    let mut task_output = None;
     let result = match action {
         RemoteA2aAction::Submit {
             config: path,
@@ -158,7 +191,7 @@ pub(super) async fn run(
                     server, authority, config, path, &actor, submission, true,
                 )
                 .await?;
-                review_output = output;
+                task_output = output;
                 submission
             } else {
                 read(server, &actor, submission)?
@@ -171,8 +204,8 @@ pub(super) async fn run(
         _ => unreachable!(),
     };
     let mut result = serde_json::to_value(result)?;
-    if let Some(output) = review_output {
-        result["review_output"] = Value::String(output);
+    if let Some((key, output)) = task_output {
+        result[key] = output;
     }
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
@@ -402,7 +435,7 @@ async fn send(
         .post(url)
         .header("content-type", "application/a2a+json")
         .header("a2a-version", "1.0")
-        .header("a2a-extensions", format!("{DELEGATION},{PROVENANCE}"))
+        .header("a2a-extensions", extensions(&attempt.submission))
         .body(bytes)
         .send()
         .await;
@@ -412,7 +445,7 @@ async fn send(
     if !response.status().is_success() {
         return unknown("remote_http_refusal", response.status().is_server_error());
     }
-    if !validate_rpc_headers(&response) {
+    if !validate_rpc_headers(&response, &attempt.submission) {
         return unknown("invalid_response", false);
     }
     let bytes = match read_bounded_rpc_body(response, MAX_RECEIPT_BYTES).await {
@@ -422,7 +455,22 @@ async fn send(
     interpret_response(&bytes, &attempt.submission)
 }
 
-fn validate_rpc_headers(response: &reqwest::Response) -> bool {
+fn workspace(current: &RemoteSubmission) -> bool {
+    matches!(
+        current.binding.target,
+        RemoteTaskTarget::WorkspaceAgent { .. }
+    )
+}
+
+fn extensions(current: &RemoteSubmission) -> &'static str {
+    if workspace(current) {
+        profile::EXTENSIONS_V2
+    } else {
+        profile::EXTENSIONS_V1
+    }
+}
+
+fn validate_rpc_headers(response: &reqwest::Response, current: &RemoteSubmission) -> bool {
     let header = |name| {
         response
             .headers()
@@ -434,7 +482,10 @@ fn validate_rpc_headers(response: &reqwest::Response) -> bool {
             == Some("application/a2a+json")
         && header("a2a-extensions").is_some_and(|value| {
             let values: Vec<_> = value.split(',').map(str::trim).collect();
-            values.contains(&DELEGATION) && values.contains(&PROVENANCE)
+            values.contains(&DELEGATION)
+                && values.contains(&PROVENANCE)
+                && (!workspace(current)
+                    || (values.contains(&DELEGATION_V2) && values.contains(&PROVENANCE_V2)))
         })
         && !response.headers().contains_key("content-encoding")
 }
@@ -458,6 +509,8 @@ async fn read_bounded_rpc_body(
     }
 }
 
+type TaskSnapshot = (RemoteSubmission, Option<(&'static str, Value)>);
+
 async fn reconcile_via_get_task(
     server: &crate::MemoryServer,
     authority: &crate::MemoryServer,
@@ -466,11 +519,40 @@ async fn reconcile_via_get_task(
     actor: &A2aTransitionActor,
     id: &str,
     discover: bool,
-) -> Result<(RemoteSubmission, Option<String>), Box<dyn Error>> {
-    task_rpc_and_reconcile(
-        server, authority, original, path, actor, id, "GetTask", discover,
+) -> Result<TaskSnapshot, Box<dyn Error>> {
+    let current = read(server, actor, id)?;
+    if workspace(&current) && current.cancel_requested_at.is_some() && current.attempts == 0 {
+        return Ok((current, None));
+    }
+    let (submission, output) = task_rpc_and_reconcile(
+        server, authority, original, path, actor, &current, "GetTask", discover,
     )
-    .await
+    .await?;
+    if forward_cancel(&submission) {
+        return task_rpc_and_reconcile(
+            server,
+            authority,
+            original,
+            path,
+            actor,
+            &submission,
+            "CancelTask",
+            false,
+        )
+        .await;
+    }
+    Ok((submission, output))
+}
+
+fn forward_cancel(current: &RemoteSubmission) -> bool {
+    workspace(current)
+        && current.cancel_requested_at.is_some()
+        && matches!(current.current_state.as_str(), "submitted" | "working")
+        && !current.remote_receipt.as_ref().is_some_and(|task| {
+            task["metadata"][PROVENANCE_V2]["receipts"]
+                .as_array()
+                .is_some_and(|receipts| receipts.iter().any(|r| r["fact"] == "cancel_requested"))
+        })
 }
 
 async fn cancel_via_rpc(
@@ -481,18 +563,42 @@ async fn cancel_via_rpc(
     actor: &A2aTransitionActor,
     id: &str,
 ) -> Result<RemoteSubmission, Box<dyn Error>> {
-    task_rpc_and_reconcile(
-        server,
-        authority,
-        original,
-        path,
-        actor,
-        id,
-        "CancelTask",
-        false,
-    )
-    .await
-    .map(|(submission, _)| submission)
+    let current = read(server, actor, id)?;
+    if !workspace(&current) {
+        return task_rpc_and_reconcile(
+            server,
+            authority,
+            original,
+            path,
+            actor,
+            &current,
+            "CancelTask",
+            false,
+        )
+        .await
+        .map(|(submission, _)| submission);
+    }
+    let marked = server.with_global_store(|store| {
+        a2a::mark_remote_submission_cancel_requested(store.connection(), actor, id)
+            .map_err(|error| error.to_string())
+    })?;
+    if marked.attempts == 0 {
+        return Ok(marked);
+    }
+    // A transport failure cannot undo the durable intent. Report local truth,
+    // never synthesize a destination cancellation receipt.
+    match reconcile_via_get_task(server, authority, original, path, actor, id, true).await {
+        Ok((submission, _)) => Ok(submission),
+        Err(error)
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| e.is_connect() || e.is_timeout()) =>
+        {
+            eprintln!("Destination unreachable. Cancellation saved locally for reconciliation.");
+            read(server, actor, id)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn checked_peer<'a>(
@@ -520,13 +626,13 @@ fn checked_peer<'a>(
     {
         return Err("operator destination peer binding changed".into());
     }
-    let grant_active = peer.outbound.iter().any(|grant| {
-        grant.repository == bound.repository
-            && grant.canonical_project == bound.canonical_project
-            && grant.jobs.iter().any(|job| job.as_str() == bound.job)
-    });
-    if !grant_active {
-        return Err("operator outbound repository/job grant is no longer active".into());
+    if outbound_project(peer, &bound.target) != Some(bound.canonical_project.as_str()) {
+        return Err(if workspace(current) {
+            "operator outbound workspace grant is no longer active"
+        } else {
+            "operator outbound repository/job grant is no longer active"
+        }
+        .into());
     }
     require_gateway_key(authority, bound)?;
     Ok(peer)
@@ -554,19 +660,23 @@ async fn post_task_rpc(
         "params": params
     }))?;
     let url = url::Url::parse(&bound.endpoint)?.join("/rpc")?;
-    let include_review = method == "GetTask" && bound.job == "review_revision";
+    let include_review = method == "GetTask" && bound.target.job() == "review_revision";
+    let include_workspace = method == "GetTask" && workspace(current);
     let mut request = client.post(url);
+    if include_workspace {
+        request = request.header(profile::WORKSPACE_OUTPUT_HEADER, "1");
+    }
     if include_review {
         request = request.header(profile::REVIEW_OUTPUT_HEADER, "1");
     }
     let response = request
         .header("content-type", "application/a2a+json")
         .header("a2a-version", "1.0")
-        .header("a2a-extensions", format!("{DELEGATION},{PROVENANCE}"))
+        .header("a2a-extensions", extensions(current))
         .body(req_bytes)
         .send()
         .await?;
-    if !response.status().is_success() || !validate_rpc_headers(&response) {
+    if !response.status().is_success() || !validate_rpc_headers(&response, current) {
         return Err(
             format!("destination {method} RPC rejected or returned invalid framing").into(),
         );
@@ -575,6 +685,8 @@ async fn post_task_rpc(
     // snapshot still has its own 16 KiB limit after separating the artifact.
     let limit = if method == "ListTasks" {
         PAGE_SIZE * MAX_RECEIPT_BYTES + 512
+    } else if include_workspace {
+        MAX_RECEIPT_BYTES + 6 * a2a::MAX_REMOTE_WORKSPACE_BYTES + 16384 + 1024
     } else if include_review {
         MAX_RECEIPT_BYTES + 6 * a2a::MAX_REMOTE_REVIEW_BYTES + 512
     } else {
@@ -639,7 +751,7 @@ impl TaskDiscovery {
         let mut matched = None;
         for task in tasks {
             let id = task["id"].as_str().ok_or(INVALID)?;
-            let provenance = task_provenance(task).ok_or(INVALID)?;
+            let provenance = task_provenance(task, false).ok_or(INVALID)?;
             let digest = provenance["input_digest"].as_str().ok_or(INVALID)?;
             if digest.len() != 64
                 || !digest
@@ -702,12 +814,13 @@ async fn task_rpc_and_reconcile(
     original: &GatewayConfig,
     path: &Path,
     actor: &A2aTransitionActor,
-    id: &str,
+    current: &RemoteSubmission,
     method: &str,
     discover: bool,
-) -> Result<(RemoteSubmission, Option<String>), Box<dyn Error>> {
-    let current = read(server, actor, id)?;
-    let listed = if discover
+) -> Result<TaskSnapshot, Box<dyn Error>> {
+    let v2 = workspace(current);
+    let listed = if !v2
+        && discover
         && method == "GetTask"
         && current.remote_task_id.is_none()
         && current.current_state == "unknown"
@@ -715,7 +828,7 @@ async fn task_rpc_and_reconcile(
     {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
         let snapshot =
-            tokio::time::timeout_at(deadline, discover_task(authority, original, path, &current))
+            tokio::time::timeout_at(deadline, discover_task(authority, original, path, current))
                 .await
                 .map_err(|_| "destination ListTasks lookup timed out")??;
         if tokio::time::Instant::now() >= deadline {
@@ -728,47 +841,94 @@ async fn task_rpc_and_reconcile(
     let task_id = current
         .remote_task_id
         .as_deref()
-        .or_else(|| listed.as_ref()?.get("id")?.as_str())
-        .ok_or("remote submission has no remote_task_id to reconcile")?;
-    let params = if method == "GetTask" {
-        json!({"id": task_id, "historyLength": 0})
-    } else {
-        json!({"id": task_id})
+        .or_else(|| listed.as_ref()?.get("id")?.as_str());
+    let params = match task_id {
+        Some(id) if method == "GetTask" => json!({"id": id, "historyLength": 0}),
+        Some(id) => json!({"id": id}),
+        None if v2
+            && method == "GetTask"
+            && discover
+            && current.attempts > 0
+            && (current.current_state == "unknown" || current.cancel_requested_at.is_some()) =>
+        {
+            json!({"idempotencyKey": current.idempotency_key, "historyLength": 0})
+        }
+        None => return Err("remote submission has no remote_task_id to reconcile".into()),
     };
-    let mut task = post_task_rpc(authority, original, path, &current, method, params).await?;
-    let include_review = method == "GetTask" && current.binding.job == "review_revision";
+    let mut task = post_task_rpc(authority, original, path, current, method, params).await?;
+    let include_review = method == "GetTask" && current.binding.target.job() == "review_revision";
     let artifacts = task
         .as_object_mut()
         .and_then(|object| object.remove("artifacts"));
     if serde_json::to_vec(&task)?.len() > MAX_RECEIPT_BYTES {
         return Err("destination receipt exceeds the snapshot limit".into());
     }
-    let state = validate_task_snapshot(&task, &current).ok_or_else(|| {
+    let state = validate_task_snapshot(&task, current).ok_or_else(|| {
         format!("destination {method} snapshot failed provenance/lifecycle validation")
     })?;
     let returned_id = task["id"]
         .as_str()
         .ok_or_else(|| format!("destination {method} snapshot missing task id"))?;
-    if returned_id != task_id {
+    if task_id.is_some_and(|id| id != returned_id) {
         return Err("destination returned a different task ID".into());
     }
     if let Some(prior) = &listed {
-        a2a::verify_append_only_provenance(task_id, prior, &task)
+        a2a::verify_append_only_provenance(returned_id, prior, &task)
             .map_err(|_| "destination task conflicts with listed history")?;
     }
-    let review = match artifacts {
-        Some(artifacts) if include_review && state == "completed" => Some(
-            verified_review_output(artifacts, &task)
-                .ok_or("invalid destination review artifact")?,
-        ),
+    let output = match artifacts {
+        Some(artifacts) if include_review && state == "completed" => Some((
+            "review_output",
+            Value::String(
+                verified_review_output(artifacts, &task)
+                    .ok_or("invalid destination review artifact")?,
+            ),
+        )),
+        Some(artifacts) if v2 && method == "GetTask" && matches!(state, "completed" | "failed") => {
+            let output = verified_workspace_output(&artifacts, &task)
+                .ok_or("invalid destination workspace artifact")?;
+            Some(("workspace_output", serde_json::to_value(output)?))
+        }
+        Some(_) if v2 => return Err("unexpected destination workspace artifact".into()),
         Some(_) => return Err("unexpected destination review artifact".into()),
         None => None,
     };
     let submission = server.with_global_store(|store| {
-        a2a::reconcile_remote_submission(store.connection(), actor, id, state, returned_id, &task)
-            .map_err(|error| error.to_string())
+        a2a::reconcile_remote_submission(
+            store.connection(),
+            actor,
+            &current.submission_id,
+            state,
+            returned_id,
+            &task,
+        )
+        .map_err(|error| error.to_string())
     })?;
-    Ok((submission, review))
+    Ok((submission, output))
+}
+
+fn verified_workspace_output(artifacts: &Value, task: &Value) -> Option<RemoteWorkspaceOutput> {
+    let [artifact] = artifacts.as_array()?.as_slice() else {
+        return None;
+    };
+    let [text, data] = artifact["parts"].as_array()?.as_slice() else {
+        return None;
+    };
+    if !keys(artifact, &["artifactId", "parts"])
+        || artifact["artifactId"] != task["id"]
+        || !keys(text, &["text"])
+        || !keys(data, &["data"])
+        || !keys(
+            &data["data"],
+            &["result_digest", "post_apply_digest", "changed_files"],
+        )
+    {
+        return None;
+    }
+    let mut value = data["data"].clone();
+    value["output"] = text["text"].clone();
+    let output = serde_json::from_value(value).ok()?;
+    profile::valid_workspace_output(&output, task).then_some(output)
 }
 
 fn verified_review_output(artifacts: Value, task: &Value) -> Option<String> {
@@ -847,37 +1007,57 @@ fn token(value: &Value) -> bool {
         .is_some_and(|text| profile::opaque_token(text, 128))
 }
 
-fn task_provenance(task: &Value) -> Option<&Value> {
+fn task_provenance(task: &Value, v2: bool) -> Option<&Value> {
+    let (uri, schema, target): (_, _, &[&str]) = if v2 {
+        (
+            PROVENANCE_V2,
+            "tachi.remote_receipt.v2",
+            &[
+                "workspace_id",
+                "enrollment_revision",
+                "workspace_operation",
+                "baseline_digest",
+                "apply_state",
+            ],
+        )
+    } else {
+        (
+            PROVENANCE,
+            "tachi.remote_receipt.v1",
+            &["repository", "head_sha"],
+        )
+    };
     if !keys(task, &["id", "contextId", "status", "metadata"])
         || !token(&task["id"])
         || task["contextId"] != format!("context:{}", task["id"].as_str().unwrap())
         || !keys(&task["status"], &["state", "timestamp"])
-        || !keys(&task["metadata"], &[PROVENANCE])
+        || !keys(&task["metadata"], &[uri])
     {
         return None;
     }
-    let provenance = &task["metadata"][PROVENANCE];
-    if !keys(
-        provenance,
-        &[
-            "schema_version",
-            "task_id",
-            "input_digest",
-            "origin",
-            "origin_admission_ref",
-            "destination",
-            "destination_host_id",
-            "trust_domain",
-            "repository",
-            "head_sha",
-            "job",
-            "origin_claim",
-            "local_claim",
-            "local_run_id",
-            "revision",
-            "receipts",
-        ],
-    ) || provenance["schema_version"] != "tachi.remote_receipt.v1"
+    let provenance = &task["metadata"][uri];
+    let common = [
+        "schema_version",
+        "task_id",
+        "input_digest",
+        "origin",
+        "origin_admission_ref",
+        "destination",
+        "destination_host_id",
+        "trust_domain",
+        "job",
+        "origin_claim",
+        "local_claim",
+        "local_run_id",
+        "revision",
+        "receipts",
+    ];
+    if provenance.as_object()?.len() != common.len() + target.len()
+        || !common
+            .iter()
+            .chain(target)
+            .all(|key| provenance.get(*key).is_some())
+        || provenance["schema_version"] != schema
         || provenance["task_id"] != task["id"]
     {
         return None;
@@ -885,18 +1065,76 @@ fn task_provenance(task: &Value) -> Option<&Value> {
     Some(provenance)
 }
 
+fn valid_apply_state(op: RemoteWorkspaceOperation, state: &Value, status: &str) -> bool {
+    use RemoteWorkspaceOperation::*;
+    if op == Inspect || status == "TASK_STATE_REJECTED" {
+        return state.is_null();
+    }
+    match status {
+        "TASK_STATE_SUBMITTED" => state == "pending",
+        "TASK_STATE_WORKING" => {
+            state == "pending" || state == "prepared" || (op == ApplyEdit && state == "applying")
+        }
+        "TASK_STATE_COMPLETED" => {
+            state
+                == if op == ApplyEdit {
+                    "applied"
+                } else {
+                    "prepared"
+                }
+        }
+        "TASK_STATE_FAILED" | "TASK_STATE_CANCELED" => {
+            state == "failed"
+                || (op == ApplyEdit && state == "applying")
+                || (status == "TASK_STATE_FAILED" && op == ApplyEdit && state == "conflict")
+        }
+        _ => false,
+    }
+}
+
 fn validate_task_snapshot(task: &Value, submission: &RemoteSubmission) -> Option<&'static str> {
-    let provenance = task_provenance(task)?;
+    let provenance = task_provenance(task, workspace(submission))?;
     let binding = &submission.binding;
+    let expected_adapter = match &binding.target {
+        RemoteTaskTarget::WorkspaceAgent {
+            workspace_id,
+            enrollment_revision,
+            workspace_operation,
+            baseline_digest,
+        } => {
+            if provenance["workspace_id"] != *workspace_id
+                || provenance["enrollment_revision"].as_i64()? != *enrollment_revision
+                || provenance["workspace_operation"] != json!(workspace_operation)
+                || provenance["baseline_digest"] != json!(baseline_digest)
+                || !valid_apply_state(
+                    *workspace_operation,
+                    &provenance["apply_state"],
+                    task["status"]["state"].as_str()?,
+                )
+            {
+                return None;
+            }
+            "native_workspace"
+        }
+        git => {
+            let (repository, head) = git.git()?;
+            if provenance["repository"] != repository || provenance["head_sha"] != head {
+                return None;
+            }
+            if matches!(git, RemoteTaskTarget::ReviewRevision { .. }) {
+                "native_review"
+            } else {
+                "dgx2_verify_pr"
+            }
+        }
+    };
     if provenance["input_digest"] != submission.body_digest
         || provenance["origin"] != submission.origin
         || !token(&provenance["origin_admission_ref"])
         || provenance["destination"] != binding.destination
         || provenance["destination_host_id"] != binding.destination_host_id
         || provenance["trust_domain"] != submission.trust_domain
-        || provenance["repository"] != binding.repository
-        || provenance["head_sha"] != binding.head_sha
-        || provenance["job"] != binding.job
+        || provenance["job"] != binding.target.job()
         || provenance["origin_claim"]
             != json!({"claim_id":binding.origin_claim_id,"transition_version":binding.origin_claim_version})
     {
@@ -992,11 +1230,6 @@ fn validate_task_snapshot(task: &Value, submission: &RemoteSubmission) -> Option
     let local_run_id = provenance["local_run_id"].as_str()?;
     let local_claim_id = provenance["local_claim"]["claim_id"].as_str()?;
     let local_claim_version = provenance["local_claim"]["transition_version"].as_i64()?;
-    let expected_adapter = match binding.job.as_str() {
-        "review_revision" => "native_review",
-        "verify_pr" => "dgx2_verify_pr",
-        _ => return None,
-    };
     let admitted_detail = receipts[1]["detail"].as_object()?;
     if receipts[1]["fact"] != "admitted"
         || admitted_detail.get("local_run_id").and_then(Value::as_str) != Some(local_run_id)

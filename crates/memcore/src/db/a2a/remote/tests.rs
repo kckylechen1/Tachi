@@ -102,6 +102,7 @@ fn setup(
     };
     let access = RemoteTaskAccess {
         destination_agent_identity_id: "gateway".into(),
+        workspace_grants: vec![],
         destination_host_id: "destination-host".into(),
         grants: vec![RemoteJobGrant {
             repository: REPOSITORY.into(),
@@ -112,8 +113,8 @@ fn setup(
 }
 
 fn body(request: &mut NewRemoteTask, binding: &VerifiedAdmissionBinding) {
-    request.canonical_body = serde_json::to_string(&json!({
-        "kind": A2A_REMOTE_JOB_KIND,
+    let mut value = json!({
+        "kind": request.header.target.kind(),
         "sender": binding.agent_identity_id,
         "recipient": request.recipient_agent_identity_id,
         "trust_domain": binding.trust_domain,
@@ -121,14 +122,18 @@ fn body(request: &mut NewRemoteTask, binding: &VerifiedAdmissionBinding) {
         "nonce": request.nonce,
         "issued_at": request.issued_at,
         "expires_at": request.expires_at,
-        "repository": request.header.repository,
-        "head_sha": request.header.head_sha,
         "origin_claim": {"claim_id": request.header.origin_claim_id,
                          "transition_version": request.header.origin_claim_version},
-        "job": request.header.job,
         "question": "private request text must never appear in a task snapshot"
-    }))
-    .unwrap();
+    });
+    value.as_object_mut().unwrap().extend(
+        serde_json::to_value(&request.header.target)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    request.canonical_body = value.to_string();
 }
 
 fn request(id: &str, binding: &VerifiedAdmissionBinding) -> NewRemoteTask {
@@ -138,10 +143,10 @@ fn request(id: &str, binding: &VerifiedAdmissionBinding) -> NewRemoteTask {
         canonical_body: String::new(),
         nonce: format!("nonce-{id}"),
         header: RemoteTaskHeader {
-            repository: REPOSITORY.into(),
-            job: "review_revision".into(),
-            head_sha: "a".repeat(40),
-            pull_request: None,
+            target: RemoteTaskTarget::ReviewRevision {
+                repository: REPOSITORY.into(),
+                head_sha: "a".repeat(40),
+            },
             origin_claim_id: "origin-claim".into(),
             origin_claim_version: 3,
             destination_host_id: "destination-host".into(),
@@ -335,7 +340,10 @@ fn sender_wide_replay_nonce_and_body_header_binding_cannot_be_reassigned() {
     insert_remote_rejection(&conn, &binding, &gateway, &access, &first).unwrap();
     let mut changed = first.clone();
     changed.envelope_id = "cross-repository".into();
-    changed.header.repository = OTHER_REPOSITORY.into();
+    changed.header.target = RemoteTaskTarget::ReviewRevision {
+        repository: OTHER_REPOSITORY.into(),
+        head_sha: "a".repeat(40),
+    };
     body(&mut changed, &binding);
     assert!(matches!(
         insert_remote_rejection(&conn, &binding, &gateway, &access, &changed),
@@ -351,7 +359,10 @@ fn sender_wide_replay_nonce_and_body_header_binding_cannot_be_reassigned() {
         "nonce cannot move to another key"
     );
     let mut mismatched = request("header-mismatch", &binding);
-    mismatched.header.repository = OTHER_REPOSITORY.into();
+    mismatched.header.target = RemoteTaskTarget::ReviewRevision {
+        repository: OTHER_REPOSITORY.into(),
+        head_sha: "a".repeat(40),
+    };
     assert!(matches!(
         insert_remote_rejection(&conn, &binding, &gateway, &access, &mismatched),
         Err(MemoryError::InvalidArg(_))
@@ -428,7 +439,14 @@ fn first_admission_tolerates_a_bounded_origin_clock_ahead_but_never_local_expiry
 #[test]
 fn retained_task_quota_bounds_one_issuer_and_never_blocks_replay() {
     let conn = memory_connection();
-    let (binding, gateway, access) = setup(&conn);
+    let (binding, gateway, mut access) = setup(&conn);
+    access.workspace_grants.push(workspace_grant());
+    let workspace = workspace_request(
+        "quota-workspace",
+        &binding,
+        RemoteWorkspaceOperation::Inspect,
+    );
+    insert_remote_rejection(&conn, &binding, &gateway, &access, &workspace).unwrap();
     let first = request("first", &binding);
     let task =
         created(insert_remote_rejection(&conn, &binding, &gateway, &access, &first).unwrap());
@@ -452,7 +470,7 @@ fn retained_task_quota_bounds_one_issuer_and_never_blocks_replay() {
                 'bulk-key-' || x,created_at,expires_at,current_state,state_version,
                 canonical_project,'bulk-nonce-' || x,remote_metadata
          FROM a2a_envelopes JOIN seq WHERE envelope_id='first'",
-        MAX_RETAINED_REMOTE_TASKS_PER_PEER - 1,
+        MAX_RETAINED_REMOTE_TASKS_PER_PEER - 2,
     ))
     .unwrap();
     let refused = insert_remote_rejection(
@@ -521,7 +539,10 @@ fn reads_counts_cursors_and_replay_recheck_principal_domain_destination_host_and
         job: "review_revision".into(),
     });
     let mut hidden = request("other-repository", &binding);
-    hidden.header.repository = OTHER_REPOSITORY.into();
+    hidden.header.target = RemoteTaskTarget::ReviewRevision {
+        repository: OTHER_REPOSITORY.into(),
+        head_sha: "a".repeat(40),
+    };
     body(&mut hidden, &binding);
     insert_remote_rejection(&conn, &binding, &gateway, &broad, &hidden).unwrap();
     // Tie the timestamps so the envelope ID determines page order and cursor continuation.
@@ -897,7 +918,10 @@ fn admit_remote_task_enforces_resource_slot_limit_and_claim_conflict() {
     );
 
     let mut conflicting_head_req = request("conflict-head", &binding);
-    conflicting_head_req.header.head_sha = "b".repeat(40);
+    conflicting_head_req.header.target = RemoteTaskTarget::ReviewRevision {
+        repository: REPOSITORY.into(),
+        head_sha: "b".repeat(40),
+    };
     body(&mut conflicting_head_req, &binding);
     let conflict = admit_remote_task(
         &conn,
@@ -1639,4 +1663,402 @@ fn review_read_obeys_current_binding_and_grants_and_retention_scrubs_atomically(
         .unwrap(),
         0
     );
+}
+
+fn workspace_grant() -> RemoteWorkspaceGrant {
+    use RemoteWorkspaceOperation::*;
+    RemoteWorkspaceGrant {
+        workspace_id: "desk".into(),
+        operations: vec![Inspect, PrepareEdit, ApplyEdit],
+    }
+}
+
+fn workspace_request(
+    id: &str,
+    binding: &VerifiedAdmissionBinding,
+    operation: RemoteWorkspaceOperation,
+) -> NewRemoteTask {
+    let mut task = request(id, binding);
+    task.header.target = RemoteTaskTarget::WorkspaceAgent {
+        workspace_id: "desk".into(),
+        enrollment_revision: 7,
+        workspace_operation: operation,
+        baseline_digest: Some("a".repeat(64)),
+    };
+    body(&mut task, binding);
+    task
+}
+
+fn workspace_spec(id: &str, writable: bool) -> RemoteLocalAdmissionSpec {
+    RemoteLocalAdmissionSpec {
+        canonical_project: "d".repeat(64),
+        adapter_kind: RemoteAdapterKind::NativeWorkspace,
+        policy_profile: "workspace".into(),
+        resource_slot: format!("slot-{id}"),
+        max_concurrent_runs: 1,
+        lease_ttl_secs: 600,
+        issue_ref: format!("issue-{id}"),
+        worktree_path: format!("/staging/{id}"),
+        writable,
+    }
+}
+
+#[test]
+fn replay_keys_and_nonces_span_protocol_versions_in_both_directions() {
+    let conn = memory_connection();
+    let (binding, gateway, mut access) = setup(&conn);
+    access.workspace_grants.push(workspace_grant());
+    let git = request("git", &binding);
+    let workspace = workspace_request("workspace", &binding, RemoteWorkspaceOperation::Inspect);
+    let mut forged = workspace.clone();
+    forged.header.target =
+        workspace_request("workspace", &binding, RemoteWorkspaceOperation::ApplyEdit)
+            .header
+            .target;
+    assert!(matches!(
+        insert_remote_rejection(&conn, &binding, &gateway, &access, &forged),
+        Err(MemoryError::InvalidArg(_))
+    ));
+    assert_eq!(counts(&conn), (0, 0));
+    let reject =
+        |task: &NewRemoteTask| insert_remote_rejection(&conn, &binding, &gateway, &access, task);
+    for (original, other) in [(&git, &workspace), (&workspace, &git)] {
+        let snapshot = created(reject(original).unwrap());
+        let before = counts(&conn);
+        for reuse_key in [true, false] {
+            let mut attempt = other.clone();
+            attempt.envelope_id = "collision".into();
+            attempt.idempotency_key = if reuse_key {
+                original.idempotency_key.clone()
+            } else {
+                "new-key".into()
+            };
+            attempt.nonce = if reuse_key {
+                "new-nonce".into()
+            } else {
+                original.nonce.clone()
+            };
+            body(&mut attempt, &binding);
+            assert!(matches!(reject(&attempt), Err(MemoryError::Duplicate(_))));
+        }
+        assert_eq!(counts(&conn), before);
+        assert_eq!(
+            reject(original).unwrap(),
+            RemoteTaskInsertOutcome::Replay(snapshot.clone())
+        );
+        assert_eq!(
+            find_authorized_remote_task_by_idempotency_key(
+                &conn,
+                &binding,
+                &access,
+                &original.idempotency_key
+            )
+            .unwrap(),
+            Some(snapshot)
+        );
+    }
+    assert_eq!(
+        list_remote_tasks(&conn, &binding, &access, 10, None)
+            .unwrap()
+            .total_size,
+        2
+    );
+    let mut denied = access.clone();
+    denied.workspace_grants.clear();
+    assert!(find_authorized_remote_task_by_idempotency_key(
+        &conn,
+        &binding,
+        &denied,
+        &workspace.idempotency_key
+    )
+    .unwrap()
+    .is_none());
+    assert_eq!(
+        list_remote_tasks(&conn, &binding, &denied, 10, None)
+            .unwrap()
+            .total_size,
+        1
+    );
+}
+
+#[test]
+fn read_only_workspace_jobs_bind_real_revision_and_only_prepare_can_stage() {
+    use RemoteWorkspaceApplyState::*;
+    use RemoteWorkspaceOperation::*;
+    let conn = memory_connection();
+    let (binding, gateway, mut access) = setup(&conn);
+    access.workspace_grants.push(workspace_grant());
+    for (id, op) in [("inspect", Inspect), ("prepare", PrepareEdit)] {
+        let req = workspace_request(id, &binding, op);
+        let admit = |writable| {
+            admit_remote_task(
+                &conn,
+                &binding,
+                &gateway,
+                &access,
+                &req,
+                &RemoteAdmissionDecision::Admit(workspace_spec(id, writable)),
+            )
+        };
+        assert!(admit(true).is_err());
+        let run = created(admit(false).unwrap()).run.unwrap();
+        let claim = get_claim(&conn, &run.local_claim_id).unwrap().unwrap();
+        assert_eq!(claim.state, ClaimState::Active);
+        assert_eq!(claim.mode, Some(WorkClaimMode::ReadOnly));
+        assert_eq!(claim.branch, "workspace:desk");
+        assert_eq!(claim.role.as_deref(), Some("remote_workspace"));
+        assert_eq!(claim.expected_head.as_deref(), Some("workspace:desk@rev:7"));
+        assert_eq!(
+            claim.declared_file_scope.as_deref(),
+            Some("readonly:remote_workspace")
+        );
+        record_remote_task_started(&conn, &gateway, id, None).unwrap();
+        let stage = record_remote_workspace_stage(&conn, &gateway, id, Prepared, None);
+        if op == Inspect {
+            assert!(stage.is_err());
+        } else {
+            assert_eq!(stage.unwrap().apply_state, Some(Prepared));
+            assert!(record_remote_workspace_stage(&conn, &gateway, id, Applying, None).is_err());
+        }
+        let output = RemoteWorkspaceOutput::new("summary".into(), None, vec![]);
+        let done = complete_remote_workspace_task(
+            &conn,
+            &gateway,
+            id,
+            RemoteWorkspaceOutcome::Completed,
+            &output,
+        )
+        .unwrap();
+        assert!(matches!(done, RemoteTerminalTransition::Applied(r)
+                if r.apply_state == (op == PrepareEdit).then_some(Prepared)));
+        assert_eq!(
+            get_claim(&conn, &run.local_claim_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            ClaimState::Released
+        );
+    }
+}
+
+#[test]
+fn writable_workspace_exclusion_staging_atomic_terminal_and_retention() {
+    use RemoteWorkspaceApplyState::*;
+    use RemoteWorkspaceOperation::*;
+    let mut conn = memory_connection();
+    let (binding, gateway, mut access) = setup(&conn);
+    access.workspace_grants.push(workspace_grant());
+    let admit = |id: &str| {
+        created(
+            admit_remote_task(
+                &conn,
+                &binding,
+                &gateway,
+                &access,
+                &workspace_request(id, &binding, ApplyEdit),
+                &RemoteAdmissionDecision::Admit(workspace_spec(id, true)),
+            )
+            .unwrap(),
+        )
+    };
+    let apply = workspace_request("edit", &binding, ApplyEdit);
+    assert!(admit_remote_task(
+        &conn,
+        &binding,
+        &gateway,
+        &access,
+        &apply,
+        &RemoteAdmissionDecision::Admit(workspace_spec("edit", false))
+    )
+    .is_err());
+    let task = admit("edit");
+    let run = task.run.unwrap();
+    assert_eq!(run.apply_state, Some(Pending));
+    let claim = get_claim(&conn, &run.local_claim_id).unwrap().unwrap();
+    assert_eq!(claim.mode, Some(WorkClaimMode::Writable));
+    assert_eq!(
+        claim.declared_file_scope.as_deref(),
+        Some("workspace:apply_edit")
+    );
+    let collision = admit("other");
+    assert!(collision.run.is_none());
+    assert_eq!(
+        collision.receipts[1].detail,
+        Some(RemoteReceiptDetail::Refusal {
+            reason: RemoteRejectionReason::ClaimConflict
+        })
+    );
+    let stage = |state, output: Option<&RemoteWorkspaceOutput>| {
+        record_remote_workspace_stage(&conn, &gateway, "edit", state, output)
+    };
+    assert!(stage(Prepared, None).is_err());
+    record_remote_task_started(&conn, &gateway, "edit", None).unwrap();
+    assert!(stage(Applying, None).is_err());
+    let too_many_files = RemoteWorkspaceOutput::new("diff".into(), None, vec!["x".repeat(16384)]);
+    assert!(stage(Prepared, Some(&too_many_files)).is_err());
+    let staged = RemoteWorkspaceOutput::new("diff".into(), None, vec!["src/lib.rs".into()]);
+    assert_eq!(
+        stage(Prepared, Some(&staged)).unwrap().apply_state,
+        Some(Prepared)
+    );
+    let complete = |result: &RemoteWorkspaceOutput| {
+        complete_remote_workspace_task(
+            &conn,
+            &gateway,
+            "edit",
+            RemoteWorkspaceOutcome::Completed,
+            result,
+        )
+    };
+    assert!(complete(&staged).is_err());
+    assert_eq!(stage(Applying, None).unwrap().apply_state, Some(Applying));
+    let oversized = RemoteWorkspaceOutput::new(
+        "界".repeat(MAX_REMOTE_WORKSPACE_BYTES / 3 + 1),
+        None,
+        vec![],
+    );
+    assert!(complete(&oversized).is_err());
+    let result = RemoteWorkspaceOutput::new(
+        "é".repeat(MAX_REMOTE_WORKSPACE_BYTES / 2),
+        Some("f".repeat(64)),
+        staged.changed_files.clone(),
+    );
+    // Occupy the next receipt version so the final INSERT fails after the
+    // result, run, envelope and claim have all been updated.
+    let shift_started = |delta: i64| {
+        assert_eq!(
+            conn.execute(
+                "UPDATE a2a_delivery_receipts SET envelope_version=envelope_version+?1
+                 WHERE envelope_id='edit' AND state='remote_started'",
+                [delta],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    shift_started(1);
+    assert!(matches!(
+        complete(&result),
+        Err(MemoryError::Sqlite(rusqlite::Error::SqliteFailure(err, _)))
+            if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+    ));
+    shift_started(-1);
+    assert_eq!(
+        read_run_row(&conn, "edit").unwrap().unwrap().apply_state,
+        Some(Applying)
+    );
+    assert_eq!(
+        get_claim(&conn, &claim.claim_id).unwrap().unwrap().state,
+        ClaimState::Active
+    );
+    assert_eq!(
+        read_authorized_remote_workspace_output(&conn, &binding, &access, "edit").unwrap(),
+        Some(staged)
+    );
+    assert!(
+        matches!(complete(&result).unwrap(), RemoteTerminalTransition::Applied(r)
+            if r.apply_state == Some(Applied))
+    );
+    assert_eq!(
+        get_claim(&conn, &claim.claim_id).unwrap().unwrap().state,
+        ClaimState::Released
+    );
+    let snapshot =
+        find_authorized_remote_task_by_idempotency_key(&conn, &binding, &access, "key-edit")
+            .unwrap()
+            .unwrap();
+    assert_eq!(snapshot.envelope.current_state, "remote_completed");
+    assert_eq!(
+        snapshot.receipts.last().unwrap().receipt.state,
+        "remote_completed"
+    );
+    let mut denied = access.clone();
+    denied.workspace_grants[0].operations = vec![Inspect];
+    assert!(
+        read_authorized_remote_workspace_output(&conn, &binding, &denied, "edit")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        find_authorized_remote_task_by_idempotency_key(&conn, &binding, &denied, "key-edit")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        read_authorized_remote_workspace_output(&conn, &binding, &access, "edit").unwrap(),
+        Some(result)
+    );
+    assert!(matches!(
+        complete(&RemoteWorkspaceOutput::new("late".into(), None, vec![])).unwrap(),
+        RemoteTerminalTransition::AlreadyTerminal(_)
+    ));
+    let next = admit("conflict").run.unwrap();
+    record_remote_task_started(&conn, &gateway, "conflict", None).unwrap();
+    record_remote_task_cancel_requested(&conn, &binding, &gateway, &access, "conflict")
+        .unwrap()
+        .unwrap();
+    record_remote_workspace_stage(&conn, &gateway, "conflict", Prepared, None).unwrap();
+    let conflict = RemoteWorkspaceOutput::new("baseline mismatch".into(), None, vec![]);
+    let terminal = complete_remote_workspace_task(
+        &conn,
+        &gateway,
+        "conflict",
+        RemoteWorkspaceOutcome::Conflict,
+        &conflict,
+    )
+    .unwrap();
+    assert!(matches!(terminal, RemoteTerminalTransition::Applied(r)
+            if r.apply_state == Some(Conflict) && r.lifecycle_state == RemoteRunLifecycleState::Failed));
+    let failed = read_remote_task(&conn, &binding, &access, "conflict")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        failed.receipts.last().unwrap().receipt.state,
+        "remote_failed"
+    );
+    assert_eq!(
+        get_claim(&conn, &next.local_claim_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        ClaimState::Released
+    );
+    conn.execute("UPDATE a2a_delivery_receipts SET occurred_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-91 days') WHERE envelope_id='edit' AND state='remote_completed'", []).unwrap();
+    crate::db::gc_tables(&mut conn, &GcConfig::default(), StoreProfile::TachiFull).unwrap();
+    assert!(
+        read_authorized_remote_workspace_output(&conn, &binding, &access, "edit")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT envelope_id FROM a2a_remote_workspace_results",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "conflict"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM a2a_remote_workspace_results",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    conn.execute(
+        "INSERT INTO identity_admission_verification_revocations
+        (revocation_id,admission_id,issuer_id,evidence_digest,evidence_ref,nonce,revoked_at)
+        VALUES ('revoke-origin',?1,?2,?3,'attestation:operator:retired-key','revoke-origin',?4)",
+        params![
+            binding.admission_id,
+            binding.issuer_id,
+            "b".repeat(64),
+            now_utc_iso()
+        ],
+    )
+    .unwrap();
+    assert!(read_authorized_remote_workspace_output(&conn, &binding, &access, "conflict").is_err());
 }

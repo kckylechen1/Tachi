@@ -1,7 +1,9 @@
 //! Bounded origin submission state, using the existing admission and WorkClaim.
 //! A reserved attempt is durable before I/O. It is not a destination receipt.
 
-use super::{resolve_current_local_admission, A2aTransitionActor, MAX_REMOTE_JOB_BYTES};
+use super::{
+    resolve_current_local_admission, A2aTransitionActor, RemoteTaskTarget, MAX_REMOTE_JOB_BYTES,
+};
 use crate::db::common::{normalize_utc_iso, now_utc_iso, with_composable_write};
 use crate::db::session_claims::{get_claim, work_claim_project, ClaimState};
 use crate::error::MemoryError;
@@ -12,7 +14,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RemoteSubmissionBinding {
     pub issuer_id: String,
     pub canonical_project: String,
@@ -20,9 +21,10 @@ pub struct RemoteSubmissionBinding {
     pub destination_host_id: String,
     pub destination_key_sha256: String,
     pub endpoint: String,
-    pub repository: String,
-    pub job: String,
-    pub head_sha: String,
+    // The closed target keeps the original flat v1 JSON, including legacy
+    // verify_pr bindings whose pull request is only in the frozen body.
+    #[serde(flatten)]
+    pub target: RemoteTaskTarget,
     pub origin_claim_id: String,
     pub origin_claim_version: i64,
 }
@@ -50,6 +52,8 @@ pub struct RemoteSubmission {
     pub remote_task_id: Option<String>,
     pub remote_receipt: Option<Value>,
     pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_at: Option<String>,
 }
 
 pub struct RemoteSubmissionAttempt {
@@ -103,7 +107,7 @@ fn authorize(
         || claim.state != ClaimState::Active
         || claim.mode.is_none()
         || claim.transition_version != binding.origin_claim_version
-        || claim.expected_head.as_deref() != Some(&binding.head_sha)
+        || claim.expected_head.as_deref() != Some(binding.target.claim_fields().1.as_str())
         || work_claim_project(conn, &claim.claim_id)?.as_deref() != Some(&binding.canonical_project)
         || claim
             .lease_expires_at
@@ -124,7 +128,7 @@ fn authorize(
     Ok(())
 }
 
-const COLUMNS: &str = "submission_id,origin_agent_identity_id,origin_admission_id,binding,idempotency_key,nonce,trust_domain,body,body_digest,issued_at,expires_at,current_state,state_version,attempts,attempt_until,last_error,retry_allowed,remote_task_id,remote_receipt,updated_at";
+const COLUMNS: &str = "submission_id,origin_agent_identity_id,origin_admission_id,binding,idempotency_key,nonce,trust_domain,body,body_digest,issued_at,expires_at,current_state,state_version,attempts,attempt_until,last_error,retry_allowed,remote_task_id,remote_receipt,updated_at,cancel_requested_at";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteSubmission> {
     let json = |index| -> rusqlite::Result<Value> {
@@ -164,18 +168,45 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteSubmission> {
             None
         },
         updated_at: row.get(19)?,
+        cancel_requested_at: row.get(20)?,
     })
 }
 
+// All callers hold the origin write transaction. Fence a crashed sender even
+// when cancellation or the attempt budget prevents another reservation.
 fn read(
     conn: &Connection,
     actor: &A2aTransitionActor,
     id: &str,
 ) -> Result<RemoteSubmission, MemoryError> {
-    conn.query_row(
-        &format!("SELECT {COLUMNS} FROM a2a_remote_submissions WHERE submission_id=?1 AND origin_agent_identity_id=?2"),
-        params![id, actor.agent_identity_id], row,
-    ).optional()?.ok_or_else(|| invalid("not found"))
+    let query = format!(
+        "SELECT {COLUMNS} FROM a2a_remote_submissions
+         WHERE submission_id=?1 AND origin_agent_identity_id=?2"
+    );
+    let load = || {
+        conn.query_row(&query, params![id, actor.agent_identity_id], row)
+            .optional()?
+            .ok_or_else(|| invalid("not found"))
+    };
+    let current = load()?;
+    if current.current_state == "in_flight"
+        && current
+            .attempt_until
+            .as_deref()
+            .map(timestamp)
+            .transpose()?
+            .is_some_and(|until| until <= jiff::Timestamp::now())
+    {
+        conn.execute(
+            "UPDATE a2a_remote_submissions SET current_state='unknown',attempt_token=NULL,
+             attempt_until=NULL,last_error='attempt_lease_expired',state_version=state_version+1,
+             retry_allowed=(retry_allowed AND attempts<3 AND cancel_requested_at IS NULL),updated_at=?3
+             WHERE submission_id=?1 AND origin_agent_identity_id=?2 AND current_state='in_flight'",
+            params![id, actor.agent_identity_id, now_utc_iso()],
+        )?;
+        return load();
+    }
+    Ok(current)
 }
 
 pub fn read_remote_submission(
@@ -185,6 +216,50 @@ pub fn read_remote_submission(
 ) -> Result<RemoteSubmission, MemoryError> {
     with_composable_write(conn, |conn| {
         admission(conn, actor)?;
+        read(conn, actor, id)
+    })
+}
+
+/// Freeze further sends without inventing a destination receipt. An unsent
+/// workspace submission is blocked locally. An outstanding POST can
+/// still report its task id so the origin can forward the cancellation.
+pub fn mark_remote_submission_cancel_requested(
+    conn: &Connection,
+    actor: &A2aTransitionActor,
+    id: &str,
+) -> Result<RemoteSubmission, MemoryError> {
+    with_composable_write(conn, |conn| {
+        admission(conn, actor)?;
+        let current = read(conn, actor, id)?;
+        if current.cancel_requested_at.is_some() {
+            return Ok(current);
+        }
+        let changed = conn.execute(
+            "UPDATE a2a_remote_submissions SET cancel_requested_at=?3,updated_at=?3,
+                current_state=CASE WHEN ?4 THEN 'blocked' ELSE current_state END,
+                last_error=CASE WHEN ?4 THEN 'canceled_before_send' ELSE last_error END,
+                retry_allowed=0,state_version=state_version+1
+             WHERE submission_id=?1 AND origin_agent_identity_id=?2
+               AND current_state IN ('pending','in_flight','unknown','submitted','working')
+               AND cancel_requested_at IS NULL",
+            params![
+                id,
+                actor.agent_identity_id,
+                now_utc_iso(),
+                current.current_state == "pending"
+                    && current.attempts == 0
+                    && current.remote_task_id.is_none()
+                    && matches!(
+                        current.binding.target,
+                        RemoteTaskTarget::WorkspaceAgent { .. }
+                    )
+            ],
+        )?;
+        if changed != 1 {
+            return Err(invalid(
+                "cannot request cancellation of a terminal submission",
+            ));
+        }
         read(conn, actor, id)
     })
 }
@@ -207,20 +282,24 @@ pub fn prepare_remote_submission(
             .ok_or_else(|| invalid("missing immutable field"))
     };
     for (field, expected) in [
-        ("kind", super::A2A_REMOTE_JOB_KIND),
+        ("kind", binding.target.kind()),
         ("sender", actor.agent_identity_id.as_str()),
         ("recipient", binding.destination.as_str()),
-        ("repository", binding.repository.as_str()),
-        ("job", binding.job.as_str()),
-        ("head_sha", binding.head_sha.as_str()),
+        ("job", binding.target.job()),
     ] {
         if text(field)? != expected {
             return Err(invalid("body and authority binding differ"));
         }
     }
+    if let Some((repository, head)) = binding.target.git() {
+        if text("repository")? != repository || text("head_sha")? != head {
+            return Err(invalid("body and Git binding differ"));
+        }
+    } else {
+        binding.target.validate_body(&body)?;
+    }
     if body["origin_claim"]["claim_id"].as_str() != Some(&binding.origin_claim_id)
         || body["origin_claim"]["transition_version"].as_i64() != Some(binding.origin_claim_version)
-        || !matches!(binding.job.as_str(), "review_revision" | "verify_pr")
         || binding.canonical_project.is_empty()
     {
         return Err(invalid("body and origin WorkClaim differ"));
@@ -297,7 +376,8 @@ pub fn reserve_remote_submission(
         admission(conn, actor)?;
         let submission = read(conn, actor, id)?;
         let now = jiff::Timestamp::now();
-        if !submission.retry_allowed
+        if submission.cancel_requested_at.is_some()
+            || !submission.retry_allowed
             || matches!(
                 submission.current_state.as_str(),
                 "refused"
@@ -379,7 +459,7 @@ pub fn remote_submission_attempt_is_current(
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM a2a_remote_submissions WHERE submission_id=?1 AND
              origin_agent_identity_id=?2 AND attempt_token=?3 AND current_state='in_flight'
-             AND unixepoch(attempt_until)>unixepoch(?4))",
+             AND cancel_requested_at IS NULL AND unixepoch(attempt_until)>unixepoch(?4))",
             params![
                 attempt.submission.submission_id,
                 actor.agent_identity_id,
@@ -449,7 +529,7 @@ pub fn finish_remote_submission(
         };
         let changed = conn.execute(
             "UPDATE a2a_remote_submissions SET current_state=?4,state_version=state_version+1,
-             attempt_token=NULL,attempt_until=NULL,last_error=?5,retry_allowed=?6,remote_task_id=?7,
+             attempt_token=NULL,attempt_until=NULL,last_error=?5,retry_allowed=(?6 AND cancel_requested_at IS NULL),remote_task_id=?7,
              remote_receipt=?8,updated_at=?9 WHERE submission_id=?1 AND origin_agent_identity_id=?2
              AND attempt_token=?3 AND current_state='in_flight'",
             params![
@@ -483,9 +563,28 @@ fn submission_state_rank(state: &str) -> Result<u8, MemoryError> {
     }
 }
 
+const V1: &str = "urn:tachi:a2a:ext:provenance-receipt:v1";
+const V2: &str = "urn:tachi:a2a:ext:provenance-receipt:v2";
+
+fn provenance(receipt: &Value) -> Result<(&str, &serde_json::Map<String, Value>), MemoryError> {
+    let metadata = &receipt["metadata"];
+    let key = match (metadata.get(V1), metadata.get(V2)) {
+        (Some(_), None) => V1,
+        (None, Some(_)) => V2,
+        _ => return Err(invalid("missing or ambiguous provenance metadata")),
+    };
+    Ok((
+        key,
+        metadata[key]
+            .as_object()
+            .ok_or_else(|| invalid("invalid provenance"))?,
+    ))
+}
+
 fn receipt_revision(receipt: &Value) -> Result<i64, MemoryError> {
-    receipt
-        .pointer("/metadata/urn:tachi:a2a:ext:provenance-receipt:v1/revision")
+    provenance(receipt)?
+        .1
+        .get("revision")
         .and_then(Value::as_i64)
         .filter(|rev| *rev >= 2)
         .ok_or_else(|| invalid("reconciled receipt is missing a valid revision"))
@@ -502,14 +601,21 @@ pub fn verify_append_only_provenance(
     if new_receipt.get("id").and_then(Value::as_str) != Some(task_id) {
         return Err(invalid("reconciled receipt task id mismatch"));
     }
-    fn provenance(receipt: &Value) -> Result<&serde_json::Map<String, Value>, MemoryError> {
-        receipt
-            .pointer("/metadata/urn:tachi:a2a:ext:provenance-receipt:v1")
-            .and_then(Value::as_object)
-            .ok_or_else(|| invalid("reconciled receipt is missing provenance metadata"))
+    let (old_version, old_prov) = provenance(old_receipt)?;
+    let (version, new_prov) = provenance(new_receipt)?;
+    if old_version != version {
+        return Err(invalid("cannot switch receipt profiles"));
     }
-    let old_prov = provenance(old_receipt)?;
-    let new_prov = provenance(new_receipt)?;
+    let target: &[&str] = if version == V2 {
+        &[
+            "workspace_id",
+            "enrollment_revision",
+            "workspace_operation",
+            "baseline_digest",
+        ]
+    } else {
+        &["repository", "head_sha"]
+    };
     for key in [
         "schema_version",
         "task_id",
@@ -519,13 +625,14 @@ pub fn verify_append_only_provenance(
         "destination",
         "destination_host_id",
         "trust_domain",
-        "repository",
-        "head_sha",
         "job",
         "origin_claim",
         "local_claim",
         "local_run_id",
-    ] {
+    ]
+    .into_iter()
+    .chain(target.iter().copied())
+    {
         let Some(old_val) = old_prov.get(key) else {
             return Err(invalid("existing receipt provenance is incomplete"));
         };
@@ -574,11 +681,26 @@ pub fn reconcile_remote_submission(
     with_composable_write(conn, |conn| {
         admission(conn, actor)?;
         let current = read(conn, actor, id)?;
+        let (version, fields) = provenance(receipt)?;
+        let v2 = matches!(
+            current.binding.target,
+            RemoteTaskTarget::WorkspaceAgent { .. }
+        );
+        if (version == V2) != v2
+            || (v2
+                && (fields.get("input_digest").and_then(Value::as_str)
+                    != Some(current.body_digest.as_str())
+                    || receipt["id"] != task_id))
+        {
+            return Err(invalid("wrong receipt profile or digest for submission"));
+        }
+        // A verified snapshot of a canceled v2 POST may arrive while the
+        // sender still owns its lease. Binding the ID fences that late reply.
+        let supersede =
+            current.current_state == "in_flight" && v2 && current.cancel_requested_at.is_some();
         if current.attempts == 0
-            || matches!(
-                current.current_state.as_str(),
-                "pending" | "blocked" | "in_flight"
-            )
+            || matches!(current.current_state.as_str(), "pending" | "blocked")
+            || (current.current_state == "in_flight" && !supersede)
         {
             return Err(invalid(
                 "cannot reconcile a submission that is pending, blocked, or in flight",
@@ -589,7 +711,11 @@ pub fn reconcile_remote_submission(
                 return Err(invalid("reconciled task id does not match submission"));
             }
         }
-        let old_rank = submission_state_rank(&current.current_state)?;
+        let old_rank = if supersede {
+            0
+        } else {
+            submission_state_rank(&current.current_state)?
+        };
         if let Some(old_receipt) = current.remote_receipt.as_ref() {
             let old_rev = receipt_revision(old_receipt)?;
             if new_rev < old_rev {

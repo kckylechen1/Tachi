@@ -42,6 +42,12 @@ mod imp {
         Other,
     }
 
+    impl std::os::fd::AsFd for AnchoredDirectory {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            std::os::fd::AsFd::as_fd(self.fd.as_ref())
+        }
+    }
+
     impl AnchoredDirectory {
         pub fn open_absolute(path: &Path) -> io::Result<Self> {
             if !path.is_absolute() {

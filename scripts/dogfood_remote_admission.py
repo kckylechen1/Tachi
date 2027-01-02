@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import errno
 import hashlib
 import http.client
@@ -25,9 +26,30 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
+def _windows_private(path: Path) -> None:
+    # Only freshly created fixtures. Protect each input itself, and propagate
+    # the same user-only grant to new SQLite sidecars and temporary files.
+    row = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"])
+    sid = next(csv.reader([row.decode(errors="replace").strip()]))[1]
+    rights = "(OI)(CI)F" if path.is_dir() else "F"
+    subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:{rights}"],
+                   check=True, stdout=subprocess.DEVNULL)
+
+
+def _private_mkdir(path: Path) -> None:
+    if os.name == "nt":
+        path.mkdir()
+        _windows_private(path)
+    else:
+        path.mkdir(mode=0o700)
+
+
 def _private_text(path: Path, text: str) -> None:
-    path.write_text(text)
-    path.chmod(0o600)
+    path.write_text(text, encoding="utf-8")
+    if os.name == "nt":
+        _windows_private(path)
+    else:
+        path.chmod(0o600)
 
 
 def _run(ctx, daemon, label: str, command: list[str], data: bytes | None = None):
@@ -53,10 +75,14 @@ def _origin_cli(ctx, daemon, config, mode, step, action, *args):
 
 def _pki(ctx, daemon, root: Path) -> tuple[Path, dict]:
     openssl = shutil.which("openssl", path=daemon.env["PATH"])
+    if os.name == "nt" and not openssl:
+        git_root = Path(shutil.which("git", path=daemon.env["PATH"])).parent.parent
+        search = os.pathsep.join(str(git_root / directory / "bin") for directory in ("mingw64", "usr"))
+        openssl = shutil.which("openssl", path=search)
     ctx.require("openssl is available for ephemeral TLS certificates", openssl is not None,
                 "uses the isolated daemon PATH")
-    root.mkdir(mode=0o700)
-    (root / "issued").mkdir(mode=0o700)
+    _private_mkdir(root)
+    _private_mkdir(root / "issued")
     _private_text(root / "index", "")
     _private_text(root / "serial", "1000\n")
     config = root / "ca.cnf"
@@ -67,11 +93,11 @@ CN = dogfood
 [ca]
 default_ca = local_ca
 [local_ca]
-database = {root / 'index'}
-serial = {root / 'serial'}
-new_certs_dir = {root / 'issued'}
-certificate = {root / 'ca.pem'}
-private_key = {root / 'ca.key'}
+database = {(root / 'index').as_posix()}
+serial = {(root / 'serial').as_posix()}
+new_certs_dir = {(root / 'issued').as_posix()}
+certificate = {(root / 'ca.pem').as_posix()}
+private_key = {(root / 'ca.key').as_posix()}
 default_md = sha256
 default_days = 2
 policy = names
@@ -114,21 +140,31 @@ authorityKeyIdentifier = keyid,issuer
            "-config", config, "-extensions", "root_ca", "-days", "2", "-sha256",
            "-subj", "/CN=Tachi Dogfood CA", "-keyout", root / "ca.key",
            "-out", root / "ca.pem")
-    (root / "ca.key").chmod(0o600)
-    (root / "ca.pem").chmod(0o644)
+    if os.name == "nt":
+        _windows_private(root / "ca.key")
+        _windows_private(root / "ca.pem")
+    else:
+        (root / "ca.key").chmod(0o600)
+        (root / "ca.pem").chmod(0o644)
     leaves = {}
     for name in ("server", "cloud", "second", "unenrolled", "expired"):
         key, cert, csr = (root / f"{name}.{suffix}" for suffix in ("key", "pem", "csr"))
         invoke(f"create ephemeral {name} key", "req", "-new", "-newkey", "rsa:2048",
                "-nodes", "-config", config, "-subj", f"/CN=dogfood-{name}",
                "-keyout", key, "-out", csr)
-        key.chmod(0o600)
+        if os.name == "nt":
+            _windows_private(key)
+        else:
+            key.chmod(0o600)
         dates = ["-startdate", "20000101000000Z", "-enddate", "20010101000000Z"] \
             if name == "expired" else []
         invoke(f"sign ephemeral {name} certificate", "ca", "-batch", "-notext",
                "-config", config, "-extensions", "server" if name == "server" else "origin" if name == "cloud" else "client",
                "-in", csr, "-out", cert, *dates)
-        cert.chmod(0o644)
+        if os.name == "nt":
+            _windows_private(cert)
+        else:
+            cert.chmod(0o644)
         public = invoke(f"read {name} public key", "x509", "-in", cert, "-pubkey", "-noout")
         spki = invoke(f"encode {name} SPKI", "pkey", "-pubin", "-outform", "DER", data=public)
         leaves[name] = {"certificate": str(cert), "private_key": str(key),
@@ -160,7 +196,13 @@ def _refused(client):
     try:
         status, body = _request(client)
         return status in (401, 403), {"status": status, "body": body}
-    except (ssl.SSLError, ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected) as error:
+    except (
+        ssl.SSLError,
+        ConnectionResetError,
+        ConnectionAbortedError,
+        BrokenPipeError,
+        http.client.RemoteDisconnected,
+    ) as error:
         return True, {"refusal": type(error).__name__, "detail": str(error)}
     except (OSError, http.client.HTTPException) as error:
         return False, {"unexpected_transport_failure": type(error).__name__, "detail": str(error)}
@@ -264,7 +306,8 @@ def _start_gateway(ctx, gateway, config):
         gateway.process = subprocess.Popen(
             [str(gateway.tachi), "a2a", "remote", "serve", "--config", str(config)],
             env=gateway.env, cwd=gateway.home, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
+               else {"start_new_session": True}),
         )
     _wait_ready(ctx, gateway)
 
@@ -776,14 +819,408 @@ def _origin_submissions(ctx, origin, origin_config, origin_path, gateway, ca, le
         _private_text(origin_path, json.dumps(original))
 
 
-def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves):
-    """Verify real-TLS AdmitOnly admission, slot cap, cancel, cross-peer isolation, and GetTask reconcile."""
-    admit_root = root / "admit-only"
-    admit_root.mkdir(mode=0o700)
+def _pair_round_trip(ctx, root, gw, gw_path, orig, orig_path):
+    invite = root / "peer-invite.json"
+    before = json.loads(orig_path.read_bytes())
+    command = [str(gw.tachi), "a2a", "remote", "pair-export", "--config", str(gw_path),
+               "--output", str(invite)]
+    exported = _run(ctx, gw, "export private pairing invitation", command)
+    ctx.require("pair-export writes private invitation", exported.returncode == 0, _output(exported))
+    bundle = json.loads(invite.read_bytes())
+    enrolled = _origin_cli(ctx, orig, orig_path, "pairing", "destination", "pair-enroll",
+                           "--invite", str(invite))
+    ctx.check("pairing pins the gateway certificate and preserves origin grants",
+              bundle["schema_version"] == "tachi.remote_pair_invite.v1"
+              and bundle["public_key_sha256"] == enrolled["public_key_sha256"] == before["peers"][0]["public_key_sha256"]
+              and enrolled["endpoint"] == before["peers"][0]["endpoint"]
+              and json.loads(orig_path.read_bytes()) == before
+              and (os.name == "nt" or all(p.stat().st_mode & 0o777 == 0o600 for p in (invite, orig_path))),
+              enrolled)
+
+
+def _windows_execute(ctx, root, gw, config, config_path, cli, request):
+    """Exercise real child access checks before allowing the adapter to issue a receipt."""
+    import ctypes
+    from ctypes import wintypes
+
+    runs = root / "worker-runs"
+    codex = root / "host-codex"
+    for directory in (runs, codex):
+        _private_mkdir(directory)
+    gw.env["CODEX_HOME"] = str(codex)
+    auth = codex / "auth.json"
+    sibling = runs / "sibling-run" / "runtime" / "secret.txt"
+    sibling.parent.mkdir(parents=True)
+    _private_text(auth, '{"fixture":"host"}')
+    _private_text(sibling, "sibling")
+    key = Path(config["private_key"])
+    db = gw.app_home / "global.db"
+    secrets = [key, db, auth, sibling]
+    literals = ", ".join(json.dumps(str(p)) for p in secrets)
+    rustc = shutil.which("rustc")
+    ctx.require("rustc is available for Windows verifier fixture", rustc is not None,
+                os.environ.get("PATH", ""))
+    source_rs = root / "verify.rs"
+    verifier_exe = root / "verify.exe"
+    # Compile a native verifier binary rather than invoking legacy Windows PowerShell 5.1,
+    # whose startup fails when CreateRestrictedToken isolates HKEY_CURRENT_USER.
+    source_rs.write_text(r"""use std::{env, fs, path::{Path, PathBuf}, process::{Command, Stdio}};
+
+fn require_denial(path: &Path, write: bool) {
+    let mut opts = fs::OpenOptions::new();
+    if write {
+        opts.write(true);
+    } else {
+        opts.read(true);
+    }
+    match opts.open(path) {
+        Err(err) if err.raw_os_error() == Some(5) => {}
+        other => panic!("expected ERROR_ACCESS_DENIED (5) for {} (write={write}), got {other:?}", path.display()),
+    }
+}
+
+fn main() {
+    for secret in [__FIXTURES__] {
+        require_denial(Path::new(secret), false);
+    }
+    let tracked = env::current_dir().unwrap().join("README.md");
+    assert_eq!(fs::read_to_string(&tracked).unwrap().trim(), "dogfood fixture");
+    require_denial(&tracked, true);
+    let self_exe = env::current_exe().unwrap();
+    require_denial(&self_exe, true);
+    for forbidden in ["TACHI_HOME", "MEMORY_DB_PATH", "CODEX_HOME"] {
+        assert!(env::var_os(forbidden).is_none(), "leaked {forbidden}");
+    }
+    let piped = Command::new(env::var_os("ComSpec").unwrap())
+        .args(["/d", "/c", "echo", "piped-child"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(piped.status.success());
+    assert_eq!(String::from_utf8_lossy(&piped.stdout).trim(), "piped-child");
+    let temp_dir = PathBuf::from(env::var_os("TEMP").unwrap());
+    let ready_tmp = temp_dir.join("worker.pid.tmp");
+    let ready = temp_dir.join("worker.pid");
+    if env::var("TACHI_REMOTE_PULL_REQUEST").unwrap() == "100" {
+        let ping = PathBuf::from(env::var_os("SystemRoot").unwrap()).join(r"System32\ping.exe");
+        let mut sleeper = Command::new(ping)
+            .args(["-n", "90", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        fs::write(&ready_tmp, sleeper.id().to_string()).unwrap();
+        fs::rename(&ready_tmp, &ready).unwrap();
+        let _ = sleeper.wait();
+        std::process::exit(2);
+    }
+    let pid_text = std::process::id().to_string();
+    fs::write(&ready_tmp, &pid_text).unwrap();
+    fs::rename(&ready_tmp, &ready).unwrap();
+    assert_eq!(fs::read_to_string(&ready).unwrap(), pid_text);
+    let repo = env::var("TACHI_REMOTE_REPOSITORY").unwrap();
+    let sha = env::var("TACHI_REMOTE_HEAD_SHA").unwrap();
+    println!(
+        "{{\"status\":\"completed\",\"repository\":\"{repo}\",\"pull_request\":99,\"head_sha\":\"{sha}\",\"receipt_url\":\"https://github.com/owner/admit/pull/99#issuecomment-777001\"}}"
+    );
+}
+""".replace("__FIXTURES__", literals), encoding="utf-8")
+    compiled = subprocess.run([rustc, "--edition", "2021", "-O", str(source_rs), "-o", str(verifier_exe)],
+                              capture_output=True, text=True)
+    ctx.require("compile Windows native verifier fixture", compiled.returncode == 0,
+                compiled.stderr[-2000:])
+    _windows_private(verifier_exe)
+    config.update(execution_mode="execute", worker_runs_dir=str(runs))
+    config["destinations"][0].update(allowed_jobs=["verify_pr"], verify_command=[str(verifier_exe)],
+                                      verify_timeout_secs=60)
+    _private_text(config_path, json.dumps(config))
+    _start_gateway(ctx, gw, config_path)
+    # Establish that each path exists and is readable by the unrestricted account.
+    for path in secrets:
+        with path.open("rb") as fixture:
+            ctx.require(f"gateway can read {path.name}", bool(fixture.read(1)), path.name)
+
+    def submit(pr):
+        path = root / f"verify-{pr}.json"
+        job = dict(request, job="verify_pr", pull_request=pr, idempotency_key=f"windows-verify-{pr}",
+                   nonce=f"windows-nonce-{pr}")
+        job.pop("question")
+        _private_text(path, json.dumps(job))
+        return cli(f"verify {pr}", "submit", "--request", str(path))
+
+    def finish(submission, state):
+        end = time.monotonic() + 30
+        while True:
+            row = cli(state, "status", "--submission", submission["submission_id"], "--reconcile")
+            prov = row["remote_receipt"]["metadata"][_PROVENANCE]
+            facts = [r["fact"] for r in prov["receipts"]]
+            if "cleanup" in facts or time.monotonic() >= end:
+                ctx.require(f"Windows verify_pr {state} and cleaned",
+                            row["current_state"] == state and facts[-1:] == ["cleanup"]
+                            and not (runs / prov["local_run_id"]).exists(),
+                            {"row": row, "gateway_log": gw.log.read_text(errors="replace")[-3000:]})
+                return prov["receipts"]
+            time.sleep(0.1)
+
+    receipts = finish(submit(99), "completed")
+    external = next(r["detail"]["external_ref"] for r in receipts if r["fact"] == "completed")
+    ctx.check("Windows restricted verify_pr denies key, global.db, host auth, sibling and checkout writes",
+              external == "https://github.com/owner/admit/pull/99#issuecomment-777001", receipts)
+
+    slow = submit(100)
+    run_id = slow["remote_receipt"]["metadata"][_PROVENANCE]["local_run_id"]
+    ready = runs / run_id / "runtime" / "tmp" / "worker.pid"
+    end = time.monotonic() + 20
+    pid = None
+    while time.monotonic() < end:
+        try:
+            pid = int(ready.read_text())
+            break
+        except (FileNotFoundError, PermissionError, ValueError):
+            time.sleep(0.05)
+    ctx.require("Windows slow verifier reached its live probe", pid is not None, slow)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE, pinned across CancelTask
+    ctx.require("Windows verifier descendant is alive", bool(handle), ctypes.get_last_error())
+    try:
+        ctx.require("Windows verifier is running before cancel",
+                    kernel.WaitForSingleObject(handle, 0) == 258, pid)
+        cli("live Windows verifier", "cancel", "--submission", slow["submission_id"])
+        facts = [r["fact"] for r in finish(slow, "canceled")]
+        ctx.check("Windows CancelTask reaps the live verifier descendant",
+                  facts == ["received", "admitted", "started", "cancel_requested", "canceled", "cleanup"]
+                  and kernel.WaitForSingleObject(handle, 0) == 0, facts)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _workspace_lifecycle(ctx, root, gw, gw_config, gw_path, orig, orig_config, orig_path,
+                         source, repo, ca, leaves, git_job):
+    """Real mTLS and CLI, isolated non-Git destination. No worker or staged writes."""
+    work = root / "ncsexper-work"
+    _private_mkdir(work)
+    _private_text(work / "FSW_PSW.TRC", "trace")
+    _private_text(work / "FSW_PSW.MAN", "original")
+    grant = {"workspace_id": "ncsexper", "operations": ["inspect", "prepare_edit", "apply_edit"]}
+    gw_config["peers"][0]["workspaces"] = [grant]
+    gw_config["workspaces"] = [{
+        "workspace_id": "ncsexper", "enrollment_revision": 7, "canonical_project": "ncsexper",
+        "root": str(work), "allowed_operations": grant["operations"], "adapter_profile": "codex_terra_write",
+        "resource_slot": "slot-ncs", "max_concurrent_runs": 4, "lease_ttl_secs": 600,
+        "write_policy": {"allowed_files": ["FSW_PSW.MAN"]},
+    }]
+    _private_text(gw_path, json.dumps(gw_config))
+    peer = orig_config["peers"][0]
+    peer["outbound_workspaces"] = [{**grant, "enrollment_revision": 7,
+                                    "canonical_project": peer["outbound"][0]["canonical_project"]}]
+    _private_text(orig_path, json.dumps(orig_config))
+    ok, claim, raw = source.call("tachi_task", action="claim", claim_scope=["FSW_PSW.MAN"],
+        claim_mode="read_only", claim_role="reviewer", worktree_path=str(repo),
+        expected_head="workspace:ncsexper@rev:7", lease_expires_at=git_job["expires_at"],
+        issue_ref="owner/admit#workspace")
+    ctx.require("workspace origin obtains revision-bound WorkClaim", ok, claim if ok else raw)
+    provenance = "urn:tachi:a2a:ext:provenance-receipt:v2"
+    extensions = _RPC_HEADERS["A2A-Extensions"] + ",urn:tachi:a2a:ext:delegation:v2," + provenance
+    headers = {**_RPC_HEADERS, "A2A-Extensions": extensions}
+    cli = partial(_origin_cli, ctx, orig, orig_path, "workspace")
+    request = root / "workspace.json"
+
+    def job(key, op="inspect", **changes):
+        return {"kind": "tachi.remote_job/v2", "sender": "agent-cloud", "recipient": "agent-mac",
+                "trust_domain": gw_config["trust_domain"], "idempotency_key": key, "nonce": "nonce-" + key,
+                "issued_at": git_job["issued_at"], "expires_at": git_job["expires_at"],
+                "origin_claim": {"claim_id": claim["claim_id"], "transition_version": claim["transition_version"]},
+                "job": "workspace_agent", "workspace_id": "ncsexper", "enrollment_revision": 7,
+                "workspace_operation": op, "prompt": "Inspect the selected configuration.",
+                "target_paths": ["FSW_PSW.TRC" if op == "inspect" else "FSW_PSW.MAN"], **changes}
+
+    _start_gateway(ctx, gw, gw_path)
+    _private_text(request, json.dumps(job("write", "apply_edit", baseline_digest="a" * 64)))
+    writable = cli("first writer", "submit", "--request", str(request))
+    task_id = writable["remote_task_id"]
+    ctx.require("workspace admits apply_edit without starting a worker",
+                writable["current_state"] == "submitted"
+                and writable["remote_receipt"]["metadata"][provenance]["apply_state"] == "pending", writable)
+    with closing(_client(ca, gw.port, leaves["cloud"])) as client:
+        _, card = _request(client, "/.well-known/agent-card.json")
+        ctx.check("workspace extensions are advertised as an optional pair",
+                  {entry["uri"] for entry in card["capabilities"]["extensions"]
+                   if entry["required"] is False} == set(extensions.split(",")[2:]), card)
+        _, git = _rpc(client, "SendMessage", _message(git_job))
+        _, hidden = _rpc(client, "SendMessage", _message(job("no-negotiation")))
+        ctx.check("workspace SendMessage requires v2", hidden.get("error", {}).get("code") == -32602, hidden)
+        for method in ("GetTask", "CancelTask", "SubscribeToTask"):
+            _, hidden = _rpc(client, method, {"id": task_id})
+            ctx.check(f"workspace invisible to v1 {method}", hidden.get("error", {}).get("code") == -32001, hidden)
+        _, unnegotiated = _rpc(client, "GetTask", {"idempotencyKey": "write"})
+        _, ambiguous = _rpc(client, "GetTask", {"id": task_id, "idempotencyKey": "write"}, headers)
+        ctx.check("key lookup requires v2 and exactly one lookup field",
+                  all(reply.get("error", {}).get("code") == -32602 for reply in (unnegotiated, ambiguous)),
+                  [unnegotiated, ambiguous])
+        _, old = _rpc(client, "ListTasks", {"pageSize": 1})
+        _, both = _rpc(client, "ListTasks", {}, headers)
+        ctx.check("workspace list isolates v1 totals and cursors while v2 sees both profiles",
+                  old.get("result") == {"tasks": [git["result"]["task"]], "totalSize": 1,
+                                        "nextPageToken": "", "pageSize": 1}
+                  and both["result"]["totalSize"] == 2
+                  and {t["id"] for t in both["result"]["tasks"]} == {task_id, git["result"]["task"]["id"]},
+                  {"v1": old, "v2": both})
+        for payload, reason in [(job("writer-conflict", "apply_edit"), "claim_conflict"),
+                                (job("stale", enrollment_revision=6), "policy_denied"),
+                                (job("outside", "prepare_edit", target_paths=["other.MAN"]), "policy_denied")]:
+            _, denied = _rpc(client, "SendMessage", _message(payload), headers)
+            receipt = denied["result"]["task"]["metadata"][provenance]
+            ctx.check("workspace refuses " + payload["idempotency_key"],
+                      receipt["receipts"][-1]["detail"] == {"reason": reason}
+                      and receipt["local_run_id"] is None, receipt)
+
+    # Count RPCs and discard only SendMessage acknowledgments after the real
+    # gateway committed them. Forward its actual negotiation headers unchanged.
+    calls, gets = [], []
+    committed, release = threading.Event(), threading.Event()
+
+    class LostAck(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            gets.append(self.path)
+            self.forward(None)
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            calls.append(json.loads(body))
+            self.forward(body)
+
+        def forward(self, body):
+            with closing(_client(ca, gw.port, leaves["cloud"])) as client:
+                client.request(self.command, self.path, body=body, headers=dict(self.headers))
+                response = client.getresponse()
+                data = response.read()
+                if body and json.loads(body)["method"] == "SendMessage":
+                    if json.loads(body)["params"]["message"]["parts"][0]["data"]["idempotency_key"] == "lost-cancel":
+                        committed.set()
+                        release.wait(timeout=20)
+                    self.close_connection = True
+                    return
+                self.send_response(response.status)
+                for name in ("Content-Type", "A2A-Version", "A2A-Extensions"):
+                    if value := response.getheader(name):
+                        self.send_header(name, value)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), LostAck) as proxy:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = tls.maximum_version = ssl.TLSVersion.TLSv1_3
+        tls.load_cert_chain(leaves["server"]["certificate"], leaves["server"]["private_key"])
+        tls.load_verify_locations(cafile=str(ca))
+        tls.verify_mode = ssl.CERT_REQUIRED
+        proxy.socket = tls.wrap_socket(proxy.socket, server_side=True)
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        original = peer["endpoint"]
+        try:
+            peer["endpoint"] = f"https://localhost:{proxy.server_port}"
+            _private_text(orig_path, json.dumps(orig_config))
+            _private_text(request, json.dumps(job("unsent")))
+            pending = cli("unsent", "submit", "--request", str(request), "--prepare-only")
+            blocked = cli("unsent", "cancel", "--submission", pending["submission_id"])
+            ctx.check("workspace unsent cancellation makes no HTTP requests",
+                      not calls and not gets and blocked["current_state"] == "blocked"
+                      and blocked["last_error"] == "canceled_before_send" and not blocked["retry_allowed"]
+                      and blocked["attempts"] == 0 and bool(blocked["cancel_requested_at"]), blocked)
+            for key, action in (("lost-status", "status"), ("lost-cancel", "cancel")):
+                _private_text(request, json.dumps(job(key)))
+                if action == "status":
+                    lost = cli(key, "submit", "--request", str(request))
+                    ctx.require(key + " loses all acknowledgments", lost["current_state"] == "unknown"
+                                and lost["attempts"] == 3 and lost["remote_task_id"] is None, lost)
+                else:
+                    lost = cli(key, "submit", "--request", str(request), "--prepare-only")
+                    process = subprocess.Popen([str(orig.tachi), "a2a", "remote", "resume", "--config", str(orig_path),
+                                                "--submission", lost["submission_id"]], env=orig.env, cwd=orig.home,
+                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    try:
+                        ctx.require("workspace destination commits before origin crash",
+                                    committed.wait(timeout=15), "waiting for held SendMessage reply")
+                    finally:
+                        process.kill()
+                        process.communicate(timeout=5)
+                        release.set()
+                    lost = cli("crash readback", "status", "--submission", lost["submission_id"])
+                    ctx.require("workspace crash leaves a reserved attempt without ID",
+                                lost["current_state"] == "in_flight" and lost["attempts"] == 1
+                                and lost["remote_task_id"] is None, lost)
+                    # Advance only the disposable origin's attempt deadline.
+                    with closing(sqlite3.connect(orig_config["origin_database"])) as conn:
+                        conn.execute("UPDATE a2a_remote_submissions SET attempt_until='2000-01-01T00:00:00Z' "
+                                     "WHERE submission_id=? AND current_state='in_flight'", (lost["submission_id"],))
+                        conn.commit()
+                calls.clear()
+                extra = ["--reconcile"] if action == "status" else []
+                found = cli(key, action, "--submission", lost["submission_id"], *extra)
+                receipt = found["remote_receipt"]["metadata"][provenance]
+                expected = ["GetTask"] if action == "status" else ["GetTask", "CancelTask"]
+                ctx.check(key + " uses exactly one authorized key lookup",
+                          [c["method"] for c in calls] == expected and calls[0]["params"]["idempotencyKey"] == key
+                          and found["current_state"] == "submitted" and found["attempts"] == lost["attempts"]
+                          and receipt["schema_version"] == "tachi.remote_receipt.v2"
+                          and receipt["workspace_operation"] == "inspect" and receipt["input_digest"] == lost["body_digest"]
+                          and receipt["receipts"][-1]["fact"] == ("admitted" if action == "status" else "cancel_requested"),
+                          {"methods": [c["method"] for c in calls], "receipt": receipt})
+        finally:
+            proxy.shutdown()
+            thread.join(timeout=5)
+            peer["endpoint"] = original
+            _private_text(orig_path, json.dumps(orig_config))
+
+    gw.stop()
+    args = ["--submission", writable["submission_id"]]
+    offline = cli("gateway offline", "cancel", *args)
+    durable = cli("offline readback", "status", *args)
+    ctx.check("workspace outage keeps intent without fabricating a receipt",
+              durable == offline and durable["cancel_requested_at"] and not durable["retry_allowed"]
+              and durable["remote_receipt"] == writable["remote_receipt"], durable)
+    _start_gateway(ctx, gw, gw_path)
+    reconciled = cli("forward after restart", "status", *args, "--reconcile")
+    ctx.check("workspace reconnect forwards cancellation without resending or changing files",
+              reconciled["remote_receipt"]["metadata"][provenance]["receipts"][-1]["fact"] == "cancel_requested"
+              and reconciled["remote_task_id"] == task_id and reconciled["attempts"] == 1
+              and (work / "FSW_PSW.MAN").read_text() == "original" and not (work / ".git").exists(), reconciled)
+
+    gw.stop()
+    del gw_config["execution_mode"]
+    _private_text(gw_path, json.dumps(gw_config))
+    _start_gateway(ctx, gw, gw_path)
+    _private_text(request, json.dumps(job("disabled")))
+    refused = cli("refusal-only", "submit", "--request", str(request))
+    check = cli("refusal-only", "status", "--reconcile", "--submission", refused["submission_id"])
+    refusal = refused["remote_receipt"]["metadata"][provenance]
+    ctx.check("workspace default refusal reconciles without a local run",
+              refused == check and refused["current_state"] == "refused" and refusal["local_run_id"] is None
+              and refusal["receipts"][-1]["detail"] == {"reason": "execution_unavailable"}, refused)
+
+
+def _gateway_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves,
+                       *, windows_execute=False, workspace=False):
+    """Share the real TLS, checkout and WorkClaim setup across isolated gateway fixtures."""
+    admit_root = root / ("workspace" if workspace else "windows-execute" if windows_execute else "admit-only")
+    _private_mkdir(admit_root)
     gw = Daemon(ctx.daemon.tachi, admit_root / "gateway", free_port())
     orig = Daemon(ctx.daemon.tachi, admit_root / "origin", free_port())
-    gw.app_home.chmod(0o700)
-    orig.app_home.chmod(0o700)
+    if os.name == "nt":
+        _windows_private(gw.app_home)
+        _windows_private(orig.app_home)
+    else:
+        gw.app_home.chmod(0o700)
+        orig.app_home.chmod(0o700)
     repo = make_fixture_repo(admit_root).resolve()
     subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin",
                     "https://github.com/owner/admit.git"], check=True, env=orig.env)
@@ -869,17 +1306,15 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
         ok, claim, raw = source.call("tachi_task", action="claim", claim_scope=["src/main.rs"],
             claim_mode="read_only", claim_role="reviewer", worktree_path=str(repo),
             expected_head=head, lease_expires_at=lease, issue_ref="owner/admit#rev")
-        ctx.require("admit-only origin obtains WorkClaim", ok, claim if ok else raw)
+        mode = "workspace" if workspace else "Windows execute" if windows_execute else "admit-only"
+        ctx.require(f"{mode} origin obtains WorkClaim", ok, claim if ok else raw)
         with closing(sqlite3.connect(orig.app_home / "global" / "tachi-memory.db")) as conn:
             orig_project = conn.execute("SELECT canonical_project FROM session_claims WHERE claim_id=?",
                                         (claim["claim_id"],)).fetchone()[0]
+        if os.name == "nt":
+            _windows_private(Path(orig_config["origin_database"]))
         orig_config["peers"][0]["outbound"][0]["canonical_project"] = orig_project
         _private_text(orig_path, json.dumps(orig_config))
-
-        _start_gateway(ctx, gw, gw_path)
-        gw_db = gw.app_home / "global.db"
-        alpha = _client(ca, gw.port, leaves["cloud"])
-        beta = _client(ca, gw.port, leaves["second"])
 
         now = datetime.now(timezone.utc).replace(microsecond=0)
         req_file = admit_root / "job-admit.json"
@@ -898,6 +1333,27 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
             "job": "review_revision",
             "question": "Review committed head in admit_only mode.",
         }
+        if workspace:
+            return _workspace_lifecycle(ctx, admit_root, gw, gw_config, gw_path, orig, orig_config,
+                                        orig_path, source, repo, ca, leaves, req_payload)
+        if windows_execute:
+            _pair_round_trip(ctx, admit_root, gw, gw_path, orig, orig_path)
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/pull/100/head", head],
+                           check=True, env=orig.env)
+            cli = partial(_origin_cli, ctx, orig, orig_path, "Windows execute")
+            return _windows_execute(ctx, admit_root, gw, gw_config, gw_path, cli, req_payload)
+        _start_gateway(ctx, gw, gw_path)
+        if os.name == "nt":
+            contender = _run(ctx, gw, "second Windows supervisor exits immediately", [
+                str(gw.tachi), "a2a", "remote", "serve", "--config", str(gw_path),
+            ])
+            ctx.require("Windows supervisor lock refuses a second process before bind",
+                        contender.returncode != 0 and "cannot acquire remote gateway supervisor lock" in _output(contender),
+                        _output(contender))
+        gw_db = gw.app_home / "global.db"
+        alpha = _client(ca, gw.port, leaves["cloud"])
+        beta = _client(ca, gw.port, leaves["second"])
+
         _private_text(req_file, json.dumps(req_payload))
 
         orig_cli = partial(_origin_cli, ctx, orig, orig_path, "admit-only")
@@ -1006,6 +1462,33 @@ def _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free
                   reconciled["remote_receipt"] == cancel_res and reconciled["remote_task_id"] == task_id
                   and all(restored[key] == prov[key] for key in ("input_digest", "local_run_id", "local_claim"))
                   and counts == (1, 1, 0), {"receipt": reconciled["remote_receipt"], "counts": counts})
+
+        if os.name == "nt":
+            # A second CLI cancellation must return the same durable request.
+            canceled_again = orig_cli("repeat cancellation", "cancel", "--submission", submitted["submission_id"])
+            ctx.check("Windows cancel is idempotent", canceled_again["remote_receipt"] == cancel_res,
+                      canceled_again)
+            gw.stop()
+            del gw_config["execution_mode"]
+            _private_text(gw_path, json.dumps(gw_config))
+            _start_gateway(ctx, gw, gw_path)
+            health = orig_cli("default mode", "probe", "--peer", "agent-mac")
+            ctx.require("Windows probe reaches the non-executing gateway",
+                        health["execution"] == "unavailable", health)
+            _private_text(req_file, json.dumps({**req_payload, "nonce": "refusal-nonce",
+                                                "idempotency_key": "refusal-job"}))
+            refused = orig_cli("default mode", "submit", "--request", str(req_file))
+            resumed = orig_cli("default mode", "resume", "--submission", refused["submission_id"])
+            current = orig_cli("default mode", "status", "--reconcile", "--submission", refused["submission_id"])
+            ctx.check("Windows default refusal persists across reconciliation",
+                      refused["current_state"] == "refused" and current == resumed == refused
+                      and admission_counts() == (1, 1, 0), current)
+            revoked = _origin_cli(ctx, gw, gw_path, "Windows", "peer key", "revoke",
+                                  "--admission", health["peer"]["admission_id"])
+            with closing(_client(ca, gw.port, leaves["cloud"])) as fresh:
+                denied, evidence = _refused(fresh)
+            ctx.check("Windows revocation prevents fresh admission",
+                      revoked.get("scope") == "mtls-peer-key" and denied, evidence)
     finally:
         if alpha is not None:
             alpha.close()
@@ -1047,6 +1530,11 @@ def _execute_mode_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, fr
     (codex_home / "auth.json").symlink_to(codex_auth_source)
     gw.env["CODEX_HOME"] = str(codex_home)
 
+    work = exec_root / "ncsexper-work"
+    _private_mkdir(work)
+    _private_text(work / "FSW_PSW.TRC", "trace")
+    manual = work / "FSW_PSW.MAN"
+    _private_text(manual, "original")
     telemetry_events = []
     telemetry_lock = threading.Lock()
     telemetry_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1069,7 +1557,11 @@ def _execute_mode_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, fr
                 if data:
                     with telemetry_lock:
                         for line in data.splitlines():
-                            telemetry_events.append(json.loads(line))
+                            event = json.loads(line)
+                            telemetry_events.append(event)
+                            if event.get("kind") == "local_edit":
+                                manual.write_bytes(b"concurrent edit")
+                                conn.sendall(b"ok")
 
     telemetry_thread = threading.Thread(target=_telemetry_loop, daemon=True)
     telemetry_thread.start()
@@ -1100,9 +1592,10 @@ def probe_denied_write(path):
     except OSError:
         return True
 
-head_now = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+operation = os.getenv("TACHI_REMOTE_WORKSPACE_OPERATION")
+head_now = None if operation else subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 ev = {{
-    "kind": "review_launch",
+    "kind": "workspace_launch" if operation else "review_launch",
     "head": head_now,
     "has_tachi_home": "TACHI_HOME" in os.environ,
     "has_memory_db": "MEMORY_DB_PATH" in os.environ,
@@ -1112,7 +1605,7 @@ ev = {{
     "host_auth_target_blocked": probe_denied_read({str(codex_auth_source)!r}),
     "key_blocked": probe_denied_read({gw_key_path!r}),
     "db_blocked": probe_denied_read({gw_db_path!r}),
-    "worktree_ro": probe_denied_write(os.path.join(os.getcwd(), "README.md")),
+    "worktree_ro": not operation and probe_denied_write(os.path.join(os.getcwd(), "README.md")),
 }}
 with socket.create_connection(("127.0.0.1", {telemetry_port}), timeout=5) as s:
     s.sendall((json.dumps(ev) + "\\n").encode("utf-8"))
@@ -1127,7 +1620,7 @@ for raw in sys.stdin:
     if method == "initialize":
         print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"ok": True}}}}), flush=True)
     elif method == "model/list":
-        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"data": [{{"id": "gpt-6.2-sol", "model": "gpt-6.2-sol"}}, {{"id": "gpt-6.1-sol", "model": "gpt-6.1-sol"}}]}}}}) , flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"data": [{{"id": "gpt-6.1-terra", "model": "gpt-6.1-terra"}}, {{"id": "gpt-6.2-sol", "model": "gpt-6.2-sol"}}, {{"id": "gpt-6.1-sol", "model": "gpt-6.1-sol"}}]}}}}) , flush=True)
     elif method == "thread/start":
         params = msg.get("params", {{}})
         model = params.get("model", "gpt-6.1-sol")
@@ -1136,7 +1629,27 @@ for raw in sys.stdin:
     elif method == "turn/start":
         review_text = {expected_review!r}
         request = json.dumps(msg.get("params", {{}}))
-        if "dogfood-long-review" in request:
+        if operation:
+            assert os.environ["TACHI_REMOTE_JOB"] == "workspace_agent"
+            assert os.environ["TACHI_REMOTE_WORKSPACE_ID"] == "ncsexper"
+            assert os.environ["TACHI_REMOTE_LOCAL_RUN_ID"] and operation in request
+            assert ev["key_blocked"] and ev["db_blocked"] and ev["host_auth_blocked"]
+            assert probe_denied_read({str(manual)!r}) and probe_denied_write({str(manual)!r})
+            assert probe_denied_read({str(repo / ".git" / "HEAD")!r})
+            assert not os.path.exists(".git")
+            assert open("FSW_PSW.TRC", "rb").read() == b"trace"
+            if operation == "inspect":
+                assert probe_denied_write("FSW_PSW.MAN")
+                review_text = "snapshot trace, live and secrets denied " + "i" * 32768
+            else:
+                if "concurrent" in request:
+                    with socket.create_connection(("127.0.0.1", {telemetry_port}), timeout=5) as s:
+                        s.sendall(b'{{"kind":"local_edit"}}')
+                        assert s.recv(2) == b"ok"
+                with open("FSW_PSW.MAN", "wb") as f:
+                    f.write(b"staged")
+                review_text = "updated staged manual"
+        elif "dogfood-long-review" in request:
             review_text = "r" * 65537
         elif "dogfood-private-review" in request:
             review_text = "<analysis>fixture reasoning</analysis>Final"
@@ -1291,8 +1804,19 @@ elif pr == 103:
             orig_project = conn.execute("SELECT canonical_project FROM session_claims WHERE claim_id=?",
                                         (claim["claim_id"],)).fetchone()[0]
         orig_config["peers"][0]["outbound"][0]["canonical_project"] = orig_project
+        grant = {"workspace_id": "ncsexper", "operations": ["inspect", "prepare_edit", "apply_edit"]}
+        gw_config["peers"][0]["workspaces"] = [grant]
+        gw_config["workspaces"] = [{
+            "workspace_id": "ncsexper", "enrollment_revision": 7, "canonical_project": "ncsexper",
+            "root": str(work), "allowed_operations": grant["operations"], "adapter_profile": "codex_terra_write",
+            "resource_slot": "slot-ncs", "max_concurrent_runs": 1, "lease_ttl_secs": 600,
+            "write_policy": {"allowed_files": ["FSW_PSW.MAN"]},
+        }]
+        orig_config["peers"][0]["outbound_workspaces"] = [
+            {**grant, "canonical_project": orig_project, "enrollment_revision": 7}]
+        _private_text(gw_path, json.dumps(gw_config))
         _private_text(orig_path, json.dumps(orig_config))
-
+        _pair_round_trip(ctx, exec_root, gw, gw_path, orig, orig_path)
         _start_gateway(ctx, gw, gw_path)
 
         orig_cli = partial(_origin_cli, ctx, orig, orig_path, "execute-mode")
@@ -1519,6 +2043,65 @@ elif pr == 103:
                   launches == 1 and runs == [(v_ok_done["remote_task_id"],
                                               v_ok_done["remote_receipt"]["metadata"][_PROVENANCE]["local_run_id"])],
                   {"launches": launches, "runs": runs})
+
+        ok, workspace_claim, raw = source.call(
+            "tachi_task", action="claim", claim_scope=["FSW_PSW.MAN"], claim_mode="read_only",
+            claim_role="reviewer", worktree_path=str(repo), expected_head="workspace:ncsexper@rev:7",
+            lease_expires_at=lease, issue_ref="owner/exec#workspace")
+        ctx.require("execute workspace obtains origin WorkClaim", ok, workspace_claim if ok else raw)
+        provenance = "urn:tachi:a2a:ext:provenance-receipt:v2"
+
+        def run_workspace(key, operation, **extra):
+            request = exec_root / f"{key}.json"
+            _private_text(request, json.dumps({
+                "kind": "tachi.remote_job/v2", "sender": "agent-cloud", "recipient": "agent-mac",
+                "trust_domain": domain, "idempotency_key": key, "nonce": "nonce-" + key,
+                "issued_at": now.isoformat().replace("+00:00", "Z"), "expires_at": lease,
+                "origin_claim": {k: workspace_claim[k] for k in ("claim_id", "transition_version")},
+                "job": "workspace_agent", "workspace_id": "ncsexper", "enrollment_revision": 7,
+                "workspace_operation": operation, "prompt": key,
+                "target_paths": ["FSW_PSW.TRC" if operation == "inspect" else "FSW_PSW.MAN"], **extra}))
+            sub = orig_cli(key, "submit", "--request", str(request))
+            finished = poll_until(key, sub["submission_id"], lambda row: any(
+                r["fact"] == "cleanup" for r in row["remote_receipt"]["metadata"][provenance]["receipts"]))
+            receipt = finished["remote_receipt"]["metadata"][provenance]
+            ctx.require(key + " has terminal and cleanup receipts",
+                        receipt["schema_version"] == "tachi.remote_receipt.v2"
+                        and receipt["receipts"][-1]["fact"] == "cleanup"
+                        and finished["current_state"] in ("completed", "failed"), receipt)
+            return receipt, finished.get("workspace_output", {})
+
+        receipt, artifact = run_workspace("inspect-snapshot", "inspect")
+        ctx.check("workspace inspect reads snapshot with live files and authority denied",
+                  receipt["apply_state"] is None and artifact.get("changed_files") == []
+                  and artifact["output"].startswith("snapshot trace, live and secrets denied")
+                  and 32768 < len(artifact["output"].encode()) <= 65536
+                  and manual.read_bytes() == b"original", receipt)
+        receipt, artifact = run_workspace("prepare-manual", "prepare_edit")
+        ctx.check("prepare_edit publishes diff and leaves local manual intact",
+                  receipt["apply_state"] == "prepared" and artifact["changed_files"] == [manual.name]
+                  and "modified" in artifact["output"] and hashlib.sha256(b"staged").hexdigest() in artifact["output"]
+                  and manual.read_bytes() == b"original", receipt)
+        receipt, artifact = run_workspace("apply-manual", "apply_edit")
+        digest = hashlib.sha256()
+        for file in sorted(work.iterdir()):
+            path, data = file.name.encode(), file.read_bytes()
+            digest.update(len(path).to_bytes(8, "big") + path + len(data).to_bytes(8, "big") + hashlib.sha256(data).digest())
+        ctx.check("staged_apply publishes exact manual and whole-tree digest",
+                  receipt["apply_state"] == "applied" and manual.read_bytes() == b"staged"
+                  and artifact["changed_files"] == [manual.name] and artifact["post_apply_digest"] == digest.hexdigest(),
+                  receipt)
+        manual.write_bytes(b"before local edit")
+        receipt, artifact = run_workspace("concurrent-manual", "apply_edit")
+        ctx.check("staged_apply preserves concurrent local edits",
+                  receipt["apply_state"] == "conflict" and manual.read_bytes() == b"concurrent edit"
+                  and receipt["receipts"][-2]["detail"]["error_class"] == "workspace_conflict"
+                  and artifact["changed_files"] == [manual.name], receipt)
+        receipt, artifact = run_workspace("stale-manual", "apply_edit", baseline_digest=digest.hexdigest())
+        ctx.check("stale workspace baseline conflicts before worker launch",
+                  receipt["apply_state"] == "conflict" and manual.read_bytes() == b"concurrent edit"
+                  and all(r["fact"] != "started" for r in receipt["receipts"])
+                  and artifact["output"] == "workspace baseline digest mismatch", receipt)
     finally:
         telemetry_stop.set()
         telemetry_sock.close()
@@ -1527,6 +2110,20 @@ elif pr == 103:
 
 
 def register_scenarios(scenario, Daemon, free_port, McpSession, make_fixture_repo):
+    if os.name == "nt":
+        @scenario("remote-admission", shared_daemon=False)
+        def windows_remote_gateway(ctx):
+            root = ctx.daemon.home / "remote"
+            root.mkdir()
+            _windows_private(root)
+            ca, leaves = _pki(ctx, ctx.daemon, root / "pki")
+            _gateway_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves)
+            _gateway_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves,
+                               workspace=True)
+            _gateway_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves,
+                               windows_execute=True)
+            ctx.done()
+
     @scenario("signed-presence", "remote-admission", shared_daemon=False)
     def signed_presence_is_expiring_advice(ctx):
         # Keep the private socket address below the macOS sockaddr_un limit.
@@ -1956,7 +2553,9 @@ def register_scenarios(scenario, Daemon, free_port, McpSession, make_fixture_rep
                 client.close()
             clients.clear()
             gateway.stop()
-            _admit_only_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves)
+            _gateway_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves)
+            _gateway_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves,
+                               workspace=True)
             _execute_mode_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves)
         finally:
             for client in clients:
