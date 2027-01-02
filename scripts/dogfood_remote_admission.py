@@ -862,9 +862,11 @@ def _windows_execute(ctx, root, gw, config, config_path, cli, request):
     # Keep fixture paths out of cmd.exe expansion, including non-ASCII names.
     _private_text(script, r"""@echo off
 set "ENTRY=%~f0"
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "& ([scriptblock]::Create(([IO.File]::ReadAllLines($env:ENTRY) | Select-Object -Skip 4) -join [Environment]::NewLine))"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -Command "$l = [IO.File]::ReadAllLines($env:ENTRY); & ([scriptblock]::Create(($l[4..($l.Length - 1)]) -join [Environment]::NewLine))"
 exit /b %errorlevel%
 $ErrorActionPreference = 'Stop'
+$PSModuleAutoLoadingPreference = 'None'
+Import-Module Microsoft.PowerShell.Utility
 function Require-Denial($path, $access) {
     try {
         $stream = [IO.File]::Open($path, 'Open', $access, 'ReadWrite')

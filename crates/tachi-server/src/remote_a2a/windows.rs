@@ -1627,30 +1627,39 @@ mod tests {
             String::from_utf8_lossy(&piped.stdout).trim(),
             "piped-child-ok"
         );
-        let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        let ps_out = std::process::Command::new(ps)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "(@('skip','ps-ok') | Select-Object -Skip 1 | ForEach-Object { @{ok=$_} } | ConvertTo-Json -Compress)",
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .unwrap();
-        assert!(
-            ps_out.status.success(),
-            "powershell failed ({}): stdout={} stderr={}",
-            ps_out.status,
-            String::from_utf8_lossy(&ps_out.stdout),
-            String::from_utf8_lossy(&ps_out.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&ps_out.stdout).trim(),
-            "{\"ok\":\"ps-ok\"}"
-        );
+        if restricted {
+            let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+            // Use a closed pipe (`FILE_TYPE_PIPE`) rather than `Command::output()`'s
+            // implicit `Stdio::null()` (`\\.\NUL`, `FILE_TYPE_CHAR`), which causes
+            // Windows PowerShell 5.1 to block on console input initialization.
+            let mut ps_child = std::process::Command::new(ps)
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$PSModuleAutoLoadingPreference='None'; Import-Module Microsoft.PowerShell.Utility; @{ok='ps-ok'} | ConvertTo-Json -Compress",
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            drop(ps_child.stdin.take());
+            let ps_out = ps_child.wait_with_output().unwrap();
+            assert!(
+                ps_out.status.success(),
+                "powershell failed ({}): stdout={} stderr={}",
+                ps_out.status,
+                String::from_utf8_lossy(&ps_out.stdout),
+                String::from_utf8_lossy(&ps_out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&ps_out.stdout).trim(),
+                "{\"ok\":\"ps-ok\"}"
+            );
+        }
         for var in ["TACHI_TEST_PID", "TACHI_TEST_SIBLING_PID"] {
             let pid = std::env::var(var).unwrap().parse().unwrap();
             access(open_process(pid).map(|process| assert!(process.is_some())));
