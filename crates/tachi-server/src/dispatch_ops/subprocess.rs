@@ -982,6 +982,7 @@ async fn finish_managed_output(
         output,
         exit_code: status.code(),
         observed_model: None,
+        runner_terminated_session: false,
     })
 }
 
@@ -1734,6 +1735,7 @@ async fn run_agent_subprocess_inner(
             output: output_text,
             exit_code,
             observed_model: None,
+            runner_terminated_session: false,
         },
         liveness,
     )

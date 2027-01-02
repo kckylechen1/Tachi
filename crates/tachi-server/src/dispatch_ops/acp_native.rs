@@ -122,6 +122,7 @@ struct NativeAcpConnection {
     events_path: Option<PathBuf>,
     permission_label: String,
     admitted_mcp_servers: Vec<String>,
+    startup_diagnostics_open: bool,
     defer_worker_text: bool,
     dispatch_id: String,
     agent: String,

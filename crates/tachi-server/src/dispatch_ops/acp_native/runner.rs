@@ -1210,59 +1210,86 @@ async fn run_native_acp_command_inner(
     )
     .await;
     #[cfg(unix)]
-    let (process_exit_code, process_exit_error) = match (root_exit, status) {
-        (Ok(true), Ok(status)) => (status.code(), None),
-        (Err(err), _) | (_, Err(err)) => {
-            append_trajectory_event(
-                trajectory_path,
-                json!({
-                    "event": "acp_native_process_wait_failed",
-                    "dispatch_id": dispatch_id,
-                    "agent": agent,
-                    "error": err.to_string(),
-                    "timestamp": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-                }),
-            );
-            (None, Some(format!("Native ACP adapter wait failed: {err}")))
-        }
-        (Ok(false), Ok(_))
-            if spec.managed
-                && outcome.is_ok()
-                && matches!(
-                    liveness,
-                    crate::exec_env_postflight::RunnerLivenessEvidence::ConfirmedReaped { .. }
-                ) =>
-        {
-            append_trajectory_event(
-                trajectory_path,
-                json!({
-                    "event": "acp_native_session_server_reaped_after_finish",
-                    "dispatch_id": dispatch_id,
-                    "agent": agent,
-                    "timestamp": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-                }),
-            );
-            (Some(0), None)
-        }
-        (Ok(false), Ok(_)) => {
-            append_trajectory_event(
-                trajectory_path,
-                json!({
-                    "event": "acp_native_process_killed_after_turn",
-                    "dispatch_id": dispatch_id,
-                    "agent": agent,
-                    "reason": "adapter did not exit after stdin close",
-                    "timestamp": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-                }),
-            );
-            (
-                None,
-                Some("Native ACP adapter did not exit after stdin close".to_string()),
-            )
-        }
-    };
+    let (process_exit_code, process_exit_error, runner_terminated_session) =
+        match (root_exit, status) {
+            (Ok(true), Ok(status)) => (status.code(), None, false),
+            (Err(err), _) | (_, Err(err)) => {
+                append_trajectory_event(
+                    trajectory_path,
+                    json!({
+                        "event": "acp_native_process_wait_failed",
+                        "dispatch_id": dispatch_id,
+                        "agent": agent,
+                        "error": err.to_string(),
+                        "timestamp": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
+                    }),
+                );
+                (
+                    None,
+                    Some(format!("Native ACP adapter wait failed: {err}")),
+                    false,
+                )
+            }
+            (Ok(false), Ok(status))
+                if spec.managed
+                    && outcome.is_ok()
+                    && matches!(
+                        liveness,
+                        crate::exec_env_postflight::RunnerLivenessEvidence::ConfirmedReaped { .. }
+                    ) =>
+            {
+                use std::os::unix::process::ExitStatusExt;
+                match (status.code(), status.signal()) {
+                    (Some(0), _) => (Some(0), None, false),
+                    (None, Some(sig)) if matches!(sig, libc::SIGTERM | libc::SIGKILL) => {
+                        append_trajectory_event(
+                            trajectory_path,
+                            json!({
+                                "event": "acp_native_session_server_reaped_after_finish",
+                                "dispatch_id": dispatch_id,
+                                "agent": agent,
+                                "termination_signal": sig,
+                                "timestamp": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
+                            }),
+                        );
+                        (None, None, true)
+                    }
+                    (Some(code), _) => (
+                        Some(code),
+                        Some(format!(
+                            "Native ACP adapter exited with status Some({code})"
+                        )),
+                        false,
+                    ),
+                    (None, sig) => (
+                        None,
+                        Some(format!(
+                            "Native ACP adapter terminated with unexpected signal {sig:?}"
+                        )),
+                        false,
+                    ),
+                }
+            }
+            (Ok(false), Ok(_)) => {
+                append_trajectory_event(
+                    trajectory_path,
+                    json!({
+                        "event": "acp_native_process_killed_after_turn",
+                        "dispatch_id": dispatch_id,
+                        "agent": agent,
+                        "reason": "adapter did not exit after stdin close",
+                        "timestamp": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
+                    }),
+                );
+                (
+                    None,
+                    Some("Native ACP adapter did not exit after stdin close".to_string()),
+                    false,
+                )
+            }
+        };
     #[cfg(not(unix))]
-    let (process_exit_code, process_exit_error, liveness) = {
+    let (process_exit_code, process_exit_error, liveness, runner_terminated_session) = {
         let graceful_exit = tokio::time::timeout(Duration::from_millis(1500), child.wait()).await;
         match graceful_exit {
             Ok(Ok(status)) => (
@@ -1271,6 +1298,7 @@ async fn run_native_acp_command_inner(
                 crate::exec_env_postflight::RunnerLivenessEvidence::indeterminate(
                     "native ACP root child was reaped; descendant containment is unavailable on this platform",
                 ),
+                false,
             ),
             Ok(Err(err)) => {
                 let liveness =
@@ -1280,6 +1308,7 @@ async fn run_native_acp_command_inner(
                     None,
                     Some(format!("Native ACP adapter wait failed: {err}")),
                     liveness,
+                    false,
                 )
             }
             Err(_) => {
@@ -1290,6 +1319,7 @@ async fn run_native_acp_command_inner(
                     None,
                     Some("Native ACP adapter did not exit after stdin close".to_string()),
                     liveness,
+                    false,
                 )
             }
         }
@@ -1310,7 +1340,7 @@ async fn run_native_acp_command_inner(
 
     if outcome.is_ok() {
         let error = process_exit_error.or_else(|| {
-            (process_exit_code != Some(0))
+            (!runner_terminated_session && process_exit_code != Some(0))
                 .then(|| format!("Native ACP adapter exited with status {process_exit_code:?}"))
         });
         if let Some(error) = error {
@@ -1350,6 +1380,7 @@ async fn run_native_acp_command_inner(
         output: outcome.output.clone(),
         exit_code: process_exit_code,
         observed_model: outcome.observed_model.clone(),
+        runner_terminated_session,
     };
     let deferred = NativeAcpDeferredArtifacts {
         spec,

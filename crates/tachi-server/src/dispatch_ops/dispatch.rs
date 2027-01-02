@@ -112,6 +112,11 @@ pub(crate) struct DispatchResult {
     /// it through its typed runtime config options. CLI subprocesses have no
     /// corresponding acknowledgement channel and leave this absent.
     pub observed_model: Option<String>,
+    /// True only when a managed persistent session server completed its
+    /// negotiated protocol turns cleanly and was subsequently terminated by
+    /// the runner's own teardown signal (`SIGTERM`/`SIGKILL`) with confirmed
+    /// group reap, keeping `exit_code` as truthful `None` rather than forging `0`.
+    pub runner_terminated_session: bool,
 }
 
 /// Runner output carries only terminal liveness evidence. Numeric worker IDs

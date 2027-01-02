@@ -58,6 +58,7 @@ impl NativeAcpConnection {
                 .filter(|name| !name.is_empty())
                 .map(str::to_string)
                 .collect(),
+            startup_diagnostics_open: true,
             defer_worker_text,
             dispatch_id: dispatch_id.to_string(),
             agent: agent.to_string(),
@@ -167,6 +168,9 @@ impl NativeAcpConnection {
         used_existing_session: bool,
     ) -> Result<NativeAcpPromptOutcome, String> {
         self.final_text_parts.clear();
+        if used_existing_session || self.turn_number > 1 {
+            self.startup_diagnostics_open = false;
+        }
         if spec.managed {
             self.check_profile(spec)?;
         }
@@ -181,6 +185,7 @@ impl NativeAcpConnection {
                 spec.managed.then_some(spec),
             )
             .await?;
+        self.startup_diagnostics_open = false;
         if spec.managed {
             self.check_profile(spec)?;
             match prompt_result["stopReason"].as_str() {
@@ -513,9 +518,19 @@ impl NativeAcpConnection {
         } else {
             "acp_native_event"
         };
+        if matches!(
+            kind,
+            "agent_thought_chunk" | "tool_call" | "tool_call_update"
+        ) {
+            self.startup_diagnostics_open = false;
+        }
         if kind == "agent_message_chunk" {
             if let Some(text) = text.as_deref() {
-                if !is_untagged_config_warning_chunk(update, text) {
+                if self.startup_diagnostics_open && is_untagged_config_warning_chunk(update, text) {
+                    // Drop pre-answer startup diagnostic chunks from final_text_parts
+                    // while still recording the mapped progress/trajectory event below.
+                } else {
+                    self.startup_diagnostics_open = false;
                     self.final_text_parts.push(text.to_string());
                 }
             }
@@ -640,6 +655,9 @@ impl NativeAcpConnection {
                 .get("configOptions")
                 .cloned()
                 .ok_or("native config selection returned no observed options")?;
+            if let Some(available) = extract_available_models(&response) {
+                self.available_models = Some(available);
+            }
             self.observed_model = self.current_option("model").map(str::to_owned);
             if self.current_option(category) != Some(requested) {
                 return Err(format!(
@@ -655,6 +673,15 @@ impl NativeAcpConnection {
             if let Some(requested) = spec.metadata["profile_contract"][field].as_str() {
                 if self.current_option(category) != Some(requested) {
                     return Err(format!("native model identity mismatch: requested {category}={requested}, observed={:?}; no automatic retry", self.current_option(category)));
+                }
+                if category == "model" {
+                    if let Some(available) = &self.available_models {
+                        if !available.iter().any(|id| id == requested) {
+                            return Err(format!(
+                                "native adapter models.availableModels does not permit requested model={requested}; no automatic retry"
+                            ));
+                        }
+                    }
                 }
             }
         }

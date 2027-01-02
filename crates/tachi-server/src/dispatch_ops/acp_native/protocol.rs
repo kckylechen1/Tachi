@@ -97,9 +97,10 @@ pub(super) fn extract_available_models(value: &Value) -> Option<Vec<String>> {
     )
 }
 
-/// Adapters such as `codex-acp` emit configuration warnings as
-/// `agent_message_chunk` updates without a `messageId`. Keep them in raw and
-/// trajectory events, but never splice them into `result.md` answer text.
+/// Adapters such as `codex-acp` emit configuration warnings during session
+/// startup as `agent_message_chunk` updates without a `messageId`. Keep them in
+/// raw and trajectory events, but never splice them into `result.md` answer
+/// text while startup diagnostics are still open.
 pub(super) fn is_untagged_config_warning_chunk(update: &Value, text: &str) -> bool {
     let has_message_id = update
         .get("messageId")
@@ -110,7 +111,14 @@ pub(super) fn is_untagged_config_warning_chunk(update: &Value, text: &str) -> bo
         return false;
     }
     let trimmed = text.trim_start();
-    trimmed.starts_with("Config warning: ") || trimmed.starts_with("Warning: ")
+    for prefix in ["Config warning:", "Warning:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// `session/update` carries a complete config-option snapshot only for a
