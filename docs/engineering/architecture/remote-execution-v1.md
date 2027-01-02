@@ -39,18 +39,22 @@ JSON-RPC 2.0 over HTTPS, with `A2A-Version: 1.0`. The destination has a dedicate
 authenticated A2A router. Do not expose or forward the existing loopback MCP
 router, Vault routes or unrestricted local control surface.
 
-The selected network shape is an owner-operated **TLS pass-through transport
-relay**, reached by an outbound connection from the destination. TLS terminates
-at the destination gateway; the relay cannot read or authorize application
-messages. This accommodates the retained outbound-connectivity constraint
-without a second application queue or controller. Relay loss means unavailable
-transport; it does not mean a task failed or can be relaunched.
+The selected network shape is either direct **private-mesh mTLS** over an
+owner-controlled overlay (such as Tailscale or WireGuard, restricting the
+gateway port to enrolled peers) or an owner-operated **TLS pass-through
+transport tunnel** (such as persistent SSH TCP forwarding). In both cases,
+mutual TLS 1.3 (`mtls-peer/v1`), SPKI key pinning, and live SQLite revocation
+terminate end-to-end at the destination gateway; no intermediate transport
+layer may read or authorize application messages, and no custom public relay
+daemon is required. Transport loss means unavailable transport; it does not
+mean a task failed or can be relaunched.
 
-Before activation, deployment must bind a named operator, relay endpoint,
-gateway endpoint, reconnect policy and OS isolation mechanism. This proposal
-does not provision those resources or assert that this environment can reach
-the owner Mac or DGX2. The current GitHub-based DGX2 workflow remains a separate
-working path until its replacement passes acceptance.
+Before activation, deployment must bind a named operator, enrolled peer
+endpoints (private-mesh address or pass-through tunnel), reconnect policy, and
+host isolation mechanism. This proposal does not provision those resources or
+assert that this environment can reach the owner Mac or DGX2. The current
+GitHub-based workflow remains a separate working path until its replacement
+passes acceptance.
 
 ## 3. Verified peers and disclosure
 
@@ -85,12 +89,14 @@ boundary. A still-open TLS connection cannot preserve expired authority.
 
 **Worker separation is an activation requirement.** Gateway keys, enrollment,
 admission writes and host-receipt production must be inaccessible to workers
-through both files and local APIs. The existing native sandbox confines writes;
-it is not network isolation or host-file confidentiality. A private HOME,
-same-UID `0600` key or loopback endpoint does not establish this separation.
-Use a separately protected gateway authority and verify it with a real worker;
-do not add an unauthenticated signing/proxy endpoint. This bounded requirement
-does not claim to implement the whole delegated-capability design in #1262.
+through both files and local APIs. A write-only sandbox, private HOME,
+same-UID `0600` key, or unrestricted loopback endpoint alone does not establish
+this separation. Operators satisfy A6 either via a separate OS account OR, on
+single-owner workstations, via kernel-enforced read/write + Unix-socket +
+loopback-port confinement (`sandbox-exec` on macOS / `bwrap` on Linux) paired
+with a worker-only loopback MCP surface that prevents workers from reading
+gateway/daemon credentials or calling authority/dispatch routes, verified with
+a real worker probe. Do not add an unauthenticated signing/proxy endpoint.
 
 V1 uses explicit enrolled destinations, not a presence-driven scheduler.
 Connection availability is advisory. Standalone signed federated presence

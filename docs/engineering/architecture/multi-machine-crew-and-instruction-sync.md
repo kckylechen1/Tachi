@@ -6,8 +6,10 @@ Slice 1 (local layered instruction bundle preflight and atomic projection via
 is implemented. Slice 2 supports opt-in, signed project observations on Unix
 through the [remote gateway](../operations/remote-admission.md#signed-project-presence).
 Operator deployment and the worker isolation checks remain open in #2428.
-Slice 3 (`tachi.coordination_mail/v1`) and bundle transport inside
-`tachi-state-v1.bundle` remain planned.
+Slice 3 (`tachi.coordination_mail/v1`) is **retired (`not_planned`)** (zero
+production consumers; closed `tachi.remote_job/v1`, `tachi.presence_sync/v1`,
+and same-host `coordination/v1` cover active workflows). Bundle transport inside
+`tachi-state-v1.bundle` remains deferred.
 
 ## 1. Four-pillar architecture for Multi-Machine Crew
 
@@ -19,7 +21,7 @@ tool mesh:
 | --- | --- | --- |
 | 1. Shared instruction & constitution layering | `tachi.instruction_bundle.v1` | **Slice 1 (implemented)**: deterministic local rendering of shared constitution + carrier-scoped adapters + non-synced `machine.local.md` overlay into host global instruction targets. |
 | 2. Signed federated presence | `tachi.presence_sync/v1` | **Slice 2 (opt-in, #1171)**. A gateway signs a bounded observation of current project claims over `mtls-peer/v1`. The project board and untargeted `peer_query` display it separately from local work. |
-| 3. Cross-host coordination mailbox | `tachi.coordination_mail/v1` | **Slice 3 (planned, #1940 / #2232)**: store-and-forward Outbox → mTLS `/rpc` → destination `a2a_envelopes` for bounded (<= 4 KiB), secret-scrubbed advisory messages addressed to `(recipient_agent_identity_id, host_id | trust_domain)` and consumed at turn boundaries via `tachi_a2a(action="receive")`. |
+| 3. Cross-host coordination mailbox | `tachi.coordination_mail/v1` | **Slice 3 (retired / `not_planned`, #1940)**: zero production consumers exist. `tachi.remote_job/v1` carries structured questions, static context, receipts, and recovery, `tachi.presence_sync/v1` covers cross-host activity visibility, and same-host `coordination/v1` covers local coordination. Reopen only if a real offline, non-job cross-host leader message consumer materializes that cancel/resubmit cannot satisfy. |
 | 4. Bounded remote jobs & host receipts | `tachi.remote_job/v1` | **Existing contract ([remote-execution-v1.md](remote-execution-v1.md), #1940 / #1934)**: closed job envelopes (`review_revision`, `verify_pr`) with host-emitted provenance receipts. |
 
 ## 2. Explicit non-goals (why Tachi is not a transparent service mesh)
@@ -36,7 +38,10 @@ rejects that boundary:
 - **No live revocation blind window.** Remote authority continues to terminate
   at mutually authenticated TLS (`mtls-peer/v1`) backed by live SQLite
   revocation checks on every read and write.
-- **Dumb TLS pass-through relays only.** Transport relays cannot inspect,
+- **End-to-end mTLS over private mesh or dumb TCP pass-through only.** Peers
+  connect either directly over an owner-controlled private network (such as
+  Tailscale or WireGuard) or through an owner-operated TCP/TLS pass-through
+  tunnel (such as persistent SSH forwarding). No intermediate relay may inspect,
   terminate, or authorize application payloads.
 - **No implicit memory replication.** Private memory databases stay local;
   only explicit state-portability bundles or bounded redacted snapshots cross
