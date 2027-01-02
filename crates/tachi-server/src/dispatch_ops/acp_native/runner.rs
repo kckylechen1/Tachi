@@ -78,8 +78,10 @@ async fn collect_stderr(
 
 /// Credential files a native adapter may hold in its private runtime: the
 /// snapshot itself plus opencode v2's import of it into a local credential store.
-const NATIVE_AUTH_FILES: [&std::ffi::CStr; 4] = [
+const NATIVE_AUTH_FILES: [&std::ffi::CStr; 6] = [
     c"auth.json",
+    c"auth.json.lock",
+    c"auth.json.commit.lock",
     c"opencode.db",
     c"opencode.db-wal",
     c"opencode.db-shm",
@@ -89,11 +91,14 @@ const NATIVE_AUTH_FILES: [&std::ffi::CStr; 4] = [
 struct NativeAuthCleanup {
     #[cfg(unix)]
     parents: Vec<std::fs::File>,
+    #[cfg(unix)]
+    ephemeral_dirs: Vec<std::path::PathBuf>,
     #[cfg(windows)]
     parent: Option<crate::managed_run_control::windows_status::DirectoryAuthority>,
 }
 impl NativeAuthCleanup {
     fn cleanup(&mut self) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
         #[cfg(unix)]
         for parent in &self.parents {
             use std::os::fd::AsRawFd;
@@ -102,14 +107,40 @@ impl NativeAuthCleanup {
             for name in NATIVE_AUTH_FILES {
                 if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
                     let error = std::io::Error::last_os_error();
-                    if error.raw_os_error() != Some(libc::ENOENT) {
-                        return Err(format!("native provider auth cleanup failed: {error}"));
+                    if error.raw_os_error() != Some(libc::ENOENT) && first_err.is_none() {
+                        first_err = Some(format!("native provider auth cleanup failed: {error}"));
                     }
                 }
             }
         }
         #[cfg(unix)]
         self.parents.clear();
+        #[cfg(unix)]
+        for dir in std::mem::take(&mut self.ephemeral_dirs) {
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    if let Err(error) = std::fs::remove_file(&dir) {
+                        if error.kind() != std::io::ErrorKind::NotFound && first_err.is_none() {
+                            first_err =
+                                Some(format!("native ephemeral runtime cleanup failed: {error}"));
+                        }
+                    }
+                }
+                Ok(_) => {
+                    if let Err(error) = std::fs::remove_dir_all(&dir) {
+                        if error.kind() != std::io::ErrorKind::NotFound && first_err.is_none() {
+                            first_err =
+                                Some(format!("native ephemeral runtime cleanup failed: {error}"));
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if first_err.is_none() => {
+                    first_err = Some(format!("native ephemeral runtime cleanup failed: {error}"));
+                }
+                Err(_) => {}
+            }
+        }
         #[cfg(windows)]
         if let Some(parent) = &self.parent {
             use crate::managed_run_control::windows_status::{
@@ -147,8 +178,33 @@ impl NativeAuthCleanup {
             }
             self.parent = None;
         }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn allocate_grok_socket_dir(cleanup: &mut NativeAuthCleanup) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let tmp_root = std::fs::canonicalize("/tmp")
+        .map_err(|e| format!("resolve canonical /tmp for grok socket dir: {e}"))?;
+    let hex = uuid::Uuid::new_v4().simple().to_string();
+    let dir = tmp_root.join(format!("tg-{}", &hex[..16]));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("create private grok socket dir {}: {e}", dir.display()))?;
+    cleanup.ephemeral_dirs.push(dir.clone());
+    let sock = dir.join("h.sock");
+    if sock.as_os_str().len() >= 100 {
+        return Err(format!(
+            "grok socket path '{}' exceeds Unix SUN_LEN safety budget",
+            sock.display()
+        ));
+    }
+    Ok(dir)
 }
 impl Drop for NativeAuthCleanup {
     fn drop(&mut self) {
@@ -191,6 +247,17 @@ fn native_command(
             .sandbox_cwd
             .as_deref()
             .ok_or("native profile has no managed sandbox workspace")?;
+        let mut sandbox_options = spec.sandbox_options.clone();
+        #[cfg(unix)]
+        let grok_socket_path =
+            if spec.metadata["profile_contract"]["backend"].as_str() == Some("grok") {
+                let dir = allocate_grok_socket_dir(&mut cleanup)?;
+                let sock = dir.join("h.sock");
+                sandbox_options.extra_writable_paths.push(dir);
+                Some(sock)
+            } else {
+                None
+            };
         let invocation = tachi_dispatch::native_sandbox_command_with_options(
             std::ffi::OsStr::new(&spec.command),
             &spec
@@ -201,7 +268,7 @@ fn native_command(
             cwd,
             &runtime,
             spec.metadata["profile_contract"]["writable"] == true,
-            &spec.sandbox_options,
+            &sandbox_options,
         )?;
         let mut command = Command::new(invocation.program);
         command.args(invocation.args).env_clear();
@@ -219,6 +286,14 @@ fn native_command(
                 command.env(key, value);
             }
         }
+        // On macOS, `com.apple.SecurityServer` is denied by default to isolate
+        // the user's Keychain; provide the system root CA bundle explicitly so
+        // `rustls-native-certs` / OpenSSL / Go verify TLS without querying
+        // `SecurityServer` when no custom `SSL_CERT_FILE` is configured.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("SSL_CERT_FILE").is_none() && Path::new("/etc/ssl/cert.pem").is_file() {
+            command.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
+        }
         for (key, value) in &spec.env {
             command.env(key, value);
         }
@@ -227,6 +302,10 @@ fn native_command(
             command.env(key, value);
         }
         snapshot_provider_auth(spec, &runtime, &mut command, &mut cleanup)?;
+        #[cfg(unix)]
+        if let Some(sock) = grok_socket_path {
+            command.env("GROK_AGENT_HOST_SOCKET", sock);
+        }
         command
     } else {
         let mut command = Command::new(&spec.command);
@@ -395,6 +474,18 @@ fn snapshot_provider_auth(
                 }
             });
             (source, runtime.join("data/opencode/auth.json"))
+        }
+        "grok" => {
+            let source = env_dir("GROK_HOME")
+                .or_else(|| host_home.as_ref().map(|home| home.join(".grok")));
+            let target = runtime.join("home/.grok");
+            // Ensure test/host GROK_HOME overrides never leak into the child;
+            // the confined worker resolves `$HOME/.grok/auth.json` inside runtime.
+            command.env_remove("GROK_HOME");
+            (
+                source.map(|dir| SnapshotSource::CodexFile(dir.join("auth.json"))),
+                target.join("auth.json"),
+            )
         }
         _ => return Err("native profile has no declared credential policy".into()),
     };
@@ -1119,40 +1210,86 @@ async fn run_native_acp_command_inner(
     )
     .await;
     #[cfg(unix)]
-    let (process_exit_code, process_exit_error) = match (root_exit, status) {
-        (Ok(true), Ok(status)) => (status.code(), None),
-        (Err(err), _) | (_, Err(err)) => {
-            append_trajectory_event(
-                trajectory_path,
-                json!({
-                    "event": "acp_native_process_wait_failed",
-                    "dispatch_id": dispatch_id,
-                    "agent": agent,
-                    "error": err.to_string(),
-                    "timestamp": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-                }),
-            );
-            (None, Some(format!("Native ACP adapter wait failed: {err}")))
-        }
-        (Ok(false), Ok(_)) => {
-            append_trajectory_event(
-                trajectory_path,
-                json!({
-                    "event": "acp_native_process_killed_after_turn",
-                    "dispatch_id": dispatch_id,
-                    "agent": agent,
-                    "reason": "adapter did not exit after stdin close",
-                    "timestamp": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
-                }),
-            );
-            (
-                None,
-                Some("Native ACP adapter did not exit after stdin close".to_string()),
-            )
-        }
-    };
+    let (process_exit_code, process_exit_error, runner_terminated_session) =
+        match (root_exit, status) {
+            (Ok(true), Ok(status)) => (status.code(), None, false),
+            (Err(err), _) | (_, Err(err)) => {
+                append_trajectory_event(
+                    trajectory_path,
+                    json!({
+                        "event": "acp_native_process_wait_failed",
+                        "dispatch_id": dispatch_id,
+                        "agent": agent,
+                        "error": err.to_string(),
+                        "timestamp": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
+                    }),
+                );
+                (
+                    None,
+                    Some(format!("Native ACP adapter wait failed: {err}")),
+                    false,
+                )
+            }
+            (Ok(false), Ok(status))
+                if spec.managed
+                    && outcome.is_ok()
+                    && matches!(
+                        liveness,
+                        crate::exec_env_postflight::RunnerLivenessEvidence::ConfirmedReaped { .. }
+                    ) =>
+            {
+                use std::os::unix::process::ExitStatusExt;
+                match (status.code(), status.signal()) {
+                    (Some(0), _) => (Some(0), None, false),
+                    (None, Some(sig)) if matches!(sig, libc::SIGTERM | libc::SIGKILL) => {
+                        append_trajectory_event(
+                            trajectory_path,
+                            json!({
+                                "event": "acp_native_session_server_reaped_after_finish",
+                                "dispatch_id": dispatch_id,
+                                "agent": agent,
+                                "termination_signal": sig,
+                                "timestamp": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
+                            }),
+                        );
+                        (None, None, true)
+                    }
+                    (Some(code), _) => (
+                        Some(code),
+                        Some(format!(
+                            "Native ACP adapter exited with status Some({code})"
+                        )),
+                        false,
+                    ),
+                    (None, sig) => (
+                        None,
+                        Some(format!(
+                            "Native ACP adapter terminated with unexpected signal {sig:?}"
+                        )),
+                        false,
+                    ),
+                }
+            }
+            (Ok(false), Ok(_)) => {
+                append_trajectory_event(
+                    trajectory_path,
+                    json!({
+                        "event": "acp_native_process_killed_after_turn",
+                        "dispatch_id": dispatch_id,
+                        "agent": agent,
+                        "reason": "adapter did not exit after stdin close",
+                        "timestamp": memcore::time_compat::rfc3339_compat(jiff::Timestamp::now()),
+                    }),
+                );
+                (
+                    None,
+                    Some("Native ACP adapter did not exit after stdin close".to_string()),
+                    false,
+                )
+            }
+        };
     #[cfg(not(unix))]
-    let (process_exit_code, process_exit_error, liveness) = {
+    let (process_exit_code, process_exit_error, liveness, runner_terminated_session) = {
         let graceful_exit = tokio::time::timeout(Duration::from_millis(1500), child.wait()).await;
         match graceful_exit {
             Ok(Ok(status)) => (
@@ -1161,6 +1298,7 @@ async fn run_native_acp_command_inner(
                 crate::exec_env_postflight::RunnerLivenessEvidence::indeterminate(
                     "native ACP root child was reaped; descendant containment is unavailable on this platform",
                 ),
+                false,
             ),
             Ok(Err(err)) => {
                 let liveness =
@@ -1170,6 +1308,7 @@ async fn run_native_acp_command_inner(
                     None,
                     Some(format!("Native ACP adapter wait failed: {err}")),
                     liveness,
+                    false,
                 )
             }
             Err(_) => {
@@ -1180,6 +1319,7 @@ async fn run_native_acp_command_inner(
                     None,
                     Some("Native ACP adapter did not exit after stdin close".to_string()),
                     liveness,
+                    false,
                 )
             }
         }
@@ -1200,7 +1340,7 @@ async fn run_native_acp_command_inner(
 
     if outcome.is_ok() {
         let error = process_exit_error.or_else(|| {
-            (process_exit_code != Some(0))
+            (!runner_terminated_session && process_exit_code != Some(0))
                 .then(|| format!("Native ACP adapter exited with status {process_exit_code:?}"))
         });
         if let Some(error) = error {
@@ -1240,6 +1380,7 @@ async fn run_native_acp_command_inner(
         output: outcome.output.clone(),
         exit_code: process_exit_code,
         observed_model: outcome.observed_model.clone(),
+        runner_terminated_session,
     };
     let deferred = NativeAcpDeferredArtifacts {
         spec,
@@ -1876,6 +2017,7 @@ mod auth_snapshot_tests {
         }
         let mut cleanup = NativeAuthCleanup {
             parents: vec![std::fs::File::open(dir.path()).unwrap()],
+            ephemeral_dirs: Vec::new(),
         };
         cleanup.cleanup().unwrap();
         let left: Vec<_> = std::fs::read_dir(dir.path())
@@ -2089,6 +2231,85 @@ mod auth_snapshot_tests {
         let err =
             opencode_db_auth_snapshot(&db, "deepseek/deepseek-v4-pro", 1200, NOW).unwrap_err();
         assert!(err.contains("no active deepseek credential"), "{err}");
+    }
+
+    #[test]
+    fn snapshot_provider_auth_copies_grok_auth_into_private_home_and_strips_grok_home_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let grok_home = dir.path().join("host-grok");
+        std::fs::create_dir_all(&grok_home).unwrap();
+        std::fs::write(
+            grok_home.join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "https://auth.x.ai::acct": {"key": "tok-grok", "auth_mode": "oidc"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let runtime = dir.path().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let spec = super::super::NativeAcpRunSpec {
+            managed: true,
+            sandbox_cwd: None,
+            sandbox_options: tachi_dispatch::NativeSandboxOptions::default(),
+            #[cfg(any(unix, windows))]
+            approval: None,
+            mcp_servers: Vec::new(),
+            command: "grok".to_string(),
+            args: vec![
+                "agent".to_string(),
+                "--no-leader".to_string(),
+                "stdio".to_string(),
+            ],
+            cwd: dir.path().to_path_buf(),
+            cwd_authority: None,
+            prompt: String::new(),
+            mode: super::super::NativeAcpRunMode::Session,
+            permission_label: "server-read-only".to_string(),
+            session: None,
+            session_record_path: None,
+            session_distill_path: None,
+            metadata: serde_json::json!({
+                "profile_contract": {
+                    "backend": "grok",
+                    "dialect": "acp",
+                    "model": "grok-4.7",
+                    "lifetime_timeout_secs": 1200
+                }
+            }),
+            env: std::collections::HashMap::from([(
+                "GROK_HOME".to_string(),
+                grok_home.to_string_lossy().into_owned(),
+            )]),
+            env_remove: std::collections::HashSet::new(),
+        };
+        let mut command = Command::new("grok");
+        command.env("GROK_HOME", &grok_home);
+        let mut cleanup = NativeAuthCleanup::default();
+        snapshot_provider_auth(&spec, &runtime, &mut command, &mut cleanup).unwrap();
+
+        let snap_path = runtime.join("home/.grok/auth.json");
+        assert!(snap_path.is_file());
+        assert!(
+            command
+                .as_std()
+                .get_envs()
+                .any(|(k, v)| k == "GROK_HOME" && v.is_none()),
+            "host/fixture GROK_HOME must be scrubbed from child env"
+        );
+        cleanup.cleanup().unwrap();
+        assert!(!snap_path.exists());
+
+        #[cfg(unix)]
+        {
+            let mut cleanup = NativeAuthCleanup::default();
+            let sock_dir = allocate_grok_socket_dir(&mut cleanup).unwrap();
+            assert!(sock_dir.is_dir());
+            assert!(sock_dir.join("h.sock").as_os_str().len() < 100);
+            cleanup.cleanup().unwrap();
+            assert!(!sock_dir.exists());
+        }
     }
 }
 

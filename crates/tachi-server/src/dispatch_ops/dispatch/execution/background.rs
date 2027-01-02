@@ -848,7 +848,10 @@ pub(in crate::dispatch_ops::dispatch) fn spawn_background_dispatch(ctx: Backgrou
             );
         }
         if !is_closed && !pending_completion_recovery && watchdog_resolved_state.is_none() {
-            let exited_ok = matches!(&result, Ok(r) if r.exit_code == Some(0));
+            let exited_ok = matches!(
+                &result,
+                Ok(r) if r.exit_code == Some(0) || r.runner_terminated_session
+            );
 
             if exited_ok {
                 // exit_code=0 but no tachi_complete: sub-agent forgot to
@@ -1019,9 +1022,10 @@ pub(in crate::dispatch_ops::dispatch) fn spawn_background_dispatch(ctx: Backgrou
 
         let should_cleanup = managed_ephemeral_credential_cleanup.is_some()
             || match &result {
-                Ok(r) if !pending_completion_recovery => {
-                    should_cleanup_run(r.exit_code, kanban_state.as_deref())
-                }
+                Ok(r) if !pending_completion_recovery => should_cleanup_run(
+                    r.exit_code.or(r.runner_terminated_session.then_some(0)),
+                    kanban_state.as_deref(),
+                ),
                 Err(_) => false,
                 Ok(_) => false,
             };

@@ -131,6 +131,12 @@ pub fn native_session_command(profile: &str) -> Result<Vec<String>, String> {
                 "opencode",
                 &["acp"],
             ),
+            "grok" => (
+                "TACHI_GROK_ACP_COMMAND",
+                "TACHI_GROK_ACP_ARGS",
+                "grok",
+                &["agent", "--no-leader", "stdio"],
+            ),
             _ => return Err("native profile has no installed adapter binding".into()),
         };
     let command = match std::env::var(command_env) {

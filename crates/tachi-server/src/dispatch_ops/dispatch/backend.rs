@@ -220,10 +220,14 @@ pub(super) fn prepare_dispatch_backend(
         }
         #[cfg(any(unix, windows))]
         {
-            // Fixed native profiles own their permission strategy. The older
-            // interactive environment toggle applies only to legacy native use.
+            // Keep `TACHI_ACP_APPROVAL_MODE` scoped to unmanaged `approve-reads`
+            // runs so unattended managed Staff dispatches do not stall when that
+            // daemon flag is enabled; managed profiles opt into interactive
+            // escalation explicitly via `TACHI_NATIVE_STAFF_APPROVAL_MODE=interactive`.
             native_spec.approval = if native_spec.managed {
-                None
+                super::super::acp_native::approval::NativeAcpApprovalContext::from_managed_environment(
+                    ctx.server, ctx.grant,
+                )?
             } else {
                 super::super::acp_native::approval::NativeAcpApprovalContext::from_environment(
                     ctx.server, ctx.grant,

@@ -437,7 +437,7 @@ pub fn build_custom_launch(
 pub fn is_trusted_dispatch_command(cmd: &str) -> bool {
     const TRUSTED_BASENAMES: &[&str] = &[
         "npx", "node", "bun", "deno", "python3", "python", "uv", "cargo", "rustup", "docker",
-        "podman", "tachi", "opencode", "codex", "acpx",
+        "podman", "tachi", "opencode", "codex", "grok", "acpx",
     ];
 
     let path = Path::new(cmd);
@@ -471,6 +471,8 @@ pub fn is_trusted_dispatch_command(cmd: &str) -> bool {
             format!("{}/.local/bin/", home),
             format!("{}/.nvm/", home),
             format!("{}/.bun/bin/", home),
+            format!("{}/.npm-global/bin/", home),
+            format!("{}/.grok/bin/", home),
         ];
         for prefix in &home_prefixes {
             if path.starts_with(Path::new(prefix)) {

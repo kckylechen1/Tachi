@@ -163,7 +163,22 @@ impl NativeAcpApprovalContext {
         server: &MemoryServer,
         grant: &tachi_params::ExecutionGrant,
     ) -> Result<Option<Arc<Self>>, String> {
-        match std::env::var("TACHI_ACP_APPROVAL_MODE").as_deref() {
+        Self::from_mode_env(server, grant, "TACHI_ACP_APPROVAL_MODE")
+    }
+
+    pub(crate) fn from_managed_environment(
+        server: &MemoryServer,
+        grant: &tachi_params::ExecutionGrant,
+    ) -> Result<Option<Arc<Self>>, String> {
+        Self::from_mode_env(server, grant, "TACHI_NATIVE_STAFF_APPROVAL_MODE")
+    }
+
+    fn from_mode_env(
+        server: &MemoryServer,
+        grant: &tachi_params::ExecutionGrant,
+        env_key: &str,
+    ) -> Result<Option<Arc<Self>>, String> {
+        match std::env::var(env_key).as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("automatic") => Ok(None),
             Ok("interactive") => Ok(Some(Arc::new(Self {
                 server: server.clone(),
@@ -171,7 +186,7 @@ impl NativeAcpApprovalContext {
                 admission: Admission::capture(server)?,
                 grant_digest: digest(&serde_json::to_vec(grant).map_err(|e| e.to_string())?),
             }))),
-            _ => Err("TACHI_ACP_APPROVAL_MODE must be automatic or interactive".into()),
+            _ => Err(format!("{env_key} must be automatic or interactive")),
         }
     }
 
@@ -214,16 +229,10 @@ impl NativeAcpApprovalContext {
             }
             let revision = advance(&mut status)?;
             let request_id = format!("acp-permission:{}", uuid::Uuid::new_v4().simple());
-            let title: String = params["toolCall"]["title"]
-                .as_str()
-                .unwrap_or("read/search operation")
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(256)
-                .collect();
+            let prompt_message = format_permission_elicitation_message(params);
             let input = serde_json::from_value(json!({
                 "method":"elicitation/create", "params":{
-                    "mode":"form", "message":format!("Allow this single read/search operation within the existing execution grant? Agent-supplied title: {title}"),
+                    "mode":"form", "message":prompt_message,
                     "requestedSchema":{"type":"object", "properties":{"approve":{"type":"boolean", "title":"Allow once"}}, "required":["approve"]}
                 }
             })).map_err(|e| format!("permission input schema: {e}"))?;
@@ -465,6 +474,118 @@ fn write_status(
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Build a sanitized elicitation prompt from the ACP permission request's typed
+/// kind, title and file locations only — never `rawInput`, diffs, or inline secrets.
+fn format_permission_elicitation_message(params: &Value) -> String {
+    use super::permission::{classify_acp_request_kind, AcpRequestKind};
+
+    let (kind, _) = classify_acp_request_kind(params);
+    let kind_label = match kind {
+        AcpRequestKind::ReadOp => "read/search operation",
+        AcpRequestKind::WriteOp => "workspace write/edit operation",
+        AcpRequestKind::ExecuteOp => "command execution",
+        AcpRequestKind::AdmittedMcpOp => "admitted MCP tool call",
+        AcpRequestKind::Unknown => "operation",
+    };
+    let raw_title = params["toolCall"]["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(kind_label);
+    let title = sanitize_and_redact_display_text(raw_title, 256);
+
+    let mut locations = Vec::new();
+    if let Some(items) = params["toolCall"]["locations"].as_array() {
+        for item in items {
+            let Some(raw_path) = item["path"].as_str().map(str::trim) else {
+                continue;
+            };
+            if raw_path.is_empty() {
+                continue;
+            }
+            let cleaned = sanitize_and_redact_display_text(raw_path, 256);
+            if !cleaned.is_empty() && !locations.contains(&cleaned) {
+                locations.push(cleaned);
+                if locations.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut message = format!(
+        "Allow this single {kind_label} within the existing execution grant? Agent-supplied title: {title}"
+    );
+    if !locations.is_empty() {
+        message.push_str("\nLocations:");
+        for path in locations {
+            message.push_str("\n- ");
+            message.push_str(&path);
+        }
+    }
+    message
+}
+
+fn sanitize_and_redact_display_text(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut out = Vec::new();
+    let mut redact_next = false;
+    for token in single_line.split_whitespace() {
+        if redact_next {
+            out.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if token.eq_ignore_ascii_case("bearer") {
+            out.push(token.to_string());
+            redact_next = true;
+            continue;
+        }
+        out.push(redact_secret_like_token(token));
+    }
+    out.join(" ").chars().take(max_chars).collect()
+}
+
+fn redact_secret_like_token(token: &str) -> String {
+    let trimmed = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+        )
+    });
+    let lower = trimmed.to_ascii_lowercase();
+    let is_secret_prefix = (lower.starts_with("sk-") && trimmed.len() >= 12)
+        || (lower.starts_with("ghp_") && trimmed.len() >= 20)
+        || (lower.starts_with("github_pat_") && trimmed.len() >= 20)
+        || (lower.starts_with("gho_") && trimmed.len() >= 20)
+        || (lower.starts_with("ghs_") && trimmed.len() >= 20)
+        || (lower.starts_with("xoxb-") && trimmed.len() >= 14)
+        || (lower.starts_with("xoxp-") && trimmed.len() >= 14)
+        || (trimmed.starts_with("AKIA")
+            && trimmed.len() == 20
+            && trimmed.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+    if is_secret_prefix {
+        return "[REDACTED]".to_string();
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once('=') {
+        let key_lower = lhs.to_ascii_lowercase();
+        if !rhs.is_empty()
+            && !rhs.starts_with('$')
+            && (key_lower.contains("api_key")
+                || key_lower.contains("apikey")
+                || key_lower.contains("secret")
+                || key_lower.contains("token")
+                || key_lower.contains("password"))
+        {
+            return format!("{lhs}=[REDACTED]");
+        }
+    }
+    token.to_string()
 }
 
 fn decision_history(status: &Value) -> Result<Vec<PermissionDecision>, String> {

@@ -25,6 +25,7 @@ pub(super) enum AcpRequestKind {
     ReadOp,
     WriteOp,
     ExecuteOp,
+    AdmittedMcpOp,
     Unknown,
 }
 
@@ -34,6 +35,7 @@ impl AcpRequestKind {
             AcpRequestKind::ReadOp => "read_op",
             AcpRequestKind::WriteOp => "write_op",
             AcpRequestKind::ExecuteOp => "execute_op",
+            AcpRequestKind::AdmittedMcpOp => "admitted_mcp_op",
             AcpRequestKind::Unknown => "unknown",
         }
     }
@@ -112,45 +114,142 @@ fn bucket_kind(kind: &str) -> AcpRequestKind {
 /// string alone — the returned `raw_kind` always reflects the canonical
 /// field (or `<missing>`), so receipts still show what was actually decided.
 pub(super) fn classify_acp_request_kind(params: &Value) -> (AcpRequestKind, String) {
+    classify_acp_request_kind_with_mcp(params, &[])
+}
+
+pub(super) fn classify_acp_request_kind_with_mcp(
+    params: &Value,
+    admitted_mcp_servers: &[String],
+) -> (AcpRequestKind, String) {
     let canonical = canonical_tool_kind_str(params);
     let fallbacks = fallback_tool_kind_strs(params);
 
     match canonical {
         Some(kind) => {
-            let variant = bucket_kind(&kind);
+            let mut variant = bucket_kind(&kind);
             // A canonical ReadOp classification can still be forced to Unknown
             // if any fallback field disagrees with it — a crafted request that
             // sets a benign toolCall.kind while carrying a conflicting
             // tool_kind/kind must not sail through as an allow.
-            let variant =
-                if variant == AcpRequestKind::ReadOp && fallbacks.iter().any(|fb| fb != &kind) {
-                    AcpRequestKind::Unknown
-                } else {
-                    variant
-                };
+            if variant == AcpRequestKind::ReadOp && fallbacks.iter().any(|fb| fb != &kind) {
+                variant = AcpRequestKind::Unknown;
+            } else if variant == AcpRequestKind::Unknown
+                && kind == "other"
+                && fallbacks.iter().all(|fb| fb == "other")
+                && is_admitted_mcp_tool_request(params, admitted_mcp_servers)
+            {
+                variant = AcpRequestKind::AdmittedMcpOp;
+            }
             (variant, kind)
         }
         None => (AcpRequestKind::Unknown, "<missing>".to_string()),
     }
 }
 
+fn is_strict_mcp_ident_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// True only when `params.toolCall` names a tool belonging to an MCP server
+/// explicitly injected into this session (`spec.mcp_servers`), using an exact
+/// structured identifier (no whitespace, path separators, or prose matching).
+/// Actual facade/action authorization remains enforced at the Tachi HTTP `/mcp`
+/// endpoint via the session's scoped `ExecutionGrant`.
+fn is_admitted_mcp_tool_request(params: &Value, admitted_mcp_servers: &[String]) -> bool {
+    if admitted_mcp_servers.is_empty() {
+        return false;
+    }
+    let Some(tool_call) = params.get("toolCall") else {
+        return false;
+    };
+    let raw_input = tool_call.get("rawInput");
+    let candidate = if raw_input
+        .and_then(|ri| ri.get("variant"))
+        .and_then(Value::as_str)
+        == Some("MCPTool")
+    {
+        raw_input
+            .and_then(|ri| ri.get("tool_name"))
+            .and_then(Value::as_str)
+    } else if let Some(name) = tool_call.get("name").and_then(Value::as_str) {
+        Some(name)
+    } else {
+        tool_call.get("title").and_then(Value::as_str)
+    };
+    let Some(ident) = candidate.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128) else {
+        return false;
+    };
+    if !ident
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b':'))
+    {
+        return false;
+    }
+    for server in admitted_mcp_servers {
+        let srv = server.trim();
+        if !is_strict_mcp_ident_token(srv) {
+            continue;
+        }
+        for prefix in [
+            format!("mcp__{srv}__"),
+            format!("{srv}__"),
+            format!("{srv}/"),
+            format!("{srv}:"),
+        ] {
+            if let Some(tool) = ident.strip_prefix(&prefix) {
+                if is_strict_mcp_ident_token(tool) {
+                    return true;
+                }
+            }
+        }
+        // OpenCode ACP names `tachi` server tools `tachi_tachi_<facade>` (single
+        // underscore). Require the tool suffix itself to begin with `{srv}_` so
+        // an admitted server name never collides with ordinary snake_case tools.
+        let single_prefix = format!("{srv}_{srv}_");
+        if let Some(rest) = ident.strip_prefix(&single_prefix) {
+            if is_strict_mcp_ident_token(rest) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Authorize one ACP permission request under the given profile label, returning
 /// both the JSON-RPC outcome and the receipt context.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn native_permission_decision(
     permission_label: &str,
     params: &Value,
 ) -> AcpPermissionDecision {
-    let (kind, raw_kind) = classify_acp_request_kind(params);
+    native_permission_decision_with_mcp(permission_label, params, &[])
+}
+
+pub(super) fn native_permission_decision_with_mcp(
+    permission_label: &str,
+    params: &Value,
+    admitted_mcp_servers: &[String],
+) -> AcpPermissionDecision {
+    let (kind, raw_kind) = classify_acp_request_kind_with_mcp(params, admitted_mcp_servers);
     // profile -> verdict table. `approve-reads` is the only label the spec layer
-    // emits today (see `native_acp_permission_label`); anything else reaches the
-    // authorizer only in error and must fail closed. Under `approve-reads` only
-    // a `ReadOp` is allowed; write/execute/unknown all DENY with a receipt.
+    // emits for unmanaged runs; anything else reaches the authorizer only for
+    // server-managed profiles or in error (fail-closed). Under `approve-reads`
+    // only a `ReadOp` is allowed; write/execute/unknown all DENY with a receipt.
     let allowed = match permission_label {
         "approve-reads" => kind == AcpRequestKind::ReadOp,
-        "server-read-only" => matches!(kind, AcpRequestKind::ReadOp | AcpRequestKind::ExecuteOp),
+        "server-read-only" => matches!(
+            kind,
+            AcpRequestKind::ReadOp | AcpRequestKind::ExecuteOp | AcpRequestKind::AdmittedMcpOp
+        ),
         "server-workspace-write" => matches!(
             kind,
-            AcpRequestKind::ReadOp | AcpRequestKind::WriteOp | AcpRequestKind::ExecuteOp
+            AcpRequestKind::ReadOp
+                | AcpRequestKind::WriteOp
+                | AcpRequestKind::ExecuteOp
+                | AcpRequestKind::AdmittedMcpOp
         ),
         _ => false,
     };
@@ -176,24 +275,186 @@ fn outcome_for(params: &Value, allowed: bool) -> Value {
 }
 
 #[cfg(any(unix, windows))]
-pub(super) fn interactive_permission_eligible(permission_label: &str, params: &Value) -> bool {
-    permission_label == "approve-reads"
-        && classify_acp_request_kind(params).0 == AcpRequestKind::ReadOp
-        && single_allow_option(params).is_some()
+use std::path::{Component, Path};
+
+#[cfg(any(unix, windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AcpInteractiveAction {
+    AutoAllow,
+    AskOwner,
+    AutoDeny,
 }
 
 #[cfg(any(unix, windows))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn interactive_permission_action(
+    permission_label: &str,
+    params: &Value,
+    workspace_cwd: &Path,
+) -> AcpInteractiveAction {
+    interactive_permission_action_with_mcp(permission_label, params, workspace_cwd, &[])
+}
+
+#[cfg(any(unix, windows))]
+pub(super) fn interactive_permission_action_with_mcp(
+    permission_label: &str,
+    params: &Value,
+    workspace_cwd: &Path,
+    admitted_mcp_servers: &[String],
+) -> AcpInteractiveAction {
+    let kind = classify_acp_request_kind_with_mcp(params, admitted_mcp_servers).0;
+    let can_ask = single_allow_option(params).is_some();
+    match permission_label {
+        "approve-reads" => {
+            if kind == AcpRequestKind::ReadOp && can_ask {
+                AcpInteractiveAction::AskOwner
+            } else {
+                AcpInteractiveAction::AutoDeny
+            }
+        }
+        "server-read-only" => match kind {
+            AcpRequestKind::ReadOp | AcpRequestKind::AdmittedMcpOp
+                if select_allow_option(params).is_some() =>
+            {
+                AcpInteractiveAction::AutoAllow
+            }
+            AcpRequestKind::ExecuteOp if can_ask => AcpInteractiveAction::AskOwner,
+            _ => AcpInteractiveAction::AutoDeny,
+        },
+        "server-workspace-write" => match kind {
+            AcpRequestKind::ReadOp | AcpRequestKind::AdmittedMcpOp
+                if select_allow_option(params).is_some() =>
+            {
+                AcpInteractiveAction::AutoAllow
+            }
+            AcpRequestKind::WriteOp => {
+                if write_locations_confined_to_cwd(params, workspace_cwd)
+                    && select_allow_option(params).is_some()
+                {
+                    AcpInteractiveAction::AutoAllow
+                } else if can_ask {
+                    AcpInteractiveAction::AskOwner
+                } else {
+                    AcpInteractiveAction::AutoDeny
+                }
+            }
+            AcpRequestKind::ExecuteOp if can_ask => AcpInteractiveAction::AskOwner,
+            _ => AcpInteractiveAction::AutoDeny,
+        },
+        _ => AcpInteractiveAction::AutoDeny,
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn write_locations_confined_to_cwd(params: &Value, workspace_cwd: &Path) -> bool {
+    let Some(locations) = params
+        .get("toolCall")
+        .and_then(|tc| tc.get("locations"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    if locations.is_empty() || locations.len() > 64 {
+        return false;
+    }
+    let canonical_cwd = std::fs::canonicalize(workspace_cwd).ok();
+    for item in locations {
+        let Some(raw_path) = item.get("path").and_then(Value::as_str) else {
+            return false;
+        };
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return false;
+        }
+        let candidate = Path::new(trimmed);
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return false;
+        }
+        let joined = if candidate.is_absolute() {
+            if !workspace_cwd.is_absolute() || !candidate.starts_with(workspace_cwd) {
+                return false;
+            }
+            candidate.to_path_buf()
+        } else {
+            workspace_cwd.join(candidate)
+        };
+        if let Some(ref canon_root) = canonical_cwd {
+            let mut probe: &Path = &joined;
+            while !probe.exists() {
+                let Some(parent) = probe.parent() else {
+                    break;
+                };
+                probe = parent;
+            }
+            if probe.exists() {
+                let Ok(canon_probe) = std::fs::canonicalize(probe) else {
+                    return false;
+                };
+                if !canon_probe.starts_with(canon_root) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+pub(super) fn interactive_permission_eligible(
+    permission_label: &str,
+    params: &Value,
+    workspace_cwd: &Path,
+) -> bool {
+    interactive_permission_action(permission_label, params, workspace_cwd)
+        == AcpInteractiveAction::AskOwner
+}
+
+#[cfg(any(unix, windows))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn interactive_permission_decision(
     permission_label: &str,
     params: &Value,
+    workspace_cwd: &Path,
     approved: bool,
 ) -> AcpPermissionDecision {
-    let (kind, raw_kind) = classify_acp_request_kind(params);
-    let allowed = approved && interactive_permission_eligible(permission_label, params);
-    let response = if allowed {
-        single_allow_option(params)
-            .map(selected_outcome)
-            .unwrap_or_else(cancelled_outcome)
+    interactive_permission_decision_with_mcp(permission_label, params, workspace_cwd, &[], approved)
+}
+
+#[cfg(any(unix, windows))]
+pub(super) fn interactive_permission_decision_with_mcp(
+    permission_label: &str,
+    params: &Value,
+    workspace_cwd: &Path,
+    admitted_mcp_servers: &[String],
+    approved: bool,
+) -> AcpPermissionDecision {
+    let (kind, raw_kind) = classify_acp_request_kind_with_mcp(params, admitted_mcp_servers);
+    let action = interactive_permission_action_with_mcp(
+        permission_label,
+        params,
+        workspace_cwd,
+        admitted_mcp_servers,
+    );
+    let want_allow = match action {
+        AcpInteractiveAction::AutoAllow => true,
+        AcpInteractiveAction::AskOwner => approved,
+        AcpInteractiveAction::AutoDeny => false,
+    };
+    let chosen_allow = if want_allow {
+        if action == AcpInteractiveAction::AutoAllow {
+            select_allow_option(params)
+        } else {
+            single_allow_option(params)
+        }
+    } else {
+        None
+    };
+    let allowed = chosen_allow.is_some();
+    let response = if let Some(option_id) = chosen_allow {
+        selected_outcome(option_id)
     } else {
         interactive_deny_option(params)
             .map(selected_outcome)
@@ -343,7 +604,8 @@ mod tests {
             ]),
         ] {
             let request = json!({"toolCall":{"kind":"read"},"options":options});
-            let decision = interactive_permission_decision("approve-reads", &request, false);
+            let decision =
+                interactive_permission_decision("approve-reads", &request, Path::new("."), false);
             assert!(!decision.allowed);
             assert_eq!(decision.response, cancelled, "request={request}");
         }
@@ -352,17 +614,128 @@ mod tests {
             {"optionId":"deny","id":"deny","kind":"reject_once"}
         ]});
         assert_eq!(
-            interactive_permission_decision("approve-reads", &valid, false).response,
+            interactive_permission_decision("approve-reads", &valid, Path::new("."), false)
+                .response,
             json!({"outcome":{"outcome":"selected","optionId":"deny"}})
         );
         assert_eq!(
-            interactive_permission_decision("approve-reads", &valid, true).response,
+            interactive_permission_decision("approve-reads", &valid, Path::new("."), true).response,
             json!({"outcome":{"outcome":"selected","optionId":"once"}})
         );
         let mut alias_collision = valid;
         alias_collision["options"][1]["id"] = json!("once");
-        let decision = interactive_permission_decision("approve-reads", &alias_collision, true);
+        let decision = interactive_permission_decision(
+            "approve-reads",
+            &alias_collision,
+            Path::new("."),
+            true,
+        );
         assert!(!decision.allowed);
         assert_eq!(decision.response, cancelled);
+    }
+
+    #[test]
+    fn managed_interactive_escalation_preserves_ceiling_and_checks_write_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let opts = json!([
+            {"optionId":"once","kind":"allow_once"},
+            {"optionId":"deny","kind":"reject_once"}
+        ]);
+
+        // Read-only profile: ReadOp auto-allows, ExecuteOp escalates to AskOwner,
+        // WriteOp and Unknown auto-deny (monotone ceiling).
+        let read_req = json!({"toolCall":{"kind":"read"},"options":opts});
+        let exec_req = json!({"toolCall":{"kind":"execute","title":"git status"},"options":opts});
+        let write_in_cwd = json!({
+            "toolCall":{"kind":"edit","locations":[{"path":"src/lib.rs"}]},
+            "options":opts
+        });
+        assert_eq!(
+            interactive_permission_action("server-read-only", &read_req, &cwd),
+            AcpInteractiveAction::AutoAllow
+        );
+        assert_eq!(
+            interactive_permission_action("server-read-only", &exec_req, &cwd),
+            AcpInteractiveAction::AskOwner
+        );
+        assert_eq!(
+            interactive_permission_action("server-read-only", &write_in_cwd, &cwd),
+            AcpInteractiveAction::AutoDeny,
+            "interactive mode must never widen a read-only ceiling to allow writes"
+        );
+
+        // Workspace-write profile: in-cwd WriteOp auto-allows; unlocated or
+        // escaping WriteOp and ExecuteOp escalate to AskOwner; Unknown denies.
+        assert_eq!(
+            interactive_permission_action("server-workspace-write", &write_in_cwd, &cwd),
+            AcpInteractiveAction::AutoAllow
+        );
+        let write_no_loc = json!({"toolCall":{"kind":"edit","title":"Edit files"},"options":opts});
+        let write_escape = json!({
+            "toolCall":{"kind":"edit","locations":[{"path":"../outside.rs"}]},
+            "options":opts
+        });
+        assert_eq!(
+            interactive_permission_action("server-workspace-write", &write_no_loc, &cwd),
+            AcpInteractiveAction::AskOwner
+        );
+        assert_eq!(
+            interactive_permission_action("server-workspace-write", &write_escape, &cwd),
+            AcpInteractiveAction::AskOwner
+        );
+        assert_eq!(
+            interactive_permission_action("server-workspace-write", &exec_req, &cwd),
+            AcpInteractiveAction::AskOwner
+        );
+        let unknown_req = json!({"toolCall":{"kind":"other"},"options":opts});
+        assert_eq!(
+            interactive_permission_action("server-workspace-write", &unknown_req, &cwd),
+            AcpInteractiveAction::AutoDeny
+        );
+    }
+
+    #[test]
+    fn admitted_mcp_tool_permission_allows_injected_server_once_and_rejects_unadmitted_or_prose() {
+        let admitted = vec!["tachi".to_string()];
+        let opts = json!([
+            {"optionId":"always-allow","kind":"allow_always"},
+            {"optionId":"allow-once","kind":"allow_once"},
+            {"optionId":"reject-once","kind":"reject_once"}
+        ]);
+
+        let grok_mcp = json!({
+            "toolCall": {
+                "kind": "other",
+                "title": "tachi__tachi_memory",
+                "rawInput": {
+                    "variant": "MCPTool",
+                    "tool_name": "tachi__tachi_memory",
+                    "tool_input": {"action": "briefing"}
+                }
+            },
+            "options": opts
+        });
+        let dec = native_permission_decision_with_mcp("server-read-only", &grok_mcp, &admitted);
+        assert!(dec.allowed);
+        assert_eq!(dec.kind, AcpRequestKind::AdmittedMcpOp);
+        assert_eq!(dec.response["outcome"]["optionId"], "allow-once");
+
+        // Unmanaged `approve-reads` and runs with no admitted MCP servers still deny.
+        assert!(!native_permission_decision_with_mcp("approve-reads", &grok_mcp, &admitted).allowed);
+        assert!(!native_permission_decision_with_mcp("server-read-only", &grok_mcp, &[]).allowed);
+
+        // Foreign MCP server, built-in `other` tools, prose titles, and conflicting kinds deny.
+        for bad in [
+            json!({"toolCall":{"kind":"other","title":"other__tachi_memory"},"options":opts}),
+            json!({"toolCall":{"kind":"other","title":"search_tool"},"options":opts}),
+            json!({"toolCall":{"kind":"other","title":"run tachi__tachi_memory now"},"options":opts}),
+            json!({"toolCall":{"kind":"other","title":"tachi__tachi_memory"},"kind":"edit","options":opts}),
+        ] {
+            assert!(
+                !native_permission_decision_with_mcp("server-read-only", &bad, &admitted).allowed,
+                "must reject {bad}"
+            );
+        }
     }
 }

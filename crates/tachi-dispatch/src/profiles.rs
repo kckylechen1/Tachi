@@ -93,7 +93,7 @@ pub fn native_session_profile(profile: &str) -> Option<NativeSessionProfile> {
 pub fn native_session_dialect(backend: &str) -> Option<&'static str> {
     match backend {
         "codex" => Some("codex_app_server"),
-        "opencode" => Some("acp"),
+        "opencode" | "grok" => Some("acp"),
         _ => None,
     }
 }
@@ -391,6 +391,30 @@ pub const DISPATCH_PROFILES: &[DispatchProfileDef] = &[
         true,
         NativeSessionPolicy {
             effort: None,
+            max_turns: 8,
+            turn_timeout_secs: 600,
+        },
+    ),
+    native_profile(
+        "grok_review",
+        "Grok 4.7 Reviewer",
+        "grok",
+        "grok-4.7",
+        false,
+        NativeSessionPolicy {
+            effort: Some("high"),
+            max_turns: 4,
+            turn_timeout_secs: 300,
+        },
+    ),
+    native_profile(
+        "grok_write",
+        "Grok 4.7 Implementer",
+        "grok",
+        "grok-4.7",
+        true,
+        NativeSessionPolicy {
+            effort: Some("high"),
             max_turns: 8,
             turn_timeout_secs: 600,
         },

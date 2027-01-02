@@ -37,7 +37,7 @@ use tokio::task::JoinHandle;
 const LOG_TARGET: &str = "tachi::remote_a2a";
 pub(super) const MAX_ADAPTER_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_VERIFY_ENTRYPOINT_BYTES: u64 = 64 * 1024 * 1024;
-const MACOS_IPC_BROKERS: &str = r#"(deny appleevent-send)(deny mach-lookup)(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.FSEvents") (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd.agent"))"#;
+const MACOS_IPC_BROKERS: &str = r#"(deny appleevent-send)(deny mach-lookup)(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.FSEvents") (global-name "com.apple.trustd.agent"))"#;
 #[cfg(unix)]
 const KILL_GRACE_MS: u64 = 300;
 #[cfg(unix)]
@@ -1424,6 +1424,10 @@ fn build_sandboxed_worker_command(
         if let Some(value) = std::env::var_os(key) {
             cmd.env(key, value);
         }
+    }
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("SSL_CERT_FILE").is_none() && Path::new("/etc/ssl/cert.pem").is_file() {
+        cmd.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
     }
     Ok(cmd)
 }

@@ -21,6 +21,8 @@ separately admitted `dsh_executor` headless path remains distinct.
 | `opencode_sol_review` | OpenCode | `openai/gpt-6.1-sol` (default; overridable within `staff.json`) | Unspecified | No | 4 | 300 |
 | `opencode_astra_review` | OpenCode | `openai/gpt-6-astra` (default; overridable within `staff.json`) | Unspecified | No | 4 | 600 |
 | `opencode_terra_write` | OpenCode | `openai/gpt-6.1-terra` (default; overridable within `staff.json`) | Unspecified | Managed worktree | 8 | 600 |
+| `grok_review` | Grok Build | `grok-4.7` | `high` | No | 4 | 300 |
+| `grok_write` | Grok Build | `grok-4.7` | `high` | Managed worktree | 8 | 600 |
 
 `codex_sol_research` gathers sources, extracts and caveats under the read-only
 review stage. Tachi injects no MCP servers or facades into this profile.
@@ -30,9 +32,9 @@ The runner reserves the last 10 seconds for stopping the adapter and cleanup.
 The terminal receipt follows cleanup and can arrive later.
 Remote review destinations cannot select this research role.
 
-All nine profiles share Tachi's native session supervisor. Codex uses its local
-app-server dialect and stays fixed to its profile model; OpenCode uses ACP, as
-listed below. For OpenCode native profiles, `$TACHI_HOME/staff.json` (read on
+All eleven profiles share Tachi's native session supervisor. Codex uses its local
+app-server dialect and stays fixed to its profile model; OpenCode and Grok Build
+use ACP, as listed below. For OpenCode native profiles, `$TACHI_HOME/staff.json` (read on
 each `start`/`preflight` when regular and not group/world-writable; omitting it
 defaults `opencode.providers` to `["openai"]`) sets `[opencode.providers]`
 allowlist entries and optional per-seat `seats.<profile>.default_model`, while
@@ -46,14 +48,24 @@ availability. OpenCode has no claimed effort control in these profiles. Its
 provider-qualified model ID remains exact and case-sensitive.
 
 The connection must select the exact advertised model and, when specified, effort
-option; receive the matching configuration acknowledgement; and only then prompt.
+option; cross-check `models.availableModels` when the adapter reports a live
+entitlement roster alongside `configOptions`; receive the matching configuration
+acknowledgement; and only then prompt. Untagged configuration warning chunks
+without a `messageId` are retained in raw/trajectory diagnostics without entering
+`result.md`.
 No fallback, prefix rewriting or inferred model observation is permitted. Requested,
 planned and observed identity stay separate in the existing dispatch receipt.
 Every in-turn configuration update must still match the fixed profile before any
 later tool approval or result; restoring a mismatched setting cannot erase the failure.
 The resolved profile contract is frozen in the run's native metadata. Native
-profiles use the fixed `server_confined_typed_tools` permission policy; the legacy
-`TACHI_ACP_APPROVAL_MODE` toggle affects only non-managed legacy sessions.
+profiles default to automatic `server_confined_typed_tools` enforcement (and
+remain isolated from the unmanaged `TACHI_ACP_APPROVAL_MODE` read-confirmation
+knob); setting `TACHI_NATIVE_STAFF_APPROVAL_MODE=interactive` attaches the
+CAS-bound `NativeAcpApprovals`
+waiter (`TASK_STATE_INPUT_REQUIRED`) to escalate `ExecuteOp` (and unlocated or
+out-of-worktree `WriteOp` on writable profiles) with a sanitized
+`[kind + title + locations]` elicitation prompt, while still auto-allowing
+confined `ReadOp` and never widening a read-only ceiling.
 
 The retired `codex_53_fast`, `codex_55_review` and `opencode_builder` names never
 silently route to a new model. Their errors name a current profile for explicit
@@ -70,10 +82,12 @@ records its `dialect`:
 | --- | --- | --- |
 | Codex | `codex app-server` | `codex_app_server` (JSON-RPC without a `jsonrpc` field; thread/turn model) |
 | OpenCode | `opencode acp` | `acp` (ACP v1) |
+| Grok Build | `grok agent --no-leader stdio` | `acp` (ACP v1) |
 
 Operators may select an installed trusted executable through
-`TACHI_CODEX_APP_SERVER_COMMAND` or `TACHI_OPENCODE_ACP_COMMAND`; the matching
-`_ARGS` settings contain a JSON array of argument strings. A managed run whose
+`TACHI_CODEX_APP_SERVER_COMMAND`, `TACHI_OPENCODE_ACP_COMMAND` or
+`TACHI_GROK_ACP_COMMAND`; the matching `_ARGS` settings contain a JSON array of
+argument strings. A managed run whose
 profile names no supported dialect fails before spawn. No runtime package
 installation, legacy global ACP command override or serve-to-CLI fallback
 participates in these profiles.
@@ -117,20 +131,20 @@ binary alone is insufficient.
 
 On macOS, sandbox-exec denies filesystem writes except the canonical runtime and
 the optional managed worktree, and denies process-group control escape. It also
-refuses every host service except four a native adapter was measured to need:
+refuses every host service except three a native adapter was measured to need:
 account lookups (`com.apple.system.opendirectoryd.libinfo`, without which codex
 cannot synchronize its managed preferences), directory change notifications
 (`com.apple.FSEvents`, without which opencode cannot start its file watcher),
-and the keychain and certificate evaluators behind HTTPS
-(`com.apple.SecurityServer`, `com.apple.trustd.agent`). cfprefsd, LaunchServices
-and launchd stay refused: through them a confined child had a preference plist
-written under the user's Library and started an unconfined helper through `open`.
+and the TLS certificate trust evaluator (`com.apple.trustd.agent`).
+`com.apple.SecurityServer` (Keychain lookups), cfprefsd, LaunchServices
+and launchd stay refused by default: through LaunchServices/cfprefsd a confined child had a preference plist
+written under the user's Library and started an unconfined helper through `open`,
+and blocking `SecurityServer` prevents confined workers from querying the host
+user's Keychain items while file-snapshotted credentials supply provider auth.
 So do the pasteboard and the notification services, which carry the owner's
 desktop state. Apple Events are refused by a rule of their own, because denying
 their service lookup leaves the send itself allowed; a sent event leaves the
-sandbox and is held back only by the host's consent for the calling app. The two
-keychain evaluators still act for the user as they do for any process of that
-user; the confinement is not a secrets boundary.
+sandbox and is held back only by the host's consent for the calling app.
 Before exec the runner closes inheritance of non-stdio descriptors after applying its
 anchored-directory hooks. Linux uses close_range with CLOEXEC where supported,
 or enumerates the actual descriptors through procfs on older kernels. macOS

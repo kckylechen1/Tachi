@@ -1034,3 +1034,430 @@ fn sanitize_receipt_field_strips_control_chars_and_truncates() {
     assert_eq!(sanitize_receipt_field(""), "<empty>");
     assert_eq!(sanitize_receipt_field("\n\t\u{0007}"), "<empty>");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_negotiation_refuses_stale_config_option_absent_from_available_models() {
+    use std::collections::{HashMap, HashSet};
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let adapter = root.path().join("adapter.sh");
+    let set_option_log = root.path().join("unexpected-set-option.json");
+    std::fs::write(
+        &adapter,
+        r#"#!/bin/sh
+IFS= read -r _
+printf '%s\n' '{"jsonrpc":"2.0","id":"tachi-acp-1","result":{"protocolVersion":1}}'
+IFS= read -r _
+printf '%s\n' '{"jsonrpc":"2.0","id":"tachi-acp-2","result":{"sessionId":"s-stale","models":{"currentModelId":"grok-4.6","availableModels":[{"modelId":"grok-4.6"}]},"configOptions":[{"id":"model","category":"model","currentValue":"grok-4.6","options":[{"value":"grok-4.7"},{"value":"grok-4.6"}]}]}}'
+if IFS= read -r next; then printf '%s\n' "$next" >"$SET_OPTION_LOG"; fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut conn = super::NativeAcpConnection::new(
+        Box::new(tokio::io::sink()),
+        Box::new(tokio::io::empty()),
+        &super::NativeAcpRunSpec {
+            managed: true,
+            sandbox_cwd: Some(root.path().to_path_buf()),
+            sandbox_options: Default::default(),
+            approval: None,
+            mcp_servers: Vec::new(),
+            command: "/bin/sh".into(),
+            args: vec![adapter.to_string_lossy().into_owned()],
+            cwd: root.path().to_path_buf(),
+            cwd_authority: None,
+            prompt: "must not prompt".into(),
+            mode: super::NativeAcpRunMode::Session,
+            permission_label: "server-read-only".into(),
+            session: None,
+            session_record_path: None,
+            session_distill_path: None,
+            metadata: json!({
+                "profile_contract": {
+                    "backend": "grok",
+                    "dialect": "acp",
+                    "model": "grok-4.7",
+                    "writable": false,
+                    "max_turns": 1
+                }
+            }),
+            env: HashMap::from([(
+                "SET_OPTION_LOG".into(),
+                set_option_log.to_string_lossy().into_owned(),
+            )]),
+            env_remove: HashSet::new(),
+        },
+        "stale-model-check",
+        "grok",
+        root.path(),
+        &root.path().join("trajectory.jsonl"),
+        false,
+    );
+    let mut child = tokio::process::Command::new("/bin/sh")
+        .arg(&adapter)
+        .env("SET_OPTION_LOG", &set_option_log)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    conn.stdin = Some(Box::new(child.stdin.take().unwrap()));
+    conn.stdout_lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(
+        Box::new(child.stdout.take().unwrap()) as super::AdapterOutput,
+    ));
+    let spec = super::NativeAcpRunSpec {
+        managed: true,
+        sandbox_cwd: Some(root.path().to_path_buf()),
+        sandbox_options: Default::default(),
+        approval: None,
+        mcp_servers: Vec::new(),
+        command: "/bin/sh".into(),
+        args: Vec::new(),
+        cwd: root.path().to_path_buf(),
+        cwd_authority: None,
+        prompt: "must not prompt".into(),
+        mode: super::NativeAcpRunMode::Session,
+        permission_label: "server-read-only".into(),
+        session: None,
+        session_record_path: None,
+        session_distill_path: None,
+        metadata: json!({
+            "profile_contract": {
+                "backend": "grok",
+                "dialect": "acp",
+                "model": "grok-4.7",
+                "writable": false,
+                "max_turns": 1
+            }
+        }),
+        env: HashMap::new(),
+        env_remove: HashSet::new(),
+    };
+    let err = conn.run_prompt_turn(&spec).await.unwrap_err();
+    let _ = child.kill().await;
+    assert!(
+        err.contains("models.availableModels does not permit requested model=grok-4.7"),
+        "{err}"
+    );
+    assert!(
+        !set_option_log.exists(),
+        "stale configOption model must be rejected before set_config_option or prompt"
+    );
+}
+
+#[test]
+fn untagged_config_warnings_do_not_pollute_final_output_while_tagged_messages_remain() {
+    let root = tempfile::tempdir().unwrap();
+    let spec = super::NativeAcpRunSpec {
+        managed: true,
+        sandbox_cwd: Some(root.path().to_path_buf()),
+        sandbox_options: Default::default(),
+        #[cfg(any(unix, windows))]
+        approval: None,
+        mcp_servers: Vec::new(),
+        command: "/bin/sh".into(),
+        args: Vec::new(),
+        cwd: root.path().to_path_buf(),
+        cwd_authority: None,
+        prompt: "hello".into(),
+        mode: super::NativeAcpRunMode::Session,
+        permission_label: "server-read-only".into(),
+        session: None,
+        session_record_path: None,
+        session_distill_path: None,
+        metadata: json!({}),
+        env: std::collections::HashMap::new(),
+        env_remove: std::collections::HashSet::new(),
+    };
+    let mut conn = super::NativeAcpConnection::new(
+        Box::new(tokio::io::sink()),
+        Box::new(tokio::io::empty()),
+        &spec,
+        "warn-filter",
+        "grok",
+        root.path(),
+        &root.path().join("trajectory.jsonl"),
+        false,
+    );
+    conn.session_id = Some("s-warn".into());
+
+    conn.map_session_update(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s-warn",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Config warning: deprecated key ignored\n" }
+            }
+        }
+    }));
+    conn.map_session_update(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s-warn",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Warning:\nlegacy setting ignored\n" }
+            }
+        }
+    }));
+    conn.map_session_update(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s-warn",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Warning:" }
+            }
+        }
+    }));
+    assert!(
+        conn.final_text_parts.is_empty(),
+        "untagged startup warnings (space, newline, or standalone prefix) must not enter final_text_parts"
+    );
+    assert_eq!(
+        conn.mapped_events, 3,
+        "observability events are still retained"
+    );
+
+    // Once real untagged answer text begins, subsequent untagged chunks that
+    // start with `Warning:` are normal model output and must be preserved.
+    conn.map_session_update(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s-warn",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "检查完成。\n" }
+            }
+        }
+    }));
+    conn.map_session_update(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s-warn",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Warning: 数据尚未同步\n" }
+            }
+        }
+    }));
+    conn.map_session_update(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s-warn",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-1",
+                "content": { "type": "text", "text": "Warning: real model explanation" }
+            }
+        }
+    }));
+    assert_eq!(
+        conn.final_text_parts,
+        vec![
+            "检查完成。\n",
+            "Warning: 数据尚未同步\n",
+            "Warning: real model explanation",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_negotiation_refuses_when_available_models_shrinks_during_set_config_option() {
+    use std::collections::{HashMap, HashSet};
+    let root = tempfile::tempdir().unwrap();
+    let prompt_log = root.path().join("unexpected-prompt.json");
+    let adapter = root.path().join("adapter-shrink.sh");
+    std::fs::write(
+        &adapter,
+        r#"#!/bin/sh
+IFS= read -r _
+printf '%s\n' '{"jsonrpc":"2.0","id":"tachi-acp-1","result":{"protocolVersion":1}}'
+IFS= read -r _
+printf '%s\n' '{"jsonrpc":"2.0","id":"tachi-acp-2","result":{"sessionId":"s-shrink","configOptions":[{"id":"model","category":"model","currentValue":"grok-4.7","options":[{"value":"grok-4.7"},{"value":"grok-4.6"}]}],"models":{"availableModels":[{"modelId":"grok-4.7"},{"modelId":"grok-4.6"}]}}}'
+IFS= read -r _
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-shrink","update":{"sessionUpdate":"available_models_update","models":{"availableModels":[{"modelId":"grok-4.6"}]}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":"tachi-acp-3","result":{"configOptions":[{"id":"model","category":"model","currentValue":"grok-4.7","options":[{"value":"grok-4.7"},{"value":"grok-4.6"}]}]}}'
+if IFS= read -r next; then printf '%s\n' "$next" >"$PROMPT_LOG"; fi
+"#,
+    )
+    .unwrap();
+    let spec = super::NativeAcpRunSpec {
+        managed: true,
+        sandbox_cwd: Some(root.path().to_path_buf()),
+        sandbox_options: Default::default(),
+        approval: None,
+        mcp_servers: Vec::new(),
+        command: "/bin/sh".into(),
+        args: Vec::new(),
+        cwd: root.path().to_path_buf(),
+        cwd_authority: None,
+        prompt: "must not prompt".into(),
+        mode: super::NativeAcpRunMode::Session,
+        permission_label: "server-read-only".into(),
+        session: None,
+        session_record_path: None,
+        session_distill_path: None,
+        metadata: json!({
+            "profile_contract": {
+                "backend": "grok",
+                "dialect": "acp",
+                "model": "grok-4.7",
+                "writable": false,
+                "max_turns": 1
+            }
+        }),
+        env: HashMap::new(),
+        env_remove: HashSet::new(),
+    };
+    let mut conn = super::NativeAcpConnection::new(
+        Box::new(tokio::io::sink()),
+        Box::new(tokio::io::empty()),
+        &spec,
+        "shrink-model-check",
+        "grok",
+        root.path(),
+        &root.path().join("trajectory.jsonl"),
+        false,
+    );
+    let mut child = tokio::process::Command::new("/bin/sh")
+        .arg(&adapter)
+        .env("PROMPT_LOG", &prompt_log)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    conn.stdin = Some(Box::new(child.stdin.take().unwrap()));
+    conn.stdout_lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(
+        Box::new(child.stdout.take().unwrap()) as super::AdapterOutput,
+    ));
+    let err = conn.run_prompt_turn(&spec).await.unwrap_err();
+    let _ = child.kill().await;
+    assert!(
+        err.contains("models.availableModels does not permit requested model=grok-4.7"),
+        "{err}"
+    );
+    assert!(
+        !prompt_log.exists(),
+        "session/prompt must never be sent after availableModels shrinks away the requested model"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_session_server_distinguishes_sigterm_teardown_from_delayed_nonzero_exit() {
+    use std::collections::{HashMap, HashSet};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    if !tachi_dispatch::native_sandbox_available() {
+        return;
+    }
+
+    for (trap_line, expect_ok) in [("trap 'exit 7' TERM", false), ("", true)] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let run_dir = root.path().join("run");
+        let grok_home = root.path().join("grok_home");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&grok_home).unwrap();
+        std::fs::write(grok_home.join("auth.json"), r#"{"session":"fixture"}"#).unwrap();
+
+        let adapter = workspace.join("adapter.sh");
+        std::fs::write(
+            &adapter,
+            format!(
+                "#!/bin/sh\n{trap_line}\n\
+IFS= read -r _\n\
+printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":\"tachi-acp-1\",\"result\":{{\"protocolVersion\":1}}}}'\n\
+IFS= read -r _\n\
+printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":\"tachi-acp-2\",\"result\":{{\"sessionId\":\"s-1\",\"configOptions\":[{{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"grok-4.7\",\"options\":[{{\"value\":\"grok-4.7\"}}]}}]}}}}'\n\
+IFS= read -r _\n\
+printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":\"tachi-acp-3\",\"result\":{{\"configOptions\":[{{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"grok-4.7\",\"options\":[{{\"value\":\"grok-4.7\"}}]}}]}}}}'\n\
+IFS= read -r _\n\
+printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":\"tachi-acp-4\",\"result\":{{\"stopReason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"done\"}}]}}}}'\n\
+sleep 10\n"
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&adapter).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&adapter, perms).unwrap();
+
+        let workspace_canon = workspace.canonicalize().unwrap();
+        let run_canon = run_dir.canonicalize().unwrap();
+        let spec = super::NativeAcpRunSpec {
+            managed: true,
+            sandbox_cwd: Some(workspace_canon.clone()),
+            sandbox_options: Default::default(),
+            approval: None,
+            mcp_servers: Vec::new(),
+            command: "/bin/sh".into(),
+            args: vec![adapter.canonicalize().unwrap().to_string_lossy().into_owned()],
+            cwd: workspace_canon,
+            cwd_authority: None,
+            prompt: "check".into(),
+            mode: super::NativeAcpRunMode::OneShot,
+            permission_label: "server-read-only".into(),
+            session: None,
+            session_record_path: None,
+            session_distill_path: None,
+            metadata: json!({
+                "profile_contract": {
+                    "backend": "grok",
+                    "dialect": "acp",
+                    "model": "grok-4.7",
+                    "writable": false,
+                    "max_turns": 1
+                }
+            }),
+            env: HashMap::from([(
+                "GROK_HOME".into(),
+                grok_home.canonicalize().unwrap().to_string_lossy().into_owned(),
+            )]),
+            env_remove: HashSet::new(),
+        };
+
+        let outcome = super::run_native_acp_dispatch_with_liveness(
+            spec,
+            &run_canon,
+            &run_canon.join("trajectory.jsonl"),
+            "exit-status-check",
+            "grok",
+            Duration::from_secs(10),
+            false,
+        )
+        .await;
+
+        if expect_ok {
+            let res = outcome.result.expect("SIGTERM teardown of idle session server succeeds");
+            assert_eq!(res.output, "done");
+            assert_eq!(
+                res.exit_code, None,
+                "signal termination must not fabricate exit_code Some(0)"
+            );
+            assert!(res.runner_terminated_session);
+        } else {
+            let err = outcome
+                .result
+                .err()
+                .expect("delayed non-zero exit after stdin close must fail closed");
+            assert!(
+                err.contains("exited with status Some(7)"),
+                "expected delayed non-zero exit failure, got: {err}"
+            );
+        }
+    }
+}
