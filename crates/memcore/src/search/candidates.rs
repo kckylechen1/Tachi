@@ -190,6 +190,7 @@ pub(super) fn collect_candidates_for_search(
             !vec_scores.is_empty(),
         )?;
         symbolic.translated = fts.translated;
+        symbolic.translated_multi = fts.translated_multi;
         (fts.scores, fts.groups)
     };
     let fts_candidate_count = fts_scores.len();

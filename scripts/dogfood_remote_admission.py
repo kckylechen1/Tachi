@@ -14,10 +14,12 @@ import sqlite3
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -227,7 +229,7 @@ def _wait_ready(ctx, daemon):
     ctx.require("remote gateway starts", False, daemon.log.read_text(errors="replace")[-4000:])
 
 
-def _pin_endpoint(ca: Path, server_leaf: dict, port: int, payload: dict):
+def _pin_endpoint(ca: Path, server_leaf: dict, port: int, payload: dict, *, presence=None):
     """A local TLS positive control counts HTTP only after a completed handshake."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
@@ -239,7 +241,17 @@ def _pin_endpoint(ca: Path, server_leaf: dict, port: int, payload: dict):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             count["requests"] += 1
-            body = json.dumps(payload).encode()
+            self.reply(payload)
+
+        def do_POST(self):
+            if self.path != "/presence" or presence is None:
+                self.send_error(404)
+                return
+            count["posts"] = count.get("posts", 0) + 1
+            self.reply(presence(json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+
+        def reply(self, data):
+            body = json.dumps(data).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -2068,6 +2080,205 @@ def register_scenarios(scenario, Daemon, free_port, McpSession, make_fixture_rep
             _gateway_lifecycle(ctx, root, Daemon, McpSession, make_fixture_repo, free_port, ca, leaves,
                                windows_execute=True)
             ctx.done()
+
+    @scenario("signed-presence", "remote-admission", shared_daemon=False)
+    def signed_presence_is_expiring_advice(ctx):
+        # Keep the private socket address below the macOS sockaddr_un limit.
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+
+            def participant(name):
+                location = root / name
+                local = Daemon(ctx.daemon.tachi, location, free_port())
+                local.app_home.chmod(0o700)
+                repo = make_fixture_repo(location)
+                stack.callback(local.stop)
+                local.start()
+                session = McpSession(local.url, {"X-Tachi-Workspace-Root": str(repo),
+                                                  "X-Tachi-Agent-Identity": name})
+                ok, reply, raw = session.call("tachi_memory", action="briefing", compact=True, format="json")
+                binding = reply["binding"] if ok else {}
+                ctx.require(f"presence {name} is bound to its own fixture", ok and
+                            binding.get("session_project") == binding.get("effective_named_project")
+                            and Path(binding["resolved_named_path"]) == repo / ".tachi/tachi-memory.db"
+                            and Path(binding["global_path"]).is_relative_to(local.app_home), raw[:120])
+                # The gateway and MCP daemon have separate processes and logs.
+                gw = Daemon(ctx.daemon.tachi, location, free_port(), reopen=True)
+                gw.log = location / "gateway.log"
+                stack.callback(gw.stop)
+                return session, repo, binding, gw, local
+
+            source, repo, src, gateway, _ = participant("author")
+            reader, checkout, dest, importer, daemon = participant("reader")
+            project, local = src["session_project"], dest["session_project"]
+            head = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+            lease = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+            ok, claim, raw = source.call("tachi_task", action="claim", claim_scope=["private-file"],
+                claim_mode="read_only", claim_role="reviewer", worktree_path=str(repo),
+                expected_head=head, lease_expires_at=lease)
+            ctx.require("presence fixture opens a project-owned claim", ok and project != local, raw[:200])
+            ca, leaves = _pki(ctx, gateway, root / "pki")
+
+            def serve(gw, name, other, binding, **grant):
+                config = root / (name + ".json")
+                leaf = leaves[name]
+                _private_text(config, json.dumps({
+                    "schema_version": "tachi.remote_gateway.v1", "agent_identity_id": "gw-" + name,
+                    "host_id": name, "issuer_id": "owner", "trust_domain": "crew",
+                    "home": str(gw.app_home), "origin_database": binding["global_path"],
+                    "bind": f"127.0.0.1:{gw.port}", "peer_ca": str(ca),
+                    "certificate": leaf["certificate"], "private_key": leaf["private_key"],
+                    "peers": [{"agent_identity_id": "gw-" + other, "host_id": other,
+                               "public_key_sha256": leaves[other]["public_key_sha256"], **grant}],
+                }))
+                _start_gateway(ctx, gw, config)
+                return config
+
+            export = serve(gateway, "server", "cloud", src, presence_export=[project])
+            receive = serve(importer, "cloud", "server", dest, endpoint=f"https://localhost:{gateway.port}",
+                            presence_import=[{"local_project": local, "remote_project": project}])
+            snapshot = _origin_cli(ctx, importer, receive, "signed presence", "mapped project", "presence",
+                                   "--peer", "gw-server", "--project", local)
+            rows = snapshot["claims"]
+            ctx.require("signed projection omits paths, scope and transport credentials",
+                        snapshot["advisory"] and snapshot["canonical_project"] == project
+                        and snapshot["local_project"] == local and len(rows) == 1
+                        and rows[0]["agent_identity_id"] == "author" and rows[0]["claim_id"] == claim["claim_id"]
+                        and rows[0]["expected_head"] == head and "private-file" not in json.dumps(snapshot)
+                        and str(root) not in json.dumps(snapshot) and "public_key_sha256" not in json.dumps(snapshot),
+                        snapshot)
+
+            def board():
+                ok, data, raw = reader.call("tachi_task", action="board", format="json")
+                ctx.require("project board can read signed presence", ok, raw[:180])
+                return data
+
+            receipt, = [json.loads(p.read_text()) for p in daemon.app_home.glob("daemon-*.pid")]
+            ctx.require("peer publication capability belongs to this isolated reader daemon",
+                        receipt["pid"] == daemon.process.pid and receipt["port"] == daemon.port
+                        and receipt["global_db"] == dest["global_path"], daemon.port)
+
+            def peer(**options):
+                reader.headers.update({"X-Tachi-Owner-Tool": "peer_query",
+                                       "X-Tachi-Internal-Proxy-Token": receipt["internal_proxy_token"]})
+                try:
+                    return reader.call("peer_query", noun="presence", **options)
+                finally:
+                    del reader.headers["X-Tachi-Owner-Tool"], reader.headers["X-Tachi-Internal-Proxy-Token"]
+
+            ok, _, raw = peer()
+            ctx.require("binding alone cannot import another host's claims", ok and
+                        "remote_presence" not in raw and "remote_presence" not in board(), raw[:150])
+            local_head = subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"], text=True).strip()
+            ok, local_claim, raw = reader.call("tachi_task", action="claim", claim_scope=["README.md"],
+                claim_mode="read_only", claim_role="reviewer", worktree_path=str(checkout),
+                expected_head=local_head, lease_expires_at=lease)
+            ctx.require("reader holds its own local claim before federated reads", ok, raw[:200])
+            view = board()
+            ok, peers, raw = peer()
+            ctx.require("board and peer_query keep the remote claim outside local ownership",
+                        ok and view.get("remote_presence", {}).get("claims") == rows
+                        and peers["result"].get("remote_presence", {}).get("claims") == rows
+                        and claim["claim_id"] not in json.dumps(view["work_read_model"])
+                        and claim["claim_id"] not in json.dumps(peers["result"]["board"]), [view, raw[:200]])
+            ok, targeted, raw = peer(target_session_client="author")
+            ctx.require("local target never receives the federated board", ok and "remote_presence" not in raw, targeted)
+            ok, _, raw = reader.call("tachi_task", action="board", issue_ref="example/repo#7", format="json")
+            ctx.require("filtered boards do not broaden a query to all remote work",
+                        ok and "remote_presence" not in raw, raw[:140])
+            ok, filtered, raw = reader.call("tachi_task", action="board", pr_ref="example/repo#7", format="json")
+            ctx.check("a PR selector without matches cannot expose a project-wide observation",
+                      ok and filtered["work_read_model"]["scope"]["selection"] == "unavailable"
+                      and "remote_presence" not in raw, raw[:140])
+            ok, _, raw = reader.call("tachi_task", action="board", format="markdown")
+            ctx.require("the human-readable board labels the advisory separately", ok
+                        and "remote_presence" in raw and claim["claim_id"] in raw, raw[:140])
+
+            def identity(name):
+                return {"agent_identity_id": "gw-" + name, "host_id": name,
+                        "public_key_sha256": leaves[name]["public_key_sha256"]}
+
+            challenge = {"source": identity("server"), "recipient": identity("cloud"), "trust_domain": "crew",
+                         "schema_version": "tachi.presence_sync/v1", "nonce": str(uuid.uuid4()),
+                         "canonical_project": project}
+            with closing(_client(ca, gateway.port, leaves["cloud"])) as client:
+                _, health = _request(client)
+
+                def pull(key):
+                    return _request(client, "/presence", {"Content-Type": "application/json"}, "POST",
+                                    json.dumps({**challenge, "canonical_project": key}))
+                status, signed = pull(project)
+                ctx.require("export binds the requested project to its explicit grant",
+                            status == 200 and signed["snapshot"]["challenge"] == challenge
+                            and pull(local)[0] == 403, status)
+
+            # The enrolled TLS leaf alone must not make an old signed observation current.
+            def recorded(request):
+                if amend:
+                    signed["snapshot"]["challenge"] = request
+                return signed
+
+            port = free_port()
+            mock, thread, count = _pin_endpoint(ca, leaves["server"], port, health, presence=recorded)
+            try:
+                cfg = json.loads(receive.read_text())
+                cfg["peers"][0]["endpoint"] = f"https://localhost:{port}"
+                fixture = root / "replay.json"
+                _private_text(fixture, json.dumps(cfg))
+                for amend, label in enumerate(("replay", "tampered signed challenge")):
+                    rejected = _run(ctx, importer, label, [str(importer.tachi), "a2a", "remote", "presence",
+                                    "--peer", "gw-server", "--config", str(fixture), "--project", local])
+                    ctx.require(f"presence rejects {label} after mTLS and a successful health check",
+                                count.get("posts") == amend + 1 and rejected.returncode != 0
+                                and not rejected.stdout and "remote presence unavailable" in _output(rejected),
+                                [count, _output(rejected)[:140]])
+            finally:
+                mock.shutdown()
+                mock.server_close()
+                thread.join(timeout=5)
+            gateway.stop()
+            ctx.require("offline issuer gives unknown, never a cached board",
+                        board()["remote_presence"] == {"status": "unknown", "advisory": True}, "source stopped")
+            _start_gateway(ctx, gateway, export)
+            ctx.require("reconnect obtains fresh evidence for the original claim",
+                        board()["remote_presence"]["claims"] == rows, claim["claim_id"])
+            importer.stop()
+            original = json.loads(receive.read_text())
+            unrelated = json.loads(receive.read_text())
+            unrelated["peers"][0]["presence_import"][0]["local_project"] = "unrelated"
+            _private_text(receive, json.dumps(unrelated))
+            _start_gateway(ctx, importer, receive)
+            ctx.require("unmapped projects keep their original response shape",
+                        "remote_presence" not in board(), "different grant")
+            importer.stop()
+            del unrelated["peers"][0]["presence_import"]
+            _private_text(receive, json.dumps(unrelated))
+            _start_gateway(ctx, importer, receive)
+            ok, explicit, raw = reader.call("tachi_task", action="board", project=local, format="json")
+            peer_ok, _, peer_raw = peer()
+            ctx.check("disabling the last import removes the prior socket and advisory",
+                      ok and explicit["work_read_model"]["scope"]["project"] == local
+                      and explicit["work_read_model"]["available"] and peer_ok
+                      and not (importer.app_home / "presence.sock").exists()
+                      and "remote_presence" not in raw and "remote_presence" not in peer_raw, raw[:140])
+            importer.stop()
+            _private_text(receive, json.dumps(original))
+            _start_gateway(ctx, importer, receive)
+            ok, _, raw = source.call("tachi_task", action="release", claim_id=claim["claim_id"],
+                                     transition_version=claim["transition_version"])
+            ctx.require("released claims are absent from the next signed observation",
+                        ok and board()["remote_presence"]["claims"] == [], raw[:150])
+            with closing(_client(ca, gateway.port, leaves["cloud"])) as client:
+                _, health = _request(client)
+                _origin_cli(ctx, gateway, export, "signed presence", "key retirement", "revoke",
+                            "--admission", health["peer"]["admission_id"])
+            ctx.require("revoked issuer access gives unknown without affecting the local board",
+                        board()["remote_presence"] == {"status": "unknown", "advisory": True}, "revoked")
+            ok, _, raw = reader.call("tachi_task", action="release", claim_id=local_claim["claim_id"],
+                                     transition_version=local_claim["transition_version"])
+            ctx.require("releasing the local claim also removes advisory access", ok
+                        and "remote_presence" not in board() and "remote_presence" not in peer()[2], raw[:150])
+        ctx.done()
 
     @scenario("remote-admission", "a2a-remote", "identity", shared_daemon=False)
     def remote_admission_enforces_tls_identity_and_revocation(ctx):

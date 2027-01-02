@@ -563,6 +563,24 @@ fn enforce_dispatch_depth(server: &MemoryServer) -> Result<(), String> {
         return Err("managed Staff workers cannot self-dispatch".into());
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(peer_addr) = server.http_peer_addr() {
+        let attribution = server
+            .http_peer_attribution()
+            .or_else(|| server.classify_linux_loopback_peer(peer_addr));
+        if matches!(
+            attribution,
+            Some(
+                crate::server_handler::LinuxPeerAttribution::WorkerTree
+                    | crate::server_handler::LinuxPeerAttribution::Unattributable
+            )
+        ) {
+            return Err(
+                "managed Staff workers cannot self-dispatch via the daemon main listener".into(),
+            );
+        }
+    }
+
     // #1251: fail-closed recursive-dispatch depth gate — BEFORE any run
     // directory, workspace, prompt, credential, or child process. The depth is
     // read from the SESSION identity (populated from the per-call
@@ -591,6 +609,81 @@ fn enforce_dispatch_depth(server: &MemoryServer) -> Result<(), String> {
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod linux_peer_guard_tests {
+    use crate::server_handler::{
+        collect_descendant_pids, evaluate_peer_attribution, format_proc_net_local_addr,
+        parse_proc_net_tcp_inodes, parse_proc_stat_ppid, LinuxPeerAttribution,
+    };
+
+    #[test]
+    fn proc_net_tcp_parser_extracts_matching_loopback_inode() {
+        let addr: std::net::SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let (is_v6, expected) = format_proc_net_local_addr(addr);
+        assert!(!is_v6);
+        let table = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+               0: {expected} 0100007F:1B07 01 00000000:00000000 00:00000000 00000000  1000        0 987654 1 0\n\
+               1: 0100007F:1B07 {expected} 01 00000000:00000000 00:00000000 00000000  1000        0 111111 1 0\n"
+        );
+        assert_eq!(parse_proc_net_tcp_inodes(&table, &expected), vec![987654]);
+    }
+
+    #[test]
+    fn proc_stat_and_descendant_bfs_handle_parentheses_in_comm() {
+        assert_eq!(
+            parse_proc_stat_ppid("42 (weird (proc) name) S 10 10 10 0 -1"),
+            Some(10)
+        );
+        let edges = [(101, 100), (102, 101), (200, 1)];
+        let tree = collect_descendant_pids(&[100], &edges);
+        assert!(tree.contains(&100));
+        assert!(tree.contains(&101));
+        assert!(tree.contains(&102));
+        assert!(!tree.contains(&200));
+
+        // Fail-closed attribution: closed/unattributable sockets and worker
+        // descendants are never classified as ConfirmedNonWorker.
+        assert_eq!(
+            evaluate_peer_attribution(&[], &[100], &edges),
+            LinuxPeerAttribution::Unattributable
+        );
+        assert_eq!(
+            evaluate_peer_attribution(&[102], &[100], &edges),
+            LinuxPeerAttribution::WorkerTree
+        );
+        assert_eq!(
+            evaluate_peer_attribution(&[200, 101], &[100], &edges),
+            LinuxPeerAttribution::WorkerTree
+        );
+        assert_eq!(
+            evaluate_peer_attribution(&[200], &[100], &edges),
+            LinuxPeerAttribution::ConfirmedNonWorker
+        );
+    }
+
+    #[test]
+    fn managed_worker_pid_guard_registers_and_removes_on_drop_and_peer_addr_is_call_scoped() {
+        let (server, _home) = crate::tests::make_server_with_temp_home();
+        assert!(server.active_managed_worker_pids_snapshot().is_empty());
+        {
+            let _guard = server.register_managed_worker_pid(4242);
+            assert_eq!(server.active_managed_worker_pids_snapshot(), vec![4242]);
+        }
+        assert!(server.active_managed_worker_pids_snapshot().is_empty());
+
+        let addr: std::net::SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let scoped = server.with_http_peer_context(addr, Some(LinuxPeerAttribution::WorkerTree));
+        assert_eq!(scoped.http_peer_addr(), Some(addr));
+        assert_eq!(
+            scoped.http_peer_attribution(),
+            Some(LinuxPeerAttribution::WorkerTree)
+        );
+        assert_eq!(server.http_peer_addr(), None);
+        assert_eq!(server.http_peer_attribution(), None);
+    }
 }
 
 fn validate_native_scope(start: &DispatchStart) -> Result<(), String> {

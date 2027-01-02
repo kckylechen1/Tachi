@@ -58,6 +58,7 @@ pub(super) struct SymbolicEvidenceQuery {
     /// The same expanded query, tokenized for the shared scorer.
     expanded: SymbolicQuery,
     pub(super) translated: Option<super::expansion::TranslatedPair>,
+    pub(super) translated_multi: Option<super::expansion::TranslatedMultiConcept>,
     lexical: CjkLexicalEvidence,
     identifiers: IdentifierEvidence,
     requires_pair_evidence: bool,
@@ -183,6 +184,7 @@ impl SymbolicEvidenceQuery {
             expanded_text,
             expanded,
             translated: None,
+            translated_multi: None,
             lexical,
             identifiers,
             requires_pair_evidence,
@@ -204,11 +206,18 @@ impl SymbolicEvidenceQuery {
     }
 
     fn score(&self, entry: &MemoryEntry) -> f64 {
-        let original = self.expanded.score_entry(entry);
-        match &self.translated {
-            Some(pair) if pair.id == entry.id => original.max(pair.query.score_entry(entry)),
-            _ => original,
+        let mut best = self.expanded.score_entry(entry);
+        if let Some(pair) = &self.translated {
+            if pair.id == entry.id {
+                best = best.max(pair.query.score_entry(entry));
+            }
         }
+        if let Some(multi) = &self.translated_multi {
+            if multi.ids.contains(&entry.id) {
+                best = best.max(multi.score_entry(entry));
+            }
+        }
+        best
     }
 
     fn scores(&self, entries: &HashMap<String, MemoryEntry>) -> HashMap<String, f64> {

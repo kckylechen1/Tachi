@@ -392,11 +392,44 @@ impl ServerHandler for MemoryServer {
             None
         };
         let server = workspace_server.as_ref().unwrap_or(server);
-        let owner_server = server.owner_tool_server(
-            params.name.as_ref(),
-            request_identity(Some(&context.meta), &context),
-        )?;
+        let call_identity = request_identity(Some(&context.meta), &context);
+        let worker_only = is_worker_only_transport(&context);
+        if worker_only
+            && (call_identity.owner_tool.is_some() || call_identity.owner_tool_error.is_some())
+        {
+            return Err(rmcp::ErrorData::invalid_params(
+                "owner tool operations are not permitted on the worker MCP listener",
+                None,
+            ));
+        }
+        let owner_server = if worker_only {
+            None
+        } else {
+            server.owner_tool_server(params.name.as_ref(), call_identity)?
+        };
         let server = owner_server.as_ref().unwrap_or(server);
+        let peer_server = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| {
+                let addr = parts
+                    .extensions
+                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                    .map(|info| info.0)?;
+                #[cfg(any(target_os = "linux", test))]
+                {
+                    let attribution = parts
+                        .extensions
+                        .get::<crate::server_handler::LinuxPeerAttribution>()
+                        .copied();
+                    Some(server.with_http_peer_context(addr, attribution))
+                }
+                #[cfg(not(any(target_os = "linux", test)))]
+                {
+                    Some(server.with_http_peer_addr(addr))
+                }
+            });
+        let server = peer_server.as_ref().unwrap_or(server);
         // Idle reaper: every tool call (including ones a stdio child
         // forwards to this daemon) counts as activity, so an idle daemon is
         // genuinely unused and safe to self-terminate.

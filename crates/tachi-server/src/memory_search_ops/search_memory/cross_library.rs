@@ -84,7 +84,9 @@ pub(crate) fn apply_cross_library_project_preference<R: ScopedSearchRow>(
 
 struct MixedCoverageGate {
     counts: Vec<usize>,
+    cjk_pairs: Vec<usize>,
     global_candidates: Vec<(usize, f64)>,
+    cjk_coherent_full_globals: Vec<f64>,
 }
 
 /// Boost-parameterized core of [`apply_cross_library_project_preference`],
@@ -131,6 +133,10 @@ fn apply_cross_library_project_preference_with_boost<R: ScopedSearchRow>(
                 .iter()
                 .map(|row| subj.matched_units(&row.result().entry))
                 .collect();
+            let cjk_pairs: Vec<usize> = results
+                .iter()
+                .map(|row| subj.cjk_pair_matches(&row.result().entry))
+                .collect();
             let max_global = results
                 .iter()
                 .zip(counts.iter().copied())
@@ -138,28 +144,61 @@ fn apply_cross_library_project_preference_with_boost<R: ScopedSearchRow>(
                 .map(|(_, c)| c)
                 .max()
                 .unwrap_or(0);
-            if max_global < 2 {
-                return None;
-            }
-            let max_tier_count = counts.iter().filter(|&&c| c >= max_global).count();
-            if pool_len >= 4 && max_tier_count.saturating_mul(4) > pool_len {
-                return None;
-            }
-            let global_candidates: Vec<(usize, f64)> = results
+            let global_candidates: Vec<(usize, f64)> = if max_global >= 2 {
+                let max_tier_count = counts.iter().filter(|&&c| c >= max_global).count();
+                if pool_len < 4 || max_tier_count.saturating_mul(4) <= pool_len {
+                    results
+                        .iter()
+                        .zip(counts.iter().copied())
+                        .filter(|(row, c)| {
+                            matches!(row.scope(), DbScope::Global)
+                                && *c >= 2
+                                && subj.cjk_coherent(&row.result().entry)
+                        })
+                        .map(|(row, c)| (c, row.result().score.final_score))
+                        .filter(|(_, s)| s.is_finite() && *s > 0.0)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            // When a discriminative subset of candidates satisfies EVERY
+            // non-CJK subject span AND strong CJK bigram overlap (>= 3), do not
+            // let 1.85x project boost inflate a zero-CJK-overlap project hit
+            // above an already higher-scoring Global hit.
+            let full_units = subj.unit_count();
+            let coherent_tier_count = counts
                 .iter()
-                .zip(counts.iter().copied())
-                .filter(|(row, c)| {
-                    matches!(row.scope(), DbScope::Global)
-                        && *c >= 2
-                        && subj.cjk_coherent(&row.result().entry)
-                })
-                .map(|(row, c)| (c, row.result().score.final_score))
-                .filter(|(_, s)| s.is_finite() && *s > 0.0)
-                .collect();
-            (!global_candidates.is_empty()).then_some(MixedCoverageGate {
-                counts,
-                global_candidates,
-            })
+                .zip(cjk_pairs.iter())
+                .filter(|&(&c, &p)| c == full_units && p >= 3)
+                .count();
+            let cjk_coherent_full_globals: Vec<f64> = if coherent_tier_count > 0
+                && (pool_len < 4 || coherent_tier_count.saturating_mul(4) <= pool_len)
+            {
+                results
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, row)| {
+                        matches!(row.scope(), DbScope::Global)
+                            && counts[i] == full_units
+                            && cjk_pairs[i] >= 3
+                    })
+                    .map(|(_, row)| row.result().score.final_score)
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (!global_candidates.is_empty() || !cjk_coherent_full_globals.is_empty()).then_some(
+                MixedCoverageGate {
+                    counts,
+                    cjk_pairs,
+                    global_candidates,
+                    cjk_coherent_full_globals,
+                },
+            )
         });
 
         let factor = 1.0 + boost;
@@ -172,11 +211,15 @@ fn apply_cross_library_project_preference_with_boost<R: ScopedSearchRow>(
                         .global_candidates
                         .iter()
                         .any(|&(g_units, g_score)| g_units > project_units && g_score >= raw_score);
-                    if outcovered_by_stronger_global {
-                        // Do not inflate a partial-subject project hit (e.g.
-                        // matching only a broad repo noun) over a global row
-                        // that matched strictly more explicit non-CJK subject
-                        // spans and already outscored it before project boost.
+                    let outmatched_by_cjk_coherent_global = gate.cjk_pairs[idx] == 0
+                        && gate
+                            .cjk_coherent_full_globals
+                            .iter()
+                            .any(|&g_score| g_score > raw_score);
+                    if outcovered_by_stronger_global || outmatched_by_cjk_coherent_global {
+                        // Do not inflate a partial-subject or zero-CJK project
+                        // hit over a discriminative global row that already
+                        // outscored it before project boost.
                         continue;
                     }
                 }
@@ -553,5 +596,34 @@ mod tests {
             &params
         ));
         assert_eq!(results_proj_only_full[0].0.entry.id, "project-bilingual");
+    }
+
+    #[test]
+    fn zero_cjk_project_rows_withhold_boost_against_cjk_coherent_full_subject_global_hit() {
+        let mut params = bare_params();
+        params.query =
+            "为什么本地项目目录必须保持 Cobalt_Workspace_2026 而不能改成 Helios".to_string();
+
+        let mut global_exact = row("global-bilingual-exact", 0.080, DbScope::Global);
+        global_exact.0.entry.text =
+            "本地项目目录必须保持 Cobalt_Workspace_2026 路径名，不能改成 Helios".to_string();
+
+        let mut results = vec![global_exact];
+        for idx in 0..5 {
+            let mut proj = row(&format!("project-en-noise-{idx}"), 0.052, DbScope::Project);
+            proj.0.entry.text = format!(
+                "Helios runtime audit note referencing /opt/Cobalt_Workspace_2026 log {idx}"
+            );
+            results.push(proj);
+        }
+
+        assert!(apply_cross_library_project_preference(
+            &mut results,
+            &params
+        ));
+        assert_eq!(
+            results[0].0.entry.id, "global-bilingual-exact",
+            "zero-CJK project hits must not overtake a discriminative CJK-coherent full-subject global hit"
+        );
     }
 }

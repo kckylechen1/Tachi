@@ -28,6 +28,8 @@ pub(super) async fn handle_tachi_task_facade(
     } else if params.session_id.is_some() && params.action != TachiTaskAction::Brief {
         return Err("session_id is supported only by brief/board".into());
     }
+    let has_work_selector =
+        params.flow_id.is_some() || params.issue_ref.is_some() || params.pr_ref.is_some();
     let raw = match params.action {
         TachiTaskAction::Brief => return handle_tachi_feature_briefing(server, &params).await,
         TachiTaskAction::Complete => {
@@ -138,6 +140,18 @@ pub(super) async fn handle_tachi_task_facade(
                     params.project.as_deref(),
                     &mut board,
                 );
+                #[cfg(unix)]
+                if !has_work_selector && board["work_read_model"]["available"] == true {
+                    if let Some(observation) = crate::remote_a2a::observation(
+                        server,
+                        board["work_read_model"]["scope"]["project"].as_str(),
+                    )
+                    .await
+                    .and_then(|pending| pending.render(server))
+                    {
+                        board["remote_presence"] = observation;
+                    }
+                }
                 let raw = serde_json::to_string(&board).map_err(|e| e.to_string())?;
                 return format_facade_response(
                     "Tachi task board",
@@ -204,11 +218,7 @@ pub(super) async fn handle_tachi_task_facade(
             // result branches. Any supplied dispatch_id wins over lifecycle
             // selectors so an invalid id preserves the old lookup error
             // rather than silently falling through to the cycle view.
-            if params.dispatch_id.is_some()
-                || (params.flow_id.is_none()
-                    && params.issue_ref.is_none()
-                    && params.pr_ref.is_none())
-            {
+            if params.dispatch_id.is_some() || !has_work_selector {
                 handle_tachi_task_status(server, &params).await
             } else {
                 let cycle_raw =

@@ -245,6 +245,66 @@ fn daemon_url_from_pid(parsed: &Value, port: u16) -> Option<String> {
     Some(format!("http://127.0.0.1:{port}/mcp"))
 }
 
+pub(crate) async fn detect_daemon_worker_url_for_global_db(
+    app_home: &Path,
+    global_db_path: &Path,
+) -> Option<String> {
+    for pid_path in [
+        crate::daemon_lock::scoped_daemon_pid_path(app_home, global_db_path),
+        crate::daemon_lock::legacy_daemon_pid_path(app_home),
+    ] {
+        let Ok(raw) = tokio::fs::read_to_string(&pid_path).await else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let global_db = parsed
+            .get("global_db")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let probe_info = DaemonInfo {
+            url: String::new(),
+            global_db,
+            project_db: None,
+            version: None,
+            #[cfg(test)]
+            pid: None,
+            internal_proxy_token: None,
+        };
+        if !daemon_global_db_matches(&probe_info, global_db_path) {
+            continue;
+        }
+        if let Some(worker_url) = worker_url_from_pid(&parsed) {
+            return Some(worker_url);
+        }
+    }
+    None
+}
+
+fn worker_url_from_pid(parsed: &Value) -> Option<String> {
+    let raw_url = parsed.get("worker_url").and_then(|v| v.as_str())?;
+    let url = reqwest::Url::parse(raw_url).ok()?;
+    if url.scheme() != "http"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/mcp"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    if port == 0 {
+        return None;
+    }
+    Some(format!("http://127.0.0.1:{port}/mcp"))
+}
+
 pub(crate) fn daemon_version_matches(info: &DaemonInfo) -> bool {
     match info.version.as_deref() {
         Some(v) => v == env!("CARGO_PKG_VERSION"),

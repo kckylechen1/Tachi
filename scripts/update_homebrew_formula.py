@@ -538,32 +538,7 @@ def apply_binary_urls(
 def apply_source_url(text: str, *, repo: str, version: str, sha256: str) -> str:
     tag = f"v{version}"
     tarball_url = f"https://github.com/{repo}/archive/refs/tags/{tag}.tar.gz"
-    # Source mode keeps a single url/sha256 (private; CI-auth only).
-    if re.search(r'^\s*url "', text, flags=re.MULTILINE):
-        text = replace_or_fail(
-            r'^\s*url ".*"$', f'  url "{tarball_url}"', text, "url"
-        )
-    else:
-        text = re.sub(
-            r'(^\s*homepage ".*"\s*\n)',
-            rf'\1  url "{tarball_url}"\n',
-            text,
-            count=1,
-            flags=re.MULTILINE,
-        )
-    if re.search(r'^\s*sha256 "', text, flags=re.MULTILINE):
-        text = replace_or_fail(
-            r'^\s*sha256 ".*"$', f'  sha256 "{sha256}"', text, "sha256"
-        )
-    else:
-        text = re.sub(
-            r'(^\s*url ".*"\s*\n)',
-            rf'\1  sha256 "{sha256}"\n',
-            text,
-            count=1,
-            flags=re.MULTILINE,
-        )
-    # Strip binary-only on_macos url blocks if present.
+    # Strip binary-only on_macos url blocks and explicit version before updating top-level url/sha256.
     text = re.sub(
         r"\n  on_macos do\n.*?\n  end\n",
         "\n",
@@ -571,6 +546,32 @@ def apply_source_url(text: str, *, repo: str, version: str, sha256: str) -> str:
         count=1,
         flags=re.DOTALL,
     )
+    text = re.sub(r'^  version ".*"\s*\n', "", text, flags=re.MULTILINE)
+    # Source mode keeps a single top-level url/sha256 (2-space indent; avoid livecheck url).
+    if re.search(r'^  url "', text, flags=re.MULTILINE):
+        text = replace_or_fail(
+            r'^  url ".*"$', f'  url "{tarball_url}"', text, "url"
+        )
+    else:
+        text = re.sub(
+            r'(^  homepage ".*"\s*\n)',
+            rf'\1  url "{tarball_url}"\n',
+            text,
+            count=1,
+            flags=re.MULTILINE,
+        )
+    if re.search(r'^  sha256 "', text, flags=re.MULTILINE):
+        text = replace_or_fail(
+            r'^  sha256 ".*"$', f'  sha256 "{sha256}"', text, "sha256"
+        )
+    else:
+        text = re.sub(
+            r'(^  url ".*"\s*\n)',
+            rf'\1  sha256 "{sha256}"\n',
+            text,
+            count=1,
+            flags=re.MULTILINE,
+        )
     return text
 
 
@@ -586,10 +587,19 @@ def maybe_apply_bottles(
     cellar = ":any_skip_relocation"
     for entry in manifest:
         for _formula_name, info in entry.items():
-            if isinstance(info, dict) and "tags" in info:
-                cellar = info.get("cellar", ":any_skip_relocation")
-                for platform_tag, tag_info in info["tags"].items():
-                    platforms[platform_tag] = tag_info["sha256"]
+            if not isinstance(info, dict):
+                continue
+            bottle_info = (
+                info["bottle"] if isinstance(info.get("bottle"), dict) else info
+            )
+            tags = bottle_info.get("tags")
+            if isinstance(tags, dict):
+                cellar = bottle_info.get("cellar", cellar)
+                for platform_tag, tag_info in tags.items():
+                    if isinstance(tag_info, dict) and "sha256" in tag_info:
+                        platforms[platform_tag] = tag_info["sha256"]
+                        if "cellar" in tag_info:
+                            cellar = tag_info["cellar"]
 
     if platforms:
         bottle_block = build_bottle_block(bottle_root_url, platforms, cellar)

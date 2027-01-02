@@ -34,6 +34,17 @@ pub enum RemoteA2aAction {
         #[arg(long, value_name = "PATH")]
         invite: PathBuf,
     },
+    /// Pull one advisory signed WorkClaim snapshot from an enrolled gateway.
+    Presence {
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+        /// Enrolled source gateway's agent identity.
+        #[arg(long)]
+        peer: String,
+        /// Local canonical project with an explicit presence_import mapping.
+        #[arg(long)]
+        project: String,
+    },
     /// Freeze an authorized origin job, then make at most three durable attempts.
     Submit {
         #[arg(long, value_name = "PATH")]

@@ -1,15 +1,15 @@
 //! Orphan build-artifact reaper (#894 S2b) — the bytes nobody is holding.
 //!
-//! # Report-only until ext4 re-certification (#1379)
+//! # Handle-pinned destructive certification (#1379 / #2488)
 //!
-//! The July 2026 certification covered the original orphan-reaper checks (#1062).
-//! It was revoked when #1379 identified missing ext4 inode-reuse coverage.
-//! The reaper now pins each candidate directory with an open handle (#1436).
-//! A fresh certification receipt must cover this implementation on ext4,
-//! including the inode-reuse case.
+//! The July 2026 certification (#1062) was revoked under #1379 because it omitted
+//! ext4 inode-reuse coverage. The reaper now pins each candidate directory with an
+//! open directory handle (#1436), and #2488 executed the 11-scenario Linux ext4 host
+//! certification matrix (including inode-reuse verification) recorded in
+//! `crates/tachi-exec-env-reaper/certifications/orphan-reaper-ext4.toml`.
 //!
-//! [`run_orphan_reap`] returns a typed [`DestructiveRefusal`] for `--force`.
-//! The CLI reports the refusal and exits before opening the ledger.
+//! [`run_orphan_reap`] keeps [`certify_destructive`] as the single gate above the
+//! delete path so certification can still be revoked in one constant if needed.
 //!
 //! ## Closed in this cut (#1062 — sol audit `codex-g6f99` / linear KYL-877)
 //!
@@ -217,21 +217,20 @@ const SECS_PER_DAY: u64 = 24 * 60 * 60;
 
 // ── Certification (the sheath) ──────────────────────────────────────────────
 
-/// Enables destructive requests only after independent certification of this implementation.
-/// The historical #1062 receipt predates directory handle pinning and omits the
-/// ext4 inode-reuse case. The required re-certification is tracked in #1379.
-pub(crate) const DESTRUCTIVE_CERTIFIED: bool = false;
+/// Enables destructive requests after independent certification of the handle-pinned
+/// implementation on Linux ext4 (including inode-reuse coverage, #1379 / #2488).
+/// Flipping this constant back to `false` immediately re-sheathes `--force` through
+/// [`certify_destructive`].
+pub(crate) const DESTRUCTIVE_CERTIFIED: bool = true;
 
-/// The finding that sheathed it THIS time. `codex-g6f99` (#1062) is the audit that
-/// sheathed it originally, closed and receipted 2026-07-17; `tachi#1379` is why it is
-/// sheathed again.
+/// Audit identifier preserved on [`DestructiveRefusal`] if certification is ever
+/// revoked again (`tachi#1379` superseded `#1062` / `codex-g6f99` and was satisfied
+/// by the `#2488` Linux ext4 certification receipt).
 pub(crate) const BLOCKING_AUDIT: &str = "tachi#1379";
 
-/// Outstanding certification reported by dry runs and destructive refusals.
-pub(crate) const BLOCKING_DEFECTS: &[&str] = &[
-    "Directory handle pinning is implemented (#1436). tachi#1379 requires a fresh \
-     certification receipt for the handle-pinned reaper on ext4, including inode-reuse coverage.",
-];
+/// Outstanding certification blockers reported by dry runs and destructive refusals.
+/// Empty while `DESTRUCTIVE_CERTIFIED` is `true` under `#2488`'s ext4 receipt.
+pub(crate) const BLOCKING_DEFECTS: &[&str] = &[];
 
 /// The typed refusal a destructive request gets. Not a silent skip, and not an empty
 /// report that reads like a clean run — an `Err` the caller must handle, carrying the
@@ -270,12 +269,9 @@ impl std::fmt::Display for DestructiveRefusal {
 
 /// The ONE gate between any caller and the delete path. The CLI asks it before it opens
 /// the ledger; [`run_orphan_reap`] asks it again so a future caller cannot route around
-/// the CLI. It said yes unconditionally for six days (#1062, 2026-07-17 through
-/// 2026-07-23) while `DESTRUCTIVE_CERTIFIED` was `true`; `tachi#1379` REVOKED that
-/// certification and this const is `false` again, so `force` is refused once more. It
-/// stayed here rather than being deleted for exactly this reason: the day certification
-/// is revoked, this is the one place that must go back to refusing `force`, and every
-/// caller already asks it instead of reading the constant directly.
+/// the CLI. With `DESTRUCTIVE_CERTIFIED = true` under the `#1379` / `#2488` Linux ext4
+/// receipt, `force` is permitted to enter the delete path (still subject to all runtime
+/// fences). The gate stays in place so any future revocation only flips one constant.
 pub fn certify_destructive(force: bool) -> Result<(), DestructiveRefusal> {
     if force && !DESTRUCTIVE_CERTIFIED {
         return Err(DestructiveRefusal::new());
@@ -2164,19 +2160,11 @@ pub(crate) struct ReclaimedReport {
 #[derive(Debug, serde::Serialize)]
 pub struct ReapReport {
     pub(crate) action: &'static str,
-    /// **`false` again as of `tachi#1379`** (2026-07-23; was `true` 2026-07-17 through
-    /// 2026-07-23 under #1062's receipt — see [`DESTRUCTIVE_CERTIFIED`]). Mirrors
-    /// [`DESTRUCTIVE_CERTIFIED`] into every report so a reader never has to go check the
-    /// constant to know whether a `--force` request on this build can act — and, on a
-    /// `dry_run` report, whether `reclaimable_bytes` is a preview of what a certified
-    /// reaper would do or a record of what an UNcertified one is forbidden to. A plain
-    /// mirror of the const rather than re-described documentation, so this field itself
-    /// cannot go stale — only the const's OWN doc (which it does) needs updating when
-    /// the value moves.
+    /// Mirrors [`DESTRUCTIVE_CERTIFIED`] into every report (`true` under `#1379` / `#2488`'s
+    /// Linux ext4 receipt) so a reader never has to inspect the constant to know whether
+    /// `--force` is certified on this build.
     pub(crate) destructive_certified: bool,
-    /// The blocking defects, verbatim, in every report — currently `tachi#1379` (the
-    /// finding that resheathed the knife); see [`BLOCKING_AUDIT`] / [`BLOCKING_DEFECTS`]
-    /// for the detail and history.
+    /// Mirrors [`BLOCKING_DEFECTS`] verbatim in every report (empty while certified).
     pub(crate) blocking_defects: Vec<String>,
     pub(crate) roots: Vec<String>,
     /// What the run refused to look at, so an operator can *see* that the live
@@ -2202,11 +2190,9 @@ pub struct ReapReport {
     /// `--force` does not waive it.
     pub(crate) incomplete: bool,
     pub(crate) candidates: Vec<CandidateReport>,
-    /// **The number the dry run exists to produce**: the bytes under every candidate that
-    /// passed every gate — what a *certified* reaper would free on this machine right
-    /// now. A measurement, not a promise: nothing deletes it today, and the fences that
-    /// concluded "no live build owns this" are the ones the audit broke
-    /// ([`BLOCKING_DEFECTS`]). Read it as "dead bytes, probably" — then go and look.
+    /// Bytes under every candidate that passed every gate in this run — on a dry run,
+    /// a preview of what `--force` would reclaim under the current protection and holder
+    /// fences.
     pub(crate) reclaimable_bytes: i64,
     pub(crate) reclaimed: Vec<ReclaimedReport>,
     /// Bytes freed by THIS run.
@@ -2235,25 +2221,20 @@ pub struct ReapOptions {
     pub max_age_days: u64,
     /// `false` (the default) = preview: decide, report, touch nothing.
     ///
-    /// `true` is **refused** — [`certify_destructive`] turns it into a
-    /// [`DestructiveRefusal`] before anything is scanned. The field survives because the
-    /// request still has to be *rejected*, loudly and with a reason, and because the
-    /// sheathed machinery behind it is pinned by tests against the day it is certified.
-    /// It is not a switch anyone can currently flip.
+    /// `true` requests deletion of eligible unheld orphan directories, gated by
+    /// [`certify_destructive`] and all per-candidate runtime fences (protection set,
+    /// directory-handle pin, `(dev, ino)` verification, and holder re-probe).
     pub force: bool,
 }
 
 // ── Run ─────────────────────────────────────────────────────────────────────
 
-/// A `force` request is REFUSED here, with a [`DestructiveRefusal`] that says why
-/// ([`certify_destructive`]). It is refused *before the scan*, so a rejected run does not
-/// so much as stat a directory — and it is an `Err`, not a quietly downgraded dry run. An
-/// operator who asked to delete 61 GB and got a report instead must not be able to
-/// mistake one for the other: "reclaimed 0 bytes" reads exactly like "there was nothing
-/// to reclaim".
+/// Production entry point for orphan build-artifact reaping.
 ///
-/// The gate is duplicated in the CLI on purpose (which refuses before even opening the
-/// ledger). Two fences, one source of truth: both call [`certify_destructive`].
+/// Calls [`certify_destructive`] before scanning or touching the filesystem; if
+/// certification is ever revoked (`DESTRUCTIVE_CERTIFIED = false`), a `force` request
+/// returns [`DestructiveRefusal`] before statting any directory. The CLI asks the same
+/// gate before opening the ledger.
 ///
 /// Protection sources and the holder fence are not injectable through this production
 /// entry point. Only after the destructive gate succeeds does it snapshot the real
@@ -2289,16 +2270,11 @@ fn run_orphan_reap_with_sources_and_probe(
     Ok(run_orphan_reap_uncertified(conn, opts, sources, now, probe))
 }
 
-/// The reaper's body — **including the destructive path, which is not certified and is
-/// unreachable from any entry point** ([`run_orphan_reap`] refuses `force` above).
+/// Private reaper body invoked after [`certify_destructive`] has passed (or directly by
+/// crate-local tests to exercise delete-path fences independently of the gate constant).
 ///
-/// Kept rather than deleted, for one reason: the knife comes back. The delete path's
-/// fences (protection recomputed at delete time, the pinned-identity re-resolution, the
-/// holder re-probe, the ledger's reclaim ordering) stay pinned by tests that call this
-/// function directly. Certification of the handle-pinned implementation is tracked in #1379.
-///
-/// It is private, and it stays private: `force` reaches it from this module's own tests
-/// and from nowhere else.
+/// Keeps protection recomputation at delete time, directory-handle pinning, `(dev, ino)`
+/// verification, holder re-probe, and ledger reclaim ordering in one place.
 fn run_orphan_reap_uncertified(
     conn: &mut rusqlite::Connection,
     opts: &ReapOptions,

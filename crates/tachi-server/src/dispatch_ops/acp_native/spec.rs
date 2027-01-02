@@ -167,6 +167,7 @@ pub(in crate::dispatch_ops) fn build_native_acp_run_spec(
         } else {
             Some(cwd.clone())
         },
+        sandbox_options: tachi_dispatch::NativeSandboxOptions::default(),
         command,
         args,
         cwd,

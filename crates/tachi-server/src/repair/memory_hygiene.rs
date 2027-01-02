@@ -20,13 +20,6 @@ fn has_table(ctx: &DbContext, name: &str) -> bool {
         .is_ok()
 }
 
-fn count_query(ctx: &DbContext, sql: &str) -> Result<usize, RepairError> {
-    let count_sql = format!("SELECT COUNT(*) FROM ({sql})");
-    Ok(ctx
-        .conn
-        .query_row(&count_sql, [], |row| row.get::<_, i64>(0))? as usize)
-}
-
 fn push_count(report: &mut RuleReport, kind: &str, count: usize) {
     if count > 0 {
         report.findings.push(Finding::new(kind, count));
@@ -84,162 +77,6 @@ fn apply_r12_supersession(
     Ok(true)
 }
 
-const LEGACY_DISTILL_RAW_SQL: &str = r#"
-    SELECT id
-    FROM memories
-    WHERE COALESCE(archived,0)=0
-      AND source='foundry_distill'
-      AND tier='raw'
-"#;
-
-const MISSING_DERIVED_SQL: &str = r#"
-    SELECT m.id
-    FROM memories m
-    LEFT JOIN derived_items d ON d.id='derived:' || m.id
-    WHERE COALESCE(m.archived,0)=0
-      AND m.source='foundry_distill'
-      AND m.tier IN ('raw', 'consolidated')
-      AND d.id IS NULL
-"#;
-
-const MISSING_DISTILLED_FROM_EDGE_SQL: &str = r#"
-    WITH source_ids AS (
-      SELECT d.id AS distill_id, json_each.value AS source_id
-      FROM memories d,
-           json_each(
-             CASE
-               WHEN json_valid(d.metadata)
-                AND json_type(d.metadata, '$.source_memory_ids')='array'
-               THEN json_extract(d.metadata, '$.source_memory_ids')
-               ELSE '[]'
-             END
-           )
-      WHERE COALESCE(d.archived,0)=0
-        AND d.source='foundry_distill'
-    )
-    SELECT source_ids.distill_id || '->' || source_ids.source_id
-    FROM source_ids
-    JOIN memories s ON s.id=source_ids.source_id
-    LEFT JOIN memory_edges e ON e.source_id=source_ids.distill_id
-                            AND e.target_id=source_ids.source_id
-                            AND e.relation='distilled_from'
-    WHERE e.source_id IS NULL
-"#;
-
-// tachi#1459: the `access_count=0 AND recall_count=0` guard in this query
-// observes the search path only; reads through path-listing routes do not
-// increment those columns. A non-zero count is sound evidence to spare a source
-// row, but zero does not establish that nothing read it — a row served only by
-// `list_by_path` / `list_by_path_recent` / `list_memories_by_path_prefix` reads
-// zero here however heavily it is used. The `pinned`/`permanent` and importance
-// filters, not this guard, are what keep the live path-listed namespaces out.
-const COVERED_SAFE_RAW_SQL: &str = r#"
-    WITH coverage AS (
-      SELECT d.id AS distill_id, e.target_id AS source_id, d.timestamp AS distill_ts
-      FROM memory_edges e
-      JOIN memories d ON d.id=e.source_id
-      WHERE e.relation='distilled_from'
-        AND COALESCE(d.archived,0)=0
-        AND d.source='foundry_distill'
-      UNION
-      SELECT d.id AS distill_id, json_each.value AS source_id, d.timestamp AS distill_ts
-      FROM memories d,
-           json_each(
-             CASE
-               WHEN json_valid(d.metadata)
-                AND json_type(d.metadata, '$.source_memory_ids')='array'
-               THEN json_extract(d.metadata, '$.source_memory_ids')
-               ELSE '[]'
-             END
-           )
-      WHERE COALESCE(d.archived,0)=0
-        AND d.source='foundry_distill'
-    ),
-    ranked AS (
-      SELECT s.id AS source_id,
-             c.distill_id,
-             ROW_NUMBER() OVER (
-               PARTITION BY s.id
-               ORDER BY c.distill_ts DESC, c.distill_id DESC
-             ) AS rn
-      FROM coverage c
-      JOIN memories s ON s.id=c.source_id
-      WHERE COALESCE(s.archived,0)=0
-        AND s.source!='foundry_distill'
-        AND s.tier='raw'
-        AND COALESCE(s.access_count,0)=0
-        AND COALESCE(s.recall_count,0)=0
-        AND COALESCE(s.retention_policy,'') NOT IN ('pinned','permanent')
-        AND COALESCE(s.importance,0)<0.85
-    )
-    SELECT source_id FROM ranked WHERE rn=1
-"#;
-
-// tachi#1459: `access_count` / `recall_count` appear below only as survivor
-// tiebreakers among rows already established to be duplicates, ordered after
-// the retention-policy rank. They observe the search path only; reads through
-// path-listing routes do not increment them, so between two identical rows this
-// keeps whichever search has shown more often, which is not the same as
-// whichever has been read more often.
-const SAFE_DUPLICATE_RAW_SQL: &str = r#"
-    WITH normalized AS (
-      SELECT id, path, summary, source, category, retention_policy, access_count,
-             recall_count, importance, timestamp, tier,
-             CASE
-               WHEN path LIKE '/trading/equity/daily_review/%'
-                 AND instr(text,'{') > 0
-                 AND json_valid(substr(text, instr(text,'{')))
-               THEN json_remove(
-                 substr(text, instr(text,'{')),
-                 '$.summary.created_at',
-                 '$.created_at',
-                 '$.timestamp',
-                 '$.updated_at'
-               )
-               ELSE text
-             END AS normalized_text
-      FROM memories
-      WHERE COALESCE(archived,0)=0
-    ),
-    ranked AS (
-      SELECT *,
-             COUNT(*) OVER (
-               PARTITION BY path, summary, normalized_text, source, category
-             ) AS group_count,
-             FIRST_VALUE(id) OVER (
-               PARTITION BY path, summary, normalized_text, source, category
-               ORDER BY
-                 CASE WHEN retention_policy IN ('pinned','permanent') THEN 1 ELSE 0 END DESC,
-                 COALESCE(access_count,0) DESC,
-                 COALESCE(recall_count,0) DESC,
-                 COALESCE(importance,0) DESC,
-                 timestamp DESC,
-                 id DESC
-             ) AS keep_id,
-             ROW_NUMBER() OVER (
-               PARTITION BY path, summary, normalized_text, source, category
-               ORDER BY
-                 CASE WHEN retention_policy IN ('pinned','permanent') THEN 1 ELSE 0 END DESC,
-                 COALESCE(access_count,0) DESC,
-                 COALESCE(recall_count,0) DESC,
-                 COALESCE(importance,0) DESC,
-                 timestamp DESC,
-                 id DESC
-             ) AS rn
-      FROM normalized
-    )
-    SELECT id
-    FROM ranked
-    WHERE group_count > 1
-      AND rn > 1
-      AND id != keep_id
-      AND source!='foundry_distill'
-      AND tier='raw'
-      AND COALESCE(access_count,0)=0
-      AND COALESCE(recall_count,0)=0
-      AND COALESCE(retention_policy,'') NOT IN ('pinned','permanent')
-"#;
-
 impl RepairRule for MemoryHygiene {
     fn id(&self) -> &'static str {
         RULE_ID
@@ -255,30 +92,32 @@ impl RepairRule for MemoryHygiene {
             return Ok(report);
         }
 
+        let counts =
+            memcore::store::immutable_supersession::count_r12_memory_hygiene_candidates(&ctx.conn)?;
         push_count(
             &mut report,
             "legacy_foundry_distill_raw",
-            count_query(ctx, LEGACY_DISTILL_RAW_SQL)?,
+            counts.legacy_foundry_distill_raw,
         );
         push_count(
             &mut report,
             "missing_distill_derived_items",
-            count_query(ctx, MISSING_DERIVED_SQL)?,
+            counts.missing_distill_derived_items,
         );
         push_count(
             &mut report,
             "missing_distilled_from_edges",
-            count_query(ctx, MISSING_DISTILLED_FROM_EDGE_SQL)?,
+            counts.missing_distilled_from_edges,
         );
         push_count(
             &mut report,
             "covered_safe_raw_sources",
-            count_query(ctx, COVERED_SAFE_RAW_SQL)?,
+            counts.covered_safe_raw_sources,
         );
         push_count(
             &mut report,
             "safe_duplicate_raw_sources",
-            count_query(ctx, SAFE_DUPLICATE_RAW_SQL)?,
+            counts.safe_duplicate_raw_sources,
         );
         Ok(report)
     }

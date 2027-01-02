@@ -191,7 +191,7 @@ fn native_command(
             .sandbox_cwd
             .as_deref()
             .ok_or("native profile has no managed sandbox workspace")?;
-        let invocation = tachi_dispatch::native_sandbox_command(
+        let invocation = tachi_dispatch::native_sandbox_command_with_options(
             std::ffi::OsStr::new(&spec.command),
             &spec
                 .args
@@ -201,6 +201,7 @@ fn native_command(
             cwd,
             &runtime,
             spec.metadata["profile_contract"]["writable"] == true,
+            &spec.sandbox_options,
         )?;
         let mut command = Command::new(invocation.program);
         command.args(invocation.args).env_clear();
@@ -959,6 +960,13 @@ async fn run_native_acp_command_inner(
     };
     crate::staffing_ops::presence::worker_event("starting", "acp_process_spawned");
     let child_pid = child.id();
+    let _active_worker_pid_guard = if spec.managed {
+        child_pid
+            .zip(control.as_ref())
+            .map(|(pid, ctrl)| ctrl.server.register_managed_worker_pid(pid))
+    } else {
+        None
+    };
     #[cfg(unix)]
     let mut process_group =
         crate::dispatch_ops::subprocess::ManagedProcessGroupGuard::arm(child_pid);
@@ -1537,6 +1545,7 @@ where
     let spec = NativeAcpRunSpec {
         managed: true,
         sandbox_cwd: Some(worktree.to_path_buf()),
+        sandbox_options: tachi_dispatch::NativeSandboxOptions::default(),
         #[cfg(any(unix, windows))]
         approval: None,
         mcp_servers: Vec::new(),
@@ -1952,6 +1961,7 @@ mod auth_snapshot_tests {
         let spec = super::super::NativeAcpRunSpec {
             managed: true,
             sandbox_cwd: None,
+            sandbox_options: tachi_dispatch::NativeSandboxOptions::default(),
             #[cfg(any(unix, windows))]
             approval: None,
             mcp_servers: Vec::new(),
@@ -2028,6 +2038,7 @@ mod auth_snapshot_tests {
         let spec = super::super::NativeAcpRunSpec {
             managed: true,
             sandbox_cwd: None,
+            sandbox_options: tachi_dispatch::NativeSandboxOptions::default(),
             #[cfg(any(unix, windows))]
             approval: None,
             mcp_servers: Vec::new(),
@@ -2093,6 +2104,7 @@ mod inherited_env_tests {
         let spec = NativeAcpRunSpec {
             managed: false,
             sandbox_cwd: None,
+            sandbox_options: tachi_dispatch::NativeSandboxOptions::default(),
             approval: None,
             mcp_servers: Vec::new(),
             command: "/bin/sh".into(),

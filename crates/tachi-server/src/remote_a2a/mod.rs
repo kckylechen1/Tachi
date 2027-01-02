@@ -4,6 +4,10 @@ mod admission;
 mod config;
 mod executor;
 mod pairing;
+mod presence;
+#[cfg(unix)]
+pub(crate) use presence::local::observation;
+pub(crate) use presence::PendingObservation;
 mod profile;
 mod rpc;
 mod submissions;
@@ -28,6 +32,21 @@ pub(crate) fn run(
             output,
         } => return pairing::export(config, *ttl_secs, output.as_deref()),
         RemoteA2aAction::PairEnroll { config, invite } => return pairing::enroll(config, invite),
+        RemoteA2aAction::Presence {
+            config,
+            peer,
+            project,
+        } => {
+            let config = std::sync::Arc::new(GatewayConfig::load(config)?);
+            let snapshot = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(presence::pull_presence(&config, Some(peer), project))?
+                .and_then(|s| s.render(jiff::Timestamp::now()))
+                .ok_or("remote presence unavailable")?;
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            return Ok(());
+        }
         RemoteA2aAction::Serve { config }
         | RemoteA2aAction::Submit { config, .. }
         | RemoteA2aAction::Resume { config, .. }
@@ -115,7 +134,10 @@ pub(crate) fn run(
             // A probe returned above, before any store was opened.
             RemoteA2aAction::PairExport { .. }
             | RemoteA2aAction::PairEnroll { .. }
-            | RemoteA2aAction::Probe { .. } => unreachable!("probe returned before the store"),
+            | RemoteA2aAction::Probe { .. }
+            | RemoteA2aAction::Presence { .. } => {
+                unreachable!("read-only command returned before the store")
+            }
             RemoteA2aAction::Submit { .. }
             | RemoteA2aAction::Resume { .. }
             | RemoteA2aAction::Status { .. }

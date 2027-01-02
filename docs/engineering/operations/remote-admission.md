@@ -165,6 +165,69 @@ carry request bytes, headers or key material. Admitted peers and refused RPCs
 are logged with the peer identity and the JSON-RPC code. `RUST_LOG` selects
 the level.
 
+## Signed project presence
+
+By default, peers cannot read or publish project activity. To enable a one-way
+observation, the source operator adds `presence_export` to the reader's
+existing peer entry. The reader adds `presence_import` and an HTTPS `endpoint`
+to its entry for that source. Both sides keep their existing identity and key
+pins. Job grants do not enable either direction.
+
+| Peer entry | Additional fields |
+| --- | --- |
+| Source, for the reader | `"presence_export": ["api-remote-42"]` |
+| Reader, for the source | `"endpoint": "https://source.example:6920", "presence_import": [{"local_project":"api-local-17","remote_project":"api-remote-42"}]` |
+
+Use the exact canonical project recorded on each host's WorkClaim. Local
+checkout paths can give the same repository different names. Each local
+project can select one source. Each peer accepts at most 64 mappings and 64
+exports. Changing the mapping requires a gateway restart.
+
+The gateway reads the selected `origin_database` or its own `home/global.db`.
+To use claims from the ordinary daemon, select its existing global database
+under the protected home. Use the same protected home for the importing
+gateway and its trusted local daemon. On Unix the gateway creates a mode
+`0600` `presence.sock` there when imports are configured. The full socket
+path must fit the host's Unix socket path limit. The daemon asks for its local
+project over this socket. It never loads the gateway signing key. Only the
+gateway's TLS endpoint may be forwarded. Worker isolation still requires the
+separate OS and API authority checks in [#2428](https://github.com/kckylechen1/Tachi/issues/2428).
+
+After initializing both gateway ledgers, the reader operator can check a mapping
+without creating a local claim or opening a new store.
+
+```bash
+tachi a2a remote presence --config /absolute/reader.json \
+  --peer agent-source-gateway --project api-local-17
+```
+
+Each pull performs a pinned health check, then sends a fresh challenge to
+`POST /presence`. The source signs the closed `tachi.presence_sync/v1` snapshot
+with its TLS leaf key. The reader verifies the signature against the pinned
+TLS peer and checks the nonce, trust domain, both identities, hosts, public
+key digests, project, time window and key retirement in both ledgers when
+configured. A response carries at most 32 active claims and 32 KiB. Each
+claim includes an ID, observed agent label, mode, state, heartbeat and lease
+expiry. Branch and commit are optional. Omitted rows set `truncated`. Paths,
+file scopes, transcripts and memory bodies stay local.
+
+For an admitted reader holding a current local project claim, unfiltered
+`tachi_task(action="board")` can include `remote_presence`. Where already
+accessible, untargeted `peer_query(noun="presence")` places the observation
+under `result.remote_presence`. Neither changes local counts, grants a claim,
+identifies a callback target, or proves completion. The signer attests to a
+gateway observation. Individual claimants and their models receive no new
+identity or authority.
+
+The maximum lifetime is 30 seconds, shortened by the earliest lease expiry
+or five-minute heartbeat deadline. Future clock skew is limited to five
+seconds. Missing, stale, revoked and unverifiable observations mean unknown
+availability. An empty snapshot does not prove availability. The CLI reports
+a failed pull with a non-zero exit. Local views keep their own results and
+report `status: unknown` on an unsuccessful pull. The field is omitted when
+the local socket is absent or the gateway reports no mapping for the project.
+The reader neither caches observations nor persists remote claims.
+
 ## Revoke an enrolled key
 
 ```bash
@@ -184,17 +247,47 @@ original per-admission revocation semantics.
 
 ## Required host handoff before execution
 
-Filesystem checks protect against other OS users, **not a worker with the
-gateway's UID**. Run the gateway authority under a separately protected account
-or equivalently demonstrated host boundary. The current native write sandbox,
-private HOME and loopback address do not establish key confidentiality or prevent
-use of an authority API. No self-reported isolation flag enables execution.
+Filesystem checks protect against other OS users, **not an unconfined worker
+with the gateway's UID**. Run the gateway authority under a separately
+protected account or an equivalently demonstrated kernel-confined single-owner
+host boundary (`sandbox-exec` / `bwrap` denying gateway keys, daemon tokens,
+user keychains, and external Unix sockets, paired with worker-only MCP port
+confinement where a local daemon runs). A write-only sandbox, private HOME, or
+unrestricted loopback address alone does not establish key confidentiality or
+prevent use of an authority API. No self-reported isolation flag enables
+execution.
 
-For owner-Mac/DGX2 activation, record the candidate SHA, actual OS and account
-separation, endpoint/operator and pass-through relay bindings, certificate/key
-rotation policy, and worker attempts to read keys or use the gateway's authority.
-Do not send credentials or private material to public issues. Real Cloud→Mac
-and Mac→DGX2 job, refusal, cancellation and cleanup acceptance remain #1934 work.
+For owner-Mac/DGX2 activation, record the candidate SHA, actual OS/sandbox
+isolation verification, enrolled endpoint bindings (private-mesh Tailscale/WireGuard
+address or persistent SSH pass-through tunnel — no custom public relay daemon
+is required), certificate/key rotation policy, and worker attempts to read keys
+or use the gateway's authority. Do not send credentials or private material to
+public issues. Real Cloud→Mac and Mac→DGX2 job, refusal, cancellation and
+cleanup acceptance remain tracked in #2428.
+
+### Single-owner host setup checklist (Mac + DGX2)
+
+1. **DGX2 `bwrap` AppArmor profile (Ubuntu 24.04+ / `apparmor_restrict_unprivileged_userns=1`)**:
+   Non-setuid `/usr/bin/bwrap` requires user namespaces (`--unshare-user` + `--disable-userns`); never mark `bwrap` setuid root or globally disable userns restrictions. Install a per-binary AppArmor profile instead:
+   ```text
+   abi <abi/4.0>,
+   include <tunables/global>
+   profile bwrap /usr/bin/bwrap flags=(unconfined) {
+     userns,
+   }
+   ```
+   Save to `/etc/apparmor.d/bwrap`, load with `sudo apparmor_parser -r /etc/apparmor.d/bwrap`, then **restart** the Tachi gateway (`native_sandbox_available()` caches the probe result for the process lifetime).
+2. **DGX2 PR ref sync**:
+   Admission checks local Git objects and PR refs without running network fetches during RPC handling. Keep the destination checkout synchronized via an operator timer/cron:
+   ```bash
+   git -C /path/to/repo fetch origin '+refs/heads/*:refs/remotes/origin/*' '+refs/pull/*/head:refs/remotes/origin/pull/*/head'
+   ```
+3. **Owner Mac gateway home permissions & service `PATH`**:
+   Ensure the gateway home directory is owner-private (`chmod 700 ~/.tachi` when sharing the owner home) and set an explicit `PATH` in the launchd/service environment that includes the installed `codex` / `opencode` / `node` binary directories.
+4. **Private-mesh or SSH mTLS binding**:
+   Bind `listen_addr` to the host's Tailscale/WireGuard address (restricting port `6920` via ACL to enrolled peers) or `127.0.0.1:6920` behind a persistent SSH TCP forward, with certificates matching the configured `public_endpoint` DNS name or IP.
+5. **DGX2 `verify_pr` entrypoint**:
+   Configure `verify_command` to point at an operator-owned copy of `scripts/tachi_verify_pr.py` (mode `0755`, owned by the gateway UID).
 
 Portable/local verification uses the existing dogfood runner:
 

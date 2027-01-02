@@ -20,6 +20,185 @@ pub(crate) use admission::parse_http_tool_profile;
 #[cfg(test)]
 pub(crate) use protocol::arm_call_tool_gate;
 
+/// Request extension installed exclusively by the daemon's worker-only loopback
+/// HTTP listener (`worker_http_router`). Any request carrying this marker is
+/// confined to a non-owner worker profile (`delegate` or `observe`), saturated
+/// recursion depth (`MAX_DISPATCH_DEPTH`), and zero owner-tool admission
+/// regardless of caller-supplied headers or `_meta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorkerOnlyMcpTransport;
+
+/// Outcome of attributing a loopback TCP client socket against active managed
+/// Staff worker process trees on Linux.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxPeerAttribution {
+    /// Positively attributed to at least one live PID outside all active
+    /// managed worker subtrees.
+    ConfirmedNonWorker,
+    /// Socket belongs to an active managed worker or one of its descendants.
+    WorkerTree,
+    /// Socket could not be positively attributed (e.g. client closed the TCP
+    /// connection immediately after POST, or `/proc` attribution unavailable).
+    /// Treated fail-closed whenever managed workers are active.
+    Unattributable,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn format_proc_net_local_addr(addr: std::net::SocketAddr) -> (bool, String) {
+    match addr {
+        std::net::SocketAddr::V4(v4) => {
+            let word = u32::from_ne_bytes(v4.ip().octets());
+            (false, format!("{word:08X}:{:04X}", v4.port()))
+        }
+        std::net::SocketAddr::V6(v6) => {
+            let octets = v6.ip().octets();
+            let mut hex = String::with_capacity(37);
+            let (chunks, _) = octets.as_chunks::<4>();
+            for chunk in chunks {
+                let word = u32::from_ne_bytes(*chunk);
+                hex.push_str(&format!("{word:08X}"));
+            }
+            hex.push_str(&format!(":{:04X}", v6.port()));
+            (true, hex)
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_net_tcp_inodes(table: &str, expected_local: &str) -> Vec<u64> {
+    let mut inodes = Vec::new();
+    for line in table.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let Some(_sl) = fields.next() else { continue };
+        let Some(local) = fields.next() else { continue };
+        if !local.eq_ignore_ascii_case(expected_local) {
+            continue;
+        }
+        // Remaining fields after `local_address`: rem_address(0), st(1),
+        // tx:rx(2), tr:tm(3), retrnsmt(4), uid(5), timeout(6), inode(7).
+        if let Some(inode) = fields.nth(7).and_then(|raw| raw.parse::<u64>().ok()) {
+            if inode > 0 && !inodes.contains(&inode) {
+                inodes.push(inode);
+            }
+        }
+    }
+    inodes
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_stat_ppid(stat_line: &str) -> Option<u32> {
+    let after_comm = stat_line.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn collect_descendant_pids(
+    roots: &[u32],
+    ppid_edges: &[(u32, u32)],
+) -> std::collections::HashSet<u32> {
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for &(pid, ppid) in ppid_edges {
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut visited: std::collections::HashSet<u32> = roots.iter().copied().collect();
+    let mut queue: std::collections::VecDeque<u32> = roots.iter().copied().collect();
+    while let Some(current) = queue.pop_front() {
+        if let Some(kids) = children.get(&current) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    visited
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn evaluate_peer_attribution(
+    owner_pids: &[u32],
+    worker_root_pids: &[u32],
+    ppid_edges: &[(u32, u32)],
+) -> LinuxPeerAttribution {
+    if owner_pids.is_empty() {
+        return LinuxPeerAttribution::Unattributable;
+    }
+    let worker_pids = collect_descendant_pids(worker_root_pids, ppid_edges);
+    if owner_pids.iter().any(|pid| worker_pids.contains(pid)) {
+        LinuxPeerAttribution::WorkerTree
+    } else {
+        LinuxPeerAttribution::ConfirmedNonWorker
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn classify_linux_loopback_peer_for_workers(
+    peer_addr: std::net::SocketAddr,
+    worker_root_pids: &[u32],
+) -> LinuxPeerAttribution {
+    if !peer_addr.ip().is_loopback() || worker_root_pids.is_empty() {
+        return LinuxPeerAttribution::ConfirmedNonWorker;
+    }
+    let (is_v6, expected_local) = format_proc_net_local_addr(peer_addr);
+    let table_path = if is_v6 {
+        "/proc/net/tcp6"
+    } else {
+        "/proc/net/tcp"
+    };
+    let Ok(table) = std::fs::read_to_string(table_path) else {
+        return LinuxPeerAttribution::Unattributable;
+    };
+    let inodes = parse_proc_net_tcp_inodes(&table, &expected_local);
+    if inodes.is_empty() {
+        return LinuxPeerAttribution::Unattributable;
+    }
+    let targets: Vec<String> = inodes
+        .into_iter()
+        .map(|inode| format!("socket:[{inode}]"))
+        .collect();
+    let mut edges = Vec::new();
+    let mut owner_pids = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) {
+                if let Some(ppid) = parse_proc_stat_ppid(&stat) {
+                    edges.push((pid, ppid));
+                }
+            }
+            if let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) {
+                for fd in fds.flatten() {
+                    if let Ok(link) = std::fs::read_link(fd.path()) {
+                        if let Some(text) = link.to_str() {
+                            if targets.iter().any(|target| target == text) {
+                                owner_pids.push(pid);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    evaluate_peer_attribution(&owner_pids, worker_root_pids, &edges)
+}
+
+pub(super) fn is_worker_only_transport(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .extensions
+        .get::<axum::http::request::Parts>()
+        .is_some_and(|parts| parts.extensions.get::<WorkerOnlyMcpTransport>().is_some())
+}
+
 pub(crate) fn current_exposed_tool_patterns() -> Option<Vec<String>> {
     static CACHED: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
     CACHED
@@ -33,9 +212,15 @@ pub(crate) fn current_exposed_tool_patterns() -> Option<Vec<String>> {
 }
 
 pub(crate) fn tool_not_found_result(tool_name: &str) -> rmcp::model::CallToolResult {
-    rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
-        "tool not found: '{tool_name}'. Call tools/list and use an exact visible tool name. Management operations use supported owner CLI commands."
-    ))])
+    let message = if tool_name == "tachi_agent_eval" {
+        "tool not found: 'tachi_agent_eval'. 'tachi_agent_eval' is retired from public profiles; use tachi_task(action=\"complete\") with subagents or eval_run_ids, or call tools/list to inspect visible tools."
+            .to_string()
+    } else {
+        format!(
+            "tool not found: '{tool_name}'. Call tools/list and use an exact visible tool name. Management operations use supported owner CLI commands."
+        )
+    };
+    rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)])
 }
 
 /// F3 (#495/#913): action denied by ToolProfile (distinct from tool-not-found).
@@ -926,6 +1111,7 @@ impl MemoryServer {
                 None,
             ));
         }
+        let worker_only = is_worker_only_transport(context);
         let profile = identity
             .profile
             .as_deref()
@@ -935,20 +1121,40 @@ impl MemoryServer {
         // inherit an internal owner policy. Local stdio keeps the
         // explicitly configured process profile; only the per-connection HTTP
         // boundary defaults missing identity to the ordinary Agent surface.
-        let profile = profile.or_else(|| {
-            context
-                .extensions
-                .get::<axum::http::request::Parts>()
-                .map(|_| tachi_hub::default_tool_profile())
-        });
+        let profile = if worker_only {
+            // The worker-only listener never admits standard/owner profiles:
+            // callers may narrow further to `observe`, otherwise they stay
+            // confined to `delegate`.
+            Some(match profile {
+                Some(p) if p == tachi_hub::ToolProfile::observe() => {
+                    tachi_hub::ToolProfile::observe()
+                }
+                _ => tachi_hub::ToolProfile::delegate(),
+            })
+        } else {
+            profile.or_else(|| {
+                context
+                    .extensions
+                    .get::<axum::http::request::Parts>()
+                    .map(|_| tachi_hub::default_tool_profile())
+            })
+        };
+        if worker_only && (identity.owner_tool.is_some() || identity.owner_tool_error.is_some()) {
+            return Err(rmcp::ErrorData::invalid_params(
+                "owner tool operations are not permitted on the worker MCP listener",
+                None,
+            ));
+        }
         if let Some(error) = identity.owner_tool_error {
             return Err(rmcp::ErrorData::invalid_params(error, None));
         }
-        self.admit_owner_tool(
-            identity.owner_tool.as_deref(),
-            identity.internal_proxy_token.as_deref(),
-            profile,
-        )?;
+        if !worker_only {
+            self.admit_owner_tool(
+                identity.owner_tool.as_deref(),
+                identity.internal_proxy_token.as_deref(),
+                profile,
+            )?;
+        }
         let mut roots = Vec::new();
         let (requested, binding) = match project_binding_source(&identity) {
             ProjectBindingSource::Named(project) => (Some(project), "project"),
@@ -1000,10 +1206,18 @@ impl MemoryServer {
             local_agent_assertion,
         )
         .map_err(|message| rmcp::ErrorData::invalid_params(message, None))?;
-        // #1251: persist the wire depth into this session's runtime so the
-        // recursion gate in `handle_tachi_dispatch` reads the CALLER's depth
-        // (via the session), not the daemon's process env.
-        self.set_session_dispatch_depth(identity.dispatch_depth);
+        // #1251 / #1262: persist the wire depth into this session's runtime so
+        // the recursion gate in `handle_tachi_dispatch` reads the CALLER's
+        // depth (via the session), not the daemon's process env. On the
+        // dedicated worker-only listener, clamp unconditionally to
+        // `MAX_DISPATCH_DEPTH` so a worker opening a fresh session without
+        // headers cannot reset its recursion depth to 0.
+        let effective_dispatch_depth = if worker_only {
+            Some(crate::session_identity::MAX_DISPATCH_DEPTH.to_string())
+        } else {
+            identity.dispatch_depth
+        };
+        self.set_session_dispatch_depth(effective_dispatch_depth);
         // Audit C1: applied last, after every identity check above has
         // passed, so the bucket header can never short-circuit or stand in
         // for identity admission. It only picks the rate-limit bucket. For a

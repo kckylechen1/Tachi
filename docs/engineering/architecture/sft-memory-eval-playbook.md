@@ -127,17 +127,19 @@ verification impact, plan delta, retry count, and failure mode. Do not store
 prompts, chain-of-thought, or uncompressed logs in memory.
 
 Live eval records are memory-first. `tachi_task(action="complete")` writes them under
-`/eval/...` with `category="eval"`, and ordinary memory search should exclude
-them unless the caller explicitly scopes to `/eval`. Use
-`tachi_agent_eval(action="aggregate_live")` to aggregate production eval memory;
-use `action="aggregate"` only for local fixture JSONL replay with
-`TACHI_AGENT_EVAL_ALLOW_FIXTURE=1`.
+`/eval/...` with `category="eval"` (with `subagents` or existing `eval_run_ids`),
+and ordinary memory search should exclude them unless the caller explicitly
+scopes to `/eval`. `tachi_agent_eval` is retired from standard Agent sessions
+and restricted to admin profiles (see `docs/UPGRADING.md`); standard agents must
+not call `tachi_agent_eval`. On admin profiles, `aggregate_live` aggregates
+production eval memory and `aggregate` is limited to local fixture JSONL replay
+with `TACHI_AGENT_EVAL_ALLOW_FIXTURE=1`.
 
-For routing and UX workflow audits, inspect `performance_matrix` in the
-`aggregate_live` response. It separates leader rows from subagent rows and
-summarizes latency, token use, cost, quality, verification, retry count, human
-override rate, and failures by profile/role/agent/model/task type. `telemetry`
-and `perf` are aliases for the same live-memory aggregate.
+For admin-only routing and UX workflow audits, `performance_matrix` in the
+`aggregate_live` response (aliased as `telemetry` and `perf`) separates leader
+rows from subagent rows and summarizes latency, token use, cost, quality,
+verification, retry count, human override rate, and failures by
+profile/role/agent/model/task type.
 
 Leader workflow:
 
@@ -146,13 +148,13 @@ Leader workflow:
    challenges risks, verifier checks completion evidence.
 3. Integrate child outputs into the final decision; the leader owns the patch.
 4. Run the real verification gate.
-5. Call `tachi_task(action="complete", subagents=[...])`.
-6. Inspect `tachi_agent_eval(action="aggregate_live")` as read-only reporting.
-   Routing policy consumes the **DecisionFactLedger**, not the live /eval matrix
-   (#1690 C3 S2: matrix consumption retired with the MBIT/evolution machinery;
-   #1675 owns the eval future). For local fixture replay, set
-   `TACHI_AGENT_EVAL_ALLOW_FIXTURE=1` and call
-   `tachi_agent_eval(action="aggregate", fixture_path=...)`.
+5. Call `tachi_task(action="complete", subagents=[...])` (or pass existing
+   `eval_run_ids`). Stored evaluations and `tachi eval recall` remain unchanged;
+   routing policy consumes the **DecisionFactLedger**, not the live `/eval`
+   matrix (#1690 C3 S2: matrix consumption retired with the MBIT/evolution
+   machinery; #1675 owns the eval future). Operator-only admin sessions can
+   still inspect read-only `/eval` aggregates or run local fixture replay when
+   `TACHI_AGENT_EVAL_ALLOW_FIXTURE=1` is set.
 
 Use fixture JSONL for benchmark replay. Keep fixture source explicit; never
 aggregate fixture rows with live `/eval/YYYY-MM-DD/...` records unless the

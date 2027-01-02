@@ -53,6 +53,64 @@ impl DeliveryTestServer {
             .set_session_identity(None, project.map(str::to_owned), None);
     }
 
+    pub fn set_admin_tool_profile(&self) {
+        self.inner
+            .set_tool_profile(Some(tachi_hub::ToolProfile::admin()));
+    }
+
+    pub async fn call_tool_text(
+        &self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<String, String> {
+        let mut params = rmcp::model::CallToolRequestParams::new(tool_name.to_string());
+        if let serde_json::Value::Object(map) = arguments {
+            if !map.is_empty() {
+                params = params.with_arguments(map);
+            }
+        }
+        let request =
+            rmcp::model::ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(params));
+        let (transport, mut receiver) = rmcp::transport::OneshotTransport::<
+            rmcp::service::RoleServer,
+        >::new(rmcp::model::ClientJsonRpcMessage::request(
+            request,
+            rmcp::model::RequestId::Number(1),
+        ));
+        let service = rmcp::service::serve_directly(self.inner.clone(), transport, None);
+        let message = tokio::time::timeout(std::time::Duration::from_secs(3), receiver.recv())
+            .await
+            .map_err(|_| "tool call timed out".to_string())?
+            .ok_or_else(|| "tool call produced no response".to_string())?;
+        let quit_reason = service
+            .waiting()
+            .await
+            .map_err(|error| format!("wait for oneshot service: {error}"))?;
+        if !matches!(quit_reason, rmcp::service::QuitReason::Closed) {
+            return Err(format!("unexpected oneshot quit reason: {quit_reason:?}"));
+        }
+        match message {
+            rmcp::model::ServerJsonRpcMessage::Response(response) => match response.result {
+                rmcp::model::ServerResult::CallToolResult(result) => {
+                    let text = result
+                        .content
+                        .first()
+                        .and_then(|content| content.as_text())
+                        .map(|text| text.text.clone())
+                        .unwrap_or_default();
+                    if result.is_error == Some(true) {
+                        Err(text)
+                    } else {
+                        Ok(text)
+                    }
+                }
+                other => Err(format!("expected CallToolResult, got {other:?}")),
+            },
+            rmcp::model::ServerJsonRpcMessage::Error(error) => Err(error.error.message.to_string()),
+            other => Err(format!("expected tool response or error, got {other:?}")),
+        }
+    }
+
     pub async fn handle_task_value(&self, value: serde_json::Value) -> Result<String, String> {
         let params: tachi_params::TachiTaskParams =
             serde_json::from_value(value).map_err(|e| e.to_string())?;

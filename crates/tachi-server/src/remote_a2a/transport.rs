@@ -303,11 +303,13 @@ pub(super) async fn serve(
         super::config::DestinationExecutionMode::RefusalOnly
         | super::config::DestinationExecutionMode::AdmitOnly => "unavailable",
     };
+    let config = Arc::new(config);
+    #[cfg(unix)]
+    let _presence = super::presence::local::listen(config.clone()).await?;
     println!(
         "{}",
         json!({"remote_gateway_listening":listener.local_addr()?.to_string(),"execution":execution_label})
     );
-    let config = Arc::new(config);
     let run_registry = Arc::new(super::executor::RemoteRunRegistry::new());
     let slots = Arc::new(AdmissionSlots::new());
     let unauthenticated: UnauthenticatedEvents =
@@ -410,6 +412,7 @@ pub(super) async fn serve(
                     );
                     let router = Router::new()
                         .route("/health", get(health))
+                        .route("/presence", post(super::presence::handle))
                         .route("/rpc", post(super::rpc::handle))
                         .route("/.well-known/agent-card.json", get(super::rpc::agent_card))
                         .with_state(connection);
@@ -568,6 +571,7 @@ pub(super) fn pinned_client(
     .with_client_auth_cert(config.certificates()?, config.key()?)?;
     Ok(reqwest::Client::builder()
         .use_preconfigured_tls(tls)
+        .tls_info(true)
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

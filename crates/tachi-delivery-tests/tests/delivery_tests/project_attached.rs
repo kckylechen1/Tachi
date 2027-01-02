@@ -488,6 +488,19 @@ async fn attached_project_result_reference_reads_the_authorized_session() {
         "PRIVATE_PROJECT_RESULT",
     )
     .await;
+
+    // Non-admin profiles hide tachi_agent_eval, so board must omit uncallable result_ref.
+    let non_admin_section = view(&server, "board").await;
+    assert!(
+        non_admin_section["items"][0]["attached_sessions"][0]
+            .get("result_ref")
+            .is_none(),
+        "non-admin board must omit retired tachi_agent_eval result_ref: {}",
+        non_admin_section["items"][0]["attached_sessions"][0]
+    );
+
+    // Admin profile exposes tachi_agent_eval and emits a callable result_ref routed via MCP call_tool.
+    server.set_admin_tool_profile();
     let section = view(&server, "board").await;
     let mut reference = section["items"][0]["attached_sessions"][0]["result_ref"].clone();
     assert_eq!(
@@ -496,9 +509,9 @@ async fn attached_project_result_reference_reads_the_authorized_session() {
     );
     let before = write_count(&server);
     let raw = server
-        .handle_agent_eval_value(reference)
+        .call_tool_text("tachi_agent_eval", reference)
         .await
-        .expect("returned result reference must be callable");
+        .expect("returned result reference must be callable via MCP call_tool");
     let state: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(state["attachment_id"], id);
     assert_eq!(state["canonical_state"]["canonical_state"], "completed");
