@@ -1001,7 +1001,10 @@ fn build_sandboxed_worker_command(
             let policy = format!(
                 r#"(version 1)(allow default)(deny file-write*)(deny process-info-setcontrol)
                  (allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd") (literal "/dev/dtracehelper"))
-                 {MACOS_IPC_BROKERS}{operator_denial}
+                 {MACOS_IPC_BROKERS}
+                 (deny network-outbound (remote unix-socket))
+                 (allow network-outbound (literal "/private/var/run/mDNSResponder") (literal "/var/run/mDNSResponder") (subpath {runtime_scope}))
+                 {operator_denial}
                  (deny file-read* (subpath {worker_runs_scope}))
                  (allow file-read* {read_scopes})
                  (allow file-read* file-write* (subpath {runtime_scope}))
@@ -1032,6 +1035,26 @@ fn build_sandboxed_worker_command(
             ]);
             operator_paths.insert(config.canonical_home.clone(), true);
             operator_paths.extend(authority_files.into_iter().map(|path| (path, false)));
+            // Mask Linux host socket brokers (`/run/user`, Docker sockets, tmux sockets)
+            // when they exist and do not enclose the granted run paths.
+            let mut host_socket_paths = vec![
+                PathBuf::from("/run/user"),
+                PathBuf::from("/run/docker.sock"),
+                PathBuf::from("/var/run/docker.sock"),
+            ];
+            #[cfg(unix)]
+            {
+                let uid = unsafe { libc::geteuid() };
+                host_socket_paths.push(PathBuf::from(format!("/tmp/tmux-{uid}")));
+            }
+            for sock_path in host_socket_paths {
+                let encloses_run = worktree.starts_with(&sock_path)
+                    || runtime_dir.starts_with(&sock_path)
+                    || verified_bin_dir.is_some_and(|dir| dir.starts_with(&sock_path));
+                if !encloses_run {
+                    operator_paths.entry(sock_path).or_insert(false);
+                }
+            }
             let mut masks = std::collections::BTreeMap::new();
             for path in operator_paths.into_keys() {
                 let canonical = match path.canonicalize() {
@@ -1040,7 +1063,14 @@ fn build_sandboxed_worker_command(
                     Err(_) => return Err("sandbox_unavailable"),
                 };
                 let metadata = std::fs::metadata(&canonical).map_err(|_| "sandbox_unavailable")?;
-                if metadata.is_dir() || metadata.is_file() {
+                #[cfg(unix)]
+                let maskable = {
+                    use std::os::unix::fs::FileTypeExt;
+                    metadata.is_dir() || metadata.is_file() || metadata.file_type().is_socket()
+                };
+                #[cfg(not(unix))]
+                let maskable = metadata.is_dir() || metadata.is_file();
+                if maskable {
                     masks.insert(canonical, metadata.is_dir());
                 }
             }
@@ -1638,26 +1668,37 @@ async fn run_native_review(
     }
 }
 
+fn is_valid_github_numeric_id(digits: &str) -> bool {
+    !digits.is_empty()
+        && digits.len() <= 24
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !digits.starts_with('0')
+}
+
 fn is_valid_github_receipt_fragment(fragment: &str) -> bool {
     for prefix in ["issuecomment-", "pullrequestreview-", "discussion_r"] {
         if let Some(digits) = fragment.strip_prefix(prefix) {
-            return !digits.is_empty()
-                && digits.len() <= 24
-                && digits.bytes().all(|b| b.is_ascii_digit())
-                && !digits.starts_with('0');
+            return is_valid_github_numeric_id(digits);
         }
     }
     false
 }
 
 fn is_valid_github_check_query(query: &str) -> bool {
-    let Some(digits) = query.strip_prefix("check_run_id=") else {
+    query
+        .strip_prefix("check_run_id=")
+        .is_some_and(is_valid_github_numeric_id)
+}
+
+fn is_valid_github_actions_job_path(path: &str, repository: &str) -> bool {
+    let prefix = format!("/{repository}/actions/runs/");
+    let Some(rest) = path.strip_prefix(&prefix) else {
         return false;
     };
-    !digits.is_empty()
-        && digits.len() <= 24
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && !digits.starts_with('0')
+    let Some((run_id, job_id)) = rest.split_once("/job/") else {
+        return false;
+    };
+    is_valid_github_numeric_id(run_id) && is_valid_github_numeric_id(job_id)
 }
 
 /// Validates the external `verify_pr` acceptance lifecycle receipt.
@@ -1722,7 +1763,10 @@ pub(super) fn validate_verify_pr_receipt(
     let valid_check_run = parsed_url.path() == expected_checks_path
         && parsed_url.fragment().is_none()
         && parsed_url.query().is_some_and(is_valid_github_check_query);
-    if !(valid_comment || valid_check_run) {
+    let valid_actions_job = parsed_url.query().is_none()
+        && parsed_url.fragment().is_none()
+        && is_valid_github_actions_job_path(parsed_url.path(), repository);
+    if !(valid_comment || valid_check_run || valid_actions_job) {
         return Err("invalid_external_receipt");
     }
     let digest = format!("{:x}", Sha256::digest(stdout));
@@ -2375,6 +2419,38 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_verify_pr_receipt(&valid_check, "owner/repo", 42, &sha).is_ok());
+
+        let valid_actions_job = serde_json::to_vec(&json!({
+            "status": "completed",
+            "repository": "owner/repo",
+            "pull_request": 42,
+            "head_sha": sha,
+            "receipt_url": "https://github.com/owner/repo/actions/runs/53171298860/job/164661195939"
+        }))
+        .unwrap();
+        assert!(validate_verify_pr_receipt(&valid_actions_job, "owner/repo", 42, &sha).is_ok());
+
+        // Mismatched repository or malformed job id on actions URL must be rejected.
+        for bad_actions_url in [
+            "https://github.com/other/repo/actions/runs/53171298860/job/164661195939",
+            "https://github.com/owner/repo/actions/runs/53171298860",
+            "https://github.com/owner/repo/actions/runs/0123/job/164661195939",
+            "https://github.com/owner/repo/actions/runs/53171298860/job/164661195939?foo=bar",
+        ] {
+            let bad = serde_json::to_vec(&json!({
+                "status": "completed",
+                "repository": "owner/repo",
+                "pull_request": 42,
+                "head_sha": sha,
+                "receipt_url": bad_actions_url
+            }))
+            .unwrap();
+            assert_eq!(
+                validate_verify_pr_receipt(&bad, "owner/repo", 42, &sha),
+                Err("invalid_external_receipt"),
+                "expected rejection for {bad_actions_url}"
+            );
+        }
 
         // Missing repository field must be rejected.
         let missing_repo = serde_json::to_vec(&json!({

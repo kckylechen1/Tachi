@@ -312,6 +312,7 @@ impl GatewayConfig {
                     ".tachi",
                     ".sigil",
                     ".secrets",
+                    "Library/Keychains",
                     ".config/opencode",
                     ".ssh",
                     ".aws",
