@@ -83,6 +83,7 @@ async fn run(mode: &str) -> (Result<String, String>, Vec<Value>) {
     let spec = super::super::NativeAcpRunSpec {
         managed: false,
         sandbox_cwd: None,
+        sandbox_options: Default::default(),
         #[cfg(any(unix, windows))]
         approval: None,
         mcp_servers: vec![

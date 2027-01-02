@@ -32,6 +32,7 @@ const ACP_PROTOCOL_VERSION: u64 = 1;
 pub(super) struct NativeAcpRunSpec {
     pub managed: bool,
     pub sandbox_cwd: Option<PathBuf>,
+    pub sandbox_options: tachi_dispatch::NativeSandboxOptions,
     #[cfg(any(unix, windows))]
     pub approval: Option<std::sync::Arc<approval::NativeAcpApprovalContext>>,
     pub mcp_servers: Vec<Value>,

@@ -77,7 +77,24 @@ pub(super) async fn generate_mcp_config(
         )
         .await
         .ok_or_else(|| "Tachi MCP injection requires a running daemon; start `tachi --daemon --port <fixed-port> serve` first".to_string())?;
+        if server.daemon_main_mcp_port().is_none() {
+            if let Ok(parsed) = url::Url::parse(&daemon.url) {
+                if let Some(port) = parsed.port() {
+                    server.set_daemon_main_mcp_port(port);
+                }
+            }
+        }
         server.set_published_daemon_mcp_url(daemon.url);
+    }
+    if server.published_worker_mcp_url().is_none() {
+        if let Some(worker_url) = crate::cli_client::detect_daemon_worker_url_for_global_db(
+            &server.tachi_home_dir(),
+            &server.global_db_path_buf(),
+        )
+        .await
+        {
+            server.set_published_worker_mcp_url(worker_url);
+        }
     }
     let profile = tachi_profile
         .filter(|value| !value.trim().is_empty())
@@ -93,7 +110,8 @@ pub(super) async fn generate_mcp_config(
     );
     // A worker has its own seat, but no new AgentIdentity is minted from
     // that label and the parent's principal is never impersonated.
-    let entry = server.http_mcp_entry(profile, seat, None, parent_depth.saturating_add(1))?;
+    let entry =
+        server.worker_http_mcp_entry(profile, seat, None, parent_depth.saturating_add(1))?;
     mcp_servers.insert("tachi".to_string(), entry);
 
     let config = json!({ "mcpServers": mcp_servers });

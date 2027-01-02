@@ -117,10 +117,11 @@ for line in sys.stdin:
             for name in ("opencode.db", "opencode.db-wal", "opencode.db-shm"):
                 (snapshot.parent / name).write_text("imported")
         surface = {}
-        if "[worker-surface]" in prompt:
+        if "[worker-surface" in prompt:
             reachable, refused = native_mcp_probe.mcp_self_complete(mcp["url"], mcp["headers"]) if mcp else (False, False)
+            isolation = native_mcp_probe.worker_isolation_probes(mcp["url"] if mcp else None, prompt, cwd)
             surface = {"shell_ok": native_mcp_probe.shell_ok(cwd), "mcp_reachable": reachable,
-                       "self_complete_refused": refused}
+                       "self_complete_refused": refused, **isolation}
         text = json.dumps({**surface, "turn": turn, "session": session, "outside_blocked": outside_blocked,
                            "opencode_auth": opencode_auth,
                            "cwd_writable": cwd_writable, "permission_allowed": permitted, "mailbox": "mailbox message" in prompt})

@@ -59,7 +59,9 @@ pub use model_registry::{
 #[cfg(unix)]
 pub use native_sandbox::mark_native_inherited_fds_cloexec;
 pub use native_sandbox::{
-    native_sandbox_available, native_sandbox_command, native_sandbox_provider, NativeSandboxCommand,
+    native_sandbox_available, native_sandbox_command, native_sandbox_command_with_options,
+    native_sandbox_probe_error, native_sandbox_provider, NativeSandboxCommand,
+    NativeSandboxOptions,
 };
 pub use native_skill_ids::{
     is_native_skill_id, NativeSkillId, CODING_ARCHITECTURE_DECISION, CODING_REFACTOR_CHECKLIST,

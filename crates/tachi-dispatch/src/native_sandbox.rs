@@ -255,14 +255,61 @@ pub fn native_sandbox_provider() -> Option<&'static str> {
     }
 }
 
+/// Extra host-isolation constraints supplied by the caller when wrapping a
+/// managed native Staff worker process.
+#[derive(Debug, Clone, Default)]
+pub struct NativeSandboxOptions {
+    /// Additional host directories or files to deny reading and writing
+    /// (for example the server's `TACHI_HOME` containing `daemon-*.pid` and
+    /// SQLite stores).
+    pub extra_protected_paths: Vec<PathBuf>,
+    /// Loopback TCP ports the confined worker must not connect to (for example
+    /// the daemon's main owner/leader HTTP port on macOS).
+    pub denied_loopback_ports: Vec<u16>,
+}
+
 /// Probe the actual isolation primitive, not just executable discovery. A
 /// failed host stays unavailable for this daemon lifetime; there is no bypass.
 pub fn native_sandbox_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(probe_native_sandbox)
+    probe_native_sandbox_cached().is_ok()
 }
 
-fn probe_native_sandbox() -> bool {
+/// Bounded, sanitized diagnostic explaining why [`native_sandbox_available`]
+/// returned `false` on this host, if preflight failed.
+pub fn native_sandbox_probe_error() -> Option<&'static str> {
+    probe_native_sandbox_cached()
+        .as_ref()
+        .err()
+        .map(String::as_str)
+}
+
+fn probe_native_sandbox_cached() -> &'static Result<(), String> {
+    static RESULT: OnceLock<Result<(), String>> = OnceLock::new();
+    RESULT.get_or_init(probe_native_sandbox)
+}
+
+fn sanitize_probe_stderr(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let collapsed: String = text
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_graphic() || ch == ' ' {
+                ch
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let trimmed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_LEN: usize = 200;
+    if trimmed.len() <= MAX_LEN {
+        trimmed
+    } else {
+        format!("{}...", &trimmed[..MAX_LEN])
+    }
+}
+
+fn probe_native_sandbox() -> Result<(), String> {
     let mut command = match std::env::consts::OS {
         "linux" => {
             let mut command = Command::new("/usr/bin/bwrap");
@@ -273,37 +320,60 @@ fn probe_native_sandbox() -> bool {
         "macos" => {
             let mut command = Command::new("/usr/bin/sandbox-exec");
             let policy = format!(
-                "(version 1)(allow default)(deny file-write*)(deny process-info-setcontrol){MACOS_DEVICE_SINKS}{MACOS_IPC_BROKERS}"
+                "(version 1)(allow default)(deny file-write*)(deny process-info-setcontrol){MACOS_DEVICE_SINKS}{MACOS_IPC_BROKERS}{MACOS_UNIX_SOCKET_DENY}"
             );
             command.args(["-p", &policy, "/usr/bin/true"]);
             command
         }
-        _ => return false,
+        other => {
+            return Err(format!(
+                "unsupported OS '{other}' for native sandbox confinement"
+            ));
+        }
     };
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
         command.pre_exec(mark_native_inherited_fds_cloexec);
     }
-    let Ok(mut child) = command.spawn() else {
-        return false;
-    };
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("spawn preflight failed ({})", error.kind()))?;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Err(_) => break,
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let mut stderr_buf = Vec::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = stderr.by_ref().take(512).read_to_end(&mut stderr_buf);
+                }
+                let detail = sanitize_probe_stderr(&stderr_buf);
+                return Err(if detail.is_empty() {
+                    format!("preflight exited with status {:?}", status.code())
+                } else {
+                    format!("preflight exited with status {:?}: {detail}", status.code())
+                });
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("preflight wait failed ({})", error.kind()));
+            }
             Ok(None) if Instant::now() >= deadline => break,
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
     let _ = child.kill();
     let _ = child.wait();
-    false
+    Err("preflight timed out after 3s".into())
 }
 
 fn linux_base_args() -> &'static [&'static str] {
@@ -387,6 +457,164 @@ fn reject_shared_inodes(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Host credential and Tachi state subpaths relative to the user's `HOME`
+/// that a confined native Staff worker must never read or write.
+const PROTECTED_HOME_RELATIVE_PATHS: &[&str] = &[
+    ".tachi",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".config/gh",
+    ".codex",
+    ".claude",
+    ".local/share/opencode",
+    ".npmrc",
+    ".netrc",
+    ".git-credentials",
+    "Library/Keychains",
+];
+
+/// Resolve a candidate host path to its canonical physical path even when the
+/// leaf does not exist yet (needed on macOS where `/var` resolves to
+/// `/private/var` and Seatbelt matches canonical physical paths).
+fn resolve_canonical_target(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let mut missing_tail = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canonical_ancestor) = std::fs::canonicalize(cursor) {
+            let mut resolved = canonical_ancestor;
+            for component in missing_tail.into_iter().rev() {
+                resolved.push(component);
+            }
+            return Some(resolved);
+        }
+        let name = cursor.file_name()?;
+        missing_tail.push(name.to_os_string());
+        cursor = cursor.parent()?;
+    }
+}
+
+fn collect_protected_host_paths(
+    cwd: &Path,
+    runtime: &Path,
+    options: &NativeSandboxOptions,
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = options.extra_protected_paths.clone();
+    if let Some(host_home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if host_home.is_absolute() {
+            for relative in PROTECTED_HOME_RELATIVE_PATHS {
+                candidates.push(host_home.join(relative));
+            }
+        }
+    }
+    for key in ["TACHI_HOME", "SIGIL_HOME", "TACHI_APP_HOME", "CODEX_HOME"] {
+        if let Some(value) = std::env::var_os(key).map(PathBuf::from) {
+            if value.is_absolute() {
+                candidates.push(value);
+            }
+        }
+    }
+    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+        if xdg_data.is_absolute() {
+            candidates.push(xdg_data.join("opencode"));
+        }
+    }
+
+    let mut resolved = Vec::new();
+    for candidate in candidates {
+        let Some(canonical) = resolve_canonical_target(&candidate) else {
+            continue;
+        };
+        // Never deny the granted runtime or workspace itself, nor anything
+        // strictly nested inside them. (Ancestors of runtime/cwd such as
+        // `~/.tachi` ARE kept in `resolved`; platform policies re-allow
+        // `runtime` and `cwd` after masking the enclosing directory.)
+        if canonical == runtime
+            || canonical == cwd
+            || canonical.starts_with(runtime)
+            || canonical.starts_with(cwd)
+        {
+            continue;
+        }
+        if !resolved.contains(&canonical) {
+            resolved.push(canonical);
+        }
+    }
+    resolved.sort();
+    resolved
+}
+
+/// Canonicalize and deduplicate Linux `bwrap` mask targets so symlinked
+/// parent directories (such as `/var/run -> /run`) resolve to their physical
+/// path once and never ask `bwrap` to create a mountpoint through a symlink.
+/// Also skips missing/inaccessible targets and anything resolving inside
+/// `cwd` or `runtime`.
+#[cfg(any(target_os = "linux", test))]
+fn canonicalize_linux_mask_paths(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    cwd: &Path,
+    runtime: &Path,
+) -> Vec<PathBuf> {
+    let mut canonical_masks = std::collections::BTreeSet::new();
+    for candidate in candidates {
+        let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if canonical == runtime
+            || canonical == cwd
+            || canonical.starts_with(runtime)
+            || canonical.starts_with(cwd)
+        {
+            continue;
+        }
+        canonical_masks.insert(canonical);
+    }
+    canonical_masks.into_iter().collect()
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_socket_broker_masks(cwd: &Path, runtime: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![
+        PathBuf::from("/run/user"),
+        PathBuf::from("/run/docker.sock"),
+        PathBuf::from("/var/run/docker.sock"),
+        PathBuf::from("/run/podman/podman.sock"),
+        PathBuf::from("/var/run/podman/podman.sock"),
+    ];
+    if let Some(ssh_sock) = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from) {
+        if ssh_sock.is_absolute() {
+            candidates.push(ssh_sock);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/tmp") {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with("tmux-") {
+                    candidates.push(entry.path());
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for candidate in candidates {
+        if candidate.starts_with(runtime) || candidate.starts_with(cwd) {
+            continue;
+        }
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
 /// Build an invocation before applying stdio, env_clear, process-group and
 /// anchored-cwd hooks. The caller must fchdir/current_dir to the granted `cwd`
 /// before exec and close every non-stdio inherited descriptor. Runtime is the
@@ -398,8 +626,34 @@ pub fn native_sandbox_command(
     runtime_dir: &Path,
     writable: bool,
 ) -> Result<NativeSandboxCommand, String> {
+    native_sandbox_command_with_options(
+        program,
+        args,
+        cwd,
+        runtime_dir,
+        writable,
+        &NativeSandboxOptions::default(),
+    )
+}
+
+/// Same as [`native_sandbox_command`], with caller-supplied extra protected
+/// host paths (e.g. `TACHI_HOME`) and denied loopback TCP ports (e.g. the
+/// daemon's main owner/leader MCP listener port on macOS).
+pub fn native_sandbox_command_with_options(
+    program: &OsStr,
+    args: &[OsString],
+    cwd: &Path,
+    runtime_dir: &Path,
+    writable: bool,
+    options: &NativeSandboxOptions,
+) -> Result<NativeSandboxCommand, String> {
     if !native_sandbox_available() {
-        return Err("native Session filesystem confinement is unavailable on this host".into());
+        let detail = native_sandbox_probe_error()
+            .map(|error| format!(" ({error})"))
+            .unwrap_or_default();
+        return Err(format!(
+            "native Session filesystem confinement is unavailable on this host{detail}"
+        ));
     }
     let cwd = canonical_directory(cwd, "cwd")?;
     let runtime = canonical_directory(runtime_dir, "runtime")?;
@@ -420,6 +674,7 @@ pub fn native_sandbox_command(
             reject_shared_inodes(&cwd)?;
         }
     }
+    let protected_paths = collect_protected_host_paths(&cwd, &runtime, options);
     let home = private_directory(&runtime, "home")?;
     let tmp = private_directory(&runtime, "tmp")?;
     let config = private_directory(&runtime, "config")?;
@@ -445,6 +700,33 @@ pub fn native_sandbox_command(
             invocation
                 .args
                 .extend(linux_base_args().iter().map(OsString::from));
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                let masks = canonicalize_linux_mask_paths(
+                    protected_paths
+                        .into_iter()
+                        .chain(collect_linux_socket_broker_masks(&cwd, &runtime)),
+                    &cwd,
+                    &runtime,
+                );
+                for mask_path in masks {
+                    let Ok(meta) = std::fs::metadata(&mask_path) else {
+                        continue;
+                    };
+                    if meta.is_dir() {
+                        invocation
+                            .args
+                            .extend(["--tmpfs".into(), mask_path.into_os_string()]);
+                    } else if meta.is_file() || meta.file_type().is_socket() {
+                        invocation.args.extend([
+                            "--ro-bind".into(),
+                            "/dev/null".into(),
+                            mask_path.into_os_string(),
+                        ]);
+                    }
+                }
+            }
             invocation.args.extend([
                 "--bind".into(),
                 runtime.clone().into_os_string(),
@@ -465,14 +747,86 @@ pub fn native_sandbox_command(
         "macos" => {
             invocation.program = "/usr/bin/sandbox-exec".into();
             let mut policy = format!(
-                "(version 1)(allow default)(deny file-write*)(deny process-info-setcontrol){MACOS_DEVICE_SINKS}{MACOS_IPC_BROKERS}(allow file-write* (subpath {}))",
-                sbpl_path(&runtime)?
+                "(version 1)(allow default)(deny file-write*)(deny process-info-setcontrol){MACOS_DEVICE_SINKS}{MACOS_IPC_BROKERS}"
             );
+            if !protected_paths.is_empty() {
+                let mut deny_clause = String::from("(deny file-read* file-write*");
+                for path in &protected_paths {
+                    deny_clause.push_str(&format!(" (subpath {})", sbpl_path(path)?));
+                }
+                deny_clause.push(')');
+                policy.push_str(&deny_clause);
+
+                // When `runtime` or `cwd` lives underneath a denied host
+                // directory (such as `~/.tachi/runs/<id>/runtime`), allow
+                // `stat`/`lstat` (`file-read-metadata`) ONLY on the exact
+                // ancestor directory nodes so `realpathSync` in Node/Python
+                // succeeds while `readdir` and sibling files (`daemon-*.pid`)
+                // remain denied.
+                let mut ancestor_meta = Vec::new();
+                for target in [&runtime, &cwd] {
+                    for protected in &protected_paths {
+                        if target.starts_with(protected) {
+                            let mut cur = target.parent();
+                            while let Some(dir) = cur {
+                                if !dir.starts_with(protected) {
+                                    break;
+                                }
+                                let owned = dir.to_path_buf();
+                                if !ancestor_meta.contains(&owned) {
+                                    ancestor_meta.push(owned);
+                                }
+                                if dir == protected {
+                                    break;
+                                }
+                                cur = dir.parent();
+                            }
+                        }
+                    }
+                }
+                if !ancestor_meta.is_empty() {
+                    let mut meta_clause = String::from("(allow file-read-metadata");
+                    for dir in &ancestor_meta {
+                        meta_clause.push_str(&format!(" (literal {})", sbpl_path(dir)?));
+                    }
+                    meta_clause.push(')');
+                    policy.push_str(&meta_clause);
+                }
+            }
+            policy.push_str(&format!(
+                "(allow file-read* file-write* (subpath {}))",
+                sbpl_path(&runtime)?
+            ));
             if writable {
                 policy.push_str(&format!(
-                    "(allow file-write* (subpath {}))",
+                    "(allow file-read* file-write* (subpath {}))",
                     sbpl_path(&cwd)?
                 ));
+            } else {
+                policy.push_str(&format!(
+                    "(allow file-read* (subpath {}))",
+                    sbpl_path(&cwd)?
+                ));
+            }
+            // Confine outbound Unix-domain sockets to DNS resolution and the
+            // run's own private runtime (plus writable workspace when granted).
+            policy.push_str(MACOS_UNIX_SOCKET_DENY);
+            policy.push_str(&format!(
+                "(allow network-outbound (literal \"/private/var/run/mDNSResponder\") (literal \"/var/run/mDNSResponder\") (subpath {})",
+                sbpl_path(&runtime)?
+            ));
+            if writable {
+                policy.push_str(&format!(" (subpath {})", sbpl_path(&cwd)?));
+            }
+            policy.push(')');
+            // Deny loopback TCP connections to caller-specified privileged
+            // daemon ports (covers both 127.0.0.1 and [::1]).
+            for port in &options.denied_loopback_ports {
+                if *port > 0 {
+                    policy.push_str(&format!(
+                        "(deny network-outbound (remote ip \"localhost:{port}\"))"
+                    ));
+                }
             }
             invocation
                 .args
@@ -495,6 +849,11 @@ const MACOS_DEVICE_SINKS: &str = "(allow file-write* (literal \"/dev/null\") (li
 /// carry the owner's desktop state. Apple Events are refused by name:
 /// denying their service lookup leaves the send itself allowed.
 const MACOS_IPC_BROKERS: &str = r#"(deny appleevent-send)(deny mach-lookup)(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.FSEvents") (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd.agent"))"#;
+
+/// Block arbitrary outbound Unix-domain sockets (e.g. ssh-agent, Docker,
+/// tmux, launchd listeners); callers explicitly re-allow mDNSResponder and the
+/// worker's own runtime directory.
+const MACOS_UNIX_SOCKET_DENY: &str = "(deny network-outbound (remote unix-socket))";
 
 fn sbpl_path(path: &Path) -> Result<String, String> {
     let path = path
@@ -1181,5 +1540,198 @@ mod tests {
                 "invalid records must never change an unrelated descriptor"
             );
         }
+    }
+
+    #[test]
+    fn child_cannot_read_protected_tachi_home_but_can_read_runtime_inside_it() {
+        if !sandbox_for_test() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "tachi-native-sandbox-read-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let tachi_home = root.join("tachi_home");
+        let runtime = tachi_home.join("runs/d1/runtime");
+        let cwd = root.join("workspace");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let root = root.canonicalize().unwrap();
+        let tachi_home = tachi_home.canonicalize().unwrap();
+        let runtime = runtime.canonicalize().unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+        let secret_pid = tachi_home.join("daemon-6919.pid");
+        std::fs::write(&secret_pid, r#"{"internal_proxy_token":"secret"}"#).unwrap();
+        std::fs::write(runtime.join("allowed.txt"), "ok").unwrap();
+
+        let options = NativeSandboxOptions {
+            extra_protected_paths: vec![tachi_home.clone()],
+            denied_loopback_ports: Vec::new(),
+        };
+        let args = [
+            OsString::from("-c"),
+            OsString::from(
+                "! cat \"$1\" >/dev/null 2>&1 && test \"$(cat \"$2\")\" = \"ok\" && cd \"$HOME\" && pwd >/dev/null",
+            ),
+            OsString::from("probe"),
+            secret_pid.into_os_string(),
+            runtime.join("allowed.txt").into_os_string(),
+        ];
+        let wrapper = native_sandbox_command_with_options(
+            OsStr::new("/bin/sh"),
+            &args,
+            &cwd,
+            &runtime,
+            false,
+            &options,
+        )
+        .unwrap();
+        let status = Command::new(wrapper.program)
+            .args(wrapper.args)
+            .envs(wrapper.env)
+            .current_dir(&cwd)
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            status.success(),
+            "confined child must not read protected daemon pid while reading its own runtime"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn child_cannot_connect_to_denied_loopback_port_but_can_reach_allowed_port() {
+        if !sandbox_for_test() {
+            return;
+        }
+        let f = Fixture::new();
+        let denied_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let allowed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let denied_port = denied_listener.local_addr().unwrap().port();
+        let allowed_port = allowed_listener.local_addr().unwrap().port();
+        let options = NativeSandboxOptions {
+            extra_protected_paths: Vec::new(),
+            denied_loopback_ports: vec![denied_port],
+        };
+        let script = format!(
+            "import socket, sys\n\
+s1 = socket.socket()\n\
+try:\n\
+\ts1.connect(('127.0.0.1', {denied_port}))\n\
+\tsys.exit(10)\n\
+except OSError:\n\
+\tpass\n\
+finally:\n\
+\ts1.close()\n\
+s2 = socket.socket()\n\
+s2.connect(('127.0.0.1', {allowed_port}))\n\
+s2.close()\n"
+        );
+        let args = [OsString::from("-c"), OsString::from(script)];
+        let wrapper = native_sandbox_command_with_options(
+            OsStr::new("/usr/bin/python3"),
+            &args,
+            &f.cwd,
+            &f.runtime,
+            false,
+            &options,
+        )
+        .unwrap();
+        let status = Command::new(wrapper.program)
+            .args(wrapper.args)
+            .envs(wrapper.env)
+            .current_dir(&f.cwd)
+            .status()
+            .unwrap();
+        drop(denied_listener);
+        drop(allowed_listener);
+        assert!(
+            status.success(),
+            "confined child must be blocked from denied loopback port {denied_port} while reaching allowed port {allowed_port} ({status:?})"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn child_cannot_connect_to_external_unix_socket_but_can_connect_inside_runtime() {
+        use std::os::unix::net::UnixListener;
+        if !sandbox_for_test() {
+            return;
+        }
+        // macOS sockaddr_un.sun_path is limited to 104 bytes; use a short
+        // canonical directory under /private/tmp instead of the long per-user TMPDIR.
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let root = PathBuf::from(format!("/private/tmp/ts-{short_id}"));
+        let cwd = root.join("w");
+        let runtime = root.join("r/runtime");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&runtime).unwrap();
+        let outside_sock = root.join("o.sock");
+        let runtime_sock = runtime.join("i.sock");
+        let _outside_listener = UnixListener::bind(&outside_sock).unwrap();
+        let _runtime_listener = UnixListener::bind(&runtime_sock).unwrap();
+        let script = format!(
+            "import socket, sys\n\
+s1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+try:\n\
+\ts1.connect({outside:?})\n\
+\tsys.exit(11)\n\
+except OSError:\n\
+\tpass\n\
+finally:\n\
+\ts1.close()\n\
+s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+s2.connect({inside:?})\n\
+s2.close()\n",
+            outside = outside_sock.to_string_lossy().as_ref(),
+            inside = runtime_sock.to_string_lossy().as_ref(),
+        );
+        let args = [OsString::from("-c"), OsString::from(script)];
+        let wrapper =
+            native_sandbox_command(OsStr::new("/usr/bin/python3"), &args, &cwd, &runtime, false)
+                .unwrap();
+        let status = Command::new(wrapper.program)
+            .args(wrapper.args)
+            .envs(wrapper.env)
+            .current_dir(&cwd)
+            .status()
+            .unwrap();
+        drop(_outside_listener);
+        drop(_runtime_listener);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            status.success(),
+            "confined child must not connect to external Unix sockets while connecting inside runtime ({status:?})"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn linux_mask_paths_canonicalize_and_deduplicate_symlinked_parents() {
+        let f = Fixture::new();
+        let run_dir = f.root.join("run_real");
+        let var_run = f.root.join("var_run");
+        std::fs::create_dir(&run_dir).unwrap();
+        let sock_like = run_dir.join("docker.sock");
+        std::fs::write(&sock_like, "placeholder").unwrap();
+        std::os::unix::fs::symlink(&run_dir, &var_run).unwrap();
+
+        let runtime_file = f.runtime.join("keep");
+        std::fs::write(&runtime_file, "ok").unwrap();
+        let runtime_alias = f.root.join("runtime-alias");
+        std::os::unix::fs::symlink(&runtime_file, &runtime_alias).unwrap();
+
+        let masks = canonicalize_linux_mask_paths(
+            [
+                sock_like.clone(),
+                var_run.join("docker.sock"),
+                f.root.join("missing.sock"),
+                runtime_alias,
+            ],
+            &f.cwd,
+            &f.runtime,
+        );
+        assert_eq!(masks, vec![sock_like]);
     }
 }

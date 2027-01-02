@@ -447,8 +447,12 @@ impl MemoryServer {
                 burst: parse_env_u64("RATE_LIMIT_BURST").unwrap_or(DEFAULT_RATE_LIMIT_BURST),
             })),
             staff_presence: Arc::new(crate::staffing_ops::presence::Registry::default()),
+            active_managed_worker_pids: Arc::new(StdMutex::new(std::collections::HashSet::new())),
             request_project: None,
             request_project_from_arguments: false,
+            http_peer_addr: None,
+            #[cfg(any(target_os = "linux", test))]
+            http_peer_attribution: None,
             agent_runtime: Arc::new(StdRwLock::new(AgentRuntime {
                 agent_profile: None,
                 tool_profile: Some(tachi_hub::default_tool_profile()),
@@ -462,6 +466,8 @@ impl MemoryServer {
                 work_claim_connection: None,
                 daemon_proxy_token: None,
                 published_daemon_mcp_url: None,
+                published_worker_mcp_url: None,
+                daemon_main_mcp_port: None,
                 session_dispatch_depth: None,
                 rate_limit_session_id: uuid::Uuid::new_v4().to_string(),
                 in_process_caller: false,

@@ -26,6 +26,13 @@ pub(crate) struct AgentRuntime {
     /// Public loopback MCP endpoint published only after the daemon listener
     /// binds. Unlike the private proxy capability, this may enter client files.
     pub(crate) published_daemon_mcp_url: Option<String>,
+    /// Dedicated loopback MCP endpoint bound exclusively for dispatched worker
+    /// subprocesses. Requests arriving on this listener are unconditionally
+    /// confined to non-owner worker profiles and saturated dispatch depth.
+    pub(crate) published_worker_mcp_url: Option<String>,
+    /// Bound port of the daemon's main owner/leader HTTP listener, used to
+    /// deny worker loopback connections to the main port on macOS.
+    pub(crate) daemon_main_mcp_port: Option<u16>,
     /// #1251: the raw dispatch recursion-depth marker for THIS session, as it
     /// arrived over the wire (`HEADER_DISPATCH_DEPTH` in the daemon path, or
     /// the process's own `ENV_DISPATCH_DEPTH` in the CLI in-process path).
@@ -69,6 +76,8 @@ impl std::fmt::Debug for AgentRuntime {
                     .map(|_| crate::utils::Redacted),
             )
             .field("published_daemon_mcp_url", &self.published_daemon_mcp_url)
+            .field("published_worker_mcp_url", &self.published_worker_mcp_url)
+            .field("daemon_main_mcp_port", &self.daemon_main_mcp_port)
             .field("session_dispatch_depth", &self.session_dispatch_depth)
             .field("rate_limit_session_id", &self.rate_limit_session_id)
             .finish()
@@ -145,6 +154,8 @@ mod debug_tests {
             work_claim_connection: None,
             daemon_proxy_token: Some("owner-proxy-capability".to_string()),
             published_daemon_mcp_url: Some("http://127.0.0.1:6919/mcp".to_string()),
+            published_worker_mcp_url: Some("http://127.0.0.1:6920/mcp".to_string()),
+            daemon_main_mcp_port: Some(6919),
             session_dispatch_depth: None,
             rate_limit_session_id: "rate-1".to_string(),
             in_process_caller: false,

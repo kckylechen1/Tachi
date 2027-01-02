@@ -1,6 +1,22 @@
 use crate::server_state::MemoryServer;
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tachi_hub::ToolProfile;
+
+/// RAII guard that removes a managed native worker's root PID from the
+/// daemon-wide active-worker registry when the worker process finishes.
+pub(crate) struct ManagedWorkerPidGuard {
+    pids: Arc<StdMutex<std::collections::HashSet<u32>>>,
+    pid: u32,
+}
+
+impl Drop for ManagedWorkerPidGuard {
+    fn drop(&mut self) {
+        self.pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.pid);
+    }
+}
 
 impl MemoryServer {
     /// Scope host-provided workspace context to this call. Keep the admitted
@@ -511,6 +527,11 @@ impl MemoryServer {
         let mut clone = self.clone();
         clone.request_project = None;
         clone.request_project_from_arguments = false;
+        clone.http_peer_addr = None;
+        #[cfg(any(target_os = "linux", test))]
+        {
+            clone.http_peer_attribution = None;
+        }
         let mut runtime = self.agent_runtime_read().clone();
         // #1255: each MCP session gets its own opaque rate-limit identity so
         // burst/RPM windows keyed by session_id do not bleed across clones
@@ -558,6 +579,93 @@ impl MemoryServer {
         self.agent_runtime_read().published_daemon_mcp_url.clone()
     }
 
+    pub(crate) fn set_published_worker_mcp_url(&self, url: String) {
+        self.agent_runtime_write().published_worker_mcp_url = Some(url);
+    }
+
+    pub(crate) fn published_worker_mcp_url(&self) -> Option<String> {
+        self.agent_runtime_read().published_worker_mcp_url.clone()
+    }
+
+    pub(crate) fn set_daemon_main_mcp_port(&self, port: u16) {
+        self.agent_runtime_write().daemon_main_mcp_port = Some(port);
+    }
+
+    pub(crate) fn daemon_main_mcp_port(&self) -> Option<u16> {
+        self.agent_runtime_read().daemon_main_mcp_port
+    }
+
+    #[cfg(not(any(target_os = "linux", test)))]
+    pub(crate) fn with_http_peer_addr(&self, addr: std::net::SocketAddr) -> Self {
+        let mut clone = self.clone();
+        clone.http_peer_addr = Some(addr);
+        clone
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn with_http_peer_context(
+        &self,
+        addr: std::net::SocketAddr,
+        attribution: Option<crate::server_handler::LinuxPeerAttribution>,
+    ) -> Self {
+        let mut clone = self.clone();
+        clone.http_peer_addr = Some(addr);
+        clone.http_peer_attribution = attribution;
+        clone
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn http_peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.http_peer_addr
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn http_peer_attribution(
+        &self,
+    ) -> Option<crate::server_handler::LinuxPeerAttribution> {
+        self.http_peer_attribution
+    }
+
+    /// On Linux, synchronously attribute a loopback TCP client socket against
+    /// active managed Staff workers via `/proc/net/tcp{,6}` and `/proc/<pid>/fd`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn classify_linux_loopback_peer(
+        &self,
+        peer_addr: std::net::SocketAddr,
+    ) -> Option<crate::server_handler::LinuxPeerAttribution> {
+        let worker_pids = self.active_managed_worker_pids_snapshot();
+        if worker_pids.is_empty() {
+            return None;
+        }
+        Some(
+            crate::server_handler::classify_linux_loopback_peer_for_workers(
+                peer_addr,
+                &worker_pids,
+            ),
+        )
+    }
+
+    pub(crate) fn register_managed_worker_pid(&self, pid: u32) -> ManagedWorkerPidGuard {
+        self.active_managed_worker_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pid);
+        ManagedWorkerPidGuard {
+            pids: Arc::clone(&self.active_managed_worker_pids),
+            pid,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn active_managed_worker_pids_snapshot(&self) -> Vec<u32> {
+        self.active_managed_worker_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect()
+    }
+
     /// Project a public client descriptor from the caller's admitted session.
     /// Profile/identity headers are assertions, never privileged authorization.
     /// An unbound session stays unbound; daemon cwd is not caller context.
@@ -568,13 +676,43 @@ impl MemoryServer {
         agent_identity: Option<&str>,
         dispatch_depth: u32,
     ) -> Result<serde_json::Value, String> {
-        use crate::session_identity::*;
-        crate::server_handler::parse_http_tool_profile(profile)
-            .map_err(|error| format!("{error}; use supported owner CLI commands for management; HTTP client metadata cannot grant owner authority"))?;
         let url = self.published_daemon_mcp_url().ok_or_else(|| {
             "HTTP MCP injection requires a running Tachi daemon; start a supervised `tachi --daemon --port <fixed-port> serve` before dispatch/attachment".to_string()
         })?;
-        let parsed = url::Url::parse(&url).map_err(|_| "invalid published daemon MCP URL")?;
+        self.http_mcp_entry_for_url(&url, profile, client, agent_identity, dispatch_depth)
+    }
+
+    /// Project a worker MCP descriptor pointing at the dedicated worker-only
+    /// loopback listener when available (falling back to the main loopback URL
+    /// only in headless unit tests that do not bind a second listener).
+    pub(crate) fn worker_http_mcp_entry(
+        &self,
+        profile: &str,
+        client: &str,
+        agent_identity: Option<&str>,
+        dispatch_depth: u32,
+    ) -> Result<serde_json::Value, String> {
+        let url = self
+            .published_worker_mcp_url()
+            .or_else(|| self.published_daemon_mcp_url())
+            .ok_or_else(|| {
+                "HTTP MCP injection requires a running Tachi daemon; start a supervised `tachi --daemon --port <fixed-port> serve` before dispatch/attachment".to_string()
+            })?;
+        self.http_mcp_entry_for_url(&url, profile, client, agent_identity, dispatch_depth)
+    }
+
+    fn http_mcp_entry_for_url(
+        &self,
+        url: &str,
+        profile: &str,
+        client: &str,
+        agent_identity: Option<&str>,
+        dispatch_depth: u32,
+    ) -> Result<serde_json::Value, String> {
+        use crate::session_identity::*;
+        crate::server_handler::parse_http_tool_profile(profile)
+            .map_err(|error| format!("{error}; use supported owner CLI commands for management; HTTP client metadata cannot grant owner authority"))?;
+        let parsed = url::Url::parse(url).map_err(|_| "invalid published daemon MCP URL")?;
         if parsed.scheme() != "http"
             || !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
             || parsed.port_or_known_default() == Some(0)

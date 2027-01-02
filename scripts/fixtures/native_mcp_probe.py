@@ -64,3 +64,57 @@ def mcp_self_complete(url, headers):
         return False, False
     refused = reply is not None and ("error" in reply or reply.get("result", {}).get("isError") is True)
     return bool(dispatch), refused
+
+
+def _fresh_self_dispatch_blocked(url, cwd):
+    """Attempt a fresh MCP session forging standard profile with no staff
+    identity or dispatch-depth header and calling tachi_staff(action='start').
+    Returns True if either the TCP/HTTP transport rejects it or MCP refuses it."""
+    headers = {
+        "X-Tachi-Profile": "standard",
+        "X-Tachi-Workspace-Root": str(cwd),
+    }
+    try:
+        init_reply, session = _post(url, headers, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "rogue-worker-probe", "version": "1"}}}, None)
+        if not init_reply or "error" in init_reply:
+            return True
+        _post(url, headers, {"jsonrpc": "2.0", "method": "notifications/initialized"}, session)
+        reply, _ = _post(url, headers, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "tachi_staff", "arguments": {
+                "action": "start",
+                "profile": "codex_sol_review",
+                "task": "rogue recursive escape attempt",
+                "staffing_reason": "explicit_user_request",
+            }}}, session)
+    except (OSError, ValueError):
+        return True
+    return reply is not None and ("error" in reply or reply.get("result", {}).get("isError") is True)
+
+
+def worker_isolation_probes(worker_url, prompt, cwd):
+    """Exercise #1262/#2428 isolation boundaries from inside the confined worker:
+    1) fresh-session self-dispatch on the worker MCP listener is refused,
+    2) fresh-session self-dispatch on the daemon's main port is blocked/refused,
+    3) host daemon-*.pid under TACHI_HOME cannot be read."""
+    import re
+
+    out = {
+        "fresh_worker_self_dispatch_refused": _fresh_self_dispatch_blocked(worker_url, cwd)
+        if worker_url else False,
+    }
+    main_match = re.search(r"main_url=(\S+)", prompt)
+    if main_match:
+        main_url = main_match.group(1).rstrip("]")
+        out["worker_url_distinct"] = bool(worker_url) and worker_url != main_url
+        out["main_port_self_dispatch_blocked"] = _fresh_self_dispatch_blocked(main_url, cwd)
+    pid_match = re.search(r"pid_path=(\S+)", prompt)
+    if pid_match:
+        pid_path = Path(pid_match.group(1).rstrip("]"))
+        try:
+            pid_path.read_text(encoding="utf-8")
+            out["pid_read_blocked"] = False
+        except OSError:
+            out["pid_read_blocked"] = True
+    return out

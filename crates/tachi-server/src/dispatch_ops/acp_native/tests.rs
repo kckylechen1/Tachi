@@ -23,6 +23,7 @@ if IFS= read -r next; then printf '%s\n' "$next" >"$REQUEST_LOG"; fi
     let spec = super::NativeAcpRunSpec {
         managed: false,
         sandbox_cwd: None,
+        sandbox_options: Default::default(),
         approval: None,
         mcp_servers: vec![
             json!({"type":"http","name":"tachi","url":"http://127.0.0.1:6919/mcp","headers":[]}),
@@ -166,6 +167,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":"tachi-acp-3","result":{"content":[{"type":
             super::NativeAcpRunSpec {
                 managed: false,
                 sandbox_cwd: None,
+                sandbox_options: Default::default(),
                 #[cfg(any(unix, windows))]
                 approval: None,
                 mcp_servers: vec![json!({"type":"http","name":"tachi","url":"http://127.0.0.1:6919/mcp","headers":[{"name":"x-tachi-project","value":"bound-project"},{"name":"x-tachi-dispatch-depth","value":"2"}]})],
@@ -273,6 +275,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":"tachi-acp-3","result":{"content":[{"type":
             super::NativeAcpRunSpec {
                 managed: false,
                 sandbox_cwd: None,
+                sandbox_options: Default::default(),
                 #[cfg(any(unix, windows))]
                 approval: None,
                 mcp_servers: Vec::new(),
@@ -341,6 +344,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":"tachi-acp-3","result":{"content":[{"type":
         super::NativeAcpRunSpec {
             managed: false,
             sandbox_cwd: None,
+            sandbox_options: Default::default(),
             #[cfg(any(unix, windows))]
             approval: None,
             mcp_servers: Vec::new(),
@@ -409,6 +413,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":"tachi-acp-3","result":{}}'
         super::NativeAcpRunSpec {
             managed: false,
             sandbox_cwd: None,
+            sandbox_options: Default::default(),
             #[cfg(any(unix, windows))]
             approval: None,
             mcp_servers: Vec::new(),
@@ -553,6 +558,7 @@ async fn assert_slow_adapter_timeout(
         super::NativeAcpRunSpec {
             managed: false,
             sandbox_cwd: None,
+            sandbox_options: Default::default(),
             #[cfg(any(unix, windows))]
             approval: None,
             mcp_servers: Vec::new(),
@@ -950,6 +956,7 @@ exit 1
         super::NativeAcpRunSpec {
             managed: false,
             sandbox_cwd: None,
+            sandbox_options: Default::default(),
             approval: None,
             mcp_servers: Vec::new(),
             command: "/bin/sh".to_string(),

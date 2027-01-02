@@ -66,11 +66,23 @@ pub(crate) struct MemoryServer {
     // ─── Agent Runtime ───────────────────────────────────────────────────────
     /// Agent profile, tool profile and session identity grouped together.
     pub(crate) agent_runtime: Arc<StdRwLock<AgentRuntime>>,
+    /// Daemon-wide set of active managed native Staff worker root PIDs. Used
+    /// on Linux to reject worker-tree self-dispatch attempts aimed at the
+    /// daemon's main loopback listener.
+    pub(crate) active_managed_worker_pids: Arc<StdMutex<std::collections::HashSet<u32>>>,
     /// Immutable project override on a single HTTP call's server clone.
     pub(crate) request_project: Option<String>,
     /// `request_project` came from this call's own arguments, so the caller's
     /// next call is not bound by it.
     pub(crate) request_project_from_arguments: bool,
+    /// Peer socket address of the current HTTP request when served via a TCP
+    /// listener (`ConnectInfo<SocketAddr>`). Never populated by caller headers.
+    pub(crate) http_peer_addr: Option<std::net::SocketAddr>,
+    /// Pre-classified loopback peer attribution recorded synchronously at HTTP
+    /// ingress on Linux while managed workers are active (prevents close-after-
+    /// POST races against `/proc/net/tcp`).
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) http_peer_attribution: Option<crate::server_handler::LinuxPeerAttribution>,
     // ─── Vault ACL Runtime ───────────────────────────────────────────────────
     /// Server-bound vault identity read once from `TACHI_AGENT_ID` at startup.
     pub(crate) bound_agent_id: Arc<StdRwLock<Option<String>>>,

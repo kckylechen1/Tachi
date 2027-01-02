@@ -167,6 +167,16 @@ pub(super) fn prepare_dispatch_backend(
             .and_then(tachi_dispatch::native_session_profile)
         {
             native_spec.managed = true;
+            native_spec
+                .sandbox_options
+                .extra_protected_paths
+                .push(ctx.server.tachi_home_dir());
+            if let Some(main_port) = ctx.server.daemon_main_mcp_port() {
+                native_spec
+                    .sandbox_options
+                    .denied_loopback_ports
+                    .push(main_port);
+            }
             native_spec.mode = super::super::acp_native::NativeAcpRunMode::Session;
             native_spec.session_record_path = Some(ctx.workspace_dir.join("acp-session.json"));
             native_spec.session_distill_path = None;

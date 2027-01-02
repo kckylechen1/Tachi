@@ -80,7 +80,19 @@ pub(super) async fn serve_http_daemon(
     let local_addr = listener.local_addr()?;
     let bind_addr = local_addr.to_string();
     let port = local_addr.port();
+    let worker_listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[fatal] [bind_failed] daemon failed to bind worker loopback listener: {e}");
+            return Err(e.into());
+        }
+    };
+    let worker_local_addr = worker_listener.local_addr()?;
+    let worker_port = worker_local_addr.port();
+    let worker_url = format!("http://{worker_local_addr}/mcp");
     server.set_published_daemon_mcp_url(format!("http://{bind_addr}/mcp"));
+    server.set_published_worker_mcp_url(worker_url.clone());
+    server.set_daemon_main_mcp_port(port);
 
     let budget = server.db.project_cache_budget;
     eprintln!(
@@ -253,8 +265,9 @@ pub(super) async fn serve_http_daemon(
     }
 
     let mcp_ct = tokio_util::sync::CancellationToken::new();
-    let router = daemon_http_router(server, mcp_ct.clone());
-    eprintln!("Tachi daemon listening on http://{bind_addr}");
+    let router = daemon_http_router(server.clone(), mcp_ct.clone());
+    let worker_router = worker_http_router(server, mcp_ct.clone());
+    eprintln!("Tachi daemon listening on http://{bind_addr} (worker MCP on {worker_url})");
 
     // Write daemon discovery file so CLI invocations can forward writes
     // to the running daemon instead of contending for the DB write lock.
@@ -263,6 +276,8 @@ pub(super) async fn serve_http_daemon(
         "pid": std::process::id(),
         "port": port,
         "url": format!("http://{bind_addr}/mcp"),
+        "worker_port": worker_port,
+        "worker_url": worker_url,
         "global_db": global_db_path.display().to_string(),
         "project_db": project_db_path
             .as_ref()
@@ -306,9 +321,9 @@ pub(super) async fn serve_http_daemon(
             _ = idle_shutdown.cancelled() => "idle timeout",
         }
     };
-    match serve_until_shutdown(
-        listener,
-        router,
+    match serve_pair_until_shutdown(
+        (listener, router),
+        Some((worker_listener, worker_router)),
         ct.clone(),
         mcp_ct.clone(),
         SHUTDOWN_DRAIN_TIMEOUT,
@@ -606,6 +621,8 @@ pub(crate) fn daemon_http_router(
     };
 
     let vault_router = super::super::vault_cli::daemon::vault_admin_router(server.clone());
+    #[cfg(target_os = "linux")]
+    let peer_guard_server = server.clone();
     let activity_server = server.clone();
     let health_server = server.clone();
     static HEALTH_SEATS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
@@ -634,7 +651,7 @@ pub(crate) fn daemon_http_router(
         http_config,
     );
 
-    axum::Router::new()
+    let router = axum::Router::new()
         .merge(vault_router)
         .route(
             "/health/live",
@@ -694,11 +711,118 @@ pub(crate) fn daemon_http_router(
                 }
             }),
         )
-        .nest_service("/mcp", service)
+        .nest_service("/mcp", service);
+    #[cfg(target_os = "linux")]
+    let router = router.layer(axum::middleware::from_fn(
+        move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+            let guard_server = peer_guard_server.clone();
+            async move {
+                if request.method() == axum::http::Method::POST
+                    && request.uri().path().starts_with("/mcp")
+                {
+                    if let Some(info) = request
+                        .extensions()
+                        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                    {
+                        if let Some(attribution) = guard_server.classify_linux_loopback_peer(info.0)
+                        {
+                            request.extensions_mut().insert(attribution);
+                        }
+                    }
+                }
+                next.run(request).await
+            }
+        },
+    ));
+    router
         .layer(axum::middleware::from_fn(
             normalize_malformed_mcp_json_response,
         ))
         // Outermost: it runs before any route, including `/health`.
+        .layer(axum::middleware::from_fn(require_loopback_host))
+}
+
+/// Dedicated loopback HTTP router for dispatched worker subprocesses (#1262).
+/// Mounts only `/health/live`, `/health`, and `/mcp` with the
+/// [`crate::server_handler::WorkerOnlyMcpTransport`] marker extension so every
+/// request arriving on this listener is unconditionally clamped to a non-owner
+/// worker profile (`delegate` or `observe`) and `MAX_DISPATCH_DEPTH`, with no
+/// `/internal/vault/*` or `/harness-activity` surfaces exposed.
+pub(crate) fn worker_http_router(
+    server: MemoryServer,
+    ct: tokio_util::sync::CancellationToken,
+) -> axum::Router {
+    use rmcp::transport::streamable_http_server::{
+        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    let health_server = server.clone();
+    static WORKER_HEALTH_SEATS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let health_seats = WORKER_HEALTH_SEATS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone();
+
+    let mut http_config = StreamableHttpServerConfig::default();
+    http_config.legacy_session_mode = true;
+    http_config.stateless_protocol_metadata_required = true;
+    http_config.cancellation_token = ct.child_token();
+    let http_config = http_config.enforce_origin_validation();
+
+    let service = StreamableHttpService::new(
+        move || Ok(server.clone_for_mcp_session()),
+        Arc::new(LocalSessionManager::default()),
+        http_config,
+    );
+
+    axum::Router::new()
+        .route(
+            "/health/live",
+            axum::routing::get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({ "status": "live" })),
+                )
+            }),
+        )
+        .route(
+            "/health",
+            axum::routing::get(move || {
+                let health_server = health_server.clone();
+                let health_seats = health_seats.clone();
+                async move {
+                    let (db_ok, vec_available) =
+                        crate::executor_offload::run_bounded_blocking(health_seats, move || {
+                            let db_ok = health_server
+                                .with_global_store_read(|store| {
+                                    store.probe_readable().map_err(|e| e.to_string())
+                                })
+                                .is_ok();
+                            let vec_available = health_server.global_vec_available();
+                            (db_ok, vec_available)
+                        })
+                        .await
+                        .unwrap_or((false, false));
+                    let status = if db_ok { "ok" } else { "degraded" };
+                    let code = if db_ok {
+                        axum::http::StatusCode::OK
+                    } else {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    };
+                    (
+                        code,
+                        axum::Json(daemon_health_payload(db_ok, vec_available, status)),
+                    )
+                }
+            }),
+        )
+        .nest_service("/mcp", service)
+        .layer(axum::Extension(
+            crate::server_handler::WorkerOnlyMcpTransport,
+        ))
+        .layer(axum::middleware::from_fn(
+            normalize_malformed_mcp_json_response,
+        ))
         .layer(axum::middleware::from_fn(require_loopback_host))
 }
 
@@ -985,12 +1109,16 @@ enum Served {
     Signalled { signal: &'static str, drained: bool },
 }
 
-/// Serves `router` until the surface stops by itself or `shutdown` resolves.
+/// Serves `router` (and optional secondary worker listener) until either
+/// surface stops by itself or `shutdown` resolves.
 ///
 /// A shutdown signal cancels `ct` so `with_graceful_shutdown` stops accepting
-/// new connections and drains in-flight requests, while keeping `mcp_ct` live
-/// until the bounded drain finishes so in-flight `rmcp` SSE/JSON-RPC responses
-/// complete cleanly before session teardown.
+/// new connections on both listeners and drains in-flight requests concurrently
+/// within one `drain_timeout`, while keeping `mcp_ct` live until the bounded
+/// drain finishes so in-flight `rmcp` SSE/JSON-RPC responses complete cleanly
+/// before session teardown. Unexpected termination of the secondary worker
+/// listener also fails loud via [`Served::ByItself`].
+#[cfg(test)]
 async fn serve_until_shutdown<S: std::future::Future<Output = &'static str>>(
     listener: tokio::net::TcpListener,
     router: axum::Router,
@@ -1000,15 +1128,56 @@ async fn serve_until_shutdown<S: std::future::Future<Output = &'static str>>(
     shutdown: S,
     release: tokio::sync::oneshot::Sender<()>,
 ) -> Served {
+    serve_pair_until_shutdown(
+        (listener, router),
+        None,
+        ct,
+        mcp_ct,
+        drain_timeout,
+        shutdown,
+        release,
+    )
+    .await
+}
+
+async fn serve_pair_until_shutdown<S: std::future::Future<Output = &'static str>>(
+    primary: (tokio::net::TcpListener, axum::Router),
+    secondary: Option<(tokio::net::TcpListener, axum::Router)>,
+    ct: tokio_util::sync::CancellationToken,
+    mcp_ct: tokio_util::sync::CancellationToken,
+    drain_timeout: std::time::Duration,
+    shutdown: S,
+    release: tokio::sync::oneshot::Sender<()>,
+) -> Served {
+    let (listener, router) = primary;
     let graceful = ct.clone();
     // `axum::serve(..)` and `with_graceful_shutdown` build an `IntoFuture`;
     // polling it by reference in `select!` needs the future itself.
     let serve = async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move { graceful.cancelled_owned().await })
-            .await
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { graceful.cancelled_owned().await })
+        .await
+    };
+    let secondary_graceful = ct.clone();
+    let has_secondary = secondary.is_some();
+    let worker_serve = async move {
+        match secondary {
+            Some((worker_listener, worker_router)) => {
+                axum::serve(
+                    worker_listener,
+                    worker_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move { secondary_graceful.cancelled_owned().await })
+                .await
+            }
+            None => std::future::pending::<std::io::Result<()>>().await,
+        }
     };
     tokio::pin!(serve);
+    tokio::pin!(worker_serve);
     tokio::pin!(shutdown);
     // Only the accepting phase can release maintenance. If shutdown wins the
     // select, polling the same serve future to drain must never trigger startup.
@@ -1025,16 +1194,36 @@ async fn serve_until_shutdown<S: std::future::Future<Output = &'static str>>(
     let signal;
     tokio::select! {
         result = accepting => {
+            ct.cancel();
             mcp_ct.cancel();
             return Served::ByItself(result);
+        }
+        worker_result = &mut worker_serve => {
+            ct.cancel();
+            mcp_ct.cancel();
+            let err = match worker_result {
+                Ok(()) => Err(std::io::Error::other("worker HTTP listener exited unexpectedly")),
+                Err(error) => Err(error),
+            };
+            return Served::ByItself(err);
         }
         received = &mut shutdown => signal = received,
     }
     ct.cancel();
-    let drained = matches!(
-        tokio::time::timeout(drain_timeout, &mut serve).await,
-        Ok(Ok(()))
-    );
+    let drained = if has_secondary {
+        matches!(
+            tokio::time::timeout(drain_timeout, async {
+                tokio::join!(&mut serve, &mut worker_serve)
+            })
+            .await,
+            Ok((Ok(()), Ok(())))
+        )
+    } else {
+        matches!(
+            tokio::time::timeout(drain_timeout, &mut serve).await,
+            Ok(Ok(()))
+        )
+    };
     mcp_ct.cancel();
     Served::Signalled { signal, drained }
 }
@@ -2365,5 +2554,226 @@ mod tests {
             handle_harness_activity(server, seats, auth_headers, query(claude_uri), Some(home))
                 .await;
         assert_eq!(code, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn worker_http_router_omits_admin_routes_and_clamps_fresh_mcp_sessions() {
+        use axum::http::StatusCode;
+
+        let (server, _home) = crate::tests::make_server_with_temp_home();
+        server.set_daemon_proxy_token("owner-secret-token".to_string());
+        let ct = tokio_util::sync::CancellationToken::new();
+        let app = worker_http_router(server, ct.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = ct.clone();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move { shutdown.cancelled_owned().await })
+            .await;
+        });
+
+        crate::ensure_tls_provider();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Admin/owner HTTP surfaces must not be mounted on the worker listener.
+        for path in ["/harness-activity", "/internal/vault/status"] {
+            let response = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "worker listener must not mount {path}"
+            );
+        }
+
+        // Fresh MCP session attempting to forge `X-Tachi-Profile: standard`
+        // and omit `X-Tachi-Dispatch-Depth` must still be clamped to `delegate`
+        // (so `tachi_staff` is hidden/refused).
+        let init_resp = client
+            .post(format!("{base}/mcp"))
+            .header("Accept", "application/json, text/event-stream")
+            .header("X-Tachi-Profile", "standard")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "rogue-worker", "version": "1"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let session_id = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("mcp-session-id")
+            .to_string();
+
+        let _ = client
+            .post(format!("{base}/mcp"))
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &session_id)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let call_text = client
+            .post(format!("{base}/mcp"))
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &session_id)
+            .header("X-Tachi-Profile", "standard")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "tachi_staff",
+                    "arguments": {
+                        "action": "start",
+                        "profile": "codex_sol_review",
+                        "task": "attempt recursive escape",
+                        "staffing_reason": "explicit_user_request"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            call_text.contains("\"isError\":true") || call_text.contains("\"error\""),
+            "worker listener must refuse tachi_staff(action=start): {call_text}"
+        );
+
+        // Owner tool override must also be rejected even with the valid token.
+        let owner_text = client
+            .post(format!("{base}/mcp"))
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &session_id)
+            .header("X-Tachi-Owner-Tool", "runtime_info")
+            .header("X-Tachi-Internal-Proxy-Token", "owner-secret-token")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "runtime_info",
+                    "arguments": {}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            owner_text.contains("worker MCP listener") && owner_text.contains("\"error\""),
+            "worker listener must reject owner tool overrides: {owner_text}"
+        );
+
+        ct.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn serve_pair_until_shutdown_drains_worker_before_cancelling_mcp_ct() {
+        let main_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_addr = worker_listener.local_addr().unwrap();
+
+        let ct = tokio_util::sync::CancellationToken::new();
+        let mcp_ct = tokio_util::sync::CancellationToken::new();
+        let mcp_ct_check = mcp_ct.clone();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_route = Arc::clone(&entered);
+        let release_req = Arc::new(tokio::sync::Notify::new());
+        let release_route = Arc::clone(&release_req);
+
+        let main_router = axum::Router::new().route("/ok", axum::routing::get(|| async { "ok" }));
+        let worker_router = axum::Router::new().route(
+            "/slow",
+            axum::routing::get(move || {
+                let entered_route = Arc::clone(&entered_route);
+                let release_route = Arc::clone(&release_route);
+                let mcp_ct_check = mcp_ct_check.clone();
+                async move {
+                    entered_route.notify_one();
+                    release_route.notified().await;
+                    // `mcp_ct` must still be alive while the worker listener is draining.
+                    assert!(
+                        !mcp_ct_check.is_cancelled(),
+                        "mcp_ct cancelled before worker listener finished draining"
+                    );
+                    "drained"
+                }
+            }),
+        );
+
+        let trigger_shutdown = Arc::new(tokio::sync::Notify::new());
+        let wait_shutdown = Arc::clone(&trigger_shutdown);
+        let (release_bg, released_bg) = tokio::sync::oneshot::channel();
+        let serve_task = tokio::spawn(serve_pair_until_shutdown(
+            (main_listener, main_router),
+            Some((worker_listener, worker_router)),
+            ct,
+            mcp_ct.clone(),
+            std::time::Duration::from_secs(5),
+            async move {
+                wait_shutdown.notified().await;
+                "test"
+            },
+            release_bg,
+        ));
+        let _ = released_bg.await;
+
+        crate::ensure_tls_provider();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let req_task = tokio::spawn(async move {
+            client
+                .get(format!("http://{worker_addr}/slow"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        });
+        entered.notified().await;
+        trigger_shutdown.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !mcp_ct.is_cancelled(),
+            "mcp_ct must remain live while worker request is in flight"
+        );
+        release_req.notify_one();
+        assert_eq!(req_task.await.unwrap(), "drained");
+        let served = serve_task.await.unwrap();
+        assert!(matches!(
+            served,
+            Served::Signalled {
+                signal: "test",
+                drained: true
+            }
+        ));
+        assert!(
+            mcp_ct.is_cancelled(),
+            "mcp_ct must be cancelled once both listeners have drained"
+        );
     }
 }
