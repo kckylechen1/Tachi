@@ -59,6 +59,9 @@ def host_credential_fingerprint(backend: str) -> str:
     if backend == "codex":
         path = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
         return json.loads(path.read_text()).get("last_refresh", "") if path.is_file() else "absent"
+    if backend == "grok":
+        path = Path(os.environ.get("GROK_HOME", Path.home() / ".grok")) / "auth.json"
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:16] if path.is_file() else "absent"
     db = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "opencode/opencode.db"
     if db.is_file():
         with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as connection:
@@ -107,11 +110,29 @@ def worker_used(events: list[dict], kind: str) -> bool:
         call = acp_calls[key]
         if update.get("status") != "completed":
             continue
-        if kind == "shell" and call.get("kind") == "execute":
+        call_name = str(call.get("name") or "")
+        call_kind = str(call.get("kind") or "").lower()
+        if kind == "shell" and (
+            call_kind in ("execute", "exec", "terminal", "shell", "run")
+            or call_name.lower() in ("bash", "shell", "terminal")
+        ):
             return True
-        if kind == "mcp" and call.get("name") == "tachi_tachi_memory" \
-                and (call.get("rawInput") or {}).get("action") == "briefing":
-            return True
+        raw_in = call.get("rawInput") or {}
+        if kind == "mcp":
+            if call_name in (
+                "tachi_tachi_memory",
+                "tachi__tachi_memory",
+                "mcp__tachi__tachi_memory",
+                "tachi/tachi_memory",
+                "tachi:tachi_memory",
+            ) and raw_in.get("action") == "briefing":
+                return True
+            if (
+                call_name == "use_tool"
+                and raw_in.get("tool_name") == "tachi__tachi_memory"
+                and (raw_in.get("tool_input") or {}).get("action") == "briefing"
+            ):
+                return True
     return False
 
 
@@ -178,6 +199,14 @@ def accept(ctx: d.Context, daemon: d.Daemon, owner: d.McpSession, spec: str) -> 
             break
         time.sleep(2)
     session = d.find_key(status, "native_session") or {}
+    if session.get("phase") != "awaiting_instruction":
+        until(
+            lambda: d.find_key(
+                owner.call("tachi_staff", action="status", dispatch_id=dispatch, format="json")[1], "state"
+            )
+            not in (None, "TASK_STATE_WORKING", "TASK_STATE_SUBMITTED"),
+            15,
+        )
     ctx.require(f"{spec} real turn reaches the supervised boundary", session.get("phase") == "awaiting_instruction",
                 {k: session.get(k) for k in ("phase", "failure_class", "failure")})
     requested = session.get("requested") or {}
@@ -197,11 +226,21 @@ def accept(ctx: d.Context, daemon: d.Daemon, owner: d.McpSession, spec: str) -> 
     ctx.check(f"{spec} worker called the injected tachi MCP", daemon_recorded_mcp_call(log_path, dispatch), str(log_path))
     ok, final, raw = owner.call("tachi_staff", action="finish", dispatch_id=dispatch,
                                 expected_status_revision=d.find_key(status, "status_revision"), format="json")
-    settled = until(lambda: d.find_key(owner.call("tachi_staff", action="status", dispatch_id=dispatch,
-                                                    format="json")[1], "state") == "TASK_STATE_COMPLETED", 60) if ok else False
-    ctx.check(f"{spec} owner finish settles the run", settled, raw if not ok else dispatch)
+    terminal_state = None
+    if ok:
+        def _is_terminal() -> bool:
+            nonlocal terminal_state
+            terminal_state = d.find_key(
+                owner.call("tachi_staff", action="status", dispatch_id=dispatch, format="json")[1],
+                "state",
+            )
+            return terminal_state in ("TASK_STATE_COMPLETED", "TASK_STATE_FAILED", "TASK_STATE_CANCELED")
+        until(_is_terminal, 60)
+    settled = ok and terminal_state == "TASK_STATE_COMPLETED"
+    ctx.check(f"{spec} owner finish settles the run", settled,
+              raw if not ok else (dispatch if settled else {"dispatch": dispatch, "state": terminal_state}))
     residue = [p.name for p in (run_dir / "runtime").rglob("*")
-               if p.name in ("auth.json", "opencode.db", "opencode.db-wal", "opencode.db-shm")]
+               if p.name in ("auth.json", "auth.json.lock", "auth.json.commit.lock", "opencode.db", "opencode.db-wal", "opencode.db-shm")]
     ctx.check(f"{spec} credential snapshot is removed at terminal", not residue, residue)
     ctx.check(f"{spec} host credential fingerprint is unchanged",
               host_credential_fingerprint(backend) == before, {"before": before})
@@ -216,9 +255,10 @@ def main() -> int:
     arguments = parser.parse_args()
     tachi = arguments.tachi.expanduser().resolve()
     codex, opencode, node, git = which("codex"), which("opencode"), which("node"), which("git")
+    grok = which("grok") or (str(Path.home() / ".grok/bin/grok") if (Path.home() / ".grok/bin/grok").is_file() else None)
     print(f"## macOS {platform.mac_ver()[0]} ({platform.machine()})")
     print(f"## {version(str(tachi))}")
-    print(f"## codex {version(codex)} | opencode {version(opencode)}")
+    print(f"## codex {version(codex)} | opencode {version(opencode)} | grok {version(grok)}")
 
     specs = [p.strip() for p in arguments.profiles.split(",") if p.strip()]
     parsed_specs = [(spec, *parse_profile_spec(spec)) for spec in specs]
@@ -231,10 +271,11 @@ def main() -> int:
     run = d.Run()
     root = Path(tempfile.mkdtemp(prefix="tachi-native-acceptance-"))
     daemon = d.Daemon(tachi, root, d.free_port())
-    search = [str(Path(p).parent) for p in (codex, opencode, node, git) if p]
+    search = [str(Path(p).parent) for p in (codex, opencode, grok, node, git) if p]
     daemon.env.update({
         "PATH": ":".join(dict.fromkeys(search + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"])),
         "CODEX_HOME": os.environ.get("CODEX_HOME", str(Path.home() / ".codex")),
+        "GROK_HOME": os.environ.get("GROK_HOME", str(Path.home() / ".grok")),
         "XDG_DATA_HOME": os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")),
         "TACHI_HOST_PROFILE": "development", "DISPATCH_V2_ENABLED": "true", "DISPATCH_V2_PLAN_REVIEW": "false",
         "TACHI_WORKTREES_ROOT": str(root / "worktrees"), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",

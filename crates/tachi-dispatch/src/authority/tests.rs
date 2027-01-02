@@ -1085,11 +1085,13 @@ fn every_shipped_profile_compiles_to_the_expected_ceiling() {
         ("codex_terra_write", WorkspaceAuthority::WorkspaceWrite),
         ("opencode_sol_review", WorkspaceAuthority::ReadOnly),
         ("opencode_astra_review", WorkspaceAuthority::ReadOnly),
+        ("grok_review", WorkspaceAuthority::ReadOnly),
         ("kimi_arch", WorkspaceAuthority::ReadOnly),
         ("kimi_ux", WorkspaceAuthority::ReadOnly),
         ("deepseek_explore", WorkspaceAuthority::ReadOnly),
         ("glm_impl", WorkspaceAuthority::WorkspaceWrite),
         ("opencode_terra_write", WorkspaceAuthority::WorkspaceWrite),
+        ("grok_write", WorkspaceAuthority::WorkspaceWrite),
     ] {
         let profile = crate::resolve_dispatch_profile(name).expect("profile");
         assert_eq!(
@@ -1134,6 +1136,8 @@ fn native_profiles_require_actual_server_boundary_and_fixed_transport() {
         "codex_terra_write",
         "opencode_astra_review",
         "opencode_terra_write",
+        "grok_review",
+        "grok_write",
     ] {
         let profile = crate::resolve_dispatch_profile(name).unwrap();
         let mut input = inputs(profile.backend, Some(profile), &[]);

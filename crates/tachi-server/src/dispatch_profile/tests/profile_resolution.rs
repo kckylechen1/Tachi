@@ -36,6 +36,8 @@ fn typed_staff_server_resolver_preserves_fixed_native_profile_semantics() {
         ("opencode_sol_review", Some("opencode")),
         ("opencode_astra_review", None),
         ("opencode_terra_write", Some("opencode")),
+        ("grok_review", Some("grok")),
+        ("grok_write", None),
     ] {
         let mut flat = params();
         flat.profile = Some(name.into());

@@ -469,24 +469,25 @@ fn native_interactive_permission_cannot_expand_policy_or_select_allow_always() {
     use super::super::permission::{
         interactive_permission_decision, interactive_permission_eligible,
     };
+    let cwd = std::path::Path::new(".");
     for kind in ["edit", "execute", "unknown"] {
         let mut request = read_request();
         request["toolCall"]["kind"] = json!(kind);
-        assert!(!interactive_permission_eligible("approve-reads", &request));
-        assert!(!interactive_permission_decision("approve-reads", &request, true).allowed);
+        assert!(!interactive_permission_eligible("approve-reads", &request, cwd));
+        assert!(!interactive_permission_decision("approve-reads", &request, cwd, true).allowed);
     }
     let mut always = read_request();
     always["options"][0]["kind"] = json!("allow_always");
-    assert!(!interactive_permission_decision("approve-reads", &always, true).allowed);
+    assert!(!interactive_permission_decision("approve-reads", &always, cwd, true).allowed);
     let mut conflicting = read_request();
     conflicting["kind"] = json!("edit");
-    assert!(!interactive_permission_decision("approve-reads", &conflicting, true).allowed);
+    assert!(!interactive_permission_decision("approve-reads", &conflicting, cwd, true).allowed);
     let mut duplicate = read_request();
     duplicate["options"][1]["optionId"] = json!("allow-read-once");
-    assert!(!interactive_permission_decision("approve-reads", &duplicate, true).allowed);
-    assert!(!interactive_permission_decision("other-policy", &read_request(), true).allowed);
+    assert!(!interactive_permission_decision("approve-reads", &duplicate, cwd, true).allowed);
+    assert!(!interactive_permission_decision("other-policy", &read_request(), cwd, true).allowed);
     assert_eq!(
-        interactive_permission_decision("approve-reads", &read_request(), false).response
+        interactive_permission_decision("approve-reads", &read_request(), cwd, false).response
             ["outcome"]["optionId"],
         "deny-read-once"
     );
@@ -604,4 +605,53 @@ fn native_permission_required_postflight_denies_without_publishing_pending_worke
     let trajectory = std::fs::read_to_string(run.join("trajectory.jsonl")).unwrap_or_default();
     assert!(!trajectory.contains("Read the fixture"));
     assert!(!trajectory.contains("acp_native_permission_receipt"));
+}
+
+#[test]
+fn permission_elicitation_projects_typed_kind_locations_and_redacts_secrets_without_raw_input() {
+    let synthetic_bearer = ["secret", "jwt", "fixture"].join("-");
+    let synthetic_sk = format!("{}{}", "sk-", "x".repeat(18));
+    let synthetic_title = format!(
+        "fetch {} {}{}{}",
+        ["Bearer", &synthetic_bearer].join(" "),
+        "OPENAI_API_",
+        "KEY=",
+        synthetic_sk
+    );
+    let params = json!({
+        "toolCall": {
+            "toolCallId": "exec-1",
+            "kind": "execute",
+            "title": synthetic_title,
+            "rawInput": {
+                "command": "cat ~/.ssh/id_rsa",
+                "diff": "+PRIVATE_KEY_MATERIAL"
+            },
+            "locations": [
+                {"path": "crates/tachi-server/src/lib.rs"},
+                {"path": "crates/tachi-server/src/lib.rs"},
+                {"path": "scripts/native_acceptance.py"}
+            ]
+        },
+        "options": [
+            {"optionId": "allow-once", "kind": "allow_once"},
+            {"optionId": "reject-once", "kind": "reject_once"}
+        ]
+    });
+    let prompt = super::format_permission_elicitation_message(&params);
+    assert!(
+        prompt.contains("Allow this single command execution within the existing execution grant?"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains(&synthetic_bearer), "{prompt}");
+    assert!(!prompt.contains(&synthetic_sk), "{prompt}");
+    assert!(!prompt.contains("id_rsa"), "{prompt}");
+    assert!(!prompt.contains("PRIVATE_KEY_MATERIAL"), "{prompt}");
+    assert!(prompt.contains("[REDACTED]"), "{prompt}");
+    assert!(
+        prompt.contains(
+            "Locations:\n- crates/tachi-server/src/lib.rs\n- scripts/native_acceptance.py"
+        ),
+        "{prompt}"
+    );
 }

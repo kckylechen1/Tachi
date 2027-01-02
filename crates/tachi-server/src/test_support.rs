@@ -403,7 +403,7 @@ impl NativeAdapterFixture {
     pub(crate) fn new() -> Self {
         use crate::test_support::EnvRestore;
         let bin = tempfile::tempdir().expect("isolated native adapter PATH");
-        for name in ["codex", "opencode"] {
+        for name in ["codex", "opencode", "grok"] {
             let path = bin.path().join(name);
             std::fs::write(&path, "#!/bin/sh\nexit 97\n").unwrap();
             #[cfg(unix)]
@@ -424,6 +424,11 @@ impl NativeAdapterFixture {
                 EnvRestore::set("TACHI_CODEX_APP_SERVER_ARGS", "[\"app-server\"]"),
                 EnvRestore::set("TACHI_OPENCODE_ACP_COMMAND", "opencode"),
                 EnvRestore::set("TACHI_OPENCODE_ACP_ARGS", "[\"acp\"]"),
+                EnvRestore::set("TACHI_GROK_ACP_COMMAND", "grok"),
+                EnvRestore::set(
+                    "TACHI_GROK_ACP_ARGS",
+                    "[\"agent\",\"--no-leader\",\"stdio\"]",
+                ),
             ],
             _bin: bin,
         }

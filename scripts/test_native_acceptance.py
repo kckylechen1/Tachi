@@ -77,6 +77,24 @@ class WorkerEvidenceTests(unittest.TestCase):
         self.assertFalse(acceptance.worker_used(events[:2], "mcp"))
         self.assertTrue(acceptance.worker_used(events, "mcp"))
 
+    def test_grok_acp_use_tool_mcp_wrapper_is_recognized(self):
+        events = [
+            acp_event({"sessionUpdate": "tool_call", "toolCallId": "grok-mcp",
+                       "title": "use_tool", "rawInput": {"tool_name": "tachi__tachi_memory", "tool_input": {"action": "briefing"}}}),
+            acp_event({"sessionUpdate": "tool_call_update", "toolCallId": "grok-mcp",
+                       "kind": "other", "status": "completed", "title": "tachi__tachi_memory",
+                       "rawInput": {"variant": "MCPTool", "tool_name": "tachi__tachi_memory", "tool_input": {"action": "briefing"}}}),
+        ]
+        self.assertTrue(acceptance.worker_used(events, "mcp"))
+        wrong_server = [
+            acp_event({"sessionUpdate": "tool_call", "toolCallId": "grok-mcp",
+                       "title": "use_tool", "rawInput": {"tool_name": "other__tachi_memory", "tool_input": {"action": "briefing"}}}),
+            acp_event({"sessionUpdate": "tool_call_update", "toolCallId": "grok-mcp",
+                       "kind": "other", "status": "completed", "title": "other__tachi_memory",
+                       "rawInput": {"variant": "MCPTool", "tool_name": "other__tachi_memory", "tool_input": {"action": "briefing"}}}),
+        ]
+        self.assertFalse(acceptance.worker_used(wrong_server, "mcp"))
+
     def test_acp_rejects_mentions_other_tools_and_other_actions(self):
         for name, arguments in (("other_tachi_memory", {"action": "briefing"}),
                                 ("tachi_tachi_staff", {"action": "briefing"}),
@@ -159,6 +177,19 @@ class HostCredentialFingerprintTests(unittest.TestCase):
             connection.execute("CREATE TABLE credential (unexpected TEXT)")
         with self.assertRaises(sqlite3.OperationalError):
             acceptance.host_credential_fingerprint("opencode")
+
+    def test_grok_auth_is_fingerprinted_without_exposing_material(self):
+        grok_home = Path(self.directory.name) / "grok-home"
+        grok_home.mkdir()
+        grok_auth = grok_home / "auth.json"
+        with patch.dict(os.environ, {"GROK_HOME": str(grok_home)}):
+            self.assertEqual(acceptance.host_credential_fingerprint("grok"), "absent")
+            grok_auth.write_text(json.dumps({"cursor::session": {"access_token": "grok-secret-token"}}))
+            fingerprint = acceptance.host_credential_fingerprint("grok")
+            self.assertNotEqual(fingerprint, "absent")
+            self.assertNotIn("grok-secret-token", fingerprint)
+            grok_auth.write_text(json.dumps({"cursor::session": {"access_token": "grok-rotated-token"}}))
+            self.assertNotEqual(acceptance.host_credential_fingerprint("grok"), fingerprint)
 
 
 class DaemonMcpAuditAndProfileSpecTests(unittest.TestCase):

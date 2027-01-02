@@ -220,15 +220,14 @@ pub(super) fn prepare_dispatch_backend(
         }
         #[cfg(any(unix, windows))]
         {
-            // Fixed native profiles own their permission strategy. The older
-            // interactive environment toggle applies only to legacy native use.
-            native_spec.approval = if native_spec.managed {
-                None
-            } else {
+            // Default (`automatic`) leaves `approval` unset so server-confined
+            // profiles run non-interactively; `TACHI_ACP_APPROVAL_MODE=interactive`
+            // attaches the CAS-bound approval waiter to escalate `ExecuteOp` (and
+            // unlocated/out-of-cwd writes) without widening the profile ceiling.
+            native_spec.approval =
                 super::super::acp_native::approval::NativeAcpApprovalContext::from_environment(
                     ctx.server, ctx.grant,
-                )?
-            };
+                )?;
         }
         append_trajectory_event(
             ctx.trajectory_path,

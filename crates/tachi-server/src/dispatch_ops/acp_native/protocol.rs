@@ -77,6 +77,42 @@ pub(super) fn extract_model_config_option(value: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Live model entitlement roster carried on `models.availableModels`.
+/// Some ACP adapters retain historical model choices in `configOptions` even
+/// when the active account cannot run them; when `models.availableModels` is
+/// present, `negotiate_profile` cross-checks against this live list.
+pub(super) fn extract_available_models(value: &Value) -> Option<Vec<String>> {
+    let items = value
+        .get("models")
+        .and_then(|models| models.get("availableModels"))
+        .and_then(Value::as_array)?;
+    Some(
+        items
+            .iter()
+            .filter_map(|item| item.get("modelId").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// Adapters such as `codex-acp` emit configuration warnings as
+/// `agent_message_chunk` updates without a `messageId`. Keep them in raw and
+/// trajectory events, but never splice them into `result.md` answer text.
+pub(super) fn is_untagged_config_warning_chunk(update: &Value, text: &str) -> bool {
+    let has_message_id = update
+        .get("messageId")
+        .or_else(|| update.get("message_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty());
+    if has_message_id {
+        return false;
+    }
+    let trimmed = text.trim_start();
+    trimmed.starts_with("Config warning: ") || trimmed.starts_with("Warning: ")
+}
+
 /// `session/update` carries a complete config-option snapshot only for a
 /// config-option update. `Some(None)` deliberately clears stale model evidence
 /// when that snapshot no longer exposes a concrete model.

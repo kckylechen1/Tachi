@@ -263,9 +263,18 @@ pub struct NativeSandboxOptions {
     /// (for example the server's `TACHI_HOME` containing `daemon-*.pid` and
     /// SQLite stores).
     pub extra_protected_paths: Vec<PathBuf>,
+    /// Additional run-owned private directories (such as a short `/private/tmp`
+    /// Unix socket directory below `SUN_LEN`) granted read/write and local
+    /// Unix-socket connect inside the sandbox.
+    pub extra_writable_paths: Vec<PathBuf>,
     /// Loopback TCP ports the confined worker must not connect to (for example
     /// the daemon's main owner/leader HTTP port on macOS).
     pub denied_loopback_ports: Vec<u16>,
+    /// Allow `com.apple.SecurityServer` Mach lookups on macOS. Disabled by
+    /// default because managed native profiles receive snapshotted file
+    /// credentials and TLS trust evaluation uses `com.apple.trustd.agent`,
+    /// whereas `SecurityServer` exposes the host user's Keychain items.
+    pub allow_macos_security_server: bool,
 }
 
 /// Probe the actual isolation primitive, not just executable discovery. A
@@ -457,6 +466,18 @@ fn reject_shared_inodes(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Sensitive subpaths under a Grok home directory (`~/.grok` or `GROK_HOME`).
+/// Kept narrow rather than masking the entire `.grok` root because Grok's
+/// standard installer places `~/.grok/bin/grok` as a symlink to
+/// `~/.grok/downloads/agent-host-*`.
+const PROTECTED_GROK_SUBPATHS: &[&str] = &[
+    "auth.json",
+    "auth.json.lock",
+    "auth.json.commit.lock",
+    "sessions",
+    "memory-v2",
+];
+
 /// Host credential and Tachi state subpaths relative to the user's `HOME`
 /// that a confined native Staff worker must never read or write.
 const PROTECTED_HOME_RELATIVE_PATHS: &[&str] = &[
@@ -469,6 +490,11 @@ const PROTECTED_HOME_RELATIVE_PATHS: &[&str] = &[
     ".config/gh",
     ".codex",
     ".claude",
+    ".grok/auth.json",
+    ".grok/auth.json.lock",
+    ".grok/auth.json.commit.lock",
+    ".grok/sessions",
+    ".grok/memory-v2",
     ".local/share/opencode",
     ".npmrc",
     ".netrc",
@@ -525,6 +551,13 @@ fn collect_protected_host_paths(
     if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
         if xdg_data.is_absolute() {
             candidates.push(xdg_data.join("opencode"));
+        }
+    }
+    if let Some(grok_home) = std::env::var_os("GROK_HOME").map(PathBuf::from) {
+        if grok_home.is_absolute() {
+            for relative in PROTECTED_GROK_SUBPATHS {
+                candidates.push(grok_home.join(relative));
+            }
         }
     }
 
@@ -675,6 +708,31 @@ pub fn native_sandbox_command_with_options(
         }
     }
     let protected_paths = collect_protected_host_paths(&cwd, &runtime, options);
+    let mut extra_writable = Vec::new();
+    for candidate in &options.extra_writable_paths {
+        let canon = canonical_directory(candidate, "extra_writable")?;
+        if canon.parent().is_none()
+            || canon == cwd
+            || canon.starts_with(&cwd)
+            || cwd.starts_with(&canon)
+            || canon == runtime
+            || canon.starts_with(&runtime)
+            || runtime.starts_with(&canon)
+            || protected_paths.iter().any(|prot| {
+                canon == *prot || canon.starts_with(prot) || prot.starts_with(&canon)
+            })
+        {
+            return Err(
+                "native sandbox extra_writable_paths overlaps workspace, runtime, or protected host state"
+                    .into(),
+            );
+        }
+        #[cfg(unix)]
+        reject_shared_inodes(&canon)?;
+        if !extra_writable.contains(&canon) {
+            extra_writable.push(canon);
+        }
+    }
     let home = private_directory(&runtime, "home")?;
     let tmp = private_directory(&runtime, "tmp")?;
     let config = private_directory(&runtime, "config")?;
@@ -731,6 +789,15 @@ pub fn native_sandbox_command_with_options(
                 "--bind".into(),
                 runtime.clone().into_os_string(),
                 runtime.into_os_string(),
+            ]);
+            for dir in &extra_writable {
+                invocation.args.extend([
+                    "--bind".into(),
+                    dir.clone().into_os_string(),
+                    dir.clone().into_os_string(),
+                ]);
+            }
+            invocation.args.extend([
                 if writable {
                     "--bind".into()
                 } else {
@@ -749,6 +816,11 @@ pub fn native_sandbox_command_with_options(
             let mut policy = format!(
                 "(version 1)(allow default)(deny file-write*)(deny process-info-setcontrol){MACOS_DEVICE_SINKS}{MACOS_IPC_BROKERS}"
             );
+            if options.allow_macos_security_server {
+                policy.push_str(
+                    r#"(allow mach-lookup (global-name "com.apple.SecurityServer"))"#,
+                );
+            }
             if !protected_paths.is_empty() {
                 let mut deny_clause = String::from("(deny file-read* file-write*");
                 for path in &protected_paths {
@@ -797,6 +869,12 @@ pub fn native_sandbox_command_with_options(
                 "(allow file-read* file-write* (subpath {}))",
                 sbpl_path(&runtime)?
             ));
+            for dir in &extra_writable {
+                policy.push_str(&format!(
+                    "(allow file-read* file-write* (subpath {}))",
+                    sbpl_path(dir)?
+                ));
+            }
             if writable {
                 policy.push_str(&format!(
                     "(allow file-read* file-write* (subpath {}))",
@@ -815,6 +893,9 @@ pub fn native_sandbox_command_with_options(
                 "(allow network-outbound (literal \"/private/var/run/mDNSResponder\") (literal \"/var/run/mDNSResponder\") (subpath {})",
                 sbpl_path(&runtime)?
             ));
+            for dir in &extra_writable {
+                policy.push_str(&format!(" (subpath {})", sbpl_path(dir)?));
+            }
             if writable {
                 policy.push_str(&format!(" (subpath {})", sbpl_path(&cwd)?));
             }
@@ -843,12 +924,12 @@ pub fn native_sandbox_command_with_options(
 const MACOS_DEVICE_SINKS: &str = "(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (subpath \"/dev/fd\"))";
 
 /// Host services are refused unless a native adapter needs one: account
-/// lookups, directory change notifications, and the keychain and certificate
-/// evaluators behind HTTPS. cfprefsd, LaunchServices and launchd write or
-/// launch on a process's behalf; the pasteboard and notification services
-/// carry the owner's desktop state. Apple Events are refused by name:
-/// denying their service lookup leaves the send itself allowed.
-const MACOS_IPC_BROKERS: &str = r#"(deny appleevent-send)(deny mach-lookup)(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.FSEvents") (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd.agent"))"#;
+/// lookups, directory change notifications, and the certificate trust evaluator
+/// behind HTTPS (`trustd.agent`). `SecurityServer` (Keychain lookups),
+/// cfprefsd, LaunchServices and launchd stay refused by default; the pasteboard
+/// and notification services carry the owner's desktop state. Apple Events are
+/// refused by name: denying their service lookup leaves the send itself allowed.
+const MACOS_IPC_BROKERS: &str = r#"(deny appleevent-send)(deny mach-lookup)(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.FSEvents") (global-name "com.apple.trustd.agent"))"#;
 
 /// Block arbitrary outbound Unix-domain sockets (e.g. ssh-agent, Docker,
 /// tmux, launchd listeners); callers explicitly re-allow mDNSResponder and the
@@ -1566,7 +1647,7 @@ mod tests {
 
         let options = NativeSandboxOptions {
             extra_protected_paths: vec![tachi_home.clone()],
-            denied_loopback_ports: Vec::new(),
+            ..NativeSandboxOptions::default()
         };
         let args = [
             OsString::from("-c"),
@@ -1611,8 +1692,8 @@ mod tests {
         let denied_port = denied_listener.local_addr().unwrap().port();
         let allowed_port = allowed_listener.local_addr().unwrap().port();
         let options = NativeSandboxOptions {
-            extra_protected_paths: Vec::new(),
             denied_loopback_ports: vec![denied_port],
+            ..NativeSandboxOptions::default()
         };
         let script = format!(
             "import socket, sys\n\
@@ -1733,5 +1814,131 @@ s2.close()\n",
             &f.runtime,
         );
         assert_eq!(masks, vec![sock_like]);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn confined_child_cannot_query_macos_security_server_by_default() {
+        if !sandbox_for_test() {
+            return;
+        }
+        let f = Fixture::new();
+        let probe_args = [
+            OsString::from("find-generic-password"),
+            OsString::from("-s"),
+            OsString::from("tachi-nonexistent-keychain-probe-item"),
+        ];
+        // Control (or explicit opt-in): SecurityServer responds with "could not
+        // be found in the keychain" rather than a broken Mach parameters error.
+        let allowed_wrapper = native_sandbox_command_with_options(
+            OsStr::new("/usr/bin/security"),
+            &probe_args,
+            &f.cwd,
+            &f.runtime,
+            false,
+            &NativeSandboxOptions {
+                allow_macos_security_server: true,
+                ..NativeSandboxOptions::default()
+            },
+        )
+        .unwrap();
+        let allowed_out = Command::new(allowed_wrapper.program)
+            .args(allowed_wrapper.args)
+            .envs(allowed_wrapper.env)
+            .current_dir(&f.cwd)
+            .output()
+            .unwrap();
+        let allowed_stderr = String::from_utf8_lossy(&allowed_out.stderr);
+        if allowed_stderr.contains("SecKeychainSearchCreateFromAttributes") {
+            eprintln!("host session has no reachable SecurityServer ({allowed_stderr}); skipping");
+            return;
+        }
+
+        // Default confined run: SecurityServer Mach lookup is denied.
+        let denied_wrapper = native_sandbox_command(
+            OsStr::new("/usr/bin/security"),
+            &probe_args,
+            &f.cwd,
+            &f.runtime,
+            false,
+        )
+        .unwrap();
+        let denied_out = Command::new(denied_wrapper.program)
+            .args(denied_wrapper.args)
+            .envs(denied_wrapper.env)
+            .current_dir(&f.cwd)
+            .output()
+            .unwrap();
+        let denied_stderr = String::from_utf8_lossy(&denied_out.stderr);
+        assert!(
+            denied_stderr.contains("SecKeychainSearchCreateFromAttributes")
+                || denied_stderr.contains("not permitted")
+                || denied_out.status.code() != Some(44),
+            "default macOS sandbox must block SecurityServer Keychain searches; got status={:?}, stderr={denied_stderr}",
+            denied_out.status.code()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn extra_writable_paths_allows_short_private_socket_and_refuses_protected_overlap() {
+        if !sandbox_for_test() {
+            return;
+        }
+        let f = Fixture::new();
+        let protected = f.root.join("protected");
+        std::fs::create_dir_all(&protected).unwrap();
+        let protected = protected.canonicalize().unwrap();
+        let overlap_err = native_sandbox_command_with_options(
+            OsStr::new("/bin/true"),
+            &[],
+            &f.cwd,
+            &f.runtime,
+            false,
+            &NativeSandboxOptions {
+                extra_protected_paths: vec![protected.clone()],
+                extra_writable_paths: vec![protected],
+                ..NativeSandboxOptions::default()
+            },
+        )
+        .err()
+        .expect("overlapping extra_writable_paths must fail closed");
+        assert!(overlap_err.contains("overlaps"), "{overlap_err}");
+
+        let tmp_root = std::fs::canonicalize("/tmp").unwrap();
+        let sock_dir = tmp_root.join(format!("tg-test-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+        std::fs::create_dir(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("h.sock");
+        let script = format!(
+            "import socket\n\
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+srv.bind({sock:?})\n\
+srv.listen(1)\n\
+cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+cli.connect({sock:?})\n\
+conn, _ = srv.accept()\n\
+cli.close(); conn.close(); srv.close()\n",
+            sock = sock_path.to_str().unwrap()
+        );
+        let wrapper = native_sandbox_command_with_options(
+            OsStr::new("/usr/bin/python3"),
+            &[OsString::from("-c"), OsString::from(script)],
+            &f.cwd,
+            &f.runtime,
+            false,
+            &NativeSandboxOptions {
+                extra_writable_paths: vec![sock_dir.clone()],
+                ..NativeSandboxOptions::default()
+            },
+        )
+        .unwrap();
+        let status = Command::new(wrapper.program)
+            .args(wrapper.args)
+            .envs(wrapper.env)
+            .current_dir(&f.cwd)
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        assert!(status.success(), "short private Unix socket dir must allow bind+connect");
     }
 }

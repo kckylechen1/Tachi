@@ -4,12 +4,13 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::super::dispatch_v2::append_trajectory_event;
-use super::permission::{native_permission_decision, AcpPermissionDecision};
+use super::permission::{native_permission_decision_with_mcp, AcpPermissionDecision};
 use super::protocol::{
-    compact_json, ensure_session_id, extract_agent_session_id, extract_model_config_option,
-    extract_model_config_update, extract_session_id, extract_text_recursive, extract_update_text,
-    format_json_rpc_error, is_json_rpc_notification, is_json_rpc_request, is_session_update,
-    response_id_matches,
+    compact_json, ensure_session_id, extract_agent_session_id, extract_available_models,
+    extract_model_config_option, extract_model_config_update, extract_session_id,
+    extract_text_recursive, extract_update_text, format_json_rpc_error,
+    is_json_rpc_notification, is_json_rpc_request, is_session_update,
+    is_untagged_config_warning_chunk, response_id_matches,
 };
 use super::session::read_stored_acp_session_id;
 use super::{
@@ -33,6 +34,7 @@ impl NativeAcpConnection {
             approval: spec.approval.clone(),
             #[cfg(any(unix, windows))]
             run_dir: _run_dir.to_path_buf(),
+            workspace_cwd: spec.sandbox_cwd.clone().unwrap_or_else(|| spec.cwd.clone()),
             stdin: Some(stdin),
             stdout_lines: BufReader::new(stdout).lines(),
             raw_messages: Vec::new(),
@@ -40,6 +42,7 @@ impl NativeAcpConnection {
             mapped_events: 0,
             staged_events: Vec::new(),
             observed_model: None,
+            available_models: None,
             request_index: 0,
             turn_number: 0,
             session_id: None,
@@ -47,6 +50,14 @@ impl NativeAcpConnection {
             config_options: Value::Null,
             events_path: spec.managed.then(|| _run_dir.join("events.jsonl")),
             permission_label: spec.permission_label.clone(),
+            admitted_mcp_servers: spec
+                .mcp_servers
+                .iter()
+                .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect(),
             defer_worker_text,
             dispatch_id: dispatch_id.to_string(),
             agent: agent.to_string(),
@@ -131,6 +142,9 @@ impl NativeAcpConnection {
         // omits the optional config surface.
         if session_result.get("configOptions").is_some() {
             self.observed_model = extract_model_config_option(&session_result);
+        }
+        if let Some(available) = extract_available_models(&session_result) {
+            self.available_models = Some(available);
         }
         self.agent_session_id = extract_agent_session_id(&session_result);
         self.session_id = Some(session_id.clone());
@@ -336,32 +350,47 @@ impl NativeAcpConnection {
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let response = if method.contains("permission") {
-            let mut decision = native_permission_decision(&self.permission_label, &params);
+            let mut decision = native_permission_decision_with_mcp(
+                &self.permission_label,
+                &params,
+                &self.admitted_mcp_servers,
+            );
             #[cfg(any(unix, windows))]
             if let Some(context) = &self.approval {
-                let eligible = method == "session/request_permission"
-                    && !self.defer_worker_text
-                    && super::permission::interactive_permission_eligible(
+                let action = if method == "session/request_permission" && !self.defer_worker_text {
+                    super::permission::interactive_permission_action_with_mcp(
                         &self.permission_label,
                         &params,
-                    );
-                let approved = if eligible {
-                    match context
-                        .decide(&self.run_dir, &self.dispatch_id, &params)
-                        .await
-                    {
-                        Ok(approved) => approved,
-                        Err(error) => {
-                            tracing::warn!(%error, "Native ACP interactive permission denied");
-                            false
+                        &self.workspace_cwd,
+                        &self.admitted_mcp_servers,
+                    )
+                } else {
+                    super::permission::AcpInteractiveAction::AutoDeny
+                };
+                let approved = match action {
+                    super::permission::AcpInteractiveAction::AutoAllow => true,
+                    super::permission::AcpInteractiveAction::AskOwner => {
+                        match context
+                            .decide(&self.run_dir, &self.dispatch_id, &params)
+                            .await
+                        {
+                            Ok(approved) => approved,
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    "Native ACP interactive permission denied"
+                                );
+                                false
+                            }
                         }
                     }
-                } else {
-                    false
+                    super::permission::AcpInteractiveAction::AutoDeny => false,
                 };
-                decision = super::permission::interactive_permission_decision(
+                decision = super::permission::interactive_permission_decision_with_mcp(
                     &self.permission_label,
                     &params,
+                    &self.workspace_cwd,
+                    &self.admitted_mcp_servers,
                     approved,
                 );
             }
@@ -468,6 +497,9 @@ impl NativeAcpConnection {
             self.observed_model = model;
             self.config_options = update["configOptions"].clone();
         }
+        if let Some(available) = extract_available_models(update) {
+            self.available_models = Some(available);
+        }
         let event = if lower.contains("message") || text.is_some() {
             "acp_native_message"
         } else if lower.contains("tool") {
@@ -483,7 +515,9 @@ impl NativeAcpConnection {
         };
         if kind == "agent_message_chunk" {
             if let Some(text) = text.as_deref() {
-                self.final_text_parts.push(text.to_string());
+                if !is_untagged_config_warning_chunk(update, text) {
+                    self.final_text_parts.push(text.to_string());
+                }
             }
         }
         self.append_mapped_event(event, kind, text);
@@ -581,6 +615,15 @@ impl NativeAcpConnection {
                 return Err(format!(
                     "native adapter does not offer requested {category}={requested}; no fallback"
                 ));
+            }
+            if category == "model" {
+                if let Some(available) = &self.available_models {
+                    if !available.iter().any(|id| id == requested) {
+                        return Err(format!(
+                            "native adapter models.availableModels does not permit requested model={requested}; no fallback"
+                        ));
+                    }
+                }
             }
             // Always send session/set_config_option even when currentValue already
             // matches: adapters such as OpenCode report an unpinned session/new default
