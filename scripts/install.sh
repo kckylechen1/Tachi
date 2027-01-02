@@ -2,7 +2,7 @@
 #
 # Installer for the resident Tachi HTTP service.
 # Usage:
-#   curl -fsSLo install.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.3.0/scripts/install.sh
+#   curl -fsSLo install.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.3.1/scripts/install.sh
 #   bash install.sh --help
 #   bash install.sh --version latest
 #
