@@ -1533,8 +1533,7 @@ async fn execute_supervised_run(
                                         &config,
                                         &gateway_actor,
                                         NativeTurn::Review(&job),
-                                        &run_root,
-                                        &workspace,
+                                        (&run_root, &workspace),
                                         deadline,
                                         &mut cancel_rx,
                                     )
@@ -1932,17 +1931,16 @@ enum NativeTurn<'a> {
     Workspace(&'a workspace::Run),
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_native_turn(
     server: &MemoryServer,
     config: &Arc<GatewayConfig>,
     gateway_actor: &A2aTransitionActor,
     turn: NativeTurn<'_>,
-    run_root: &Path,
-    workspace: &Workspace,
+    run_env: (&Path, &Workspace),
     deadline: ExecutionDeadline,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> TerminalVerdict {
+    let (run_root, workspace) = run_env;
     let (profile_name, local_run_id, envelope_id, workspace_write) = match &turn {
         NativeTurn::Review(job) => (
             &job.policy_profile,

@@ -132,11 +132,13 @@ pub fn complete_remote_workspace_task(
         conn,
         gateway,
         envelope_id,
-        terminal,
-        Some(&result.result_digest),
-        error,
-        None,
-        Some((outcome, result)),
+        TerminalRecord {
+            outcome: terminal,
+            summary_digest: Some(&result.result_digest),
+            error_class: error,
+            external_ref: None,
+            workspace_result: Some((outcome, result)),
+        },
     )
 }
 

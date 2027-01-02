@@ -174,8 +174,7 @@ impl Run {
             config,
             actor,
             NativeTurn::Workspace(self),
-            &root,
-            &workspace,
+            (&root, &workspace),
             deadline,
             cancel,
         )

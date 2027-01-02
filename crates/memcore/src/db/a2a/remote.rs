@@ -1391,25 +1391,37 @@ pub fn record_remote_task_terminal(
         conn,
         gateway,
         envelope_id,
-        outcome,
-        summary_digest,
-        error_class,
-        external_ref,
-        None,
+        TerminalRecord {
+            outcome,
+            summary_digest,
+            error_class,
+            external_ref,
+            workspace_result: None,
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct TerminalRecord<'a> {
+    pub outcome: RemoteTerminalOutcome,
+    pub summary_digest: Option<&'a str>,
+    pub error_class: Option<&'a str>,
+    pub external_ref: Option<&'a str>,
+    pub workspace_result: Option<(RemoteWorkspaceOutcome, &'a RemoteWorkspaceOutput)>,
+}
+
 fn record_terminal(
     conn: &Connection,
     gateway: &A2aTransitionActor,
     envelope_id: &str,
-    outcome: RemoteTerminalOutcome,
-    summary_digest: Option<&str>,
-    error_class: Option<&str>,
-    external_ref: Option<&str>,
-    workspace_result: Option<(RemoteWorkspaceOutcome, &RemoteWorkspaceOutput)>,
+    record: TerminalRecord<'_>,
 ) -> Result<RemoteTerminalTransition, MemoryError> {
+    let TerminalRecord {
+        outcome,
+        summary_digest,
+        error_class,
+        external_ref,
+        workspace_result,
+    } = record;
     if let Some(digest) = summary_digest {
         validate_digest_64(digest)?;
     }

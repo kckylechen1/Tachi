@@ -831,6 +831,55 @@ impl Job {
         Ok(info.ActiveProcesses)
     }
 
+    fn assigned_processes(&self) -> io::Result<Vec<OwnedHandle>> {
+        use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicProcessIdList, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        };
+        let mut cap = 16usize;
+        loop {
+            let bytes = offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+                + cap * size_of::<usize>();
+            let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+            let list = storage
+                .as_mut_ptr()
+                .cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            // SAFETY: pointer-aligned buffer is sized for `cap` ULONG_PTR process IDs.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectBasicProcessIdList,
+                    list.cast(),
+                    (storage.len() * size_of::<usize>()) as u32,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_MORE_DATA as i32) && cap < 4096 {
+                    cap *= 2;
+                    continue;
+                }
+                return Err(err);
+            }
+            // SAFETY: QueryInformationJobObject initialized the header and `count` entries.
+            let count = unsafe { (*list).NumberOfProcessIdsInList as usize }.min(cap);
+            let ids = unsafe {
+                std::slice::from_raw_parts(
+                    (&raw const (*list).ProcessIdList).cast::<usize>(),
+                    count,
+                )
+            };
+            let mut handles = Vec::with_capacity(count);
+            for &pid in ids {
+                if let Ok(Some(handle)) = open_process(pid as u32) {
+                    handles.push(handle);
+                }
+            }
+            return Ok(handles);
+        }
+    }
+
     fn terminate(&self) -> io::Result<()> {
         // SAFETY: this retained job handle has termination rights.
         unsafe { checked(TerminateJobObject(self.0.as_raw_handle(), 1)) }
@@ -1177,15 +1226,25 @@ impl JobChild {
     }
 
     pub(crate) async fn reap(&self) -> io::Result<()> {
+        // Snapshot live member handles before termination: Windows decrements
+        // ActiveProcesses during PspExitThread before signaling each EPROCESS.
+        let mut processes = self.job.assigned_processes()?;
         self.job.terminate()?;
         let end = Instant::now() + DRAIN_TIMEOUT;
-        while self.job.active()? != 0 || !exited(&self.process)? {
+        loop {
+            processes.extend(self.job.assigned_processes()?);
+            let mut drained = self.job.active()? == 0 && exited(&self.process)?;
+            for process in &processes {
+                drained &= exited(process)?;
+            }
+            if drained {
+                return Ok(());
+            }
             if Instant::now() >= end {
                 return Err(io::Error::other("Windows job did not drain"));
             }
             tokio::time::sleep(POLL).await;
         }
-        Ok(())
     }
 }
 
@@ -1545,6 +1604,7 @@ mod tests {
 
     #[tokio::test]
     async fn restricted_job_denies_gateway_sibling_and_checkout_mutation() {
+        protect_gateway_process().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let root = checked_dir_path(temp.path()).unwrap();
         permissions(&root, "");
