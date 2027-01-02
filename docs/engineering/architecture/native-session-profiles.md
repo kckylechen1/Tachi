@@ -58,8 +58,10 @@ planned and observed identity stay separate in the existing dispatch receipt.
 Every in-turn configuration update must still match the fixed profile before any
 later tool approval or result; restoring a mismatched setting cannot erase the failure.
 The resolved profile contract is frozen in the run's native metadata. Native
-profiles default to automatic `server_confined_typed_tools` enforcement; setting
-`TACHI_ACP_APPROVAL_MODE=interactive` attaches the CAS-bound `NativeAcpApprovals`
+profiles default to automatic `server_confined_typed_tools` enforcement (and
+remain isolated from the unmanaged `TACHI_ACP_APPROVAL_MODE` read-confirmation
+knob); setting `TACHI_NATIVE_STAFF_APPROVAL_MODE=interactive` attaches the
+CAS-bound `NativeAcpApprovals`
 waiter (`TASK_STATE_INPUT_REQUIRED`) to escalate `ExecuteOp` (and unlocated or
 out-of-worktree `WriteOp` on writable profiles) with a sanitized
 `[kind + title + locations]` elicitation prompt, while still auto-allowing

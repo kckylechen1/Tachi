@@ -220,14 +220,19 @@ pub(super) fn prepare_dispatch_backend(
         }
         #[cfg(any(unix, windows))]
         {
-            // Default (`automatic`) leaves `approval` unset so server-confined
-            // profiles run non-interactively; `TACHI_ACP_APPROVAL_MODE=interactive`
-            // attaches the CAS-bound approval waiter to escalate `ExecuteOp` (and
-            // unlocated/out-of-cwd writes) without widening the profile ceiling.
-            native_spec.approval =
+            // Keep `TACHI_ACP_APPROVAL_MODE` scoped to unmanaged `approve-reads`
+            // runs so unattended managed Staff dispatches do not stall when that
+            // daemon flag is enabled; managed profiles opt into interactive
+            // escalation explicitly via `TACHI_NATIVE_STAFF_APPROVAL_MODE=interactive`.
+            native_spec.approval = if native_spec.managed {
+                super::super::acp_native::approval::NativeAcpApprovalContext::from_managed_environment(
+                    ctx.server, ctx.grant,
+                )?
+            } else {
                 super::super::acp_native::approval::NativeAcpApprovalContext::from_environment(
                     ctx.server, ctx.grant,
-                )?;
+                )?
+            };
         }
         append_trajectory_event(
             ctx.trajectory_path,

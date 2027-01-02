@@ -655,3 +655,33 @@ fn permission_elicitation_projects_typed_kind_locations_and_redacts_secrets_with
         "{prompt}"
     );
 }
+
+#[test]
+fn managed_approval_mode_stays_isolated_from_unmanaged_acp_approval_flag() {
+    let _serial = crate::utils::global_test_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (_home, _env, server, _run) = fixture();
+    let _unmanaged_mode = EnvRestore::set("TACHI_ACP_APPROVAL_MODE", "interactive");
+    let _managed_default = EnvRestore::set("TACHI_NATIVE_STAFF_APPROVAL_MODE", "automatic");
+    let grant = tachi_params::ExecutionGrant::new("fixed-read-grant");
+
+    assert!(
+        NativeAcpApprovalContext::from_environment(&server, &grant)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        NativeAcpApprovalContext::from_managed_environment(&server, &grant)
+            .unwrap()
+            .is_none(),
+        "unmanaged TACHI_ACP_APPROVAL_MODE=interactive must not force managed Staff sessions into interactive approval"
+    );
+
+    let _managed_on = EnvRestore::set("TACHI_NATIVE_STAFF_APPROVAL_MODE", "interactive");
+    assert!(
+        NativeAcpApprovalContext::from_managed_environment(&server, &grant)
+            .unwrap()
+            .is_some()
+    );
+}

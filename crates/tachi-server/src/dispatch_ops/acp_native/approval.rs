@@ -163,7 +163,22 @@ impl NativeAcpApprovalContext {
         server: &MemoryServer,
         grant: &tachi_params::ExecutionGrant,
     ) -> Result<Option<Arc<Self>>, String> {
-        match std::env::var("TACHI_ACP_APPROVAL_MODE").as_deref() {
+        Self::from_mode_env(server, grant, "TACHI_ACP_APPROVAL_MODE")
+    }
+
+    pub(crate) fn from_managed_environment(
+        server: &MemoryServer,
+        grant: &tachi_params::ExecutionGrant,
+    ) -> Result<Option<Arc<Self>>, String> {
+        Self::from_mode_env(server, grant, "TACHI_NATIVE_STAFF_APPROVAL_MODE")
+    }
+
+    fn from_mode_env(
+        server: &MemoryServer,
+        grant: &tachi_params::ExecutionGrant,
+        env_key: &str,
+    ) -> Result<Option<Arc<Self>>, String> {
+        match std::env::var(env_key).as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("automatic") => Ok(None),
             Ok("interactive") => Ok(Some(Arc::new(Self {
                 server: server.clone(),
@@ -171,7 +186,7 @@ impl NativeAcpApprovalContext {
                 admission: Admission::capture(server)?,
                 grant_digest: digest(&serde_json::to_vec(grant).map_err(|e| e.to_string())?),
             }))),
-            _ => Err("TACHI_ACP_APPROVAL_MODE must be automatic or interactive".into()),
+            _ => Err(format!("{env_key} must be automatic or interactive")),
         }
     }
 
