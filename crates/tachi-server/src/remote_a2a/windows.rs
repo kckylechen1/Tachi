@@ -895,13 +895,45 @@ impl Job {
             .get_current_dir()
             .map(|dir| wide(dir.as_os_str()))
             .transpose()?;
-        // Use only the explicitly supplied worker environment, plus SystemRoot
-        // required for Windows side-by-side activation. Never inherit the gateway environment.
-        let mut vars = std::collections::BTreeMap::new();
-        vars.insert(
-            "SYSTEMROOT".to_owned(),
+        // Supply standard read-only Windows OS runtime paths alongside the
+        // explicitly configured worker environment; never inherit user profile
+        // or credential variables from the gateway process.
+        let sys_root = PathBuf::from(
             std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("missing SystemRoot"))?,
         );
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("SYSTEMROOT".to_owned(), sys_root.as_os_str().to_owned());
+        vars.insert("WINDIR".to_owned(), sys_root.as_os_str().to_owned());
+        vars.insert(
+            "COMSPEC".to_owned(),
+            sys_root.join(r"System32\cmd.exe").into_os_string(),
+        );
+        vars.insert(
+            "PSMODULEPATH".to_owned(),
+            sys_root
+                .join(r"System32\WindowsPowerShell\v1.0\Modules")
+                .into_os_string(),
+        );
+        vars.insert(
+            "PATHEXT".to_owned(),
+            std::ffi::OsString::from(".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC"),
+        );
+        if let Some(std::path::Component::Prefix(prefix)) = sys_root.components().next() {
+            vars.insert("SYSTEMDRIVE".to_owned(), prefix.as_os_str().to_owned());
+        }
+        for sys_var in [
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "CommonProgramFiles",
+            "CommonProgramFiles(x86)",
+            "ProgramData",
+            "PROCESSOR_ARCHITECTURE",
+            "NUMBER_OF_PROCESSORS",
+        ] {
+            if let Some(val) = std::env::var_os(sys_var) {
+                vars.insert(sys_var.to_ascii_uppercase(), val);
+            }
+        }
         for (key, value) in cmd.get_envs() {
             if let Some(value) = value {
                 let key = key
@@ -1199,7 +1231,7 @@ pub(crate) struct JobChild {
     pub pid: u32,
     pub native: Option<(tokio::fs::File, tokio::fs::File)>,
     pub stdout: Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>,
-    _stderr: tokio::task::JoinHandle<io::Result<Vec<u8>>>,
+    pub(super) _stderr: tokio::task::JoinHandle<io::Result<Vec<u8>>>,
 }
 
 impl JobChild {
@@ -1595,6 +1627,30 @@ mod tests {
             String::from_utf8_lossy(&piped.stdout).trim(),
             "piped-child-ok"
         );
+        let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let ps_out = std::process::Command::new(ps)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(@('skip','ps-ok') | Select-Object -Skip 1 | ForEach-Object { @{ok=$_} } | ConvertTo-Json -Compress)",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            ps_out.status.success(),
+            "powershell failed ({}): stdout={} stderr={}",
+            ps_out.status,
+            String::from_utf8_lossy(&ps_out.stdout),
+            String::from_utf8_lossy(&ps_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&ps_out.stdout).trim(),
+            "{\"ok\":\"ps-ok\"}"
+        );
         for var in ["TACHI_TEST_PID", "TACHI_TEST_SIBLING_PID"] {
             let pid = std::env::var(var).unwrap().parse().unwrap();
             access(open_process(pid).map(|process| assert!(process.is_some())));
@@ -1656,6 +1712,9 @@ mod tests {
                     if restricted { "yes" } else { "no" },
                 )
                 .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("USERPROFILE", run.join("runtime"))
+                .env("APPDATA", run.join("runtime"))
+                .env("LOCALAPPDATA", run.join("runtime"))
                 .env("TEMP", run.join("runtime"))
                 .env("TMP", run.join("runtime"));
             let launch = if restricted {

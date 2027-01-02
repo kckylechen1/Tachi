@@ -2506,6 +2506,30 @@ async fn run_verify_pr(
         };
     }
     if !exit_status.success() {
+        #[cfg(windows)]
+        let stderr_note = tokio::time::timeout(
+            Duration::from_secs(STDOUT_DRAIN_TIMEOUT_SECS),
+            &mut child._stderr,
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(Result::ok)
+        .map(|buf| {
+            let preview = String::from_utf8_lossy(&buf[..buf.len().min(512)]).into_owned();
+            if tachi_runtime_core::secret_scan::contains_secret_like(&preview) {
+                "<redacted>".to_owned()
+            } else {
+                preview
+            }
+        });
+        #[cfg(windows)]
+        tracing::warn!(
+            target: LOG_TARGET,
+            code = ?exit_status.code(),
+            stderr = ?stderr_note,
+            "verify_pr command exited non-zero"
+        );
         return TerminalVerdict {
             outcome: RemoteTerminalOutcome::Failed,
             summary: None,

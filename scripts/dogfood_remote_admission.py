@@ -916,7 +916,8 @@ if ($env:TACHI_REMOTE_PULL_REQUEST -eq '100') { Start-Sleep -Seconds 90; exit 2 
             if "cleanup" in facts or time.monotonic() >= end:
                 ctx.require(f"Windows verify_pr {state} and cleaned",
                             row["current_state"] == state and facts[-1:] == ["cleanup"]
-                            and not (runs / prov["local_run_id"]).exists(), row)
+                            and not (runs / prov["local_run_id"]).exists(),
+                            {"row": row, "gateway_log": gw.log.read_text(errors="replace")[-3000:]})
                 return prov["receipts"]
             time.sleep(0.1)
 
