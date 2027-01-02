@@ -552,6 +552,34 @@ fn collect_protected_host_paths(
     resolved
 }
 
+/// Canonicalize and deduplicate Linux `bwrap` mask targets so symlinked
+/// parent directories (such as `/var/run -> /run`) resolve to their physical
+/// path once and never ask `bwrap` to create a mountpoint through a symlink.
+/// Also skips missing/inaccessible targets and anything resolving inside
+/// `cwd` or `runtime`.
+#[cfg(any(target_os = "linux", test))]
+fn canonicalize_linux_mask_paths(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    cwd: &Path,
+    runtime: &Path,
+) -> Vec<PathBuf> {
+    let mut canonical_masks = std::collections::BTreeSet::new();
+    for candidate in candidates {
+        let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if canonical == runtime
+            || canonical == cwd
+            || canonical.starts_with(runtime)
+            || canonical.starts_with(cwd)
+        {
+            continue;
+        }
+        canonical_masks.insert(canonical);
+    }
+    canonical_masks.into_iter().collect()
+}
+
 #[cfg(target_os = "linux")]
 fn collect_linux_socket_broker_masks(cwd: &Path, runtime: &Path) -> Vec<PathBuf> {
     let mut candidates = vec![
@@ -675,14 +703,15 @@ pub fn native_sandbox_command_with_options(
             #[cfg(target_os = "linux")]
             {
                 use std::os::unix::fs::FileTypeExt;
-                let mut masks = protected_paths;
-                for broker in collect_linux_socket_broker_masks(&cwd, &runtime) {
-                    if !masks.contains(&broker) {
-                        masks.push(broker);
-                    }
-                }
+                let masks = canonicalize_linux_mask_paths(
+                    protected_paths
+                        .into_iter()
+                        .chain(collect_linux_socket_broker_masks(&cwd, &runtime)),
+                    &cwd,
+                    &runtime,
+                );
                 for mask_path in masks {
-                    let Ok(meta) = std::fs::symlink_metadata(&mask_path) else {
+                    let Ok(meta) = std::fs::metadata(&mask_path) else {
                         continue;
                     };
                     if meta.is_dir() {
@@ -1675,5 +1704,34 @@ s2.close()\n",
             status.success(),
             "confined child must not connect to external Unix sockets while connecting inside runtime ({status:?})"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn linux_mask_paths_canonicalize_and_deduplicate_symlinked_parents() {
+        let f = Fixture::new();
+        let run_dir = f.root.join("run_real");
+        let var_run = f.root.join("var_run");
+        std::fs::create_dir(&run_dir).unwrap();
+        let sock_like = run_dir.join("docker.sock");
+        std::fs::write(&sock_like, "placeholder").unwrap();
+        std::os::unix::fs::symlink(&run_dir, &var_run).unwrap();
+
+        let runtime_file = f.runtime.join("keep");
+        std::fs::write(&runtime_file, "ok").unwrap();
+        let runtime_alias = f.root.join("runtime-alias");
+        std::os::unix::fs::symlink(&runtime_file, &runtime_alias).unwrap();
+
+        let masks = canonicalize_linux_mask_paths(
+            [
+                sock_like.clone(),
+                var_run.join("docker.sock"),
+                f.root.join("missing.sock"),
+                runtime_alias,
+            ],
+            &f.cwd,
+            &f.runtime,
+        );
+        assert_eq!(masks, vec![sock_like]);
     }
 }
