@@ -1627,38 +1627,32 @@ mod tests {
             String::from_utf8_lossy(&piped.stdout).trim(),
             "piped-child-ok"
         );
-        if restricted {
-            let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-            // Use a closed pipe (`FILE_TYPE_PIPE`) rather than `Command::output()`'s
-            // implicit `Stdio::null()` (`\\.\NUL`, `FILE_TYPE_CHAR`), which causes
-            // Windows PowerShell 5.1 to block on console input initialization.
-            let mut ps_child = std::process::Command::new(ps)
-                .args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "$PSModuleAutoLoadingPreference='None'; Import-Module Microsoft.PowerShell.Utility; @{ok='ps-ok'} | ConvertTo-Json -Compress",
-                ])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            drop(ps_child.stdin.take());
-            let ps_out = ps_child.wait_with_output().unwrap();
-            assert!(
-                ps_out.status.success(),
-                "powershell failed ({}): stdout={} stderr={}",
-                ps_out.status,
-                String::from_utf8_lossy(&ps_out.stdout),
-                String::from_utf8_lossy(&ps_out.stderr)
-            );
-            assert_eq!(
-                String::from_utf8_lossy(&ps_out.stdout).trim(),
-                "{\"ok\":\"ps-ok\"}"
-            );
+        {
+            use windows_sys::Win32::System::Registry::{
+                RegCloseKey, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+            };
+            let subkey = wide("Environment".as_ref()).unwrap();
+            let mut hkey = null_mut();
+            // SAFETY: terminated subkey and writable output handle; closed on success.
+            let status = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    subkey.as_ptr(),
+                    0,
+                    KEY_QUERY_VALUE,
+                    &mut hkey,
+                )
+            };
+            if status == 0 {
+                unsafe {
+                    RegCloseKey(hkey);
+                }
+            }
+            access(if status == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(status as i32))
+            });
         }
         for var in ["TACHI_TEST_PID", "TACHI_TEST_SIBLING_PID"] {
             let pid = std::env::var(var).unwrap().parse().unwrap();

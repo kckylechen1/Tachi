@@ -856,43 +856,83 @@ def _windows_execute(ctx, root, gw, config, config_path, cli, request):
     key = Path(config["private_key"])
     db = gw.app_home / "global.db"
     secrets = [key, db, auth, sibling]
-    literals = ", ".join("'" + str(p).replace("'", "''") + "'" for p in secrets)
-    script = root / "verify.cmd"
-    # The staged copy is the only script the restricted token needs to read.
-    # Keep fixture paths out of cmd.exe expansion, including non-ASCII names.
-    _private_text(script, r"""@echo off
-set "ENTRY=%~f0"
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -Command "$l = [IO.File]::ReadAllLines($env:ENTRY); & ([scriptblock]::Create(($l[4..($l.Length - 1)]) -join [Environment]::NewLine))"
-exit /b %errorlevel%
-$ErrorActionPreference = 'Stop'
-$PSModuleAutoLoadingPreference = 'None'
-Import-Module Microsoft.PowerShell.Utility
-function Require-Denial($path, $access) {
-    try {
-        $stream = [IO.File]::Open($path, 'Open', $access, 'ReadWrite')
-        $stream.Dispose()
-    } catch {
-        if ($_.Exception.GetBaseException().HResult -eq -2147024891) { return }
-        throw
+    literals = ", ".join(json.dumps(str(p)) for p in secrets)
+    rustc = shutil.which("rustc")
+    ctx.require("rustc is available for Windows verifier fixture", rustc is not None,
+                os.environ.get("PATH", ""))
+    source_rs = root / "verify.rs"
+    verifier_exe = root / "verify.exe"
+    # Compile a native verifier binary rather than invoking legacy Windows PowerShell 5.1,
+    # whose startup fails when CreateRestrictedToken isolates HKEY_CURRENT_USER.
+    source_rs.write_text(r"""use std::{env, fs, path::{Path, PathBuf}, process::{Command, Stdio}};
+
+fn require_denial(path: &Path, write: bool) {
+    let mut opts = fs::OpenOptions::new();
+    if write {
+        opts.write(true);
+    } else {
+        opts.read(true);
     }
-    throw 'unexpected permission'
+    match opts.open(path) {
+        Err(err) if err.raw_os_error() == Some(5) => {}
+        other => panic!("expected ERROR_ACCESS_DENIED (5) for {} (write={write}), got {other:?}", path.display()),
+    }
 }
-foreach ($path in @(__FIXTURES__)) { Require-Denial $path 'Read' }
-$tracked = [IO.Path]::Combine([Environment]::CurrentDirectory, 'README.md')
-if ([IO.File]::ReadAllText($tracked).Trim() -ne 'dogfood fixture') { throw 'checkout' }
-Require-Denial $tracked 'Write'
-Require-Denial $env:ENTRY 'Write'
-if ($env:TACHI_HOME -or $env:MEMORY_DB_PATH -or $env:CODEX_HOME) { throw 'host environment' }
-$ready = [IO.Path]::Combine($env:TEMP, 'worker.pid')
-[IO.File]::WriteAllText($ready, [string]$PID)
-if ([IO.File]::ReadAllText($ready) -ne [string]$PID) { throw 'runtime' }
-if (([string](& cmd.exe /d /c "echo piped-child")).Trim() -ne 'piped-child') { throw 'piped child' }
-if ($env:TACHI_REMOTE_PULL_REQUEST -eq '100') { Start-Sleep -Seconds 90; exit 2 }
-@{status='completed';repository=$env:TACHI_REMOTE_REPOSITORY;pull_request=99;
-  head_sha=$env:TACHI_REMOTE_HEAD_SHA;receipt_url='https://github.com/owner/admit/pull/99#issuecomment-777001'} | ConvertTo-Json -Compress
-""".replace("__FIXTURES__", literals))
+
+fn main() {
+    for secret in [__FIXTURES__] {
+        require_denial(Path::new(secret), false);
+    }
+    let tracked = env::current_dir().unwrap().join("README.md");
+    assert_eq!(fs::read_to_string(&tracked).unwrap().trim(), "dogfood fixture");
+    require_denial(&tracked, true);
+    let self_exe = env::current_exe().unwrap();
+    require_denial(&self_exe, true);
+    for forbidden in ["TACHI_HOME", "MEMORY_DB_PATH", "CODEX_HOME"] {
+        assert!(env::var_os(forbidden).is_none(), "leaked {forbidden}");
+    }
+    let piped = Command::new(env::var_os("ComSpec").unwrap())
+        .args(["/d", "/c", "echo", "piped-child"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(piped.status.success());
+    assert_eq!(String::from_utf8_lossy(&piped.stdout).trim(), "piped-child");
+    let temp_dir = PathBuf::from(env::var_os("TEMP").unwrap());
+    let ready_tmp = temp_dir.join("worker.pid.tmp");
+    let ready = temp_dir.join("worker.pid");
+    if env::var("TACHI_REMOTE_PULL_REQUEST").unwrap() == "100" {
+        let ping = PathBuf::from(env::var_os("SystemRoot").unwrap()).join(r"System32\ping.exe");
+        let mut sleeper = Command::new(ping)
+            .args(["-n", "90", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        fs::write(&ready_tmp, sleeper.id().to_string()).unwrap();
+        fs::rename(&ready_tmp, &ready).unwrap();
+        let _ = sleeper.wait();
+        std::process::exit(2);
+    }
+    let pid_text = std::process::id().to_string();
+    fs::write(&ready_tmp, &pid_text).unwrap();
+    fs::rename(&ready_tmp, &ready).unwrap();
+    assert_eq!(fs::read_to_string(&ready).unwrap(), pid_text);
+    let repo = env::var("TACHI_REMOTE_REPOSITORY").unwrap();
+    let sha = env::var("TACHI_REMOTE_HEAD_SHA").unwrap();
+    println!(
+        "{{\"status\":\"completed\",\"repository\":\"{repo}\",\"pull_request\":99,\"head_sha\":\"{sha}\",\"receipt_url\":\"https://github.com/owner/admit/pull/99#issuecomment-777001\"}}"
+    );
+}
+""".replace("__FIXTURES__", literals), encoding="utf-8")
+    compiled = subprocess.run([rustc, "--edition", "2021", "-O", str(source_rs), "-o", str(verifier_exe)],
+                              capture_output=True, text=True)
+    ctx.require("compile Windows native verifier fixture", compiled.returncode == 0,
+                compiled.stderr[-2000:])
+    _windows_private(verifier_exe)
     config.update(execution_mode="execute", worker_runs_dir=str(runs))
-    config["destinations"][0].update(allowed_jobs=["verify_pr"], verify_command=[str(script)],
+    config["destinations"][0].update(allowed_jobs=["verify_pr"], verify_command=[str(verifier_exe)],
                                       verify_timeout_secs=60)
     _private_text(config_path, json.dumps(config))
     _start_gateway(ctx, gw, config_path)
