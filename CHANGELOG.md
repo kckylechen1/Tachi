@@ -10,6 +10,7 @@ Upgrade steps for each version are collected in [docs/UPGRADING.md](docs/UPGRADI
 ## Quick Navigation
 
 - [Unreleased](#unreleased)
+- [2.3.1](#231---2027-01-02): Product schema 49, remote workspace tasks (v2) across macOS/Linux/Windows sandboxes, production verify_pr and signed presence sync, mixed CJK/identifier recall improvements, certified ext4 orphan reaper, and five-tool Agent MCP catalog
 - [2.3.0](#230---2026-12-28): default adaptive reranking and Wiki interleaving, HTTP MCP v2 memory edits, local harness session history, modular portable core, and pooled read concurrency (Product schema 48, Portable schema 44)
 - [2.2.0](#220---2026-11-30) — Product schema 48, Portable schema 44, mixed-language recall, supervised native and remote jobs, Hub proxy retirement
 - [2.1.0](#210---2026-11-08): schema 39→41, HTTP-only first-party MCP, one default agent profile, workspace-first binding, Vault-managed upstream MCP credentials, CJK recall precision
@@ -55,10 +56,26 @@ Earlier releases are archived in the [full historical changelog](https://github.
 
 > **Note to maintainers**: Add unreleased changes here during development. Before cutting a release, move the content under a new `## [X.Y.Z] - YYYY-MM-DD` header and update the Quick Navigation above.
 
-- **Breaking MCP change.** Agent sessions now expose five tools. Remove
-  `tachi_agent_eval` calls and refresh cached tool lists. The host selects
-  native workers. Task completion still accepts existing evaluation IDs.
-  Shorter Task, Memory and Staff descriptions preserve their input contracts.
+## [2.3.1] - 2027-01-02
+
+Tachi 2.3.1 advances Product stores to schema **49** (Portable stays **44**), adds confined `tachi.remote_job/v2` workspace execution across macOS Seatbelt, Linux `bubblewrap`, and Windows Job Object / NTFS ACL sandboxes, ships the production `verify_pr` adapter and signed `presence` sync, improves mixed CJK/identifier Recall@5 with unified MVCC read snapshots, certifies the Linux ext4 orphan build-artifact reaper, and aligns default Agent MCP sessions to the five-tool catalog.
+
+### Upgrade and breaking changes
+
+- **Offline Product schema migration (48 → 49).** Stop the daemon and all readers/writers, back up the old binary and physical store directories, and run `tachi migrate --json` / `tachi migrate --apply --json` before restarting (Portable schema remains **44**; ordinary startup refuses implicit migrations). See [docs/UPGRADING.md](docs/UPGRADING.md).
+- **Breaking MCP change.** Agent sessions now expose five tools. Remove `tachi_agent_eval` calls and refresh cached tool lists. The host selects native workers. Task completion still accepts existing evaluation IDs. Shorter Task, Memory and Staff descriptions preserve their input contracts (#2645).
+
+### Added
+
+- **Remote workspace tasks (`tachi.remote_job/v2`) and Windows execute confinement.** Adds `workspace_agent` jobs (`inspect`, `prepare_edit`, `apply_edit` with atomic backup/rollback journal), macOS Seatbelt, Linux `bubblewrap`, and Windows Job Object / NTFS ACL isolation, and destination `workspaces` enrollment (#2682).
+- **Production `verify_pr` adapter and signed `presence` sync.** Adds `scripts/tachi_verify_pr.py`, clock-skew-tolerant remote receipts, private `coordination_mail` retirement (Slice 3), and signed `tachi.presence_sync/v1` WorkClaim snapshots across project boards and peer views (#2678, #2680, #2681).
+- **Certified Linux ext4 orphan reaper and read-only research profile.** Certifies handle-pinned destructive orphan reaping on Linux ext4 (#2677) and adds a single-turn read-only research dispatch profile (#2638).
+
+### Changed and fixed
+
+- **Recall precision and read consistency.** Improves mixed CJK/identifier lexical Recall@5, pins one SQLite MVCC read snapshot across `hybrid_search`, unifies store scope and cross-store rank fusion, uses one embedding document across enrichment/retries/backfill, and keeps stronger global notes when workspace matches are weak (#2678).
+- **Security and hardening.** Confines native Staff reads/sockets and isolates worker runs (#2679), enforces loopback `Host`/`Origin` validation on `portable-server`, gates retired `tachi_agent_eval` `result_ref` on visibility, limits Claude Code activity to explicit metadata (#2637), and hardens the ReiClaw inference broker drain, alias binding, socket handling, and opt-in `--inference-broker` LaunchAgent setup.
+- **CI and build hygiene.** Repairs Homebrew bottle source-mode workflow, caches `memcore` test deps, hardens workflow env/permissions policies, and removes superseded non-atomic embedding invalidation.
 
 ## [2.3.0] - 2026-12-28
 

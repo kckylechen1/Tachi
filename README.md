@@ -32,11 +32,11 @@ Named after the Tachikomas from *Ghost in the Shell*: agents that evolve through
 - **One resident Tachi connection**: agents share Tachi's memory and work tools over HTTP. Configure third-party MCP servers directly in each host; Hub manages retained skill and plugin assets.
 - **Zero external database**: one Rust binary and one SQLite file per store.
 
-## Tachi v2.3.0
+## Tachi v2.3.1
 
-- **Adaptive recall and Wiki interleaving.** Interactive MCP `search` and `ask` enable score-gap-gated adaptive reranking across both Memory and Wiki whenever a rerank provider is configured, interleave higher-scoring Wiki evidence in `ask`, and add bounded bilingual FTS recall and named-object evidence checks.
-- **Revision-checked edits and local harness history.** Opt into `X-Tachi-Memory-Version: 2` over HTTP MCP for revision-checked `update` and `forget` with automatic summary and vector refresh. Search local Claude Code, Codex, OpenCode, DSH, and ZCode session history and cite verified `evidence_refs` in project memory.
-- **Upgrading from 2.2.0 or 2.1.0.** Product schema remains **48** and Portable schema **44**, so `2.2.0` upgrades in place without an offline migration (`2.1.0` and `2.0.0` stores still follow the offline schema-48 migration). [Upgrade guide](docs/UPGRADING.md) · [Release notes](CHANGELOG.md).
+- **Remote workspace tasks (v2), production `verify_pr`, and signed presence.** Enrolled peers can run bounded `tachi.remote_job/v2` `workspace_agent` tasks (`inspect`, `prepare_edit`, `apply_edit` with atomic backup/rollback journal) confined inside macOS Seatbelt, Linux `bubblewrap`, and Windows Job Object / NTFS ACL sandboxes, verify PR heads via `scripts/tachi_verify_pr.py`, and exchange signed `tachi.presence_sync/v1` WorkClaim snapshots.
+- **Recall precision, certified ext4 orphan reaper, and five-tool Agent MCP catalog.** Improves mixed CJK/identifier lexical Recall@5, pins one SQLite MVCC read snapshot across `hybrid_search`, certifies handle-pinned destructive orphan reaping on Linux ext4, and aligns default Agent MCP sessions to the five-tool catalog (`tachi_agent_eval` retired).
+- **Upgrading from 2.3.0 or 2.2.0.** Product schema advances from **48** to **49** while Portable schema stays at **44**. Back up the old binary and physical store directories before running offline `tachi migrate`. [Upgrade guide](docs/UPGRADING.md) · [Release notes](CHANGELOG.md).
 
 ---
 
@@ -51,7 +51,7 @@ brew tap kckylechen1/tachi && brew install tachi
 To install the current Homebrew formula and configure the macOS LaunchAgent, download the tagged installer, review it, then run it.
 
 ```bash
-curl -fsSLo install-tachi.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.3.0/scripts/install.sh
+curl -fsSLo install-tachi.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.3.1/scripts/install.sh
 bash install-tachi.sh
 ```
 

@@ -4,10 +4,10 @@ This guide explains what changes between versions and what you need to do. Use [
 
 | You are coming from | Read |
 |---|---|
-| 2.2.0 | [Part 4. Upgrade to 2.3.0](#part-4-220-to-230) (no schema migration) |
-| 2.1.0 | [Part 3. Upgrade to 2.2.0](#part-3-210-to-220), then [Part 4](#part-4-220-to-230) |
-| 2.0.0 | [Part 2. Upgrade to 2.1.0](#part-2-200-to-210), then Parts 3 and 4 |
-| 1.9.x or earlier | [Part 1. Upgrade to 2.0.0](#part-1-19x-to-200), then Parts 2, 3, and 4 |
+| 2.3.0 or 2.2.0 | [Part 5. Upgrade to 2.3.1](#part-5-220-or-230-to-231) (Product schema 48 → 49) |
+| 2.1.0 | [Part 3. Upgrade to 2.2.0](#part-3-210-to-220), then [Part 5](#part-5-220-or-230-to-231) |
+| 2.0.0 | [Part 2. Upgrade to 2.1.0](#part-2-200-to-210), then Parts 3 and 5 |
+| 1.9.x or earlier | [Part 1. Upgrade to 2.0.0](#part-1-19x-to-200), then Parts 2, 3, and 5 |
 | Any version, with scripts or prompts that name older tools | [Retired and removed surfaces](#retired-and-removed-surfaces) |
 
 ---
@@ -168,11 +168,27 @@ Clients that send `X-Tachi-Memory-Version: 2` on discovery and tool calls gain r
 
 ---
 
+## Part 5: 2.2.0 or 2.3.0 to 2.3.1
+
+### Offline Product schema migration (48 to 49)
+
+Product stores advance from schema **48** to **49** (adding remote workspace targets and results for `tachi.remote_job/v2`). Portable stores remain at schema **44**. Ordinary startup refuses implicit migrations. Follow [INSTALL Step 1b](INSTALL.md#step-1b-upgrading-an-existing-install-to-200-schema-39) to stop the daemon and all readers/writers, back up the old binary and physical store directories, run `tachi migrate --json` and `tachi migrate --apply --json` offline (skipping step 3's v2.1.0 bridge for stores already at 39 or later), confirm every existing Product store reads `up_to_date` at **49**, and restart.
+
+### Five-tool default Agent MCP catalog
+
+Default Agent sessions now expose the same five tools as Worker sessions. `tachi_agent_eval` is removed from Agent discovery and call dispatch; remove calls to it from host prompts and automation and refresh `tools/list`. `tachi_task(action="complete")` still accepts `subagents` and existing `eval_run_ids`, and `tachi eval recall` is unchanged.
+
+### Remote gateway execute confinement
+
+Destination `execute` mode requires a disjoint `worker_runs_dir` outside `home` and a real non-symlink `verify_command` executable in an owner-only non-symlink parent directory. Ubuntu 24.04+ hosts with `kernel.apparmor_restrict_unprivileged_userns = 1` require an `/etc/apparmor.d/bwrap` profile granting `userns,` to `/usr/bin/bwrap` so sandboxed remote workers can create unprivileged user namespaces.
+
+---
+
 ## Retired and removed surfaces
 
 If a script, prompt, or host instruction still names one of these, it now gets `tool not found` or a refusal. Every name below is retired; use the replacement column instead.
 
-### Unreleased
+### Removed in 2.3.1
 
 The default Agent catalog now has the same five tools as Worker sessions.
 Remove `tachi_agent_eval` calls from host prompts and automation, then refresh
@@ -231,7 +247,7 @@ Stored evaluations and `tachi eval recall` are unchanged.
 ## After upgrading: checklist
 
 - [ ] `tachi --version` shows the intended build. The daemon’s `/health` reports the matching Git revision and `db_ready: true`.
-- [ ] With the daemon stopped, a re-run `tachi migrate` plan shows every existing Product store `up_to_date` at the expected schema (48 for v2.2.0 and v2.3.0).
+- [ ] With the daemon stopped, a re-run `tachi migrate` plan shows every existing Product store `up_to_date` at the expected schema (49 for v2.3.1; 48 for v2.2.0 and v2.3.0).
 - [ ] Each agent host connects over HTTP and lists the expected tools.
 - [ ] A memory search from inside a project returns that project's memories.
 - [ ] No client configuration still contains a subprocess command, a retired profile selector, or plaintext MCP credentials.

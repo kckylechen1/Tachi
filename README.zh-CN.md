@@ -32,11 +32,11 @@ Tachi 是一个单二进制、本地优先的 AI Agent 记忆与协调后端。�
 - **一个常驻 Tachi 连接**：Agent 通过 HTTP 共享 Tachi 的记忆和工作工具。第三方 MCP 服务器直接在各宿主中配置；Hub 管理保留的 skill 和 plugin 资产。
 - **无需外部数据库**：一个 Rust 二进制，每个库一个 SQLite 文件。
 
-## Tachi v2.3.0
+## Tachi v2.3.1
 
-- **默认自适应重排与 Wiki 证据混排**：只要配置了可用的重排后端，交互式 MCP 的 `search` 与 `ask` 默认按分差门禁对 Memory 与 Wiki 启用自适应重排，`ask` 按可比相关度跨栏混排高分 Wiki 证据，并新增中英混合词面兜底检索与命名对象证据校验。
-- **版本校验编辑与本地多宿主历史检索**：HTTP MCP 支持通过请求头 `X-Tachi-Memory-Version: 2` 启用带修订号校验的 `update` 与 `forget`，编辑正文时自动刷新摘要并重算向量；支持只读检索 Claude Code、Codex、OpenCode、DSH 与 ZCode 本地会话历史，并在项目记忆中引用经过校验的 `evidence_refs`。
-- **从 2.2.0 或 2.1.0 升级**：Product schema 维持 **48**，Portable schema 维持 **44**，从 `2.2.0` 升级无需离线数据库迁移，直接升级二进制并重启守护进程即可（从 `2.1.0` 及更早版本升级仍按 schema 48 离线迁移流程操作）。[升级指南](docs/UPGRADING.md) · [发布说明](CHANGELOG.md)
+- **远端 `remote_job/v2` 工作区沙盒执行、生产级 `verify_pr` 与签名 `presence` 同步**：已登记对端可提交受限的 `tachi.remote_job/v2` `workspace_agent` 任务（`inspect`、`prepare_edit`、`apply_edit`，带原子备份与回滚日志），运行在 macOS Seatbelt、Linux `bubblewrap` 与 Windows Job Object / NTFS ACL 沙盒内；通过 `scripts/tachi_verify_pr.py` 核验 PR head，并交换签名 `tachi.presence_sync/v1` WorkClaim 快照。
+- **检索精度提升、ext4 孤儿清理器认证与五工具精简目录**：优化中英与标识符混合词面 Recall@5，在 `hybrid_search` 中固定单一 SQLite MVCC 读快照，完成 Linux ext4 句柄钉住型孤儿构建产物清理器破坏性模式认证，并将默认 Agent MCP 会话对齐到五工具目录（`tachi_agent_eval` 已退役）。
+- **从 2.3.0 或 2.2.0 升级**：Product schema 从 **48** 升至 **49**，Portable schema 维持 **44**。升级前请先备份旧二进制与物理数据库目录，停机执行离线 `tachi migrate`。[升级指南](docs/UPGRADING.md) · [发布说明](CHANGELOG.md)
 
 ---
 
@@ -51,7 +51,7 @@ brew tap kckylechen1/tachi && brew install tachi
 也可以用发布标签中的脚本安装当前 Homebrew 版本，并配置 macOS LaunchAgent。先下载，查看脚本后再运行。
 
 ```bash
-curl -fsSLo install-tachi.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.3.0/scripts/install.sh
+curl -fsSLo install-tachi.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.3.1/scripts/install.sh
 bash install-tachi.sh
 ```
 

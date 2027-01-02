@@ -45,21 +45,21 @@ tachi status             # runtime.build.git_sha / runtime.binary
 
 ### macOS, Apple Silicon (Shell Installer)
 
-The v2.3.0 release packages the CLI for Apple Silicon macOS. For a fresh install using the current Homebrew formula, download the installer from the tagged source, inspect it, then run it:
+The v2.3.1 release packages the CLI for Apple Silicon macOS. For a fresh install using the current Homebrew formula, download the installer from the tagged source, inspect it, then run it:
 
 ```bash
-curl -fL -o tachi-install.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.3.0/scripts/install.sh
+curl -fL -o tachi-install.sh https://raw.githubusercontent.com/kckylechen1/tachi/v2.3.1/scripts/install.sh
 less tachi-install.sh
 bash tachi-install.sh
 ```
 
-For **exactly v2.3.0**, download the archive and checksum manifest from the [v2.3.0 release](https://github.com/kckylechen1/Tachi/releases/tag/v2.3.0) into one directory. Check both the archive checksum and the extracted binary's ad-hoc signature before installing it:
+For **exactly v2.3.1**, download the archive and checksum manifest from the [v2.3.1 release](https://github.com/kckylechen1/Tachi/releases/tag/v2.3.1) into one directory. Check both the archive checksum and the extracted binary's ad-hoc signature before installing it:
 
 ```bash
-shasum -a 256 -c tachi-v2.3.0-SHASUMS256.txt &&
-  tar -xzf tachi-v2.3.0-aarch64-apple-darwin.tar.gz &&
-  codesign --verify --strict tachi-v2.3.0-aarch64-apple-darwin/tachi &&
-  ./tachi-v2.3.0-aarch64-apple-darwin/tachi --version
+shasum -a 256 -c tachi-v2.3.1-SHASUMS256.txt &&
+  tar -xzf tachi-v2.3.1-aarch64-apple-darwin.tar.gz &&
+  codesign --verify --strict tachi-v2.3.1-aarch64-apple-darwin/tachi &&
+  ./tachi-v2.3.1-aarch64-apple-darwin/tachi --version
 ```
 
 The tag workflow builds this one archive. Intel macOS, Linux and Windows users need a source build. For an existing installation, follow the offline procedure in Step 1b before replacing the binary at the path used by your service.
@@ -98,7 +98,7 @@ the managed service because clients need a stable endpoint.
 
 ```bash
 tachi --version
-# For this release: tachi 2.3.0+git-<revision>
+# For this release: tachi 2.3.1+git-<revision>
 
 tachi daemon status
 # Expected on macOS after the full installer: daemon running
@@ -184,7 +184,7 @@ The current installer configures the resident HTTP service only. OpenClaw plugin
 
 ## Step 1b: Upgrade an existing installation to 2.2.0
 
-> **Upgrading from v2.2.0 to v2.3.0:** v2.3.0 keeps Product schema **48** and Portable schema **44**. No offline `tachi migrate` run is needed from v2.2.0; upgrade via `brew update && brew upgrade tachi` (or replace the binary) and restart the daemon. The offline migration steps below apply when upgrading from v2.1.0 or earlier.
+> **Upgrading from v2.2.0 or v2.3.0 to v2.3.1:** v2.3.1 advances Product schema from **48** to **49** while Portable schema stays at **44**. Ordinary startup refuses implicit migrations. Stop the daemon and all readers/writers (step 1), back up the old binary and physical store directories (step 2), skip step 3's v2.1.0 bridge, run `tachi migrate --json` and `tachi migrate --apply --json` to reach Product schema **49** (steps 4–5), verify `up_to_date` at 49, and restart.
 
 Product libraries advance from schema 41 in v2.1.0 to 48 in v2.2.0. The same procedure covers Product stores at 39 in v2.0.0. Downstream Portable libraries use their host's pinned kernel and advance separately to 44. Compatibility changes and the older release history are in [UPGRADING.md](UPGRADING.md).
 
