@@ -148,10 +148,11 @@ for line in sys.stdin:
         emit({"method": "item/completed", "params": {**own, "item": {"type": "reasoning", "text": "PRIVATE_THOUGHT_SENTINEL"}}})
         emit({"method": "item/completed", "params": {**own, "item": {"type": "agentMessage", "text": "PRIVATE_COMMENTARY_SENTINEL", "phase": "commentary"}}})
         surface = {}
-        if "[worker-surface]" in prompt:
+        if "[worker-surface" in prompt:
             reachable, refused = native_mcp_probe.mcp_self_complete(mcp["url"], mcp["headers"]) if mcp else (False, False)
+            isolation = native_mcp_probe.worker_isolation_probes(mcp["url"] if mcp else None, prompt, cwd)
             surface = {"shell_ok": native_mcp_probe.shell_ok(cwd), "mcp_reachable": reachable,
-                       "self_complete_refused": refused}
+                       "self_complete_refused": refused, **isolation}
         text = json.dumps({**surface, "turn": turn, "thread": thread, "outside_blocked": outside_blocked,
                            "cwd_writable": cwd_writable, "approval_declined": declined,
                            "clarification": clarification,

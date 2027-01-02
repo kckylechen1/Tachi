@@ -2698,8 +2698,28 @@ def _native_session(ctx: Context, section: str) -> None:
                   and find_key(crash_status, "state") == "TASK_STATE_FAILED", crash_status)
 
     def boundaries(owner):
+        pid_file, = daemon.app_home.glob("daemon-*.pid")
+        pid_meta = json.loads(pid_file.read_text(encoding="utf-8"))
+        worker_url = pid_meta.get("worker_url", "")
+        ctx.check("daemon publishes a dedicated worker_url distinct from the main listener",
+                  isinstance(worker_url, str) and worker_url.startswith("http://127.0.0.1:")
+                  and worker_url.endswith("/mcp") and worker_url != daemon.url, pid_meta)
+        worker_origin = worker_url.removesuffix("/mcp")
+        for admin_path in ("/harness-activity", "/internal/vault/status"):
+            status_code = None
+            try:
+                with urllib.request.urlopen(f"{worker_origin}{admin_path}", timeout=5) as resp:
+                    status_code = resp.status
+            except urllib.error.HTTPError as err:
+                status_code = err.code
+            ctx.check(f"worker listener does not mount {admin_path}", status_code == 404, status_code)
+
         for profile in ("codex_sol_review", "opencode_sol_review"):
-            surface = start(owner, "[worker-surface] Exercise the shell and the injected MCP.", profile=profile)
+            surface = start(
+                owner,
+                f"[worker-surface main_url={daemon.url} pid_path={pid_file}] Exercise the shell and the injected MCP.",
+                profile=profile,
+            )
             surface_status = idle(owner, surface)
             surface_report = (daemon.app_home / "runs" / surface / "result.md").read_text()
             ctx.check(f"{profile} worker shell runs inside the sandbox (device sinks, git)",
@@ -2707,6 +2727,11 @@ def _native_session(ctx: Context, section: str) -> None:
             ctx.check(f"{profile} worker reaches the injected MCP and cannot complete its own run",
                       '"mcp_reachable": true' in surface_report and '"self_complete_refused": true' in surface_report
                       and find_key(read_status(owner, surface), "phase") == "awaiting_instruction", surface_report)
+            ctx.check(f"{profile} worker cannot bypass recursion gate via fresh worker or main-port session or read daemon pid",
+                      '"worker_url_distinct": true' in surface_report
+                      and '"fresh_worker_self_dispatch_refused": true' in surface_report
+                      and '"main_port_self_dispatch_blocked": true' in surface_report
+                      and '"pid_read_blocked": true' in surface_report, surface_report)
             ok, final, raw = finish(owner, surface, surface_status)
             ctx.check(f"{profile} supervisor settles the run after worker MCP use",
                       ok and find_key(final, "state") == "TASK_STATE_COMPLETED", final if ok else raw)

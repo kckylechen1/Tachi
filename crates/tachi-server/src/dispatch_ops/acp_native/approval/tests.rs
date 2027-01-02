@@ -378,6 +378,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":"tachi-acp-3","result":{{"content":[{{"typ
     let spec = super::super::NativeAcpRunSpec {
         managed: false,
         sandbox_cwd: None,
+        sandbox_options: Default::default(),
         approval: Some(context(&server)),
         mcp_servers: Vec::new(),
         command: "/bin/sh".into(),

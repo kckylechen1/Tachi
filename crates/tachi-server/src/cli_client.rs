@@ -19,7 +19,7 @@ mod transport;
 use detect::semver_triple;
 pub(crate) use detect::{
     daemon_global_db_matches, daemon_matches_requested_dbs, daemon_version_matches, detect_daemon,
-    detect_daemon_for_global_db, DaemonInfo,
+    detect_daemon_for_global_db, detect_daemon_worker_url_for_global_db, DaemonInfo,
 };
 #[cfg(test)]
 pub(crate) use forward::maybe_forward_write;

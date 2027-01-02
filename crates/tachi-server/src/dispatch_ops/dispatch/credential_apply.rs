@@ -232,6 +232,7 @@ mod cargo_target_tests {
         NativeAcpRunSpec {
             managed: false,
             sandbox_cwd: None,
+            sandbox_options: Default::default(),
             #[cfg(any(unix, windows))]
             approval: None,
             mcp_servers: Vec::new(),
